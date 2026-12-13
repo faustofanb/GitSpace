@@ -342,6 +342,25 @@ pub struct ResolvedCommandPreset {
     pub preset: CommandPreset,
 }
 
+/// One repository step inside a multi-repo compound run group (e.g. `backend` Maven + `web` pnpm dev).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompoundCommandStep {
+    pub repo_id: String,
+    pub command: String,
+    #[serde(default)]
+    pub target: CommandRunTarget,
+}
+
+/// Named multi-repository compound command group executable with 1 click across a requirement's worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompoundCommandGroup {
+    pub id: String,
+    pub label: String,
+    pub steps: Vec<CompoundCommandStep>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
 /// Configurable rules for GitSpace v2 built-in Requirement & Worktree Workflow Engine
 /// (smooth drop-in replacement for Praxis worktree contracts).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,6 +618,8 @@ pub struct GitSpaceSettings {
     pub repo_id_command_presets: BTreeMap<String, Vec<CommandPreset>>,
     /// Most-recently executed custom commands (capped at 12, persisted across restarts).
     pub recent_commands: Vec<String>,
+    /// Multi-repository compound command groups keyed by `workspace_id`.
+    pub compound_commands: BTreeMap<String, Vec<CompoundCommandGroup>>,
     /// Optional per-repo-kind default editor overrides (e.g. `java-maven` -> `IntelliJ IDEA`, `pnpm-uniapp` -> `HBuilderX`).
     pub repo_kind_editors: BTreeMap<String, String>,
     /// Optional pinned local applications shown first in "用本机软件打开" menus.
@@ -748,6 +769,7 @@ impl Default for GitSpaceSettings {
             repo_command_presets: presets,
             repo_id_command_presets: BTreeMap::new(),
             recent_commands: Vec::new(),
+            compound_commands: BTreeMap::new(),
             repo_kind_editors: BTreeMap::new(),
             favorite_open_apps: Vec::new(),
             aggregation_rule: TaskAggregationRule::default(),
@@ -1013,6 +1035,107 @@ impl GitSpaceSettings {
         self.recent_commands.retain(|c| c != trimmed);
         self.recent_commands.insert(0, trimmed.to_string());
         self.recent_commands.truncate(12);
+    }
+
+    /// Return saved multi-repo compound run groups for `workspace_id` (pinned first).
+    pub fn compound_commands_for_workspace(&self, workspace_id: &str) -> Vec<CompoundCommandGroup> {
+        let mut out = self
+            .compound_commands
+            .get(workspace_id)
+            .cloned()
+            .unwrap_or_default();
+        out.sort_by_key(|g| !g.pinned);
+        out
+    }
+
+    /// Synthesize a smart default compound run group for a requirement's bound `(repo_id, repo_kind)` pairs.
+    pub fn synthesize_compound_group_for_repos(
+        &self,
+        workspace_id: &str,
+        repos: &[(String, String)],
+        override_repo: Option<(&str, &str)>,
+        default_target: CommandRunTarget,
+    ) -> CompoundCommandGroup {
+        let mut steps = Vec::new();
+        let mut names = Vec::new();
+        for (repo_id, repo_kind) in repos {
+            let cmd = if let Some((ov_repo, ov_cmd)) = override_repo {
+                if ov_repo == repo_id && !ov_cmd.trim().is_empty() {
+                    Some((ov_cmd.trim().to_string(), default_target))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .or_else(|| {
+                self.resolve_commands_for_repo(Some(workspace_id), Some(repo_id), repo_kind, &[], &[])
+                    .into_iter()
+                    .next()
+                    .map(|r| (r.preset.command, r.preset.target))
+            });
+
+            if let Some((command, target)) = cmd {
+                names.push(repo_id.clone());
+                steps.push(CompoundCommandStep {
+                    repo_id: repo_id.clone(),
+                    command,
+                    target,
+                });
+            }
+        }
+        let joined = names.join(" + ");
+        CompoundCommandGroup {
+            id: format!("compound-{}", names.join("-")),
+            label: if joined.is_empty() {
+                "跨仓联调".to_string()
+            } else {
+                format!("联调 {joined}")
+            },
+            steps,
+            pinned: false,
+        }
+    }
+
+    /// Save or update a multi-repo compound run group under `workspace_id`.
+    pub fn upsert_compound_command(&mut self, workspace_id: &str, mut group: CompoundCommandGroup) {
+        group.label = group.label.trim().to_string();
+        if group.label.is_empty() || group.steps.is_empty() {
+            return;
+        }
+        if group.id.trim().is_empty() {
+            group.id = format!(
+                "compound-{}",
+                group
+                    .steps
+                    .iter()
+                    .map(|s| s.repo_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("-")
+            );
+        }
+        let list = self
+            .compound_commands
+            .entry(workspace_id.to_string())
+            .or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|g| g.id == group.id || g.label == group.label)
+        {
+            *existing = group;
+        } else {
+            list.push(group);
+        }
+    }
+
+    /// Remove a saved compound command group by ID.
+    pub fn remove_compound_command(&mut self, workspace_id: &str, group_id: &str) -> bool {
+        let Some(list) = self.compound_commands.get_mut(workspace_id) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|g| g.id != group_id);
+        list.len() != before
     }
     /// Default macOS configuration file path: `~/Library/Application Support/GitSpace/config.json`.
     pub fn default_path() -> PathBuf {

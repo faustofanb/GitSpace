@@ -41,3 +41,6 @@ gitspace-knowledge = { path = "crates/gitspace-knowledge" }
 gitspace-codegraph = { path = "crates/gitspace-codegraph" }
 gitspace-turns = { path = "crates/gitspace-turns" }
 gitspace-review = { path = "crates/gitspace-review" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

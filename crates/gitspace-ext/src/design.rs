@@ -120,7 +120,7 @@ pub fn smooth_enter(id: impl Into<ElementId>, content: Div) -> AnyElement {
         .into_any_element()
 }
 
-/// Compact semantic capsule badge (10.5px, subtle tint, crisp text).
+/// Compact semantic capsule badge (10.5px, subtle tint, crisp text in both Light & Dark themes).
 pub fn semantic_pill(
     label: impl Into<SharedString>,
     colors: StatusColorSet,
@@ -131,7 +131,10 @@ pub fn semantic_pill(
         .px(px(6.0))
         .py(px(1.0))
         .rounded(px(999.0))
-        .bg(colors.background.opacity(if theme.is_dark { 0.80 } else { 0.90 }))
+        .bg(colors.background.opacity(if theme.is_dark { 0.85 } else { 0.90 }))
+        .when(theme.is_dark, |d| {
+            d.border_1().border_color(colors.foreground.opacity(0.24))
+        })
         .text_size(theme.ui_text(10.5))
         .text_color(colors.foreground)
         .child(label.into())

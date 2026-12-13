@@ -1,0 +1,1735 @@
+//! Streamlined Cross-Repository AI Code Review Cockpit (`ai-review` RepositoryView).
+//!
+//! Designed around Fork + Linear clarity:
+//! - Single 36px top bar: File-list toggle | Task dropdown | View-options dropdown | Risk/Annotation pills | AI menu.
+//! - Zero duplicate toolbars: leverages GitComet's native DiffPane header, gutter-click inline
+//!   annotation composer, selection context actions, and right-click file menus.
+//! - Sleek 272px file panel with Zed file-type icons, quiet tabular diff deltas, live filtering,
+//!   one-click reviewed toggle, and a calm collapsible Human Commit Drawer.
+//! - All Git & SQLite mutations run off the UI thread via `background_executor()`.
+
+
+mod menus;
+mod render;
+use menus::AnnotationComposer;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gitcomet_core::diff_engine::DiffEngine;
+use gitcomet_extension_api::{
+    DiffAnnotation, DiffAnnotations, DiffBar, DiffBarItem, DiffFileNavigation, DiffHostedView,
+    DiffInset, DiffLayout, DiffLineRange, DiffLineSide, DiffPane, DiffPaneEvent, DiffPaneOptions,
+    DiffPanePolicy, DiffScrollAnchor, DiffSelectionAction, DiffSnapshot, HostedAction,
+    HostedMenuItem, PopOutWindow, RepositoryViewContext, RowGlyph, SettingsTarget,
+};
+use gitcomet_ui_kit::TextInputChanged;
+use gitcomet_ui_kit::components::{Button, ButtonStyle, TextInput, TextInputOptions};
+use gitcomet_ui_kit::file_icons::file_icon_for_path;
+use gitcomet_ui_kit::gpui::prelude::*;
+use gitcomet_ui_kit::gpui::{
+    App, AsyncApp, Bounds, ClipboardItem, ColorExt, Context, Entity, FocusHandle, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription,
+    WeakEntity, Window, div, px, rgb_to_hsla,
+};
+use gitcomet_ui_kit::icons::svg_icon;
+use gitcomet_ui_kit::theme::AppTheme;
+use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
+use gitspace_review::{
+    AnnotationSeverity, AnnotationStatus, CommitReadinessReport, NewAnnotation, ReviewAnnotation,
+    ReviewBucket, ReviewFileItem, ReviewGroup, ReviewScope, ReviewStore, RiskAuditReport,
+    TaskReviewBundle, aggregate_task_review_with_keywords, build_ai_review_brief,
+    classify_file_risk_with_keywords, evaluate_commit_readiness, extract_changed_symbols,
+    generate_commit_message_draft, run_static_risk_audit,
+};
+use gitspace_turns::{TurnRecord, TurnRepoInput, TurnSource, TurnStore};
+use gitspace_workspace::git_cmd::{run_git, run_git_locked, run_git_status_ok};
+use gitspace_workspace::scanner::TaskGroup;
+use gitspace_workspace::{
+    DefaultDiffLayout, FileHistoryEntry, FileListGrouping, LineBlameInfo, app_display_name,
+    blame_file_lines, commit_staged, discard_file_changes, list_file_history,
+    list_recent_commit_messages, resolve_editor_for_repo_kind, run_custom_command, stage_all,
+    unstage_all,
+};
+
+use crate::design;
+use crate::file_tree::{FileTreeRow, build_section_tree_rows, collect_section_dir_keys};
+use crate::state::{
+    GITSPACE_SIGNAL, GitSpaceState, build_open_with_app_items, build_terminal_and_command_items,
+    build_terminal_and_command_items_for_repo, gitspace_state, open_in_external_app,
+    prompt_and_switch_workspace, refresh_workspace_for, switch_to_workspace,
+};
+use crate::{AI_REVIEW_VIEW, AI_TURNS_PANEL, SETTINGS_PAGE, extension_id};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewSplitKey {
+    FileTree,
+}
+
+/// Streamlined Cross-repo AI Review Cockpit view.
+pub struct AiReviewView {
+    context: RepositoryViewContext,
+    state_entity: Entity<GitSpaceState>,
+    _observe: Subscription,
+    _filter_sub: Subscription,
+    focus_handle: FocusHandle,
+    pane_drag: Option<design::VerticalResizeDragState<ReviewSplitKey>>,
+    scope: ReviewScope,
+    grouping: FileListGrouping,
+    tree_view: bool,
+    compact_empty_dirs: bool,
+    diff_layout: DefaultDiffLayout,
+    exclude_local_files: bool,
+    use_difftastic: bool,
+    show_blame: bool,
+    only_unreviewed: bool,
+    show_file_list: bool,
+    show_commit_drawer: bool,
+    commit_amend: bool,
+    commit_msg_input: Entity<TextInput>,
+    recent_messages: Vec<String>,
+    armed_discard_key: Option<(String, String)>,
+    show_file_history: bool,
+    file_history: Vec<FileHistoryEntry>,
+    show_praxis_drawer: bool,
+    show_risk_audit: bool,
+    risk_audit: Option<RiskAuditReport>,
+    show_readiness_drawer: bool,
+    readiness_report: Option<CommitReadinessReport>,
+    show_annotations_bar: bool,
+    task_annotations: Vec<ReviewAnnotation>,
+    filter_input: Entity<TextInput>,
+    collapsed_groups: BTreeSet<String>,
+    collapsed_dirs: BTreeSet<String>,
+    reload_gen: u64,
+    file_load_gen: u64,
+    is_loading_bundle: bool,
+    is_busy_op: bool,
+    bundle: Option<TaskReviewBundle>,
+    selected_key: Option<(String, String)>,
+    diff_pane: Option<DiffPane>,
+    active_composer: Option<DiffHostedView>,
+    full_file_popout: Option<PopOutWindow>,
+    status_banner: Option<SharedString>,
+    blame_cache: HashMap<(String, String, bool), Arc<Vec<LineBlameInfo>>>,
+    selected_range: Option<DiffLineRange>,
+    selected_line_blame: Option<LineBlameInfo>,
+    blame_loading: bool,
+    blame_req_gen: u64,
+    /// Captured AI shadow turns for the active requirement (for per-turn incremental diff review).
+    available_turns: Vec<TurnRecord>,
+    /// When `Some(turn_number)`, restricts review to the exact incremental delta of that AI turn.
+    selected_turn_filter: Option<i64>,
+    /// Per-repo `(from_oid, to_oid)` snapshot refs when `selected_turn_filter` is active.
+    turn_ref_map: HashMap<String, (String, String)>,
+}
+
+impl AiReviewView {
+    pub fn new(context: RepositoryViewContext, cx: &mut Context<Self>) -> Self {
+        let state_entity = gitspace_state(cx);
+        let workdir = context.repository.workdir().to_path_buf();
+        let (settings, needs_refresh) = {
+            let s = state_entity.read(cx);
+            (s.settings.clone(), s.workspace_for_path(&workdir).is_none())
+        };
+        if needs_refresh {
+            refresh_workspace_for(&workdir, None, cx);
+        }
+        let observe = cx.observe(&state_entity, |this, _, cx| {
+            this.reload_bundle(cx);
+        });
+
+        let filter_input = cx.new(|cx| {
+            TextInput::new_inert(
+                TextInputOptions {
+                    placeholder: "筛选文件名 / 路径 / 仓库…".into(),
+                    ..TextInputOptions::default()
+                },
+                cx,
+            )
+        });
+        let filter_sub = cx.subscribe(&filter_input, |_this, _, _: &TextInputChanged, cx| {
+            cx.notify();
+        });
+
+        let commit_msg_input = cx.new(|cx| {
+            TextInput::new_inert(
+                TextInputOptions {
+                    placeholder: "输入提交说明（如 feat(mes): ...）".into(),
+                    ..TextInputOptions::default()
+                },
+                cx,
+            )
+        });
+
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(ReviewBucket::Tests.label_zh().to_string());
+        collapsed.insert(ReviewBucket::GeneratedOrNoise.label_zh().to_string());
+
+        let mut view = Self {
+            context,
+            state_entity,
+            _observe: observe,
+            _filter_sub: filter_sub,
+            focus_handle: cx.focus_handle(),
+            pane_drag: None,
+            scope: ReviewScope::WorkingTree,
+            grouping: settings.default_file_grouping,
+            tree_view: settings.review_tree_view,
+            compact_empty_dirs: settings.review_compact_empty_dirs,
+            diff_layout: settings.default_diff_layout,
+            exclude_local_files: settings.exclude_local_files,
+            use_difftastic: settings.default_difftastic,
+            show_blame: false,
+            only_unreviewed: false,
+            show_file_list: !settings.layout.review_tree_collapsed,
+            show_commit_drawer: false,
+            commit_amend: false,
+            commit_msg_input,
+            recent_messages: Vec::new(),
+            armed_discard_key: None,
+            show_file_history: false,
+            file_history: Vec::new(),
+            show_praxis_drawer: false,
+            show_risk_audit: false,
+            risk_audit: None,
+            show_readiness_drawer: false,
+            readiness_report: None,
+            show_annotations_bar: false,
+            task_annotations: Vec::new(),
+            filter_input,
+            collapsed_groups: collapsed,
+            collapsed_dirs: BTreeSet::new(),
+            reload_gen: 0,
+            file_load_gen: 0,
+            is_loading_bundle: false,
+            is_busy_op: false,
+            bundle: None,
+            selected_key: None,
+            diff_pane: None,
+            active_composer: None,
+            full_file_popout: None,
+            status_banner: None,
+            blame_cache: HashMap::new(),
+            selected_range: None,
+            selected_line_blame: None,
+            blame_loading: false,
+            blame_req_gen: 0,
+            available_turns: Vec::new(),
+            selected_turn_filter: None,
+            turn_ref_map: HashMap::new(),
+        };
+        view.reload_bundle(cx);
+        view
+    }
+
+    /// Reload cross-repo diff bundle asynchronously off the UI thread.
+    pub fn reload_bundle(&mut self, cx: &mut Context<Self>) {
+        let workdir = self.context.repository.workdir().to_path_buf();
+        let (db_path, extra_kw, ws_opt, req_opt, is_ws_loading) = {
+            let s = self.state_entity.read(cx);
+            let ws = s.workspace_for_path(&workdir).cloned();
+            let req = ws.as_ref().and_then(|w| s.active_req_id(w));
+            let loading = s
+                .find_workspace_root(&workdir)
+                .is_some_and(|r| s.loading_roots.contains(&r));
+            (
+                s.db_path.clone(),
+                s.settings.extra_risk_keywords.clone(),
+                ws,
+                req,
+                loading,
+            )
+        };
+
+        let Some(ws) = ws_opt else {
+            self.bundle = None;
+            self.is_loading_bundle = is_ws_loading;
+            self.status_banner = Some(if is_ws_loading {
+                "正在后台扫描聚合工作空间…".into()
+            } else {
+                "未检测到聚合工作空间（请通过含 praxis.toml 的项目目录打开）。".into()
+            });
+            cx.notify();
+            return;
+        };
+
+        let Some(req_id) = req_opt else {
+            self.bundle = None;
+            self.is_loading_bundle = false;
+            self.status_banner = Some(
+                format!(
+                    "工作空间 {} 当前无活跃需求工作树（可在「聚合工作台」创建）。",
+                    ws.config.id
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let Some(task) = ws.overview.active_tasks.iter().find(|t| t.req_id == req_id).cloned() else {
+            self.bundle = None;
+            self.is_loading_bundle = false;
+            cx.notify();
+            return;
+        };
+
+        self.reload_gen += 1;
+        let rev = self.reload_gen;
+        self.is_loading_bundle = true;
+        if self.bundle.is_none() {
+            self.status_banner = Some(format!("正在聚合 {} 跨仓变更…", task.req_id).into());
+        }
+        let ws_id = ws.config.id.clone();
+        let scope = self.scope;
+        let exclude_local = self.exclude_local_files;
+        let turn_filter = self.selected_turn_filter;
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let bg_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = ReviewStore::open(&db_path).ok();
+                    let turns = TurnStore::open(&db_path)
+                        .ok()
+                        .and_then(|ts| ts.list_turns(&ws_id, &task.req_id).ok())
+                        .unwrap_or_default();
+
+                    let active_turn_no = turn_filter
+                        .filter(|n| turns.iter().any(|t| t.turn_number == *n));
+
+                    let (bundle, ref_map) = if let Some(turn_no) = active_turn_no {
+                        build_turn_delta_bundle(
+                            &ws_id,
+                            &task,
+                            &turns,
+                            turn_no,
+                            &extra_kw,
+                            store.as_ref(),
+                        )
+                    } else {
+                        let b = aggregate_task_review_with_keywords(
+                            &ws_id,
+                            &task,
+                            scope,
+                            exclude_local,
+                            &extra_kw,
+                            store.as_ref(),
+                        )?;
+                        (b, HashMap::new())
+                    };
+                    let audit = run_static_risk_audit(&bundle);
+                    let anns = store
+                        .as_ref()
+                        .and_then(|s| s.list_annotations(&bundle.workspace_id, &bundle.req_id, None).ok())
+                        .unwrap_or_default();
+                    Ok::<_, gitspace_review::ReviewError>((bundle, audit, anns, turns, active_turn_no, ref_map))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.reload_gen != rev {
+                    return;
+                }
+                this.is_loading_bundle = false;
+                match bg_res {
+                    Ok((bundle, audit, anns, turns, active_turn_no, ref_map)) => {
+                        this.available_turns = turns;
+                        this.selected_turn_filter = active_turn_no;
+                        this.turn_ref_map = ref_map;
+                        this.risk_audit = Some(audit);
+                        this.task_annotations = anns;
+                        this.bundle = Some(bundle);
+                        this.status_banner = None;
+                        let filter_q = this.filter_input.read(cx).text().trim().to_lowercase();
+                        let flat = this.filtered_flat_files(&filter_q);
+                        let still_exists = this.selected_key.as_ref().is_some_and(|k| {
+                            flat.iter().any(|f| (&f.repo_id, &f.rel_path) == (&k.0, &k.1))
+                        });
+                        if !still_exists {
+                            let first_owned = flat.first().copied().cloned();
+                            if let Some(first) = first_owned {
+                                this.open_file(&first, cx);
+                            } else {
+                                this.selected_key = None;
+                                this.diff_pane = None;
+                            }
+                        } else if let Some(cur) = this.current_file().cloned() {
+                            if active_turn_no.is_some() {
+                                this.open_file(&cur, cx);
+                            } else {
+                                this.sync_pane_decorations(&cur, cx);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.status_banner = Some(format!("聚合审阅失败：{e}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn filtered_flat_files(&self, query_lower: &str) -> Vec<&ReviewFileItem> {
+        let Some(ref bundle) = self.bundle else { return Vec::new() };
+        let mut out = Vec::new();
+        for group in &bundle.groups {
+            for f in &group.files {
+                if self.only_unreviewed && f.reviewed {
+                    continue;
+                }
+                if !query_lower.is_empty() {
+                    let hay = format!("{} {}", f.repo_id, f.rel_path).to_lowercase();
+                    if !hay.contains(query_lower) {
+                        continue;
+                    }
+                }
+                out.push(f);
+            }
+        }
+        out
+    }
+
+    fn grouped_sections(&self, query_lower: &str) -> Vec<(String, Vec<ReviewFileItem>)> {
+        let Some(ref bundle) = self.bundle else { return Vec::new() };
+        let matches = |f: &ReviewFileItem| -> bool {
+            if self.only_unreviewed && f.reviewed {
+                return false;
+            }
+            if !query_lower.is_empty() {
+                let hay = format!("{} {}", f.repo_id, f.rel_path).to_lowercase();
+                if !hay.contains(query_lower) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        match self.grouping {
+            FileListGrouping::RiskBucket => bundle
+                .groups
+                .iter()
+                .filter_map(|g| {
+                    let files: Vec<ReviewFileItem> = g.files.iter().filter(|f| matches(f)).cloned().collect();
+                    (!files.is_empty()).then_some((g.label.clone(), files))
+                })
+                .collect(),
+            FileListGrouping::ByRepo => {
+                let mut map: BTreeMap<String, Vec<ReviewFileItem>> = BTreeMap::new();
+                for g in &bundle.groups {
+                    for f in &g.files {
+                        if matches(f) {
+                            map.entry(format!("{} ({})", f.repo_id, f.repo_name))
+                                .or_default()
+                                .push(f.clone());
+                        }
+                    }
+                }
+                map.into_iter().collect()
+            }
+            FileListGrouping::FlatPath => {
+                let mut all: Vec<ReviewFileItem> = bundle
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.files.iter())
+                    .filter(|f| matches(f))
+                    .cloned()
+                    .collect();
+                all.sort_by(|a, b| a.repo_id.cmp(&b.repo_id).then_with(|| a.rel_path.cmp(&b.rel_path)));
+                if all.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![("全部变更文件".to_string(), all)]
+                }
+            }
+        }
+    }
+
+    fn resolve_base_ref_candidates(&self, repo_id: &str, cx: &App) -> (Option<String>, Option<String>) {
+        let workdir = self.context.repository.workdir();
+        let state = self.state_entity.read(cx);
+        let Some(ws) = state.workspace_for_path(workdir) else {
+            return (None, None);
+        };
+        let base_rev = self.bundle.as_ref().and_then(|b| {
+            ws.overview
+                .active_tasks
+                .iter()
+                .find(|t| t.req_id == b.req_id)
+                .and_then(|t| t.repos.iter().find(|r| r.repo_id == repo_id))
+                .and_then(|r| r.base_revision.clone())
+        });
+        let tpl = ws.config.find_repo(repo_id).and_then(|repo| {
+            repo.default_branch
+                .clone()
+                .or_else(|| repo.template_branches.first().cloned())
+        });
+        (base_rev, tpl)
+    }
+
+    fn resolve_editor_for_file(&self, repo_id: &str, cx: &App) -> String {
+        let workdir = self.context.repository.workdir();
+        let state = self.state_entity.read(cx);
+        let kind = state
+            .workspace_for_path(workdir)
+            .and_then(|ws| ws.config.find_repo(repo_id))
+            .map(|r| r.kind.as_str())
+            .unwrap_or("");
+        resolve_editor_for_repo_kind(&state.settings, kind)
+    }
+
+    fn current_file(&self) -> Option<&ReviewFileItem> {
+        let (repo_id, rel_path) = self.selected_key.as_ref()?;
+        self.bundle
+            .as_ref()?
+            .groups
+            .iter()
+            .flat_map(|g| g.files.iter())
+            .find(|f| &f.repo_id == repo_id && &f.rel_path == rel_path)
+    }
+
+    fn staged_count_for_repo(&self, repo_id: &str) -> (usize, usize) {
+        let Some(ref bundle) = self.bundle else { return (0, 0) };
+        let mut staged = 0usize;
+        let mut total = 0usize;
+        for g in &bundle.groups {
+            for f in &g.files {
+                if f.repo_id == repo_id {
+                    total += 1;
+                    if f.staged {
+                        staged += 1;
+                    }
+                }
+            }
+        }
+        (staged, total)
+    }
+
+    fn gpui_layout(&self) -> DiffLayout {
+        match self.diff_layout {
+            DefaultDiffLayout::Split => DiffLayout::Split,
+            DefaultDiffLayout::Inline => DiffLayout::Inline,
+        }
+    }
+
+    fn open_file(&mut self, file: &ReviewFileItem, cx: &mut Context<Self>) {
+        self.selected_key = Some((file.repo_id.clone(), file.rel_path.clone()));
+        self.active_composer = None;
+        self.armed_discard_key = None;
+        self.selected_range = None;
+        self.selected_line_blame = None;
+        self.blame_loading = false;
+        self.file_load_gen += 1;
+        let rev = self.file_load_gen;
+        let file_bg = file.clone();
+        let scope = self.scope;
+        let turn_refs = self
+            .selected_turn_filter
+            .and_then(|_| self.turn_ref_map.get(&file.repo_id).cloned());
+        let (base_rev, base_branch) = self.resolve_base_ref_candidates(&file.repo_id, cx);
+        let load_hist = self.show_file_history;
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (old_text, new_text, recent_msgs, hist) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (old, new) = if let Some((from_oid, to_oid)) = turn_refs {
+                        let wt = Path::new(&file_bg.worktree_path);
+                        let old_s = if file_bg.status_code == "A" || file_bg.status_code == "?" {
+                            String::new()
+                        } else {
+                            run_git(wt, &["show", &format!("{from_oid}:{}", file_bg.rel_path)])
+                                .unwrap_or_default()
+                        };
+                        let new_s = if file_bg.status_code == "D" {
+                            String::new()
+                        } else {
+                            run_git(wt, &["show", &format!("{to_oid}:{}", file_bg.rel_path)])
+                                .unwrap_or_default()
+                        };
+                        (Arc::from(old_s), Arc::from(new_s))
+                    } else {
+                        render::load_old_and_new_text(
+                            &file_bg,
+                            scope,
+                            base_rev.as_deref(),
+                            base_branch.as_deref(),
+                        )
+                    };
+                    let msgs = list_recent_commit_messages(Path::new(&file_bg.worktree_path), 6);
+                    let h = if load_hist {
+                        list_file_history(Path::new(&file_bg.worktree_path), &file_bg.rel_path, 20)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (old, new, msgs, h)
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if this.file_load_gen != rev {
+                    return;
+                }
+                this.recent_messages = recent_msgs;
+                if load_hist {
+                    this.file_history = hist;
+                }
+                let Some(cur) = this.current_file().cloned() else { return };
+                let snapshot = DiffSnapshot::new(PathBuf::from(&cur.rel_path), old_text, new_text);
+                if let Some(pane) = &this.diff_pane {
+                    pane.set_snapshot(snapshot, cx);
+                    pane.set_layout(this.gpui_layout(), cx);
+                    pane.set_policy(DiffPanePolicy::default().with_blame(this.show_blame), cx);
+                    pane.set_engine_override(
+                        Some(if this.use_difftastic {
+                            DiffEngine::Difftastic
+                        } else {
+                            DiffEngine::LineByLine
+                        }),
+                        cx,
+                    );
+                    pane.set_views(Vec::new(), cx);
+                } else {
+                    let mut options = this.pane_options(cx);
+                    options.layout = this.gpui_layout();
+                    options.policy = DiffPanePolicy::default().with_blame(this.show_blame);
+                    options.engine_override = Some(if this.use_difftastic {
+                        DiffEngine::Difftastic
+                    } else {
+                        DiffEngine::LineByLine
+                    });
+                    this.diff_pane = this.context.window.create_snapshot_pane(snapshot, options, cx).ok();
+                }
+                this.sync_pane_decorations(&cur, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pane_options(&self, cx: &mut Context<Self>) -> DiffPaneOptions {
+        let prev_view = cx.weak_entity();
+        let next_view = cx.weak_entity();
+        let gutter_view = cx.weak_entity();
+        let sel_view = cx.weak_entity();
+        let ctx_view = cx.weak_entity();
+        let event_view = cx.weak_entity();
+
+        DiffPaneOptions {
+            file_navigation: DiffFileNavigation {
+                previous: Some(HostedAction::new("上一文件", move |cx| {
+                    let _ = prev_view.update(cx, |this, cx| this.step_file(-1, cx));
+                })),
+                next: Some(HostedAction::new("下一文件", move |cx| {
+                    let _ = next_view.update(cx, |this, cx| this.step_file(1, cx));
+                })),
+            },
+            on_event: Some(Rc::new(move |event, cx| {
+                if let DiffPaneEvent::SelectionChanged(range) = event {
+                    let _ = event_view.update(cx, |this, cx| {
+                        this.on_diff_selection_changed(range, cx);
+                    });
+                }
+            })),
+            on_gutter_click: Some(Rc::new(move |side, line, cx| {
+                let range = DiffLineRange {
+                    side,
+                    start: line,
+                    end: line,
+                };
+                let _ = gutter_view.update(cx, |this, cx| this.open_composer(range, cx));
+            })),
+            selection_actions: vec![DiffSelectionAction::new("添加批注", move |range, cx| {
+                let _ = sel_view.update(cx, |this, cx| this.open_composer(range, cx));
+            })],
+            context_actions: vec![DiffSelectionAction::new("添加行间批注 (MCP)", move |range, cx| {
+                let _ = ctx_view.update(cx, |this, cx| this.open_composer(range, cx));
+            })],
+            bar: self.build_diff_bar(cx),
+            ..DiffPaneOptions::default()
+        }
+    }
+
+    /// Respond to code-line selection in the hosted DiffPane by resolving per-line Git blame
+    /// (author, commit time, short SHA, commit summary) from cache or background `git blame`.
+    fn on_diff_selection_changed(&mut self, range: Option<DiffLineRange>, cx: &mut Context<Self>) {
+        self.selected_range = range;
+        let Some(range) = range else {
+            self.selected_line_blame = None;
+            self.blame_loading = false;
+            cx.notify();
+            return;
+        };
+        let Some(cur) = self.current_file().cloned() else {
+            self.selected_line_blame = None;
+            self.blame_loading = false;
+            cx.notify();
+            return;
+        };
+        let is_old = range.side == DiffLineSide::Old;
+        let cache_key = (cur.repo_id.clone(), cur.rel_path.clone(), is_old);
+        let idx = (range.start as usize).saturating_sub(1);
+        if let Some(lines) = self.blame_cache.get(&cache_key) {
+            self.selected_line_blame = lines.get(idx).cloned();
+            self.blame_loading = false;
+            cx.notify();
+            return;
+        }
+
+        self.blame_req_gen += 1;
+        let req_gen = self.blame_req_gen;
+        self.blame_loading = true;
+        self.selected_line_blame = None;
+        let wt = PathBuf::from(&cur.worktree_path);
+        let rel = cur.rel_path.clone();
+        let rev_opt = if is_old {
+            match self.scope {
+                ReviewScope::NetAgainstTemplate => {
+                    let (base_rev, base_br) = self.resolve_base_ref_candidates(&cur.repo_id, cx);
+                    base_rev.or(base_br).or_else(|| Some("HEAD".to_string()))
+                }
+                _ => Some("HEAD".to_string()),
+            }
+        } else {
+            None
+        };
+        cx.notify();
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let lines = cx
+                .background_executor()
+                .spawn(async move {
+                    blame_file_lines(&wt, &rel, rev_opt.as_deref()).unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let arc_lines = Arc::new(lines);
+                this.blame_cache.insert(cache_key, arc_lines.clone());
+                if this.blame_req_gen != req_gen {
+                    return;
+                }
+                this.blame_loading = false;
+                if let Some(active_range) = this.selected_range {
+                    let line_idx = (active_range.start as usize).saturating_sub(1);
+                    this.selected_line_blame = arc_lines.get(line_idx).cloned();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Minimal, high-signal 3-action bottom bar (zero duplication with top bar or file menu).
+    fn build_diff_bar(&self, cx: &mut Context<Self>) -> DiffBar {
+        let annotate_view = cx.weak_entity();
+        let reviewed_next_view = cx.weak_entity();
+        let stage_view = cx.weak_entity();
+
+        let cur = self.current_file();
+        let is_rev = cur.map(|f| f.reviewed).unwrap_or(false);
+        let is_fully_staged = cur.map(|f| f.staged && !f.unstaged).unwrap_or(false);
+
+        let rev_label = if is_rev { "取消已审" } else { "已审并下一未审" };
+        let stage_label = if is_fully_staged { "取消暂存" } else { "暂存此文件" };
+        let stage_icon = if is_fully_staged {
+            "icons/minus.svg"
+        } else {
+            "icons/plus.svg"
+        };
+
+        let mut bar = DiffBar::new()
+            .with_item(
+                DiffBarItem::new("add-annotation", "添加批注", move |range, cx| {
+                    if let Some(range) = range {
+                        let _ = annotate_view.update(cx, |this, cx| this.open_composer(range, cx));
+                    }
+                })
+                .with_icon("icons/pin.svg")
+                .with_tooltip("选中代码行或直接点击行号槽添加批注（同步至 MCP）")
+                .enabled_when(Option::is_some),
+            )
+            .with_item(
+                DiffBarItem::new("toggle-stage-file", stage_label, move |_, cx| {
+                    let _ = stage_view.update(cx, |this, cx| {
+                        if is_fully_staged {
+                            this.unstage_current_file(cx);
+                        } else {
+                            this.stage_current_file(cx);
+                        }
+                    });
+                })
+                .with_icon(stage_icon)
+                .with_tooltip(if is_fully_staged {
+                    "将当前文件移出 Git 暂存区"
+                } else {
+                    "将当前文件加入 Git 暂存区"
+                }),
+            )
+            .with_item(
+                DiffBarItem::new("reviewed-and-next", rev_label, move |_, cx| {
+                    let _ = reviewed_next_view.update(cx, |this, cx| this.mark_reviewed_and_advance(cx));
+                })
+                .with_icon("icons/check.svg")
+                .framed()
+                .with_tooltip("标记当前文件已审并自动跳转下一个未审文件"),
+            );
+
+        let q = self.filter_input.read(cx).text().trim().to_lowercase();
+        let files = self.filtered_flat_files(&q);
+        if let Some((repo_id, rel_path)) = &self.selected_key {
+            if let Some(idx) = files.iter().position(|f| &f.repo_id == repo_id && &f.rel_path == rel_path) {
+                bar = bar.with_position(idx, files.len());
+            }
+        }
+        bar
+    }
+
+    fn sync_pane_decorations(&self, file: &ReviewFileItem, cx: &mut Context<Self>) {
+        let Some(pane) = &self.diff_pane else { return };
+        pane.set_bar(self.build_diff_bar(cx), cx);
+
+        let db_path = self.state_entity.read(cx).db_path.clone();
+        let theme = self.context.window.theme(cx);
+        let warn_color = rgb_to_hsla(theme.colors.accent.solid);
+        let mut diff_anns = DiffAnnotations::new();
+        let mut insets = Vec::new();
+
+        for ann in self
+            .task_annotations
+            .iter()
+            .filter(|a| a.repo_id == file.repo_id && a.file_path == file.rel_path && a.status != AnnotationStatus::Resolved)
+        {
+            let side = if ann.side == "old" { DiffLineSide::Old } else { DiffLineSide::New };
+            let line = ann.line_end.max(1) as u32;
+            let badge = match ann.status {
+                AnnotationStatus::Addressed => "[AI已改待复核]",
+                _ => "[待处理批注]",
+            };
+            diff_anns = diff_anns.with(
+                side,
+                line,
+                DiffAnnotation::new(warn_color)
+                    .with_label(format!("{badge} {}", ann.body))
+                    .with_glyph(RowGlyph::Icon("icons/pin.svg".into())),
+            );
+            let ann_id = ann.id.clone();
+            let db_for_resolve = db_path.clone();
+            let owner = cx.weak_entity();
+            let resolve_action = HostedAction::new("标记已解决", move |cx| {
+                if let Ok(st) = ReviewStore::open(&db_for_resolve) {
+                    let _ = st.set_annotation_status(&ann_id, AnnotationStatus::Resolved);
+                }
+                GITSPACE_SIGNAL.bump();
+                let _ = owner.update(cx, |this, cx| this.reload_bundle(cx));
+            });
+            let mut lines = vec![SharedString::from(format!("{badge} {}（点击标记解决）", ann.body))];
+            if let Some(ref note) = ann.addressed_note {
+                lines.push(SharedString::from(format!("AI 回复：{note}")));
+            }
+            insets.push(DiffInset::new(side, line, lines).with_color(warn_color).with_action(resolve_action));
+        }
+
+        pane.set_annotations(diff_anns, cx);
+        pane.set_insets(insets, cx);
+    }
+
+    fn open_composer(&mut self, range: DiffLineRange, cx: &mut Context<Self>) {
+        let Some(pane) = self.diff_pane.clone() else { return };
+        let Some(file) = self.current_file().cloned() else { return };
+        let Some(bundle) = self.bundle.clone() else { return };
+        let snippet = pane.text_for_range(range, cx).unwrap_or_default();
+        let theme = self.context.window.theme(cx);
+        let db_path = self.state_entity.read(cx).db_path.clone();
+        let owner = cx.weak_entity();
+        let owner_cancel = cx.weak_entity();
+        let side_str = if range.side == DiffLineSide::Old { "old" } else { "new" }.to_string();
+
+        let composer = cx.new(|cx| AnnotationComposer {
+            title: format!("行间批注 · {} L{}-L{}", file.rel_path, range.start, range.end).into(),
+            severity: AnnotationSeverity::Warning,
+            input: cx.new(|cx| {
+                TextInput::new_inert(
+                    TextInputOptions {
+                        placeholder: "写下修改意见，保存后 AI 可经 MCP 直接读取…".into(),
+                        ..TextInputOptions::default()
+                    },
+                    cx,
+                )
+            }),
+            theme,
+            on_save: Box::new(move |text, severity, cx| {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if let Ok(store) = ReviewStore::open(&db_path) {
+                    let _ = store.add_annotation(NewAnnotation {
+                        workspace_id: bundle.workspace_id.clone(),
+                        req_id: bundle.req_id.clone(),
+                        repo_id: file.repo_id.clone(),
+                        file_path: file.rel_path.clone(),
+                        line_start: range.start as usize,
+                        line_end: range.end as usize,
+                        side: side_str.clone(),
+                        severity,
+                        body: trimmed.to_string(),
+                        code_snippet: snippet.clone(),
+                    });
+                }
+                GITSPACE_SIGNAL.bump();
+                let _ = owner.update(cx, |this, cx| {
+                    this.active_composer = None;
+                    if let Some(p) = &this.diff_pane {
+                        p.set_views(Vec::new(), cx);
+                    }
+                    this.reload_bundle(cx);
+                });
+            }),
+            on_cancel: HostedAction::new("取消", move |cx| {
+                let _ = owner_cancel.update(cx, |this, cx| {
+                    this.active_composer = None;
+                    if let Some(p) = &this.diff_pane {
+                        p.set_views(Vec::new(), cx);
+                    }
+                    cx.notify();
+                });
+            }),
+        });
+
+        let anchor = DiffScrollAnchor {
+            side: range.side,
+            line: range.end,
+        };
+        let hosted = DiffHostedView::block(anchor, composer);
+        pane.set_views(vec![hosted.clone()], cx);
+        self.active_composer = Some(hosted);
+        cx.notify();
+    }
+
+    fn toggle_file_reviewed(&mut self, file: &ReviewFileItem, cx: &mut Context<Self>) {
+        let Some(bundle) = self.bundle.clone() else { return };
+        let db_path = self.state_entity.read(cx).db_path.clone();
+        if let Ok(store) = ReviewStore::open(&db_path) {
+            let _ = store.set_file_reviewed(
+                &bundle.workspace_id,
+                &bundle.req_id,
+                &file.repo_id,
+                &file.rel_path,
+                &file.diff_fingerprint,
+                !file.reviewed,
+            );
+        }
+        self.reload_bundle(cx);
+    }
+
+    fn toggle_tree_view(&mut self, cx: &mut Context<Self>) {
+        self.tree_view = !self.tree_view;
+        let enabled = self.tree_view;
+        self.state_entity.update(cx, |s, _| {
+            s.settings.review_tree_view = enabled;
+            let _ = s.save_settings();
+        });
+        cx.notify();
+    }
+
+    fn toggle_compact_empty_dirs(&mut self, cx: &mut Context<Self>) {
+        self.compact_empty_dirs = !self.compact_empty_dirs;
+        self.collapsed_dirs.clear();
+        let enabled = self.compact_empty_dirs;
+        self.state_entity.update(cx, |s, _| {
+            s.settings.review_compact_empty_dirs = enabled;
+            let _ = s.save_settings();
+        });
+        cx.notify();
+    }
+
+    fn expand_all_dirs(&mut self, cx: &mut Context<Self>) {
+        self.collapsed_dirs.clear();
+        self.collapsed_groups.clear();
+        cx.notify();
+    }
+
+    fn collapse_all_dirs(&mut self, cx: &mut Context<Self>) {
+        let query_lower = self.filter_input.read(cx).text().trim().to_lowercase();
+        let sections = self.grouped_sections(&query_lower);
+        for (group_label, files) in sections {
+            for key in collect_section_dir_keys(&group_label, &files, self.compact_empty_dirs) {
+                self.collapsed_dirs.insert(key);
+            }
+        }
+        cx.notify();
+    }
+
+    fn mark_dir_files_reviewed(
+        &mut self,
+        keys: Vec<(String, String)>,
+        reviewed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bundle) = self.bundle.clone() else { return };
+        let key_set: BTreeSet<(String, String)> = keys.into_iter().collect();
+        let db_path = self.state_entity.read(cx).db_path.clone();
+        if let Ok(store) = ReviewStore::open(&db_path) {
+            for g in &bundle.groups {
+                for f in &g.files {
+                    if key_set.contains(&(f.repo_id.clone(), f.rel_path.clone())) {
+                        let _ = store.set_file_reviewed(
+                            &bundle.workspace_id,
+                            &bundle.req_id,
+                            &f.repo_id,
+                            &f.rel_path,
+                            &f.diff_fingerprint,
+                            reviewed,
+                        );
+                    }
+                }
+            }
+        }
+        let msg = if reviewed {
+            format!("已标记目录下 {} 个文件为已审", key_set.len())
+        } else {
+            format!("已取消目录下 {} 个文件的已审状态", key_set.len())
+        };
+        let _ = self.context.window.notify(msg, cx);
+        self.reload_bundle(cx);
+    }
+
+    fn mark_reviewed_and_advance(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.current_file().cloned() else { return };
+        let was_reviewed = file.reviewed;
+        self.toggle_file_reviewed(&file, cx);
+        if !was_reviewed {
+            let q = self.filter_input.read(cx).text().trim().to_lowercase();
+            let next_unrev = self
+                .filtered_flat_files(&q)
+                .into_iter()
+                .find(|f| !f.reviewed && (&f.repo_id, &f.rel_path) != (&file.repo_id, &file.rel_path))
+                .cloned();
+            if let Some(next) = next_unrev {
+                self.open_file(&next, cx);
+            }
+        }
+    }
+
+    fn stage_file_async(&mut self, file: ReviewFileItem, unstage: bool, cx: &mut Context<Self>) {
+        self.is_busy_op = true;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if unstage {
+                        run_git_locked(Path::new(&file.worktree_path), &["reset", "HEAD", "--", &file.rel_path], &[], None)
+                            .map(|_| format!("已取消暂存 {} / {}", file.repo_id, file.rel_path))
+                    } else {
+                        run_git_locked(Path::new(&file.worktree_path), &["add", "--", &file.rel_path], &[], None)
+                            .map(|_| format!("已暂存 {} / {}", file.repo_id, file.rel_path))
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_busy_op = false;
+                let msg = match res {
+                    Ok(m) => m,
+                    Err(e) => format!("操作失败：{e}"),
+                };
+                let _ = this.context.window.notify(msg, cx);
+                this.reload_bundle(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn stage_current_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(file) = self.current_file().cloned() {
+            self.stage_file_async(file, false, cx);
+        }
+    }
+
+    fn unstage_current_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(file) = self.current_file().cloned() {
+            self.stage_file_async(file, true, cx);
+        }
+    }
+
+    fn stage_or_unstage_all_async(&mut self, unstage: bool, cx: &mut Context<Self>) {
+        let Some(file) = self.current_file().cloned() else { return };
+        self.is_busy_op = true;
+        cx.notify();
+        let wt = PathBuf::from(&file.worktree_path);
+        let rid = file.repo_id.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if unstage {
+                        unstage_all(&wt).map(|_| format!("已全部取消暂存 ({rid})"))
+                    } else {
+                        stage_all(&wt).map(|_| format!("已全部暂存 ({rid})"))
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_busy_op = false;
+                let msg = match res {
+                    Ok(m) => m,
+                    Err(e) => format!("批量操作失败：{e}"),
+                };
+                let _ = this.context.window.notify(msg, cx);
+                this.reload_bundle(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn arm_or_discard_file(&mut self, file: ReviewFileItem, cx: &mut Context<Self>) {
+        let key = (file.repo_id.clone(), file.rel_path.clone());
+        if self.armed_discard_key.as_ref() != Some(&key) {
+            self.armed_discard_key = Some(key);
+            let _ = self.context.window.notify(
+                format!("已进入撤销确认：点击顶部红色「确认撤销」将丢弃 {} 的未暂存改动", file.rel_path),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.armed_discard_key = None;
+        self.is_busy_op = true;
+        cx.notify();
+        let is_untracked = file.status_code == "?";
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    discard_file_changes(Path::new(&file.worktree_path), &file.rel_path, is_untracked)
+                        .map(|()| format!("已撤销 {} / {}", file.repo_id, file.rel_path))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_busy_op = false;
+                match res {
+                    Ok(msg) => {
+                        let _ = this.context.window.notify(msg, cx);
+                        refresh_workspace_for(this.context.repository.workdir(), None, cx);
+                        this.reload_bundle(cx);
+                    }
+                    Err(e) => {
+                        let _ = this.context.window.notify(format!("撤销失败：{e}"), cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_file_history(&mut self, cx: &mut Context<Self>) {
+        self.show_file_history = !self.show_file_history;
+        if self.show_file_history {
+            if let Some(f) = self.current_file().cloned() {
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let hist = cx
+                        .background_executor()
+                        .spawn(async move {
+                            list_file_history(Path::new(&f.worktree_path), &f.rel_path, 20)
+                                .unwrap_or_default()
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.file_history = hist;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_full_file_viewer(&mut self, file: ReviewFileItem, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let text = cx
+                .background_executor()
+                .spawn(async move {
+                    let abs = Path::new(&file.worktree_path).join(&file.rel_path);
+                    let content = std::fs::read_to_string(&abs)
+                        .unwrap_or_else(|e| format!("无法读取文件：{e}"));
+                    (file, content)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let (file, content) = text;
+                let arc: Arc<str> = Arc::from(content);
+                let snapshot = DiffSnapshot::new(PathBuf::from(&file.rel_path), arc.clone(), arc);
+                this.open_popout_diff(format!("全文 · [{}] {}", file.repo_id, file.rel_path), snapshot, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_history_commit_diff(&mut self, oid: String, short_oid: String, cx: &mut Context<Self>) {
+        let Some(file) = self.current_file().cloned() else { return };
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (old, new) = cx
+                .background_executor()
+                .spawn(async move {
+                    let wt = Path::new(&file.worktree_path);
+                    let old = run_git(wt, &["show", &format!("{oid}~1:{}", file.rel_path)]).unwrap_or_default();
+                    let new = run_git(wt, &["show", &format!("{oid}:{}", file.rel_path)]).unwrap_or_default();
+                    (old, new)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(cur) = this.current_file().cloned() {
+                    let snapshot = DiffSnapshot::new(PathBuf::from(&cur.rel_path), Arc::from(old), Arc::from(new));
+                    this.open_popout_diff(
+                        format!("历史 {short_oid} · [{}] {}", cur.repo_id, cur.rel_path),
+                        snapshot,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_popout_diff(&mut self, title: String, snapshot: DiffSnapshot, cx: &mut Context<Self>) {
+        if let Ok(pane) = self.context.window.create_snapshot_pane(snapshot, DiffPaneOptions::default(), cx) {
+            let view = pane.view();
+            let owner = cx.weak_entity();
+            self.full_file_popout = self
+                .context
+                .window
+                .open_window(
+                    title,
+                    move |_, _| view,
+                    move |cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.full_file_popout = None;
+                            cx.notify();
+                        });
+                    },
+                    cx,
+                )
+                .ok();
+        }
+    }
+
+    fn run_manual_commit(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.current_file().cloned() else {
+            let _ = self.context.window.notify("请先选择一个待提交子仓的文件", cx);
+            return;
+        };
+        let msg = self.commit_msg_input.read(cx).text().trim().to_string();
+        let amend = self.commit_amend;
+        self.is_busy_op = true;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    commit_staged(&file.repo_id, Path::new(&file.worktree_path), &msg, amend)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_busy_op = false;
+                let _ = this
+                    .context
+                    .window
+                    .notify(format!("[{}] {}", outcome.repo_id, outcome.message), cx);
+                if outcome.ok {
+                    this.commit_msg_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    this.commit_amend = false;
+                    refresh_workspace_for(this.context.repository.workdir(), None, cx);
+                    this.reload_bundle(cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn copy_feedback_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(bundle) = self.bundle.clone() else { return };
+        let db_path = self.state_entity.read(cx).db_path.clone();
+        let audit = self.risk_audit.clone().unwrap_or_else(|| run_static_risk_audit(&bundle));
+        let anns = self.task_annotations.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let md = cx
+                .background_executor()
+                .spawn(async move {
+                    let latest_turn = TurnStore::open(&db_path)
+                        .ok()
+                        .and_then(|ts| ts.latest_turn(&bundle.workspace_id, &bundle.req_id).ok().flatten())
+                        .map(|t| format!("Turn #{} ({}): {}", t.turn_number, t.source.as_str(), t.summary));
+                    build_ai_review_brief(&bundle, &anns, &audit, latest_turn.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(md));
+                let _ = this
+                    .context
+                    .window
+                    .notify("已复制完整 AI 审阅交接包（批注 + 源码 + 体检）", cx);
+            });
+        })
+        .detach();
+    }
+
+    fn jump_to_file_line(&mut self, repo_id: &str, file_path: &str, line: usize, cx: &mut Context<Self>) {
+        let found = self
+            .bundle
+            .as_ref()
+            .and_then(|b| b.groups.iter().flat_map(|g| g.files.iter()).find(|f| f.repo_id == repo_id && f.rel_path == file_path))
+            .cloned();
+        if let Some(target) = found {
+            self.open_file(&target, cx);
+            if line > 0 {
+                if let Some(pane) = &self.diff_pane {
+                    pane.reveal(DiffLineSide::New, line as u32, cx);
+                }
+            }
+        }
+    }
+
+    fn checkpoint_current_task(&mut self, cx: &mut Context<Self>) {
+        let workdir = self.context.repository.workdir().to_path_buf();
+        let (db_path, ws_opt, req_opt) = {
+            let s = self.state_entity.read(cx);
+            let ws = s.workspace_for_path(&workdir).cloned();
+            let req = ws.as_ref().and_then(|w| s.active_req_id(w));
+            (s.db_path.clone(), ws, req)
+        };
+        let (Some(ws), Some(req_id)) = (ws_opt, req_opt) else { return };
+        let Some(task) = ws.overview.active_tasks.iter().find(|t| t.req_id == req_id).cloned() else { return };
+        let inputs: Vec<TurnRepoInput> = task
+            .repos
+            .iter()
+            .map(|r| TurnRepoInput {
+                repo_id: r.repo_id.clone(),
+                worktree_path: r.worktree_path.clone(),
+                branch: r.branch.clone(),
+            })
+            .collect();
+        self.is_busy_op = true;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = TurnStore::open(&db_path).map_err(|e| e.to_string())?;
+                    store
+                        .checkpoint_turn(
+                            &ws.config.id,
+                            &task.req_id,
+                            TurnSource::Manual,
+                            Some("human"),
+                            "手动审阅快照",
+                            &[],
+                            &inputs,
+                            true,
+                        )
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_busy_op = false;
+                match res {
+                    Ok(rec) => {
+                        GITSPACE_SIGNAL.bump();
+                        let _ = this.context.window.notify(
+                            format!("已记录 Turn #{}（{} 仓）", rec.turn_number, rec.repos.len()),
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = this.context.window.notify(format!("快照失败：{e}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn step_file(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let q = self.filter_input.read(cx).text().trim().to_lowercase();
+        let files: Vec<ReviewFileItem> = self.filtered_flat_files(&q).into_iter().cloned().collect();
+        if files.is_empty() {
+            return;
+        }
+        let idx = self
+            .selected_key
+            .as_ref()
+            .and_then(|(r, p)| files.iter().position(|f| &f.repo_id == r && &f.rel_path == p))
+            .unwrap_or(0);
+        let next = (idx as isize + delta).clamp(0, files.len() as isize - 1) as usize;
+        if let Some(target) = files.get(next) {
+            self.open_file(target, cx);
+        }
+    }
+
+    pub(super) fn on_review_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        if self.commit_msg_input.read(cx).focus_handle().is_focused(window) {
+            if key == "enter" && (mods.platform || mods.control) {
+                cx.stop_propagation();
+                self.run_manual_commit(cx);
+            } else if key == "escape" {
+                cx.stop_propagation();
+                self.show_commit_drawer = false;
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.filter_input.read(cx).focus_handle().is_focused(window) {
+            if key == "escape" {
+                cx.stop_propagation();
+                self.filter_input
+                    .update(cx, |inp, cx| inp.set_text(String::new(), cx));
+                cx.notify();
+            }
+            return;
+        }
+
+        if self.active_composer.is_some() {
+            if key == "escape" {
+                self.active_composer = None;
+                cx.notify();
+            }
+            return;
+        }
+
+        if mods.platform || mods.control || mods.alt {
+            return;
+        }
+
+        match key {
+            "j" | "down" => {
+                cx.stop_propagation();
+                self.step_file(1, cx);
+            }
+            "k" | "up" => {
+                cx.stop_propagation();
+                self.step_file(-1, cx);
+            }
+            "v" => {
+                cx.stop_propagation();
+                self.mark_reviewed_and_advance(cx);
+            }
+            "s" => {
+                cx.stop_propagation();
+                if let Some(cur) = self.current_file().cloned() {
+                    let unstage = cur.staged;
+                    self.stage_file_async(cur, unstage, cx);
+                }
+            }
+            "c" => {
+                cx.stop_propagation();
+                self.show_commit_drawer = !self.show_commit_drawer;
+                cx.notify();
+            }
+            "f" => {
+                cx.stop_propagation();
+                self.show_file_list = !self.show_file_list;
+                let collapsed = !self.show_file_list;
+                self.state_entity.update(cx, |s, cx| {
+                    s.settings.layout.review_tree_collapsed = collapsed;
+                    let _ = s.save_settings();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            "b" => {
+                cx.stop_propagation();
+                self.show_blame = !self.show_blame;
+                if let Some(cur) = self.current_file().cloned() {
+                    self.open_file(&cur, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            "escape" => {
+                let any_open = self.show_commit_drawer
+                    || self.show_praxis_drawer
+                    || self.show_risk_audit
+                    || self.show_readiness_drawer
+                    || self.show_file_history
+                    || self.show_annotations_bar;
+                if any_open {
+                    cx.stop_propagation();
+                    self.show_commit_drawer = false;
+                    self.show_praxis_drawer = false;
+                    self.show_risk_audit = false;
+                    self.show_readiness_drawer = false;
+                    self.show_file_history = false;
+                    self.show_annotations_bar = false;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Fill the commit message box with an AI-synthesized Conventional Commit draft.
+    fn fill_ai_commit_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(ref bundle) = self.bundle else { return };
+        let cur_repo = self.current_file().map(|f| f.repo_id.as_str());
+        let draft = generate_commit_message_draft(bundle, cur_repo);
+        self.commit_msg_input
+            .update(cx, |inp, cx| inp.set_text(draft.full_message.clone(), cx));
+        let _ = self
+            .context
+            .window
+            .notify(format!("已生成提交说明：{}", draft.subject), cx);
+        cx.notify();
+    }
+
+    /// Evaluate pre-commit signoff readiness across all repos of the current requirement.
+    fn run_readiness_check(&mut self, cx: &mut Context<Self>) {
+        let Some(ref bundle) = self.bundle else { return };
+        let audit = self
+            .risk_audit
+            .clone()
+            .unwrap_or_else(|| run_static_risk_audit(bundle));
+        let report = evaluate_commit_readiness(bundle, &self.task_annotations, &audit);
+        let msg = if report.ready_to_commit {
+            format!("提交前体检通过（{} 条提醒，可人工提交）", report.warnings.len())
+        } else {
+            format!("提交前体检发现 {} 条阻断项，请先处理", report.blockers.len())
+        };
+        self.readiness_report = Some(report);
+        self.show_readiness_drawer = true;
+        let _ = self.context.window.notify(msg, cx);
+        cx.notify();
+    }
+
+    /// Run declared `typecheck_commands` from `praxis.toml` on the active file's worktree.
+    fn run_current_repo_typecheck(&mut self, cx: &mut Context<Self>) {
+        let Some(cur) = self.current_file().cloned() else {
+            let _ = self.context.window.notify("请先选择一个子仓文件", cx);
+            return;
+        };
+        let workdir = self.context.repository.workdir();
+        let cmd_opt = self
+            .state_entity
+            .read(cx)
+            .workspace_for_path(workdir)
+            .and_then(|ws| ws.config.find_repo(&cur.repo_id))
+            .and_then(|r| r.typecheck_commands.first().cloned());
+        let Some(cmd) = cmd_opt else {
+            let _ = self
+                .context
+                .window
+                .notify(format!("[{}] 未在 praxis.toml 中配置编译校验命令", cur.repo_id), cx);
+            return;
+        };
+        self.is_busy_op = true;
+        let _ = self
+            .context
+            .window
+            .notify(format!("正在后台运行 [{}] 编译校验：{cmd}", cur.repo_id), cx);
+        cx.notify();
+        let wt = PathBuf::from(&cur.worktree_path);
+        let rid = cur.repo_id.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { run_custom_command(&rid, &wt, &cmd) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_busy_op = false;
+                let prefix = if outcome.ok { "编译校验通过" } else { "编译校验失败" };
+                let _ = this
+                    .context
+                    .window
+                    .notify(format!("[{}] {prefix}：{}", outcome.repo_id, outcome.message), cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+/// Build an exact incremental `TaskReviewBundle` for a single recorded AI Turn (`Turn #(N-1) -> Turn #N`),
+/// returning the bundle and a per-repo `(from_oid, to_oid)` map for zero-pollution `DiffPane` loading.
+fn build_turn_delta_bundle(
+    ws_id: &str,
+    task: &TaskGroup,
+    turns: &[TurnRecord],
+    turn_number: i64,
+    extra_keywords: &[String],
+    store: Option<&ReviewStore>,
+) -> (TaskReviewBundle, HashMap<String, (String, String)>) {
+    let cur_turn = turns.iter().find(|t| t.turn_number == turn_number);
+    let prev_turn = turns
+        .iter()
+        .filter(|t| t.turn_number < turn_number)
+        .max_by_key(|t| t.turn_number);
+
+    let reviewed_map = store
+        .and_then(|s| s.load_reviewed_map(ws_id, &task.req_id).ok())
+        .unwrap_or_default();
+    let mut ref_map: HashMap<String, (String, String)> = HashMap::new();
+    let mut bucket_map: BTreeMap<ReviewBucket, Vec<ReviewFileItem>> = BTreeMap::new();
+    let mut total_files = 0usize;
+    let mut reviewed_files = 0usize;
+    let mut total_insertions = 0usize;
+    let mut total_deletions = 0usize;
+
+    if let Some(turn) = cur_turn {
+        for r_snap in &turn.repos {
+            let from_oid = prev_turn
+                .and_then(|pt| pt.repos.iter().find(|pr| pr.repo_id == r_snap.repo_id))
+                .map(|pr| pr.tree_oid.clone())
+                .unwrap_or_else(|| r_snap.head_oid.clone());
+            let to_oid = r_snap.tree_oid.clone();
+            if from_oid == to_oid {
+                continue;
+            }
+            ref_map.insert(r_snap.repo_id.clone(), (from_oid.clone(), to_oid.clone()));
+
+            let wt = &r_snap.worktree_path;
+            let repo_name = task
+                .repos
+                .iter()
+                .find(|tr| tr.repo_id == r_snap.repo_id)
+                .map(|tr| tr.repo_name.clone())
+                .unwrap_or_else(|| r_snap.repo_id.clone());
+
+            let status_out = run_git(
+                wt,
+                &["diff", "--name-status", &from_oid, &to_oid],
+            )
+            .unwrap_or_default();
+            let numstat_out = run_git(
+                wt,
+                &["diff", "--numstat", &from_oid, &to_oid],
+            )
+            .unwrap_or_default();
+
+            let mut stats_by_path: HashMap<String, (usize, usize)> = HashMap::new();
+            for line in numstat_out.lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() >= 3 {
+                    let ins = parts[0].parse::<usize>().unwrap_or(0);
+                    let del = parts[1].parse::<usize>().unwrap_or(0);
+                    let p = parts.last().copied().unwrap_or("").to_string();
+                    stats_by_path.insert(p, (ins, del));
+                }
+            }
+
+            for line in status_out.lines() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let raw_code = parts[0].trim();
+                let status_code = raw_code
+                    .chars()
+                    .next()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "M".to_string());
+                let rel_path = parts.last().copied().unwrap_or("").trim().to_string();
+                if rel_path.is_empty() {
+                    continue;
+                }
+                let (ins, del) = stats_by_path.get(&rel_path).copied().unwrap_or((0, 0));
+                let diff_text = run_git(
+                    wt,
+                    &["diff", &from_oid, &to_oid, "--", &rel_path],
+                )
+                .unwrap_or_default();
+                let (bucket, risk_reasons) =
+                    classify_file_risk_with_keywords(&rel_path, &diff_text, extra_keywords);
+                let symbols = extract_changed_symbols(&diff_text);
+                let fp = format!("turn-{turn_number}:{from_oid}->{to_oid}:{rel_path}");
+                let reviewed = reviewed_map
+                    .get(&(r_snap.repo_id.clone(), rel_path.clone()))
+                    .is_some_and(|saved_fp| saved_fp == &fp);
+                let open_annotations = store
+                    .and_then(|s| {
+                        s.list_annotations(ws_id, &task.req_id, Some(AnnotationStatus::Open))
+                            .ok()
+                            .map(|list| {
+                                list.into_iter()
+                                    .filter(|a| a.repo_id == r_snap.repo_id && a.file_path == rel_path)
+                                    .count()
+                            })
+                    })
+                    .unwrap_or(0);
+
+                total_files += 1;
+                if reviewed {
+                    reviewed_files += 1;
+                }
+                total_insertions += ins;
+                total_deletions += del;
+
+                bucket_map.entry(bucket).or_default().push(ReviewFileItem {
+                    repo_id: r_snap.repo_id.clone(),
+                    repo_name: repo_name.clone(),
+                    worktree_path: wt.to_string_lossy().to_string(),
+                    rel_path,
+                    status_code,
+                    staged: false,
+                    unstaged: true,
+                    insertions: ins,
+                    deletions: del,
+                    bucket,
+                    risk_reasons,
+                    symbols,
+                    diff_fingerprint: fp,
+                    reviewed,
+                    open_annotations,
+                    unified_diff: diff_text,
+                });
+            }
+        }
+    }
+
+    let groups: Vec<ReviewGroup> = bucket_map
+        .into_iter()
+        .map(|(bucket, files)| ReviewGroup {
+            label: bucket.label_zh().to_string(),
+            default_collapsed: matches!(
+                bucket,
+                ReviewBucket::Tests | ReviewBucket::GeneratedOrNoise
+            ),
+            bucket,
+            files,
+        })
+        .collect();
+
+    let bundle = TaskReviewBundle {
+        workspace_id: ws_id.to_string(),
+        req_id: task.req_id.clone(),
+        title: format!("{} · Turn #{turn_number} 增量", task.title),
+        scope: ReviewScope::WorkingTree,
+        filtered_local_files: 0,
+        total_files,
+        reviewed_files,
+        total_insertions,
+        total_deletions,
+        groups,
+        praxis: task.praxis.clone(),
+        forbidden_hits: Vec::new(),
+    };
+    (bundle, ref_map)
+}

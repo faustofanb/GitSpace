@@ -7,9 +7,21 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::error::{Result, WorkspaceError};
+
+static GIT_BIN_OVERRIDE: RwLock<Option<String>> = RwLock::new(None);
+
+/// Set or clear an in-process override for the Git executable path without mutating process env.
+pub fn set_git_binary_override(path: Option<&str>) {
+    if let Ok(mut slot) = GIT_BIN_OVERRIDE.write() {
+        *slot = path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+    }
+}
 
 /// Process-wide lock registry keyed by canonical Git common directory.
 fn repo_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
@@ -38,8 +50,13 @@ pub fn resolve_common_dir(dir: &Path) -> Option<PathBuf> {
     Some(std::fs::canonicalize(&abs).unwrap_or(abs))
 }
 
-/// Resolve the Git executable path, preferring `GITSPACE_GIT_BIN` or Homebrew Git before `PATH`.
+/// Resolve the Git executable path, preferring in-process override, `GITSPACE_GIT_BIN`, or Homebrew Git before `PATH`.
 pub fn git_executable() -> PathBuf {
+    if let Ok(slot) = GIT_BIN_OVERRIDE.read() {
+        if let Some(ref explicit) = *slot {
+            return PathBuf::from(explicit);
+        }
+    }
     if let Ok(explicit) = std::env::var("GITSPACE_GIT_BIN") {
         if !explicit.trim().is_empty() {
             return PathBuf::from(explicit);

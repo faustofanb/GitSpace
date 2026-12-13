@@ -63,10 +63,10 @@ pub use ops::{
     stage_all, stash_action, unstage_all,
 };
 pub use settings::{
-    BranchVisibilityRule, CommandPreset, CommandPresetScope, CommandRunTarget, DefaultDiffLayout,
-    FileListGrouping, GitSpaceSettings, LayoutPreferences, PullMode, ResolvedCommandPreset,
-    SidebarDensity, SidebarReqTitleMode, TaskAggregationMode, TaskAggregationRule,
-    WorkflowConfigRule,
+    BranchVisibilityRule, CommandPreset, CommandPresetScope, CommandRunTarget,
+    CompoundCommandGroup, CompoundCommandStep, DefaultDiffLayout, FileListGrouping,
+    GitSpaceSettings, LayoutPreferences, PullMode, ResolvedCommandPreset, SidebarDensity,
+    SidebarReqTitleMode, TaskAggregationMode, TaskAggregationRule, WorkflowConfigRule,
 };
 pub use taxonomy::{
     BranchRole, BranchTaxonomy, ClassifiedBranch, classify_repo_branches,
@@ -811,5 +811,24 @@ template_branches = ["auto/test"]
         loaded.layout.reset_all_pane_widths();
         assert_eq!(loaded.layout.review_tree_width, 300.0);
         assert!(!loaded.layout.knowledge_tree_collapsed);
+
+        // Multi-repo Compound Command Group synthesis & persistence.
+        let synth = loaded.synthesize_compound_group_for_repos(
+            "aotu",
+            &[
+                ("backend".to_string(), "java-maven".to_string()),
+                ("web".to_string(), "pnpm-web".to_string()),
+            ],
+            None,
+            CommandRunTarget::Embedded,
+        );
+        assert_eq!(synth.steps.len(), 2);
+        assert!(synth.label.contains("backend"));
+        assert!(synth.label.contains("web"));
+        loaded.upsert_compound_command("aotu", synth.clone());
+        loaded.save_to(&cfg_path).unwrap();
+        let reloaded = GitSpaceSettings::load_from(&cfg_path);
+        assert_eq!(reloaded.compound_commands_for_workspace("aotu").len(), 1);
+        assert_eq!(reloaded.compound_commands_for_workspace("aotu")[0].steps.len(), 2);
     }
 }

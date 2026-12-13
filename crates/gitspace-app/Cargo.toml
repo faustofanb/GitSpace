@@ -16,3 +16,6 @@ gitcomet-app = { path = "../../upstream/gitcomet/crates/gitcomet-app", default-f
 gitspace-ext = { path = "../gitspace-ext" }
 gitspace-mcp = { path = "../gitspace-mcp" }
 gitspace-workspace = { path = "../gitspace-workspace" }
+
+[lints]
+workspace = true

@@ -18,10 +18,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -425,22 +425,14 @@ for line in sys.stdin:
     Ok(dir)
 }
 
-/// Probe the tool list exposed by an external `mcp-stdio` plugin via a bounded one-shot JSON-RPC exchange.
+/// Probe the tool list exposed by an external `mcp-stdio` plugin using the warm persistent session pool.
 pub fn probe_external_plugin_tools(plugin: &ExternalPluginRecord) -> Result<Vec<ExternalToolSpec>> {
     if plugin.manifest.runtime.protocol != ExternalPluginProtocol::McpStdio
         || !plugin.manifest.capabilities.mcp_tools
     {
         return Ok(Vec::new());
     }
-    let result = run_mcp_stdio_exchange(
-        plugin,
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {}
-        }),
-    )?;
+    let result = run_mcp_stdio_method(plugin, "tools/list", json!({}))?;
     let tools_arr = result
         .get("tools")
         .and_then(|v| v.as_array())
@@ -472,7 +464,7 @@ pub fn probe_external_plugin_tools(plugin: &ExternalPluginRecord) -> Result<Vec<
     Ok(specs)
 }
 
-/// Invoke a single tool on an external `mcp-stdio` plugin with bounded timeout & clean process reaping.
+/// Invoke a single tool on an external `mcp-stdio` plugin via the warm persistent session pool.
 pub fn call_external_plugin_tool(
     plugin: &ExternalPluginRecord,
     raw_tool_name: &str,
@@ -481,103 +473,306 @@ pub fn call_external_plugin_tool(
     if plugin.manifest.runtime.protocol != ExternalPluginProtocol::McpStdio {
         return Err(anyhow!("plugin {} is not mcp-stdio", plugin.manifest.id));
     }
-    run_mcp_stdio_exchange(
+    run_mcp_stdio_method(
         plugin,
+        "tools/call",
         json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": raw_tool_name,
-                "arguments": arguments
-            }
+            "name": raw_tool_name,
+            "arguments": arguments
         }),
     )
 }
 
-fn run_mcp_stdio_exchange(plugin: &ExternalPluginRecord, request: Value) -> Result<Value> {
-    let rt = &plugin.manifest.runtime;
-    let timeout = Duration::from_millis(rt.timeout_ms.clamp(500, 30_000));
+const MCP_POOL_IDLE_TTL: Duration = Duration::from_secs(300);
 
-    let mut cmd = Command::new(&rt.command);
-    cmd.args(&rt.args)
-        .current_dir(&plugin.plugin_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in &rt.env {
-        cmd.env(k, v);
+struct PersistentMcpSession {
+    fingerprint: String,
+    child: Child,
+    pid: u32,
+    stdin: ChildStdin,
+    resp_rx: mpsc::Receiver<Value>,
+    stderr_tail: Arc<Mutex<Vec<String>>>,
+    next_id: i64,
+    last_used: Instant,
+}
+
+impl PersistentMcpSession {
+    fn fingerprint_for(plugin: &ExternalPluginRecord) -> String {
+        let rt = &plugin.manifest.runtime;
+        format!(
+            "{}|{:?}|{}|{:?}",
+            rt.command,
+            rt.args,
+            plugin.plugin_dir.display(),
+            rt.env
+        )
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn external plugin {}", plugin.manifest.id))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("failed to open stdin for plugin {}", plugin.manifest.id))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("failed to open stdout for plugin {}", plugin.manifest.id))?;
-
-    let init_req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "gitspace-plugin-host", "version": env!("CARGO_PKG_VERSION")}
+    fn spawn(plugin: &ExternalPluginRecord, timeout: Duration) -> Result<Self> {
+        let rt = &plugin.manifest.runtime;
+        let mut cmd = Command::new(&rt.command);
+        cmd.args(&rt.args)
+            .current_dir(&plugin.plugin_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in &rt.env {
+            cmd.env(k, v);
         }
-    });
-    let init_notif = json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
 
-    writeln!(stdin, "{}", serde_json::to_string(&init_req)?)?;
-    writeln!(stdin, "{}", serde_json::to_string(&init_notif)?)?;
-    writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
-    stdin.flush()?;
-    drop(stdin);
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("spawn external plugin {}", plugin.manifest.id))?;
+        let pid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("failed to open stdin for plugin {}", plugin.manifest.id))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("failed to open stdout for plugin {}", plugin.manifest.id))?;
+        let stderr = child.stderr.take();
 
-    let (tx, rx) = mpsc::channel::<Result<Value>>();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        let mut target_resp: Option<Result<Value>> = None;
-        for line in reader.lines().map_while(Result::ok) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
-                if let Some(err) = val.get("error") {
-                    target_resp = Some(Err(anyhow!("plugin JSON-RPC error: {err}")));
-                } else {
-                    target_resp = Some(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+        let (resp_tx, resp_rx) = mpsc::channel::<Value>();
+        thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-                break;
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if resp_tx.send(val).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
+        if let Some(stderr) = stderr {
+            let buf_ref = Arc::clone(&stderr_tail);
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut guard) = buf_ref.lock() {
+                        guard.push(line);
+                        if guard.len() > 40 {
+                            let excess = guard.len() - 40;
+                            guard.drain(0..excess);
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut sess = Self {
+            fingerprint: Self::fingerprint_for(plugin),
+            child,
+            pid,
+            stdin,
+            resp_rx,
+            stderr_tail,
+            next_id: 2,
+            last_used: Instant::now(),
+        };
+
+        // Perform one-time MCP JSON-RPC initialize handshake.
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "gitspace-plugin-host", "version": env!("CARGO_PKG_VERSION")}
+            }
+        });
+        let init_notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        if let Err(e) = sess.send_and_wait(1, &init_req, timeout) {
+            sess.terminate();
+            return Err(e);
+        }
+        let _ = writeln!(sess.stdin, "{}", serde_json::to_string(&init_notif)?);
+        let _ = sess.stdin.flush();
+        Ok(sess)
+    }
+
+    fn send_and_wait(&mut self, req_id: i64, req: &Value, timeout: Duration) -> Result<Value> {
+        let encoded = serde_json::to_string(req)?;
+        writeln!(self.stdin, "{encoded}")?;
+        self.stdin.flush()?;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(anyhow!("external plugin timed out after {} ms", timeout.as_millis()));
+            };
+            match self.resp_rx.recv_timeout(remaining) {
+                Ok(val) => {
+                    if val.get("id").and_then(|v| v.as_i64()) == Some(req_id) {
+                        self.last_used = Instant::now();
+                        if let Some(err) = val.get("error") {
+                            return Err(anyhow!("plugin JSON-RPC error: {err}"));
+                        }
+                        return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(anyhow!("external plugin timed out after {} ms", timeout.as_millis()));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("plugin closed stdout unexpectedly"));
+                }
             }
         }
-        let _ = tx.send(target_resp.unwrap_or_else(|| Err(anyhow!("plugin closed stdout without response"))));
-    });
+    }
 
-    let outcome = match rx.recv_timeout(timeout) {
-        Ok(res) => res,
-        Err(_) => Err(anyhow!(
-            "external plugin {} timed out after {} ms",
-            plugin.manifest.id,
-            timeout.as_millis()
-        )),
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn terminate(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for PersistentMcpSession {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+fn mcp_session_pool() -> &'static Mutex<HashMap<String, PersistentMcpSession>> {
+    static POOL: OnceLock<Mutex<HashMap<String, PersistentMcpSession>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Explicitly shut down and reap a warm `mcp-stdio` plugin session (e.g. when disabled or edited).
+pub fn shutdown_mcp_plugin_session(plugin_id: &str) {
+    if let Ok(mut pool) = mcp_session_pool().lock() {
+        if let Some(mut sess) = pool.remove(plugin_id) {
+            sess.terminate();
+        }
+    }
+}
+
+/// Reap all idle warm `mcp-stdio` sessions older than `max_idle`. Returns number of reaped processes.
+pub fn reap_idle_mcp_sessions(max_idle: Duration) -> usize {
+    let Ok(mut pool) = mcp_session_pool().lock() else {
+        return 0;
     };
-    let _ = child.kill();
-    let _ = child.wait();
-    outcome
+    let now = Instant::now();
+    let stale: Vec<String> = pool
+        .iter()
+        .filter(|(_, s)| now.saturating_duration_since(s.last_used) > max_idle)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let n = stale.len();
+    for k in stale {
+        if let Some(mut sess) = pool.remove(&k) {
+            sess.terminate();
+        }
+    }
+    n
+}
+
+/// Return the PID of an active warm `mcp-stdio` session for `plugin_id` (if running).
+pub fn active_mcp_session_pid(plugin_id: &str) -> Option<u32> {
+    let mut pool = mcp_session_pool().lock().ok()?;
+    let sess = pool.get_mut(plugin_id)?;
+    if sess.is_alive() {
+        Some(sess.pid)
+    } else {
+        if let Some(mut dead) = pool.remove(plugin_id) {
+            dead.terminate();
+        }
+        None
+    }
+}
+
+/// Return recent captured `stderr` lines (up to 40) from an active external plugin session.
+pub fn mcp_plugin_stderr_tail(plugin_id: &str) -> Vec<String> {
+    let Ok(pool) = mcp_session_pool().lock() else {
+        return Vec::new();
+    };
+    pool.get(plugin_id)
+        .and_then(|s| s.stderr_tail.lock().ok().map(|v| v.clone()))
+        .unwrap_or_default()
+}
+
+fn run_mcp_stdio_method(
+    plugin: &ExternalPluginRecord,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let timeout = Duration::from_millis(plugin.manifest.runtime.timeout_ms.clamp(500, 30_000));
+    let key = plugin.manifest.id.clone();
+    let fp = PersistentMcpSession::fingerprint_for(plugin);
+
+    // Proactively reap long-idle sessions from other plugins.
+    let _ = reap_idle_mcp_sessions(MCP_POOL_IDLE_TTL);
+
+    for attempt in 0..2 {
+        let mut sess = {
+            let mut pool = mcp_session_pool()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(mut existing) = pool.remove(&key) {
+                if existing.fingerprint == fp && existing.is_alive() {
+                    existing
+                } else {
+                    existing.terminate();
+                    PersistentMcpSession::spawn(plugin, timeout)?
+                }
+            } else {
+                PersistentMcpSession::spawn(plugin, timeout)?
+            }
+        };
+
+        let req_id = sess.next_id;
+        sess.next_id += 1;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params
+        });
+
+        match sess.send_and_wait(req_id, &req, timeout) {
+            Ok(res) => {
+                if let Ok(mut pool) = mcp_session_pool().lock() {
+                    pool.insert(key, sess);
+                }
+                return Ok(res);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let is_rpc_error = msg.starts_with("plugin JSON-RPC error:");
+                if is_rpc_error {
+                    // Process is healthy; keep warm in pool and return protocol error.
+                    if let Ok(mut pool) = mcp_session_pool().lock() {
+                        pool.insert(key, sess);
+                    }
+                    return Err(err);
+                }
+                // Transport broken or timed out: terminate & retry once on first attempt.
+                sess.terminate();
+                if attempt == 1 {
+                    return Err(anyhow!(
+                        "external plugin {} failed ({msg})",
+                        plugin.manifest.id
+                    ));
+                }
+            }
+        }
+    }
+    Err(anyhow!("external plugin {} exchange failed", plugin.manifest.id))
 }
 
 /// Dispatch a lifecycle event to every enabled external `hook-cli` plugin subscribed to `event`.
@@ -695,10 +890,20 @@ mod tests {
             Some(("example_hello", "ping"))
         );
 
+        let pid_after_probe = active_mcp_session_pid(&plugin.manifest.id).unwrap();
+
         let call_res =
             call_external_plugin_tool(plugin, "ping", json!({"message": "hello-v2"})).unwrap();
         let txt = call_res["content"][0]["text"].as_str().unwrap();
         assert!(txt.contains("hello-v2"));
+
+        // Verify warm persistent subprocess reuse (same PID across probe + call!).
+        let pid_after_call = active_mcp_session_pid(&plugin.manifest.id).unwrap();
+        assert_eq!(pid_after_probe, pid_after_call);
+
+        // Clean shutdown removes session and reaps child process.
+        shutdown_mcp_plugin_session(&plugin.manifest.id);
+        assert!(active_mcp_session_pid(&plugin.manifest.id).is_none());
     }
 
     #[test]

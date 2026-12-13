@@ -53,8 +53,7 @@ fn main() {
             if let Ok(ws) = WorkspaceConfig::load_from_dir(&canon) {
                 let child_repos = ws.existing_repo_paths();
                 if let Some(first_repo) = child_repos.first() {
-                    // Safety: called before spawning UI threads in `main`.
-                    unsafe { std::env::set_var("GITSPACE_ACTIVE_WORKSPACE", &canon); }
+                    gitspace_ext::state::set_initial_active_workspace(canon);
                     rewritten_args[idx] = first_repo.as_os_str().to_os_string();
                 }
             }

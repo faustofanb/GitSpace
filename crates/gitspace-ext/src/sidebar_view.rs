@@ -19,8 +19,8 @@ use gitcomet_ui_kit::TextInputChanged;
 use gitcomet_ui_kit::components::{TextInput, TextInputOptions};
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AsyncApp, Bounds, ClipboardItem, ColorExt, Context, Entity, FontWeight, MouseButton,
-    MouseDownEvent, Pixels, Point, Subscription, WeakEntity, Window, div, px,
+    AsyncApp, Bounds, ClipboardItem, ColorExt, Context, Entity, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, Point, Subscription, WeakEntity, Window, div, px,
 };
 use gitcomet_ui_kit::icons::svg_icon;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
@@ -285,6 +285,13 @@ impl WorkspaceSidebarView {
         let short_name = task.title.clone();
         let win = self.context.window.clone();
         let workdir = self.context.repository.workdir().to_path_buf();
+        let (ext_dirs, enabled_plugins) = {
+            let s = self.state.read(cx);
+            (
+                s.settings.external_plugin_dirs.clone(),
+                s.settings.enabled_plugins.clone(),
+            )
+        };
 
         self.editing_req_id = None;
         cx.notify();
@@ -331,6 +338,21 @@ impl WorkspaceSidebarView {
                             ..Default::default()
                         })
                         .map_err(|e| e.to_string())?;
+                    let ext_plugins = gitspace_plugin_api::discover_external_plugins(
+                        Some(&ws_root),
+                        &ext_dirs,
+                        &enabled_plugins,
+                    );
+                    let _ = gitspace_plugin_api::dispatch_lifecycle_hook(
+                        &ext_plugins,
+                        gitspace_plugin_api::LifecycleHookEvent::RequirementUpdated,
+                        &serde_json::json!({
+                            "workspace_id": ws_id,
+                            "req_id": updated.req_id,
+                            "title": updated.title,
+                            "status": updated.status,
+                        }),
+                    );
                     Ok(NativeReqOverlay {
                         title: updated.title,
                         status: updated.status,
@@ -426,6 +448,12 @@ impl WorkspaceSidebarView {
                 layout.sidebar_show_workspaces,
                 state_e.clone(),
                 |cfg| cfg.layout.sidebar_show_workspaces = !cfg.layout.sidebar_show_workspaces,
+            ),
+            toggle_flag(
+                "AI 工作区默认收起重复需求列（单列宽屏模式）".to_string(),
+                layout.workflow_list_collapsed,
+                state_e.clone(),
+                |cfg| cfg.layout.workflow_list_collapsed = !cfg.layout.workflow_list_collapsed,
             ),
             toggle_flag(
                 "在「分支」页内联保留 GitSpace 摘要".to_string(),
@@ -1341,7 +1369,13 @@ impl Render for WorkspaceSidebarView {
                                     .px(px(4.5))
                                     .py(px(0.5))
                                     .rounded(px(4.0))
-                                    .bg(theme.colors.surface.chrome)
+                                    .bg(if theme.is_dark {
+                                        theme.colors.surface.canvas
+                                    } else {
+                                        theme.colors.surface.chrome
+                                    })
+                                    .border_1()
+                                    .border_color(theme.colors.stroke.subtle.opacity(if theme.is_dark { 0.75 } else { 0.45 }))
                                     .text_size(theme.ui_text(10.0))
                                     .text_color(theme.colors.foreground.secondary)
                                     .child(short_code),
@@ -1544,6 +1578,7 @@ impl Render for WorkspaceSidebarView {
                                     }))
                             };
 
+                            let task_enter = task.clone();
                             let editor_box = div()
                                 .mt(px(4.0))
                                 .pt(px(6.0))
@@ -1552,6 +1587,16 @@ impl Render for WorkspaceSidebarView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(5.0))
+                                .capture_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
+                                    if e.keystroke.key == "escape" {
+                                        cx.stop_propagation();
+                                        this.editing_req_id = None;
+                                        cx.notify();
+                                    } else if e.keystroke.key == "enter" {
+                                        cx.stop_propagation();
+                                        this.save_inline_edit(task_enter.clone(), cx);
+                                    }
+                                }))
                                 .child(self.edit_title_input.clone())
                                 .child(
                                     div()
@@ -1607,9 +1652,9 @@ impl Render for WorkspaceSidebarView {
                             .rounded(px(7.0))
                             .border_1()
                             .border_color(if is_selected {
-                                theme.colors.accent.foreground.opacity(0.45)
+                                theme.colors.accent.foreground.opacity(if theme.is_dark { 0.62 } else { 0.45 })
                             } else {
-                                theme.colors.stroke.subtle.opacity(0.7)
+                                theme.colors.stroke.subtle.opacity(if theme.is_dark { 0.92 } else { 0.70 })
                             })
                             .bg(if is_selected {
                                 theme.colors.surface.raised

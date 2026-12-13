@@ -3,7 +3,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
+
+static INITIAL_ACTIVE_WORKSPACE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Record the initial aggregate workspace directory passed on CLI launch (safe, zero `unsafe`).
+pub fn set_initial_active_workspace(root: PathBuf) {
+    let _ = INITIAL_ACTIVE_WORKSPACE.set(root);
+}
 
 use gitcomet_extension_api::{
     HostNotifier, HostedAction, HostedMenuItem, Slot, SlotSignal, ViewTarget, WindowHost,
@@ -13,8 +20,8 @@ use gitspace_codegraph::{CodeGraphStore, IndexStats, default_codegraph_db_path};
 use gitspace_mcp::default_db_path;
 use gitspace_review::{AnnotationStatus, ReviewStore};
 use gitspace_workspace::{
-    CommandRunTarget, GitSpaceSettings, HygieneReport, LocalApp, WorkspaceConfig,
-    WorkspaceOverview, app_display_name, audit_workspace_hygiene_from_overview,
+    CommandRunTarget, CompoundCommandGroup, GitSpaceSettings, HygieneReport, LocalApp,
+    WorkspaceConfig, WorkspaceOverview, app_display_name, audit_workspace_hygiene_from_overview,
     discover_local_apps, discover_workspaces, open_path_with_app, run_command_in_external_terminal,
     scan_workspace_with_rules,
 };
@@ -69,6 +76,8 @@ pub struct GitSpaceState {
     pub pending_open_new_req: bool,
     /// One-shot target tab for `AiWorkspaceView` (`"workflow"`, `"knowledge"`, `"codegraph"`, `"plugins"`).
     pub pending_workspace_tab: Option<&'static str>,
+    /// Active debounced FSEvents watcher for the current aggregate workspace (zero idle CPU).
+    pub active_watcher: Option<crate::watcher::WorkspaceWatcherHandle>,
     /// Host notifiers for opened windows so background updates wake Sidebar/Status slots with zero idle polling.
     pub notifiers: Vec<HostNotifier>,
 }
@@ -79,10 +88,18 @@ impl Default for GitSpaceState {
             .map(PathBuf::from)
             .unwrap_or_else(|_| default_db_path());
         let settings = GitSpaceSettings::load_default();
-        let explicit_workspace_root = std::env::var("GITSPACE_ACTIVE_WORKSPACE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
+        if !settings.git_binary.trim().is_empty() {
+            gitspace_workspace::git_cmd::set_git_binary_override(Some(settings.git_binary.trim()));
+        }
+        let explicit_workspace_root = INITIAL_ACTIVE_WORKSPACE
+            .get()
+            .cloned()
+            .or_else(|| {
+                std::env::var("GITSPACE_ACTIVE_WORKSPACE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            })
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
         let installed_apps = discover_local_apps();
         let mut state = Self {
@@ -101,6 +118,7 @@ impl Default for GitSpaceState {
             pending_view_after_switch: None,
             pending_open_new_req: false,
             pending_workspace_tab: None,
+            active_watcher: None,
             notifiers: Vec::new(),
         };
         state.refresh_known_workspaces();
@@ -237,12 +255,9 @@ impl GitSpaceState {
         Some(cached)
     }
 
-    /// Save current `GitSpaceSettings` to disk and sync custom git binary env if set.
+    /// Save current `GitSpaceSettings` to disk and sync custom git binary override safely.
     pub fn save_settings(&mut self) -> std::io::Result<()> {
-        if !self.settings.git_binary.trim().is_empty() {
-            // Safety: single-threaded UI action writing process config.
-            unsafe { std::env::set_var("GITSPACE_GIT_BIN", self.settings.git_binary.trim()); }
-        }
+        gitspace_workspace::git_cmd::set_git_binary_override(Some(self.settings.git_binary.trim()));
         self.refresh_known_workspaces();
         self.settings.save_default()
     }
@@ -376,7 +391,7 @@ pub fn refresh_workspace_for(workdir: &Path, window: Option<&WindowHost>, cx: &m
             .await;
 
         let _ = cx.update(|cx| {
-            let msg = model.update(cx, |state, cx| {
+            let (msg, watch_target) = model.update(cx, |state, cx| {
                 state.loading_roots.remove(&root);
                 if let Some((cached, ann_counts, cg_stats)) = computed {
                     if !state.selected_req.contains_key(&cached.config.id) {
@@ -399,18 +414,29 @@ pub fn refresh_workspace_for(workdir: &Path, window: Option<&WindowHost>, cx: &m
                         cached.overview.active_tasks.len(),
                         cached.overview.total_dirty_files
                     );
+                    let need_watcher = state
+                        .active_watcher
+                        .as_ref()
+                        .is_none_or(|w| !w.matches_workspace(&cached));
+                    let watch_ws = need_watcher.then(|| cached.clone());
                     state.workspaces.insert(root.clone(), cached);
                     state.refresh_known_workspaces();
                     state.last_message = Some(summary.clone());
                     state.invalidate_host_slots();
                     cx.notify();
-                    Some(summary)
+                    (Some(summary), watch_ws)
                 } else {
                     state.invalidate_host_slots();
                     cx.notify();
-                    None
+                    (None, None)
                 }
             });
+            if let Some(ws_to_watch) = watch_target {
+                let handle = crate::watcher::spawn_workspace_watcher(&ws_to_watch, cx);
+                model.update(cx, |state, _| {
+                    state.active_watcher = Some(handle);
+                });
+            }
             if let (Some(win), Some(text)) = (win_opt, msg) {
                 let _ = win.notify(text, cx);
             }
@@ -586,6 +612,48 @@ pub fn execute_worktree_command(
             }
         }
     }
+}
+
+/// Execute a multi-repository compound command group across resolved worktree/repository directories.
+/// Launches each step in its configured target (or overridden `target_override`) and returns launched count.
+pub fn execute_compound_group(
+    group: &CompoundCommandGroup,
+    repo_dirs: &BTreeMap<String, PathBuf>,
+    target_override: Option<CommandRunTarget>,
+    external_terminal_app: &str,
+    window: &WindowHost,
+    cx: &mut App,
+) -> usize {
+    let mut launched = 0usize;
+    for step in &group.steps {
+        let Some(dir) = repo_dirs.get(&step.repo_id) else {
+            continue;
+        };
+        if !dir.is_dir() {
+            continue;
+        }
+        let target = target_override.unwrap_or(step.target);
+        let title = format!("{} · {}", step.repo_id, group.label);
+        execute_worktree_command(
+            dir,
+            Some(&step.command),
+            Some(&title),
+            target,
+            external_terminal_app,
+            window,
+            cx,
+        );
+        launched += 1;
+    }
+    if launched > 0 {
+        let _ = window.notify(
+            format!("已跨仓启动 {} 个联调终端任务：{}", launched, group.label),
+            cx,
+        );
+    } else {
+        let _ = window.notify("未找到可启动的关联工作树目录", cx);
+    }
+    launched
 }
 
 /// Open the embedded GitComet Alacritty terminal at `cwd` (optionally executing `command` immediately).

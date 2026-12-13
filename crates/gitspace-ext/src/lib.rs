@@ -14,6 +14,7 @@ pub mod sidebar;
 pub mod sidebar_view;
 pub mod state;
 pub mod turns_panel;
+pub mod watcher;
 pub mod workspace_view;
 
 use gitcomet_core::identity::{ProductBranding, ProductIdentity, ProductLinks, WindowKind};
