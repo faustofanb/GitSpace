@@ -10,28 +10,31 @@
 use std::path::PathBuf;
 
 use gitcomet_extension_api::{HostedAction, HostedMenuItem, SettingsPageContext};
+use gitcomet_ui_kit::backdrop::backdrop_diagnostics;
 use gitcomet_ui_kit::components::{
     ControlActivation, ControlInteractionExt, TextInput, TextInputOptions, settings_card,
     settings_card_with_action, settings_info_row, settings_summary_row, settings_toggle_row,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, AsyncApp, Bounds, ClipboardItem, Context, Entity, PathPromptOptions, Pixels,
-    SharedString, WeakEntity, Window, div, px,
+    AnyElement, AsyncApp, Bounds, ClipboardItem, Context, Entity, FontWeight, PathPromptOptions,
+    Pixels, SharedString, Subscription, WeakEntity, Window, div, img, px,
 };
+use gitcomet_ui_kit::theme::with_alpha;
 use gitcomet_ui_kit::ui_scale::UiScale;
 use gitspace_plugin_api::builtin_plugins;
 use gitspace_review::ReviewStore;
 use gitspace_turns::TurnStore;
 use gitspace_workspace::{
-    CommandPreset, CommandPresetScope, CommandRunTarget, DefaultDiffLayout, FileListGrouping,
-    GitSpaceSettings, LocalAppCategory, TaskAggregationMode, app_display_name,
-    praxis_status_label_zh,
+    BackdropFit, BackdropFrost, CommandPreset, CommandPresetScope, CommandRunTarget,
+    DefaultDiffLayout, FileListGrouping, GitSpaceSettings, LocalAppCategory, TaskAggregationMode,
+    app_display_name, praxis_status_label_zh,
 };
 
 use crate::design;
 use crate::state::{
-    GitSpaceState, gitspace_state, notify_gitspace_changed, refresh_all_loaded_workspaces,
+    GitSpaceState, apply_backdrop_from_settings, gitspace_state, notify_gitspace_changed,
+    prompt_pick_backdrop_image, refresh_all_loaded_workspaces,
 };
 
 const PRAXIS_STATUS_OPTIONS: &[(&str, &str)] = &[
@@ -66,6 +69,8 @@ pub struct GitSpaceSettingsView {
     state: Entity<GitSpaceState>,
     workspace_root_input: Entity<TextInput>,
     git_bin_input: Entity<TextInput>,
+    backdrop_path_input: Entity<TextInput>,
+    _backdrop_path_obs: Subscription,
     praxis_db_input: Entity<TextInput>,
     agg_branch_prefix_input: Entity<TextInput>,
     agg_delimiter_input: Entity<TextInput>,
@@ -131,6 +136,17 @@ impl GitSpaceSettingsView {
             "留空自动检测（优先 /opt/homebrew/bin/git）",
             cx,
         );
+        let backdrop_path_input = mk_input(
+            cfg.backdrop.image_path.clone(),
+            "本地图片路径（支持 PNG / JPG / WebP / GIF 或 ~/Pictures/...，回车应用）",
+            cx,
+        );
+        let _backdrop_path_obs = cx.observe(&backdrop_path_input, |this, input, cx| {
+            let enter = input.update(cx, |i, _| i.take_enter_pressed());
+            if enter {
+                this.apply_backdrop_path_input(cx);
+            }
+        });
         let praxis_db_input = mk_input(
             cfg.aggregation_rule.praxis_db_rel_path.clone(),
             ".praxis/workspace.db",
@@ -184,6 +200,8 @@ impl GitSpaceSettingsView {
             state,
             workspace_root_input,
             git_bin_input,
+            backdrop_path_input,
+            _backdrop_path_obs,
             praxis_db_input,
             agg_branch_prefix_input,
             agg_delimiter_input,
@@ -205,6 +223,56 @@ impl GitSpaceSettingsView {
         }
     }
 
+    fn apply_backdrop_path_input(&mut self, cx: &mut Context<Self>) {
+        let raw_path = self
+            .backdrop_path_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let res = self.state.update(cx, |s, cx| {
+            s.settings.backdrop.image_path = raw_path.clone();
+            if !raw_path.is_empty() {
+                s.settings.backdrop.use_builtin_artwork = false;
+                s.settings.backdrop.enabled = true;
+            }
+            let r = s.save_settings();
+            cx.notify();
+            r
+        });
+        let is_dark = self.context.theme.is_dark;
+        apply_backdrop_from_settings(is_dark, cx);
+        notify_gitspace_changed(cx);
+        self.saved_notice = Some(match res {
+            Ok(()) if raw_path.is_empty() => "已清空自定义背景图片路径".into(),
+            Ok(()) => format!("已应用背景图片：{raw_path}").into(),
+            Err(e) => format!("保存背景设置失败：{e}").into(),
+        });
+        cx.notify();
+    }
+
+    fn update_backdrop_live(
+        &mut self,
+        notice: impl Into<SharedString>,
+        mutate: impl FnOnce(&mut gitspace_workspace::BackdropSettings),
+        cx: &mut Context<Self>,
+    ) {
+        let res = self.state.update(cx, |s, cx| {
+            mutate(&mut s.settings.backdrop);
+            let r = s.save_settings();
+            cx.notify();
+            r
+        });
+        let is_dark = self.context.theme.is_dark;
+        apply_backdrop_from_settings(is_dark, cx);
+        notify_gitspace_changed(cx);
+        self.saved_notice = Some(match res {
+            Ok(()) => notice.into(),
+            Err(e) => format!("保存背景设置失败：{e}").into(),
+        });
+        cx.notify();
+    }
+
     fn save_text_fields(&mut self, cx: &mut Context<Self>) {
         let roots: Vec<PathBuf> = self
             .workspace_root_input
@@ -216,6 +284,12 @@ impl GitSpaceSettingsView {
             .map(PathBuf::from)
             .collect();
         let git_bin = self.git_bin_input.read(cx).text().trim().to_string();
+        let backdrop_path = self
+            .backdrop_path_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
         let praxis_db = self.praxis_db_input.read(cx).text().trim().to_string();
         let agg_branch_prefix = self
             .agg_branch_prefix_input
@@ -265,6 +339,12 @@ impl GitSpaceSettingsView {
         let res = self.state.update(cx, |s, cx| {
             s.settings.workspace_roots = roots;
             s.settings.git_binary = git_bin;
+            if s.settings.backdrop.image_path != backdrop_path {
+                s.settings.backdrop.image_path = backdrop_path.clone();
+                if !backdrop_path.is_empty() {
+                    s.settings.backdrop.use_builtin_artwork = false;
+                }
+            }
             s.settings.aggregation_rule.praxis_db_rel_path = if praxis_db.is_empty() {
                 ".praxis/workspace.db".to_string()
             } else {
@@ -290,6 +370,8 @@ impl GitSpaceSettingsView {
             cx.notify();
             r
         });
+        let is_dark = self.context.theme.is_dark;
+        apply_backdrop_from_settings(is_dark, cx);
         notify_gitspace_changed(cx);
         refresh_all_loaded_workspaces(cx);
         self.saved_notice = Some(match res {
@@ -998,6 +1080,466 @@ impl Render for GitSpaceSettingsView {
                 self.git_bin_input.clone(),
             ));
         root = root.child(ws_card);
+
+        // 1.2. Translucent Background Image & Frosted Surface Appearance Card.
+        let bd = cfg.backdrop.clone();
+        let bd_diag = backdrop_diagnostics(cx);
+        let bd_opacity_pct = bd.opacity_percent();
+        let bd_blur_rounded = bd.clamped_blur_px().round() as u32;
+        let opaque_canvas = with_alpha(theme.colors.surface.canvas, 1.0);
+        let preview_veil_alpha = (1.0 - bd.clamped_opacity()).clamp(0.15, 0.95);
+        let preview_card_bg = with_alpha(
+            theme.colors.surface.raised,
+            match bd.frost {
+                BackdropFrost::Clear => 0.58,
+                BackdropFrost::Balanced => 0.74,
+                BackdropFrost::Soft => 0.88,
+            },
+        );
+        let mut preview_box = div()
+            .relative()
+            .w(px(168.0))
+            .h(px(98.0))
+            .flex_shrink_0()
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.colors.stroke.default)
+            .bg(opaque_canvas);
+        if let Some(preview_img) = bd_diag.preview_image.clone() {
+            preview_box = preview_box
+                .child(
+                    img(preview_img)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .object_fit(bd_diag.fit.to_object_fit()),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(with_alpha(
+                            opaque_canvas,
+                            if bd.enabled { preview_veil_alpha } else { 0.82 },
+                        )),
+                );
+        } else {
+            preview_box = preview_box.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(theme.ui_text(10.5))
+                    .text_color(theme.colors.foreground.secondary)
+                    .child("未选择背景图片"),
+            );
+        }
+        preview_box = preview_box.child(
+            div()
+                .absolute()
+                .bottom(px(6.0))
+                .left(px(6.0))
+                .right(px(6.0))
+                .px(px(7.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(theme.colors.stroke.subtle)
+                .bg(preview_card_bg)
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(theme.ui_text(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.colors.foreground.emphasis)
+                        .child("GitSpace · 代码审阅"),
+                )
+                .child(
+                    div()
+                        .text_size(theme.ui_text(9.5))
+                        .text_color(theme.colors.accent.foreground)
+                        .child(if bd.enabled {
+                            format!("{bd_opacity_pct}%")
+                        } else {
+                            "未启用".to_string()
+                        }),
+                ),
+        );
+
+        let bd_status_line = if let Some(ref err) = bd_diag.error {
+            div()
+                .text_size(theme.ui_text(11.0))
+                .text_color(theme.colors.status.danger.foreground)
+                .child(err.clone())
+        } else if bd_diag.loading {
+            div()
+                .text_size(theme.ui_text(11.0))
+                .text_color(theme.colors.accent.foreground)
+                .child("正在后台解码与处理背景图片…")
+        } else if bd_diag.active {
+            let dims_str = bd_diag
+                .dimensions
+                .map(|(w, h)| format!("{w}×{h}"))
+                .unwrap_or_else(|| "已就绪".to_string());
+            let src_label = if bd.resolved_image_path().is_some() {
+                "本地图片"
+            } else {
+                "内置柔光壁纸"
+            };
+            div()
+                .text_size(theme.ui_text(11.0))
+                .text_color(theme.colors.status.success.foreground)
+                .child(format!(
+                    "已生效 · {src_label}（{dims_str}）· 可见度 {bd_opacity_pct}% · 模糊 {bd_blur_rounded}px · {}",
+                    bd.frost.label_zh()
+                ))
+        } else {
+            div()
+                .text_size(theme.ui_text(11.0))
+                .text_color(theme.colors.foreground.secondary)
+                .child("开启后在主窗口底层透明展示自定义背景图片，浮层菜单与文字保持高对比度清晰可读。")
+        };
+
+        let mut opacity_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_wrap()
+            .child(design::compact_action(
+                "gs_bd_op_dec",
+                None,
+                "−5%",
+                false,
+                false,
+                bd_opacity_pct <= 5,
+                Some("降低背景图片可见度 5%".into()),
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.update_backdrop_live(
+                        "已降低背景可见度",
+                        |b| b.opacity = (b.clamped_opacity() - 0.05).clamp(0.05, 0.85),
+                        cx,
+                    );
+                },
+            ))
+            .child(
+                div()
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(theme.colors.stroke.subtle)
+                    .bg(theme.colors.surface.panel)
+                    .text_size(theme.ui_text(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.colors.foreground.emphasis)
+                    .child(format!("{bd_opacity_pct}%")),
+            )
+            .child(design::compact_action(
+                "gs_bd_op_inc",
+                None,
+                "+5%",
+                false,
+                false,
+                bd_opacity_pct >= 85,
+                Some("提高背景图片可见度 5%".into()),
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.update_backdrop_live(
+                        "已提高背景可见度",
+                        |b| b.opacity = (b.clamped_opacity() + 0.05).clamp(0.05, 0.85),
+                        cx,
+                    );
+                },
+            ));
+        for &(pct, label) in &[
+            (12u32, "12% 轻柔"),
+            (22u32, "22% 推荐"),
+            (35u32, "35% 鲜明"),
+            (50u32, "50% 沉浸"),
+            (70u32, "70% 通透"),
+        ] {
+            let active_preset = bd_opacity_pct.abs_diff(pct) <= 2;
+            opacity_row = opacity_row.child(design::compact_action(
+                format!("gs_bd_op_{pct}"),
+                None,
+                label,
+                false,
+                active_preset,
+                false,
+                None,
+                theme,
+                cx,
+                move |this, _, _, cx| {
+                    this.update_backdrop_live(
+                        format!("背景可见度已设为 {pct}%"),
+                        move |b| b.opacity = (pct as f32) / 100.0,
+                        cx,
+                    );
+                },
+            ));
+        }
+
+        let mut blur_row = div().flex().items_center().gap(px(4.0)).flex_wrap();
+        for &(sigma, label) in &[
+            (0u32, "0px 原图"),
+            (4u32, "4px 轻模糊"),
+            (10u32, "10px 磨砂"),
+            (18u32, "18px 柔光"),
+        ] {
+            let active_blur = bd_blur_rounded.abs_diff(sigma) <= 1;
+            blur_row = blur_row.child(design::compact_action(
+                format!("gs_bd_blur_{sigma}"),
+                None,
+                label,
+                false,
+                active_blur,
+                false,
+                None,
+                theme,
+                cx,
+                move |this, _, _, cx| {
+                    this.update_backdrop_live(
+                        format!("背景高斯模糊已设为 {sigma}px"),
+                        move |b| b.blur_px = sigma as f32,
+                        cx,
+                    );
+                },
+            ));
+        }
+
+        let mut fit_row = div().flex().items_center().gap(px(4.0)).flex_wrap();
+        for (idx, fit) in [BackdropFit::Cover, BackdropFit::Contain, BackdropFit::Fill]
+            .into_iter()
+            .enumerate()
+        {
+            fit_row = fit_row.child(design::compact_action(
+                format!("gs_bd_fit_{idx}"),
+                None,
+                fit.label_zh(),
+                false,
+                bd.fit == fit,
+                false,
+                None,
+                theme,
+                cx,
+                move |this, _, _, cx| {
+                    this.update_backdrop_live(
+                        format!("图片填充模式已切换为：{}", fit.label_zh()),
+                        move |b| b.fit = fit,
+                        cx,
+                    );
+                },
+            ));
+        }
+
+        let mut frost_row = div().flex().items_center().gap(px(4.0)).flex_wrap();
+        for (idx, frost) in [
+            BackdropFrost::Clear,
+            BackdropFrost::Balanced,
+            BackdropFrost::Soft,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            frost_row = frost_row.child(design::compact_action(
+                format!("gs_bd_frost_{idx}"),
+                None,
+                frost.label_zh(),
+                false,
+                bd.frost == frost,
+                false,
+                None,
+                theme,
+                cx,
+                move |this, _, _, cx| {
+                    this.update_backdrop_live(
+                        format!("面板磨砂深度已切换为：{}", frost.label_zh()),
+                        move |b| b.frost = frost,
+                        cx,
+                    );
+                },
+            ));
+        }
+
+        let backdrop_card = settings_card("gs_sec_backdrop", "透明背景图片与磨砂外观", theme)
+            .child(
+                settings_toggle_row(
+                    "cfg_backdrop_enabled",
+                    "启用透明背景图片（主窗口实时生效）",
+                    bd.enabled,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        let next_enabled = !this.state.read(cx).settings.backdrop.enabled;
+                        this.update_backdrop_live(
+                            if next_enabled {
+                                "已开启透明背景图片"
+                            } else {
+                                "已关闭透明背景图片"
+                            },
+                            |b| {
+                                b.enabled = next_enabled;
+                                if b.enabled && !b.has_source() {
+                                    b.use_builtin_artwork = true;
+                                }
+                            },
+                            cx,
+                        );
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(preview_box)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(bd_status_line)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_wrap()
+                                    .child(design::compact_action(
+                                        "gs_bd_pick_file",
+                                        Some("icons/folder_plus.svg"),
+                                        "选择本地图片…",
+                                        true,
+                                        false,
+                                        false,
+                                        Some("从访达选择 PNG / JPG / WebP / GIF 等图片文件".into()),
+                                        theme,
+                                        cx,
+                                        |_this, _, _, cx| {
+                                            let view_weak = cx.weak_entity();
+                                            prompt_pick_backdrop_image(None, cx, move |picked, cx| {
+                                                let Some(path_str) = picked else {
+                                                    return;
+                                                };
+                                                let _ = view_weak.update(cx, |this, cx| {
+                                                    this.backdrop_path_input.update(cx, |i, cx| {
+                                                        i.set_text(path_str.clone(), cx);
+                                                    });
+                                                    this.saved_notice = Some(
+                                                        format!("已选择并应用背景图片：{path_str}")
+                                                            .into(),
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            });
+                                        },
+                                    ))
+                                    .child(design::compact_action(
+                                        "gs_bd_use_builtin",
+                                        Some("icons/sparkle.svg"),
+                                        "内置柔光壁纸",
+                                        false,
+                                        bd.use_builtin_artwork && bd.resolved_image_path().is_none(),
+                                        false,
+                                        Some("使用随浅色/深色主题自动切换的内置柔光壁纸".into()),
+                                        theme,
+                                        cx,
+                                        |this, _, _, cx| {
+                                            this.backdrop_path_input
+                                                .update(cx, |i, cx| i.set_text("", cx));
+                                            this.update_backdrop_live(
+                                                "已切换为内置柔光壁纸",
+                                                |b| {
+                                                    b.image_path.clear();
+                                                    b.use_builtin_artwork = true;
+                                                    b.enabled = true;
+                                                },
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(design::compact_action(
+                                        "gs_bd_apply_path",
+                                        Some("icons/check.svg"),
+                                        "应用路径",
+                                        false,
+                                        false,
+                                        false,
+                                        Some("应用下方输入框中的图片路径".into()),
+                                        theme,
+                                        cx,
+                                        |this, _, _, cx| {
+                                            this.apply_backdrop_path_input(cx);
+                                        },
+                                    ))
+                                    .child(design::compact_action(
+                                        "gs_bd_clear",
+                                        Some("icons/trash.svg"),
+                                        "清除",
+                                        false,
+                                        false,
+                                        !bd.has_source() && !bd.enabled,
+                                        Some("清除背景图片并恢复纯色主题".into()),
+                                        theme,
+                                        cx,
+                                        |this, _, _, cx| {
+                                            this.backdrop_path_input
+                                                .update(cx, |i, cx| i.set_text("", cx));
+                                            this.update_backdrop_live(
+                                                "已清除背景图片并恢复默认纯色外观",
+                                                |b| {
+                                                    b.enabled = false;
+                                                    b.image_path.clear();
+                                                    b.use_builtin_artwork = false;
+                                                },
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                            )
+                            .child(self.backdrop_path_input.clone()),
+                    ),
+            )
+            .child(picker_row(
+                "图片透明度（背景可见度）",
+                Some("控制背景图在主题底色上的显现强度；建议 15%～35% 兼顾氛围与代码可读性"),
+                opacity_row.into_any_element(),
+            ))
+            .child(picker_row(
+                "背景高斯模糊",
+                Some("后台预处理高斯模糊，不额外消耗渲染帧率，复杂照片建议开启 4px～10px"),
+                blur_row.into_any_element(),
+            ))
+            .child(picker_row(
+                "图片填充模式",
+                Some("裁剪铺满（Cover）无黑边；完整适应（Contain）保留全图比例"),
+                fit_row.into_any_element(),
+            ))
+            .child(picker_row(
+                "面板磨砂深度",
+                Some("调节侧边栏、卡片与 Diff 高亮的半透明磨砂层；弹出菜单与对话框自动保持清晰不透字"),
+                frost_row.into_any_element(),
+            ));
+        root = root.child(backdrop_card);
 
         // 1.5. Worktree & Repository Command Presets Card (Per-Repo + Per-Stack + Edit / Pin / Target).
         let mut cmd_card = settings_card("gs_sec_cmd_presets", "工作树快捷命令预设", theme).child(

@@ -35,10 +35,11 @@ use gitspace_workspace::{
 
 use crate::design;
 use crate::state::{
-    CachedWorkspace, GitSpaceState, build_open_with_app_items,
+    CachedWorkspace, GitSpaceState, apply_backdrop_from_settings, build_open_with_app_items,
     build_terminal_and_command_items_for_repo, build_workspace_switch_menu_items,
     execute_worktree_command, gitspace_state, notify_gitspace_changed, open_in_external_app,
-    prompt_and_switch_workspace, refresh_workspace_for, switch_to_workspace,
+    prompt_and_switch_workspace, prompt_pick_backdrop_image, refresh_workspace_for,
+    switch_to_workspace,
 };
 use crate::{
     AI_REVIEW_VIEW, AI_WORKSPACE_VIEW, ICON_MATRIX_PATH, ICON_REVIEW_PATH, ICON_WORKSPACE_PATH,
@@ -538,6 +539,113 @@ impl WorkspaceSidebarView {
         let st_reset = state_e.clone();
         let win_reset = win.clone();
         items.push(HostedMenuItem::Separator);
+
+        // Quick translucent background image controls.
+        let bd_snap = state_e.read(cx).settings.backdrop.clone();
+        items.push(HostedMenuItem::Header("透明背景图片".into()));
+        let st_bd_toggle = state_e.clone();
+        let win_bd_toggle = win.clone();
+        let bd_toggle_label = if bd_snap.enabled {
+            format!("✓ 透明背景图片：已开启（{}%）", bd_snap.opacity_percent())
+        } else {
+            "○ 启用透明背景图片".to_string()
+        };
+        items.push(
+            HostedMenuItem::action(HostedAction::new(bd_toggle_label, move |cx| {
+                let enabled_now = st_bd_toggle.update(cx, |s, cx| {
+                    s.settings.backdrop.enabled = !s.settings.backdrop.enabled;
+                    if s.settings.backdrop.enabled && !s.settings.backdrop.has_source() {
+                        s.settings.backdrop.use_builtin_artwork = true;
+                    }
+                    let _ = s.save_settings();
+                    cx.notify();
+                    s.settings.backdrop.enabled
+                });
+                let is_dark = gitcomet_ui_kit::theme::AppTheme::current(cx).is_dark;
+                apply_backdrop_from_settings(is_dark, cx);
+                notify_gitspace_changed(cx);
+                let _ = win_bd_toggle.notify(
+                    if enabled_now {
+                        "已开启透明背景图片"
+                    } else {
+                        "已关闭透明背景图片"
+                    },
+                    cx,
+                );
+            }))
+            .with_icon("icons/sparkle.svg"),
+        );
+
+        let win_bd_pick = win.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("选择本地背景图片…", move |cx| {
+                prompt_pick_backdrop_image(Some(win_bd_pick.clone()), cx, |_, _| {});
+            }))
+            .with_icon("icons/folder_plus.svg"),
+        );
+
+        if bd_snap.enabled {
+            let st_bd_op = state_e.clone();
+            let win_bd_op = win.clone();
+            let next_op: f32 = match bd_snap.opacity_percent() {
+                0..=18 => 0.26,
+                19..=32 => 0.42,
+                33..=52 => 0.60,
+                _ => 0.14,
+            };
+            items.push(
+                HostedMenuItem::action(HostedAction::new(
+                    format!(
+                        "切换背景可见度：当前 {}% → {}%",
+                        bd_snap.opacity_percent(),
+                        (next_op * 100.0).round() as u32
+                    ),
+                    move |cx| {
+                        st_bd_op.update(cx, |s, cx| {
+                            s.settings.backdrop.opacity = next_op;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        let is_dark = gitcomet_ui_kit::theme::AppTheme::current(cx).is_dark;
+                        apply_backdrop_from_settings(is_dark, cx);
+                        notify_gitspace_changed(cx);
+                        let _ = win_bd_op.notify(
+                            format!("背景可见度已调至 {}%", (next_op * 100.0).round() as u32),
+                            cx,
+                        );
+                    },
+                ))
+                .with_icon("icons/eye.svg"),
+            );
+
+            let st_bd_frost = state_e.clone();
+            let win_bd_frost = win.clone();
+            let next_frost = bd_snap.frost.next();
+            items.push(
+                HostedMenuItem::action(HostedAction::new(
+                    format!(
+                        "切换面板磨砂：{} → {}",
+                        bd_snap.frost.label_zh(),
+                        next_frost.label_zh()
+                    ),
+                    move |cx| {
+                        st_bd_frost.update(cx, |s, cx| {
+                            s.settings.backdrop.frost = next_frost;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        let is_dark = gitcomet_ui_kit::theme::AppTheme::current(cx).is_dark;
+                        apply_backdrop_from_settings(is_dark, cx);
+                        notify_gitspace_changed(cx);
+                        let _ = win_bd_frost
+                            .notify(format!("面板磨砂已切换为：{}", next_frost.label_zh()), cx);
+                    },
+                ))
+                .with_icon("icons/sliders.svg"),
+            );
+        }
+
+        items.push(HostedMenuItem::Separator);
         items.push(
             HostedMenuItem::action(HostedAction::new("恢复全部面板默认宽度与展开态", move |cx| {
                 st_reset.update(cx, |s, cx| {
@@ -741,7 +849,9 @@ impl Render for WorkspaceSidebarView {
         let Some(ws) = ws_opt else {
             return div()
                 .size_full()
-                .bg(theme.colors.surface.chrome)
+                .when(!theme.has_translucent_backdrop(), |d| {
+                    d.bg(theme.colors.surface.chrome)
+                })
                 .p_3()
                 .flex()
                 .flex_col()
@@ -1369,7 +1479,9 @@ impl Render for WorkspaceSidebarView {
                                     .px(px(4.5))
                                     .py(px(0.5))
                                     .rounded(px(4.0))
-                                    .bg(if theme.is_dark {
+                                    .bg(if theme.has_translucent_backdrop() {
+                                        theme.colors.surface.panel
+                                    } else if theme.is_dark {
                                         theme.colors.surface.canvas
                                     } else {
                                         theme.colors.surface.chrome
@@ -2168,7 +2280,9 @@ impl Render for WorkspaceSidebarView {
 
         let mut root = div()
             .size_full()
-            .bg(theme.colors.surface.chrome)
+            .when(!theme.has_translucent_backdrop(), |d| {
+                d.bg(theme.colors.surface.chrome)
+            })
             .flex()
             .flex_col()
             .min_h_0()

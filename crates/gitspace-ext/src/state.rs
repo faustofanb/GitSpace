@@ -15,15 +15,19 @@ pub fn set_initial_active_workspace(root: PathBuf) {
 use gitcomet_extension_api::{
     HostNotifier, HostedAction, HostedMenuItem, Slot, SlotSignal, ViewTarget, WindowHost,
 };
+use gitcomet_ui_kit::backdrop::{
+    WindowBackdropConfig, WindowBackdropFit, WindowBackdropFrost, WindowBackdropSource,
+    set_window_backdrop,
+};
 use gitcomet_ui_kit::gpui::{App, AppContext, AsyncApp, Entity, Global, PathPromptOptions};
 use gitspace_codegraph::{CodeGraphStore, IndexStats, default_codegraph_db_path};
 use gitspace_mcp::default_db_path;
 use gitspace_review::{AnnotationStatus, ReviewStore};
 use gitspace_workspace::{
-    CommandRunTarget, CompoundCommandGroup, GitSpaceSettings, HygieneReport, LocalApp,
-    WorkspaceConfig, WorkspaceOverview, app_display_name, audit_workspace_hygiene_from_overview,
-    discover_local_apps, discover_workspaces, open_path_with_app, run_command_in_external_terminal,
-    scan_workspace_with_rules,
+    BackdropFit, BackdropFrost, CommandRunTarget, CompoundCommandGroup, GitSpaceSettings,
+    HygieneReport, LocalApp, WorkspaceConfig, WorkspaceOverview, app_display_name,
+    audit_workspace_hygiene_from_overview, discover_local_apps, discover_workspaces,
+    open_path_with_app, run_command_in_external_terminal, scan_workspace_with_rules,
 };
 
 /// Bumped whenever workspace overview, settings, branch filters, annotations, or turns change.
@@ -1166,4 +1170,162 @@ pub fn build_workspace_switch_menu_items(
     }
 
     items
+}
+
+/// Synchronize the window-level translucent background image engine from current `GitSpaceSettings`
+/// (with optional non-destructive `GITSPACE_BACKDROP_*` env overrides for CLI/verification).
+pub fn apply_backdrop_from_settings(is_dark: bool, cx: &mut App) {
+    let backdrop = gitspace_state(cx).read(cx).settings.backdrop.clone();
+
+    let env_img = std::env::var("GITSPACE_BACKDROP_IMAGE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_opacity = std::env::var("GITSPACE_BACKDROP_OPACITY")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok());
+    let env_blur = std::env::var("GITSPACE_BACKDROP_BLUR")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok());
+    let env_frost = std::env::var("GITSPACE_BACKDROP_FROST")
+        .ok()
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "clear" => Some(BackdropFrost::Clear),
+            "balanced" => Some(BackdropFrost::Balanced),
+            "soft" => Some(BackdropFrost::Soft),
+            _ => None,
+        });
+
+    let enabled = if env_img.is_some() {
+        true
+    } else {
+        backdrop.enabled
+    };
+
+    let source = if let Some(ref override_img) = env_img {
+        if override_img.eq_ignore_ascii_case("builtin") {
+            WindowBackdropSource::BuiltinBytes {
+                key: if is_dark {
+                    "gitspace-builtin-dark"
+                } else {
+                    "gitspace-builtin-light"
+                },
+                bytes: if is_dark {
+                    crate::BUILTIN_BACKDROP_DARK_PNG
+                } else {
+                    crate::BUILTIN_BACKDROP_LIGHT_PNG
+                },
+            }
+        } else {
+            WindowBackdropSource::File(PathBuf::from(override_img))
+        }
+    } else if let Some(path) = backdrop.resolved_image_path() {
+        WindowBackdropSource::File(path)
+    } else if backdrop.use_builtin_artwork {
+        WindowBackdropSource::BuiltinBytes {
+            key: if is_dark {
+                "gitspace-builtin-dark"
+            } else {
+                "gitspace-builtin-light"
+            },
+            bytes: if is_dark {
+                crate::BUILTIN_BACKDROP_DARK_PNG
+            } else {
+                crate::BUILTIN_BACKDROP_LIGHT_PNG
+            },
+        }
+    } else {
+        WindowBackdropSource::None
+    };
+
+    let fit = match backdrop.fit {
+        BackdropFit::Cover => WindowBackdropFit::Cover,
+        BackdropFit::Contain => WindowBackdropFit::Contain,
+        BackdropFit::Fill => WindowBackdropFit::Fill,
+    };
+    let frost = match env_frost.unwrap_or(backdrop.frost) {
+        BackdropFrost::Clear => WindowBackdropFrost::Clear,
+        BackdropFrost::Balanced => WindowBackdropFrost::Balanced,
+        BackdropFrost::Soft => WindowBackdropFrost::Soft,
+    };
+    let opacity = env_opacity
+        .unwrap_or_else(|| backdrop.clamped_opacity())
+        .clamp(0.05, 0.85);
+    let blur_px = env_blur
+        .unwrap_or_else(|| backdrop.clamped_blur_px())
+        .clamp(0.0, 24.0);
+
+    set_window_backdrop(
+        cx,
+        WindowBackdropConfig {
+            enabled,
+            source,
+            opacity,
+            blur_px,
+            fit,
+            frost,
+        },
+    );
+}
+
+/// Prompt the user via native macOS Finder dialog to choose a raster background image,
+/// persist it, enable translucent backdrop mode, and repaint immediately.
+pub fn prompt_pick_backdrop_image(
+    window_host: Option<WindowHost>,
+    cx: &mut App,
+    on_done: impl FnOnce(Option<String>, &mut App) + 'static,
+) {
+    let start_dir = {
+        let s = gitspace_state(cx).read(cx);
+        s.settings
+            .backdrop
+            .resolved_image_path()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|d| d.is_dir())
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join("Pictures"))
+                    .filter(|d| d.is_dir())
+            })
+    };
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("选择透明背景图片（PNG / JPG / WebP / GIF）".into()),
+        directory: start_dir,
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let Ok(Ok(Some(paths))) = rx.await else {
+            return;
+        };
+        let Some(chosen) = paths.into_iter().next() else {
+            return;
+        };
+        let path_str = chosen.to_string_lossy().to_string();
+        let file_name = chosen
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&path_str)
+            .to_string();
+        let _ = cx.update(|cx| {
+            let model = gitspace_state(cx);
+            model.update(cx, |s, cx| {
+                s.settings.backdrop.image_path = path_str.clone();
+                s.settings.backdrop.use_builtin_artwork = false;
+                s.settings.backdrop.enabled = true;
+                let _ = s.save_settings();
+                cx.notify();
+            });
+            let is_dark = gitcomet_ui_kit::theme::AppTheme::current(cx).is_dark;
+            apply_backdrop_from_settings(is_dark, cx);
+            notify_gitspace_changed(cx);
+            if let Some(ref win) = window_host {
+                let _ = win.notify(format!("已应用背景图片：{file_name}"), cx);
+            }
+            on_done(Some(path_str), cx);
+        });
+    })
+    .detach();
 }

@@ -70,6 +70,11 @@ const ICON_MATRIX_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewB
 const ICON_WORKSPACE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><polygon points="8,1.8 13.5,4.9 13.5,11.1 8,14.2 2.5,11.1 2.5,4.9" stroke="currentColor" fill="none" stroke-width="1.4"/><circle cx="8" cy="8" r="2.2" fill="currentColor"/></svg>"#;
 const ICON_TURN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" stroke="currentColor" fill="none" stroke-width="1.5"/><path d="M8 5v3l2 1.5" stroke="currentColor" fill="none" stroke-width="1.5"/></svg>"#;
 
+pub(crate) const BUILTIN_BACKDROP_DARK_PNG: &[u8] =
+    include_bytes!("../assets/brand/backdrop-dark.png");
+pub(crate) const BUILTIN_BACKDROP_LIGHT_PNG: &[u8] =
+    include_bytes!("../assets/brand/backdrop-light.png");
+
 /// Brand assets for the GitSpace desktop binary (original sapphire prism-constellation identity).
 pub const BRANDING: ProductBranding = ProductBranding::new()
     .with_tagline("多仓聚合工作树治理 · 智能代码审阅 · 本地 MCP 协同工作台")
@@ -77,10 +82,7 @@ pub const BRANDING: ProductBranding = ProductBranding::new()
     .with_window_icon_png(include_bytes!("../assets/brand/window-icon.png"))
     .with_logo_svg(include_bytes!("../assets/brand/logo.svg"))
     .with_mark_svg(include_bytes!("../assets/brand/mark.svg"))
-    .with_splash_backdrops_png(
-        include_bytes!("../assets/brand/backdrop-dark.png"),
-        include_bytes!("../assets/brand/backdrop-light.png"),
-    );
+    .with_splash_backdrops_png(BUILTIN_BACKDROP_DARK_PNG, BUILTIN_BACKDROP_LIGHT_PNG);
 
 pub fn extension_id() -> ExtensionId {
     ExtensionId::new(EXTENSION_ID).expect("valid GitSpace extension id")
@@ -418,6 +420,10 @@ impl WindowExtension for GitSpaceWindow {
             | ShellEvent::StateChanged => {
                 self.sync_active_repository(host, cx);
             }
+            ShellEvent::ThemeChanged => {
+                let is_dark = gitcomet_ui_kit::theme::AppTheme::current(cx).is_dark;
+                crate::state::apply_backdrop_from_settings(is_dark, cx);
+            }
             _ => {}
         }
     }
@@ -469,7 +475,7 @@ impl Extension for GitSpaceExtension {
                 SettingsPageDescriptor::new("GitSpace 配置", ICON_MATRIX_PATH, |context, _, cx| {
                     cx.new(|cx| GitSpaceSettingsView::new(context, cx)).into()
                 })
-                .with_keywords("gitspace workspace praxis fork review cleanup pull 需求 聚合 规则 编辑器 本机软件 清理"),
+                .with_keywords("gitspace workspace praxis fork review cleanup pull 需求 聚合 规则 编辑器 本机软件 清理 背景图片 壁纸 透明 磨砂 backdrop wallpaper"),
             )
             .status_item(
                 "gitspace-status",
@@ -610,6 +616,8 @@ impl Extension for GitSpaceExtension {
         let model = gitspace_state(cx);
         let notifier = host.notifier();
         model.update(cx, |s, _| s.register_notifier(notifier));
+        let is_dark = gitcomet_ui_kit::theme::AppTheme::current(cx).is_dark;
+        crate::state::apply_backdrop_from_settings(is_dark, cx);
         let mut ext = GitSpaceWindow {
             initial_navigated: false,
         };

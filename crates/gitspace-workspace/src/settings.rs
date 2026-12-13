@@ -596,6 +596,144 @@ impl LayoutPreferences {
     }
 }
 
+/// How the translucent background image scales inside the main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropFit {
+    /// Fill the entire window while preserving aspect ratio (cropped symmetrically).
+    #[default]
+    Cover,
+    /// Fit the full image inside the window without cropping.
+    Contain,
+    /// Stretch the image to fill the window bounds.
+    Fill,
+}
+
+impl BackdropFit {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Cover => "裁剪铺满",
+            Self::Contain => "完整适应",
+            Self::Fill => "拉伸填充",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Cover => Self::Contain,
+            Self::Contain => Self::Fill,
+            Self::Fill => Self::Cover,
+        }
+    }
+}
+
+/// Panel frost intensity controlling how much of the background shows through UI chrome/cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropFrost {
+    /// Maximum translucency across sidebars, cards, and diff highlights.
+    Clear,
+    /// Balanced Apple-style frosted separation between sidebar, cards, and code canvas.
+    #[default]
+    Balanced,
+    /// Higher surface veil for maximum contrast during long coding/review sessions.
+    Soft,
+}
+
+impl BackdropFrost {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Clear => "极透玻璃",
+            Self::Balanced => "均衡磨砂",
+            Self::Soft => "护眼柔雾",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Clear => Self::Balanced,
+            Self::Balanced => Self::Soft,
+            Self::Soft => Self::Clear,
+        }
+    }
+}
+
+/// Persistent translucent background-image configuration for the GitSpace main window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackdropSettings {
+    /// Master switch for rendering the translucent background image behind the UI.
+    pub enabled: bool,
+    /// Path to a local image file (PNG / JPEG / WebP / GIF / BMP / TIFF). Supports leading `~/`.
+    pub image_path: String,
+    /// Fall back to GitSpace's built-in soft artwork when `image_path` is empty (or explicitly selected).
+    pub use_builtin_artwork: bool,
+    /// Visibility / opacity of the background image (`0.05..=0.85`, default `0.26`).
+    pub opacity: f32,
+    /// Pre-computed Gaussian blur radius in pixels (`0.0..=24.0`, default `0.0`).
+    pub blur_px: f32,
+    /// Image framing mode (`Cover` / `Contain` / `Fill`).
+    pub fit: BackdropFit,
+    /// Surface frosted depth (`Clear` / `Balanced` / `Soft`).
+    pub frost: BackdropFrost,
+}
+
+impl Default for BackdropSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            image_path: String::new(),
+            use_builtin_artwork: false,
+            opacity: 0.26,
+            blur_px: 0.0,
+            fit: BackdropFit::Cover,
+            frost: BackdropFrost::Balanced,
+        }
+    }
+}
+
+impl BackdropSettings {
+    /// Expand leading `~/` against `$HOME` and normalize whitespace.
+    pub fn resolved_image_path(&self) -> Option<PathBuf> {
+        let trimmed = self.image_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                return Some(PathBuf::from(home).join(rest));
+            }
+        }
+        Some(PathBuf::from(trimmed))
+    }
+
+    /// Clamped visibility opacity (`0.05..=0.85`).
+    pub fn clamped_opacity(&self) -> f32 {
+        if !self.opacity.is_finite() {
+            return 0.26;
+        }
+        self.opacity.clamp(0.05, 0.85)
+    }
+
+    /// Clamped Gaussian blur sigma (`0.0..=24.0`).
+    pub fn clamped_blur_px(&self) -> f32 {
+        if !self.blur_px.is_finite() {
+            return 0.0;
+        }
+        self.blur_px.clamp(0.0, 24.0)
+    }
+
+    /// Rounded percentage label (e.g. `26`).
+    pub fn opacity_percent(&self) -> u32 {
+        (self.clamped_opacity() * 100.0).round() as u32
+    }
+
+    /// Whether a background source (local file path or built-in artwork) is configured.
+    pub fn has_source(&self) -> bool {
+        self.resolved_image_path().is_some() || self.use_builtin_artwork
+    }
+}
+
 /// Full user-editable GitSpace configuration persisted as JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -666,6 +804,8 @@ pub struct GitSpaceSettings {
     pub external_plugin_dirs: Vec<PathBuf>,
     /// Persisted resizable pane widths, collapse states, and sidebar customization preferences.
     pub layout: LayoutPreferences,
+    /// Persistent translucent background image & panel frost configuration.
+    pub backdrop: BackdropSettings,
 }
 
 impl Default for GitSpaceSettings {
@@ -802,6 +942,7 @@ impl Default for GitSpaceSettings {
             enabled_plugins: BTreeMap::new(),
             external_plugin_dirs: Vec::new(),
             layout: LayoutPreferences::default(),
+            backdrop: BackdropSettings::default(),
         }
     }
 }

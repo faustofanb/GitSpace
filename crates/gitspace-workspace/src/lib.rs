@@ -63,10 +63,11 @@ pub use ops::{
     stage_all, stash_action, unstage_all,
 };
 pub use settings::{
-    BranchVisibilityRule, CommandPreset, CommandPresetScope, CommandRunTarget,
-    CompoundCommandGroup, CompoundCommandStep, DefaultDiffLayout, FileListGrouping,
-    GitSpaceSettings, LayoutPreferences, PullMode, ResolvedCommandPreset, SidebarDensity,
-    SidebarReqTitleMode, TaskAggregationMode, TaskAggregationRule, WorkflowConfigRule,
+    BackdropFit, BackdropFrost, BackdropSettings, BranchVisibilityRule, CommandPreset,
+    CommandPresetScope, CommandRunTarget, CompoundCommandGroup, CompoundCommandStep,
+    DefaultDiffLayout, FileListGrouping, GitSpaceSettings, LayoutPreferences, PullMode,
+    ResolvedCommandPreset, SidebarDensity, SidebarReqTitleMode, TaskAggregationMode,
+    TaskAggregationRule, WorkflowConfigRule,
 };
 pub use taxonomy::{
     BranchRole, BranchTaxonomy, ClassifiedBranch, classify_repo_branches,
@@ -830,5 +831,32 @@ template_branches = ["auto/test"]
         let reloaded = GitSpaceSettings::load_from(&cfg_path);
         assert_eq!(reloaded.compound_commands_for_workspace("aotu").len(), 1);
         assert_eq!(reloaded.compound_commands_for_workspace("aotu")[0].steps.len(), 2);
+    }
+
+    #[test]
+    fn persists_backdrop_settings_and_clamps_ranges() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let mut settings = GitSpaceSettings::default();
+        assert!(!settings.backdrop.enabled);
+        assert_eq!(settings.backdrop.opacity_percent(), 26);
+
+        settings.backdrop.enabled = true;
+        settings.backdrop.image_path = "~/Pictures/wallpaper.png".to_string();
+        settings.backdrop.opacity = 1.5;
+        settings.backdrop.blur_px = 42.0;
+        settings.backdrop.fit = BackdropFit::Contain;
+        settings.backdrop.frost = BackdropFrost::Clear;
+        settings.save_to(&cfg_path).unwrap();
+
+        let loaded = GitSpaceSettings::load_from(&cfg_path);
+        assert!(loaded.backdrop.enabled);
+        assert_eq!(loaded.backdrop.opacity_percent(), 85);
+        assert_eq!(loaded.backdrop.clamped_blur_px(), 24.0);
+        assert_eq!(loaded.backdrop.fit, BackdropFit::Contain);
+        assert_eq!(loaded.backdrop.frost, BackdropFrost::Clear);
+        assert!(loaded.backdrop.has_source());
+        let resolved = loaded.backdrop.resolved_image_path().unwrap();
+        assert!(resolved.ends_with("Pictures/wallpaper.png"));
     }
 }
