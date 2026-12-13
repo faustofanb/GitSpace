@@ -1641,6 +1641,189 @@ impl Render for GitSpaceSettingsView {
             ));
         root = root.child(review_card);
 
+        // 3.5. Layout & Sidebar Personalization Card.
+        let lay = &cfg.layout;
+        let layout_card = settings_card("gs_sec_layout", "界面布局与侧边栏自定义", theme)
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_size(theme.ui_text(11.5))
+                    .text_color(theme.colors.foreground.secondary)
+                    .child("支持拖拽任意视图分割条调节宽度（双击恢复默认），并自由开关侧边栏模块与密度。"),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_sb_default_ws",
+                    "启动时默认打开「工作区」专属侧边栏",
+                    lay.sidebar_default_workspace_tab,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.layout.sidebar_default_workspace_tab =
+                                !s.settings.layout.sidebar_default_workspace_tab;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_summary_row(
+                    "cfg_sb_density",
+                    "侧边栏卡片密度",
+                    lay.sidebar_density.label_zh(),
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.layout.sidebar_density =
+                                s.settings.layout.sidebar_density.toggle();
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_summary_row(
+                    "cfg_sb_req_title",
+                    "需求卡片排版方式",
+                    lay.sidebar_req_title_mode.label_zh(),
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.layout.sidebar_req_title_mode =
+                                s.settings.layout.sidebar_req_title_mode.toggle();
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_sb_show_quick_nav",
+                    "侧栏顶部显示快捷视图切换条（审阅 / AI工作区 / 工作台）",
+                    lay.sidebar_show_quick_nav,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.layout.sidebar_show_quick_nav =
+                                !s.settings.layout.sidebar_show_quick_nav;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_sb_show_repos",
+                    "侧栏显示可折叠聚合子仓列表",
+                    lay.sidebar_show_repos,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.layout.sidebar_show_repos =
+                                !s.settings.layout.sidebar_show_repos;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_sb_inline_branches",
+                    "在原生「分支」侧栏页内联保留 GitSpace 摘要（默认关闭保持分支树纯净）",
+                    lay.sidebar_inline_summary_in_branches,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.layout.sidebar_inline_summary_in_branches =
+                                !s.settings.layout.sidebar_inline_summary_in_branches;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(theme.ui_text(11.0))
+                            .text_color(theme.colors.foreground.secondary)
+                            .child(format!(
+                                "当前已保存宽度：文件树 {:.0}px · 需求列 {:.0}px · 知识库 {:.0}px · 图谱 {:.0}px",
+                                lay.review_tree_width,
+                                lay.workflow_list_width,
+                                lay.knowledge_tree_width,
+                                lay.codegraph_rail_width,
+                            )),
+                    )
+                    .child(design::compact_action(
+                        "cfg_reset_pane_widths",
+                        Some("icons/refresh.svg"),
+                        "恢复默认宽度与展开态",
+                        false,
+                        false,
+                        false,
+                        None,
+                        theme,
+                        cx,
+                        |this, _, _, cx| {
+                            this.state.update(cx, |s, cx| {
+                                s.settings.layout.reset_all_pane_widths();
+                                let _ = s.save_settings();
+                                cx.notify();
+                            });
+                            let _ = this.context.host.notify("已恢复所有面板默认宽度", cx);
+                        },
+                    )),
+            );
+        root = root.child(layout_card);
+
         // 4. Branch Governance & Cleanup.
         let gov_card = settings_card("gs_sec_gov", "分支治理与条件清理", theme)
             .child(

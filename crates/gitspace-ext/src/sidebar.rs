@@ -45,6 +45,13 @@ pub fn sidebar_sections(context: &RepositoryViewContext, cx: &App) -> Vec<Sideba
         ),
     };
 
+    // By default the dedicated native GPUI `工作区` sidebar tab owns the rich workspace navigator,
+    // keeping the native `分支` tab 100% pure and uncluttered (Worktrees / Local / Remote / Tags).
+    // Users who prefer an inline summary inside `分支` can opt in via sidebar `[⚙]` or Settings.
+    if !settings.layout.sidebar_inline_summary_in_branches {
+        return Vec::new();
+    }
+
     let Some(ws) = cached else {
         if is_loading {
             let loading_row = SidebarRow::new(
@@ -202,10 +209,14 @@ pub fn sidebar_sections(context: &RepositoryViewContext, cx: &App) -> Vec<Sideba
             SidebarTone::Success
         };
 
-        let label = if task.title == task.req_id || task.title.is_empty() {
-            task.req_id.clone()
-        } else {
-            format!("{} · {}", task.req_id, task.title)
+        let label = match settings.layout.sidebar_req_title_mode {
+            gitspace_workspace::SidebarReqTitleMode::TitleFirst
+                if !task.title.trim().is_empty() && task.title != task.req_id =>
+            {
+                task.title.clone()
+            }
+            _ if task.title == task.req_id || task.title.is_empty() => task.req_id.clone(),
+            _ => format!("{} · {}", task.req_id, task.title),
         };
 
         let detail_summary = if let Some(ref p) = task.praxis {

@@ -116,6 +116,13 @@ impl BranchMergeFilter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HubSplitKey {
+    BranchRepoRail,
+    BranchInspector,
+    ReleaseReqRail,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GovSubMode {
     Cleanup,
@@ -199,6 +206,7 @@ pub struct WorkspaceHubView {
     notice: Option<(bool, SharedString)>,
     op_outcomes: Vec<RepoOpOutcome>,
     sync_outcomes: Vec<RepoSyncOutcome>,
+    pane_drag: Option<design::VerticalResizeDragState<HubSplitKey>>,
 }
 
 impl WorkspaceHubView {
@@ -299,6 +307,7 @@ impl WorkspaceHubView {
             _repo_search_sub: repo_search_sub,
             mode: initial_mode,
             gov_mode: GovSubMode::Cleanup,
+            pane_drag: None,
             repo_filter: RepoCardFilter::All,
             repo_search_input,
             show_add_repo_drawer: false,
@@ -3068,15 +3077,26 @@ impl Render for WorkspaceHubView {
                 root.child(scroll)
             }
             HubMode::Branches => {
-                // 3-Column Branches Workbench: Repo Rail (188px) | Searchable Branch List | Focused Inspector (356px).
+                // 3-Column Branches Workbench: Resizable Repo Rail | Searchable Branch List | Focused Inspector.
+                let br_rail_w = self
+                    .state_entity
+                    .read(cx)
+                    .settings
+                    .layout
+                    .hub_branch_rail_width;
+                let br_rail_collapsed = self
+                    .state_entity
+                    .read(cx)
+                    .settings
+                    .layout
+                    .hub_branch_rail_collapsed;
+
                 let mut left_rail = div()
                     .id("br_repo_rail")
-                    .w(px(188.0))
+                    .w(px(br_rail_w))
                     .flex_shrink_0()
                     .h_full()
                     .overflow_y_scroll()
-                    .border_r_1()
-                    .border_color(theme.colors.stroke.subtle)
                     .bg(theme.colors.surface.canvas)
                     .p_2()
                     .flex()
@@ -3086,10 +3106,31 @@ impl Render for WorkspaceHubView {
                         div()
                             .px_2()
                             .py_1()
-                            .text_size(theme.ui_text(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.colors.foreground.secondary)
-                            .child("子仓库"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(theme.ui_text(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.colors.foreground.secondary)
+                                    .child(format!("子仓库 ({})", ws.overview.repositories.len())),
+                            )
+                            .child(design::icon_toolbar_btn(
+                                "hub_br_collapse_rail",
+                                "icons/chevron_left.svg",
+                                "收起子仓库列表",
+                                false,
+                                theme,
+                                cx,
+                                |this, _, _, cx| {
+                                    this.state_entity.update(cx, |s, cx| {
+                                        s.settings.layout.hub_branch_rail_collapsed = true;
+                                        let _ = s.save_settings();
+                                        cx.notify();
+                                    });
+                                },
+                            )),
                     );
 
                 for (idx, repo) in ws.overview.repositories.iter().enumerate() {
@@ -3757,17 +3798,21 @@ impl Render for WorkspaceHubView {
                             .children(hide_prefix_bar)
                             .child(br_rows_list);
 
-                        // Right column: Clean flat Inspector separated by hairline dividers.
+                        // Right column: Resizable flat Inspector separated by draggable splitter.
+                        let insp_w = self
+                            .state_entity
+                            .read(cx)
+                            .settings
+                            .layout
+                            .hub_stash_rail_width;
                         let sel_br = self.selected_branch_name.clone().unwrap_or_else(|| "-".to_string());
                         let sel_rich = self.rich_branches.iter().find(|b| b.name == sel_br);
                         let mut inspector = div()
                             .id("br_right_inspector")
-                            .w(px(360.0))
+                            .w(px(insp_w))
                             .flex_shrink_0()
                             .h_full()
                             .overflow_y_scroll()
-                            .border_l_1()
-                            .border_color(theme.colors.stroke.subtle)
                             .bg(theme.colors.surface.raised.opacity(0.6))
                             .flex()
                             .flex_col();
@@ -4298,11 +4343,45 @@ impl Render for WorkspaceHubView {
                             inspector = inspector.child(cm_sec);
                         }
 
+                        let insp_dragging = self
+                            .pane_drag
+                            .is_some_and(|d| d.key == HubSplitKey::BranchInspector);
                         div()
                             .flex_1()
                             .min_h_0()
                             .flex()
                             .child(center_col)
+                            .child(design::vertical_resize_splitter_right(
+                                "hub_br_insp_splitter",
+                                HubSplitKey::BranchInspector,
+                                240.0,
+                                560.0,
+                                320.0,
+                                insp_dragging,
+                                theme,
+                                cx,
+                                |this, cx| {
+                                    this.state_entity
+                                        .read(cx)
+                                        .settings
+                                        .layout
+                                        .hub_stash_rail_width
+                                },
+                                |this| &mut this.pane_drag,
+                                |this, w, cx| {
+                                    this.state_entity.update(cx, |s, _| {
+                                        s.settings.layout.hub_stash_rail_width = w
+                                    });
+                                    cx.notify();
+                                },
+                                |this, w, cx| {
+                                    this.state_entity.update(cx, |s, cx| {
+                                        s.settings.layout.hub_stash_rail_width = w;
+                                        let _ = s.save_settings();
+                                        cx.notify();
+                                    });
+                                },
+                            ))
                             .child(inspector)
                             .into_any_element()
                     }
@@ -4967,34 +5046,92 @@ impl Render for WorkspaceHubView {
                     }
                 };
 
+                let mut br_split = div().flex_1().min_h_0().flex();
+                if br_rail_collapsed {
+                    br_split = br_split.child(design::collapsed_pane_rail(
+                        "hub_br_expand_rail",
+                        "icons/folder.svg",
+                        format!("展开子仓库列表 ({})", ws.overview.repositories.len()),
+                        Some(ws.overview.repositories.len()),
+                        theme,
+                        cx,
+                        |this, _, _, cx| {
+                            this.state_entity.update(cx, |s, cx| {
+                                s.settings.layout.hub_branch_rail_collapsed = false;
+                                let _ = s.save_settings();
+                                cx.notify();
+                            });
+                        },
+                    ));
+                } else {
+                    let dragging = self
+                        .pane_drag
+                        .is_some_and(|d| d.key == HubSplitKey::BranchRepoRail);
+                    br_split = br_split.child(left_rail).child(design::vertical_resize_splitter(
+                        "hub_br_rail_splitter",
+                        HubSplitKey::BranchRepoRail,
+                        150.0,
+                        420.0,
+                        212.0,
+                        dragging,
+                        theme,
+                        cx,
+                        |this, cx| {
+                            this.state_entity
+                                .read(cx)
+                                .settings
+                                .layout
+                                .hub_branch_rail_width
+                        },
+                        |this| &mut this.pane_drag,
+                        |this, w, cx| {
+                            this.state_entity
+                                .update(cx, |s, _| s.settings.layout.hub_branch_rail_width = w);
+                            cx.notify();
+                        },
+                        |this, w, cx| {
+                            this.state_entity.update(cx, |s, cx| {
+                                s.settings.layout.hub_branch_rail_width = w;
+                                let _ = s.save_settings();
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
                 root.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .child(left_rail)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .flex()
-                                .flex_col()
-                                .child(sub_tab_bar)
-                                .child(main_body),
-                        ),
+                    br_split.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(sub_tab_bar)
+                            .child(main_body),
+                    ),
                 )
             }
             HubMode::Release => {
-                // 2-Zone Release Matrix: Left REQ list | Right Clean Delivery Status Cards.
+                // 2-Zone Release Matrix: Resizable Left REQ list | Right Clean Delivery Status Cards.
+                let rel_rail_w = self
+                    .state_entity
+                    .read(cx)
+                    .settings
+                    .layout
+                    .hub_search_rail_width;
+                let rel_rail_collapsed = self
+                    .state_entity
+                    .read(cx)
+                    .settings
+                    .layout
+                    .hub_search_rail_collapsed;
+
                 let mut req_rail = div()
                     .id("rel_req_rail")
-                    .w(px(248.0))
+                    .w(px(rel_rail_w))
                     .flex_shrink_0()
                     .h_full()
                     .overflow_y_scroll()
-                    .border_r_1()
-                    .border_color(theme.colors.stroke.subtle)
                     .bg(theme.colors.surface.canvas)
                     .p_2()
                     .flex()
@@ -5004,10 +5141,31 @@ impl Render for WorkspaceHubView {
                         div()
                             .px_2()
                             .py_1()
-                            .text_size(theme.ui_text(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.colors.foreground.secondary)
-                            .child("待核验需求"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(theme.ui_text(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.colors.foreground.secondary)
+                                    .child(format!("待核验需求 ({})", ws.overview.active_tasks.len())),
+                            )
+                            .child(design::icon_toolbar_btn(
+                                "hub_rel_collapse_rail",
+                                "icons/chevron_left.svg",
+                                "收起待核验需求列表",
+                                false,
+                                theme,
+                                cx,
+                                |this, _, _, cx| {
+                                    this.state_entity.update(cx, |s, cx| {
+                                        s.settings.layout.hub_search_rail_collapsed = true;
+                                        let _ = s.save_settings();
+                                        cx.notify();
+                                    });
+                                },
+                            )),
                     );
                 for (idx, t) in ws.overview.active_tasks.iter().enumerate() {
                     let active = self.selected_matrix_req.as_deref() == Some(t.req_id.as_str());
@@ -5150,7 +5308,59 @@ impl Render for WorkspaceHubView {
                             .child("从左侧选择需求以核验各发布分支的合入状态。"),
                     );
                 }
-                root.child(div().flex_1().min_h_0().flex().child(req_rail).child(right))
+                let mut rel_split = div().flex_1().min_h_0().flex();
+                if rel_rail_collapsed {
+                    rel_split = rel_split.child(design::collapsed_pane_rail(
+                        "hub_rel_expand_rail",
+                        "icons/git_worktree.svg",
+                        format!("展开待核验需求列表 ({})", ws.overview.active_tasks.len()),
+                        Some(ws.overview.active_tasks.len()),
+                        theme,
+                        cx,
+                        |this, _, _, cx| {
+                            this.state_entity.update(cx, |s, cx| {
+                                s.settings.layout.hub_search_rail_collapsed = false;
+                                let _ = s.save_settings();
+                                cx.notify();
+                            });
+                        },
+                    ));
+                } else {
+                    let dragging = self
+                        .pane_drag
+                        .is_some_and(|d| d.key == HubSplitKey::ReleaseReqRail);
+                    rel_split = rel_split.child(req_rail).child(design::vertical_resize_splitter(
+                        "hub_rel_rail_splitter",
+                        HubSplitKey::ReleaseReqRail,
+                        180.0,
+                        480.0,
+                        276.0,
+                        dragging,
+                        theme,
+                        cx,
+                        |this, cx| {
+                            this.state_entity
+                                .read(cx)
+                                .settings
+                                .layout
+                                .hub_search_rail_width
+                        },
+                        |this| &mut this.pane_drag,
+                        |this, w, cx| {
+                            this.state_entity
+                                .update(cx, |s, _| s.settings.layout.hub_search_rail_width = w);
+                            cx.notify();
+                        },
+                        |this, w, cx| {
+                            this.state_entity.update(cx, |s, cx| {
+                                s.settings.layout.hub_search_rail_width = w;
+                                let _ = s.save_settings();
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                root.child(rel_split.child(right))
             }
             HubMode::Governance => {
                 let sub_seg = SegmentedControl::new("gov_sub_seg")

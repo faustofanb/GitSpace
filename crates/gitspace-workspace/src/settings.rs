@@ -377,6 +377,206 @@ impl Default for WorkflowConfigRule {
     }
 }
 
+/// Density preset for the left workspace sidebar cards & rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarDensity {
+    Compact,
+    #[default]
+    Comfortable,
+}
+
+impl SidebarDensity {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Compact => "紧凑",
+            Self::Comfortable => "舒适",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Compact => Self::Comfortable,
+            Self::Comfortable => Self::Compact,
+        }
+    }
+}
+
+/// How requirement rows in the sidebar prioritize title vs ID readability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarReqTitleMode {
+    /// Human-readable requirement title on line 1, compact REQ ID & metadata on line 2.
+    #[default]
+    TitleFirst,
+    /// Full REQ ID + title on line 1.
+    IdFirst,
+}
+
+impl SidebarReqTitleMode {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::TitleFirst => "标题优先（推荐）",
+            Self::IdFirst => "编号优先",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::TitleFirst => Self::IdFirst,
+            Self::IdFirst => Self::TitleFirst,
+        }
+    }
+}
+
+/// Persisted resizable pane widths, collapse states, and sidebar customization preferences.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutPreferences {
+    /// Width (px) of the file tree pane in 智能审阅.
+    pub review_tree_width: f32,
+    /// Width (px) of the requirement list rail in AI 工作区 → 需求与工作树.
+    pub workflow_list_width: f32,
+    /// Width (px) of the document tree rail in AI 工作区 → 知识库.
+    pub knowledge_tree_width: f32,
+    /// Width (px) of the navigation rail in AI 工作区 → 代码图谱.
+    pub codegraph_rail_width: f32,
+    /// Width (px) of the left repo selector rail in 聚合工作台 → 分支治理.
+    pub hub_branch_rail_width: f32,
+    /// Width (px) of the left repo/stash rail in 聚合工作台 → 储藏与工作树.
+    pub hub_stash_rail_width: f32,
+    /// Width (px) of the left commit results rail in 聚合工作台 → 跨仓提交检索.
+    pub hub_search_rail_width: f32,
+
+    /// Collapse state of the 智能审阅 file tree rail.
+    pub review_tree_collapsed: bool,
+    /// Collapse state of the AI 工作区 requirement list rail.
+    pub workflow_list_collapsed: bool,
+    /// Collapse state of the AI 工作区 knowledge tree rail.
+    pub knowledge_tree_collapsed: bool,
+    /// Collapse state of the AI 工作区 codegraph rail.
+    pub codegraph_rail_collapsed: bool,
+    /// Collapse state of the 聚合工作台 secondary rails.
+    pub hub_branch_rail_collapsed: bool,
+    pub hub_stash_rail_collapsed: bool,
+    pub hub_search_rail_collapsed: bool,
+
+    /// Visual density of the custom 工作区 sidebar tab.
+    pub sidebar_density: SidebarDensity,
+    /// Title-first vs ID-first formatting for requirement cards in sidebar.
+    pub sidebar_req_title_mode: SidebarReqTitleMode,
+    /// Open the dedicated rich `工作区` sidebar tab automatically when launching a workspace.
+    pub sidebar_default_workspace_tab: bool,
+    /// Show the quick-view jump pills (`智能审阅 / AI 工作区 / 工作台`) at the top of the sidebar.
+    pub sidebar_show_quick_nav: bool,
+    /// Show the active cross-repo requirements section in the sidebar.
+    pub sidebar_show_active_reqs: bool,
+    /// Show the collapsible aggregate sub-repositories section in the sidebar.
+    pub sidebar_show_repos: bool,
+    /// Show the collapsible quick workspace switcher section in the sidebar.
+    pub sidebar_show_workspaces: bool,
+    /// Keep an inline GitSpace summary section inside the native `分支` tab (off by default to keep Branches ultra clean).
+    pub sidebar_inline_summary_in_branches: bool,
+    /// Pinned requirement IDs kept at the top of the sidebar (`"<ws_id>/<req_id>"`).
+    pub pinned_req_ids: Vec<String>,
+    /// Pinned sub-repository IDs kept at the top of the sidebar (`"<ws_id>/<repo_id>"`).
+    pub pinned_repo_ids: Vec<String>,
+}
+
+impl Default for LayoutPreferences {
+    fn default() -> Self {
+        Self {
+            review_tree_width: 300.0,
+            workflow_list_width: 296.0,
+            knowledge_tree_width: 288.0,
+            codegraph_rail_width: 312.0,
+            hub_branch_rail_width: 212.0,
+            hub_stash_rail_width: 320.0,
+            hub_search_rail_width: 276.0,
+            review_tree_collapsed: false,
+            workflow_list_collapsed: false,
+            knowledge_tree_collapsed: false,
+            codegraph_rail_collapsed: false,
+            hub_branch_rail_collapsed: false,
+            hub_stash_rail_collapsed: false,
+            hub_search_rail_collapsed: false,
+            sidebar_density: SidebarDensity::Comfortable,
+            sidebar_req_title_mode: SidebarReqTitleMode::TitleFirst,
+            sidebar_default_workspace_tab: true,
+            sidebar_show_quick_nav: true,
+            sidebar_show_active_reqs: true,
+            sidebar_show_repos: true,
+            sidebar_show_workspaces: true,
+            sidebar_inline_summary_in_branches: false,
+            pinned_req_ids: Vec::new(),
+            pinned_repo_ids: Vec::new(),
+        }
+    }
+}
+
+impl LayoutPreferences {
+    pub fn clamp_width(val: f32, min: f32, max: f32) -> f32 {
+        if !val.is_finite() {
+            return min;
+        }
+        val.clamp(min, max).round()
+    }
+
+    pub fn reset_all_pane_widths(&mut self) {
+        let def = Self::default();
+        self.review_tree_width = def.review_tree_width;
+        self.workflow_list_width = def.workflow_list_width;
+        self.knowledge_tree_width = def.knowledge_tree_width;
+        self.codegraph_rail_width = def.codegraph_rail_width;
+        self.hub_branch_rail_width = def.hub_branch_rail_width;
+        self.hub_stash_rail_width = def.hub_stash_rail_width;
+        self.hub_search_rail_width = def.hub_search_rail_width;
+        self.review_tree_collapsed = false;
+        self.workflow_list_collapsed = false;
+        self.knowledge_tree_collapsed = false;
+        self.codegraph_rail_collapsed = false;
+        self.hub_branch_rail_collapsed = false;
+        self.hub_stash_rail_collapsed = false;
+        self.hub_search_rail_collapsed = false;
+    }
+
+    pub fn req_pin_key(workspace_id: &str, req_id: &str) -> String {
+        format!("{workspace_id}/{req_id}")
+    }
+
+    pub fn is_req_pinned(&self, workspace_id: &str, req_id: &str) -> bool {
+        let key = Self::req_pin_key(workspace_id, req_id);
+        self.pinned_req_ids.iter().any(|k| k == &key)
+    }
+
+    pub fn toggle_req_pin(&mut self, workspace_id: &str, req_id: &str) -> bool {
+        let key = Self::req_pin_key(workspace_id, req_id);
+        if let Some(pos) = self.pinned_req_ids.iter().position(|k| k == &key) {
+            self.pinned_req_ids.remove(pos);
+            false
+        } else {
+            self.pinned_req_ids.push(key);
+            true
+        }
+    }
+
+    pub fn is_repo_pinned(&self, workspace_id: &str, repo_id: &str) -> bool {
+        let key = Self::req_pin_key(workspace_id, repo_id);
+        self.pinned_repo_ids.iter().any(|k| k == &key)
+    }
+
+    pub fn toggle_repo_pin(&mut self, workspace_id: &str, repo_id: &str) -> bool {
+        let key = Self::req_pin_key(workspace_id, repo_id);
+        if let Some(pos) = self.pinned_repo_ids.iter().position(|k| k == &key) {
+            self.pinned_repo_ids.remove(pos);
+            false
+        } else {
+            self.pinned_repo_ids.push(key);
+            true
+        }
+    }
+}
+
 /// Full user-editable GitSpace configuration persisted as JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -443,6 +643,8 @@ pub struct GitSpaceSettings {
     pub enabled_plugins: BTreeMap<String, bool>,
     /// Extra directories scanned for third-party external plugins (`*/plugin.toml`).
     pub external_plugin_dirs: Vec<PathBuf>,
+    /// Persisted resizable pane widths, collapse states, and sidebar customization preferences.
+    pub layout: LayoutPreferences,
 }
 
 impl Default for GitSpaceSettings {
@@ -577,6 +779,7 @@ impl Default for GitSpaceSettings {
             workflow_rule: WorkflowConfigRule::default(),
             enabled_plugins: BTreeMap::new(),
             external_plugin_dirs: Vec::new(),
+            layout: LayoutPreferences::default(),
         }
     }
 }

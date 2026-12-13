@@ -56,12 +56,18 @@ use crate::state::{
 };
 use crate::{AI_REVIEW_VIEW, AI_TURNS_PANEL, SETTINGS_PAGE, extension_id};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewSplitKey {
+    FileTree,
+}
+
 /// Streamlined Cross-repo AI Review Cockpit view.
 pub struct AiReviewView {
     context: RepositoryViewContext,
     state_entity: Entity<GitSpaceState>,
     _observe: Subscription,
     _filter_sub: Subscription,
+    pane_drag: Option<design::VerticalResizeDragState<ReviewSplitKey>>,
     scope: ReviewScope,
     grouping: FileListGrouping,
     tree_view: bool,
@@ -153,6 +159,7 @@ impl AiReviewView {
             state_entity,
             _observe: observe,
             _filter_sub: filter_sub,
+            pane_drag: None,
             scope: ReviewScope::WorkingTree,
             grouping: settings.default_file_grouping,
             tree_view: settings.review_tree_view,
@@ -162,7 +169,7 @@ impl AiReviewView {
             use_difftastic: settings.default_difftastic,
             show_blame: false,
             only_unreviewed: false,
-            show_file_list: true,
+            show_file_list: !settings.layout.review_tree_collapsed,
             show_commit_drawer: false,
             commit_amend: false,
             commit_msg_input,
@@ -2110,6 +2117,12 @@ impl Render for AiReviewView {
                 cx,
                 |this, _, _, cx| {
                     this.show_file_list = !this.show_file_list;
+                    let collapsed = !this.show_file_list;
+                    this.state_entity.update(cx, |s, cx| {
+                        s.settings.layout.review_tree_collapsed = collapsed;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
                     cx.notify();
                 },
             ))
@@ -2229,18 +2242,24 @@ impl Render for AiReviewView {
             .child(left_cluster)
             .child(right_cluster);
 
-        // 2. Sleek 292px Left File Panel (Compact Directory Tree + Flat fallback) + Collapsible Human Commit Drawer.
+        // 2. Resizable Left File Panel (Compact Directory Tree + Flat fallback) + Collapsible Human Commit Drawer.
         let query_lower = self.filter_input.read(cx).text().trim().to_lowercase();
         let sections = self.grouped_sections(&query_lower);
+        let review_tree_w = self.state_entity.read(cx).settings.layout.review_tree_width;
+        let review_collapsed = self
+            .state_entity
+            .read(cx)
+            .settings
+            .layout
+            .review_tree_collapsed;
+        self.show_file_list = !review_collapsed;
 
         let mut main_split = div().flex_1().min_h_0().flex();
         if self.show_file_list {
             let mut left_panel = div()
-                .w(px(292.0))
+                .w(px(review_tree_w))
                 .flex_shrink_0()
                 .h_full()
-                .border_r_1()
-                .border_color(theme.colors.stroke.subtle)
                 .bg(theme.colors.surface.canvas)
                 .flex()
                 .flex_col()
@@ -2312,7 +2331,7 @@ impl Render for AiReviewView {
                 } else {
                     (bundle.reviewed_files as f32 / bundle.total_files as f32).clamp(0.0, 1.0)
                 };
-                let fill_w = px(272.0 * pct);
+                let fill_w = px((review_tree_w - 20.0).max(20.0) * pct);
                 left_panel = left_panel.child(
                     div()
                         .px_2()
@@ -3216,7 +3235,52 @@ impl Render for AiReviewView {
                 commit_box = commit_box.child(design::smooth_enter("commit_drawer_in", drawer));
             }
             left_panel = left_panel.child(commit_box);
-            main_split = main_split.child(left_panel);
+            let dragging = self
+                .pane_drag
+                .is_some_and(|d| d.key == ReviewSplitKey::FileTree);
+            main_split = main_split.child(left_panel).child(design::vertical_resize_splitter(
+                "gs_review_tree_splitter",
+                ReviewSplitKey::FileTree,
+                200.0,
+                560.0,
+                300.0,
+                dragging,
+                theme,
+                cx,
+                |this, cx| this.state_entity.read(cx).settings.layout.review_tree_width,
+                |this| &mut this.pane_drag,
+                |this, w, cx| {
+                    this.state_entity
+                        .update(cx, |s, _| s.settings.layout.review_tree_width = w);
+                    cx.notify();
+                },
+                |this, w, cx| {
+                    this.state_entity.update(cx, |s, cx| {
+                        s.settings.layout.review_tree_width = w;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                },
+            ));
+        } else {
+            let total_files = self.bundle.as_ref().map(|b| b.total_files);
+            main_split = main_split.child(design::collapsed_pane_rail(
+                "gs_review_expand_tree_rail",
+                "icons/list_tree.svg",
+                "展开改动文件树",
+                total_files,
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.show_file_list = true;
+                    this.state_entity.update(cx, |s, cx| {
+                        s.settings.layout.review_tree_collapsed = false;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                    cx.notify();
+                },
+            ));
         }
 
         // 3. Right pane: Optional drawers + 1 ultra-slim contextual file ribbon + native DiffPane.

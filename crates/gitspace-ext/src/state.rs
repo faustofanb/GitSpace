@@ -65,6 +65,10 @@ pub struct GitSpaceState {
     pub last_message: Option<String>,
     /// Optional target view to navigate to once an async workspace switch activates the target repo tab.
     pub pending_view_after_switch: Option<(PathBuf, ViewTarget)>,
+    /// One-shot flag telling `AiWorkspaceView` to open its inline "新建需求" drawer.
+    pub pending_open_new_req: bool,
+    /// One-shot target tab for `AiWorkspaceView` (`"workflow"`, `"knowledge"`, `"codegraph"`, `"plugins"`).
+    pub pending_workspace_tab: Option<&'static str>,
     /// Host notifiers for opened windows so background updates wake Sidebar/Status slots with zero idle polling.
     pub notifiers: Vec<HostNotifier>,
 }
@@ -95,6 +99,8 @@ impl Default for GitSpaceState {
             installed_apps,
             last_message: None,
             pending_view_after_switch: None,
+            pending_open_new_req: false,
+            pending_workspace_tab: None,
             notifiers: Vec::new(),
         };
         state.refresh_known_workspaces();

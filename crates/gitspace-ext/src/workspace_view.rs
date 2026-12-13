@@ -83,6 +83,13 @@ enum CodeGraphPerspective {
     SqlTables,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceSplitKey {
+    WorkflowList,
+    KnowledgeTree,
+    CodeGraphRail,
+}
+
 pub struct AiWorkspaceView {
     context: RepositoryViewContext,
     state_entity: Entity<GitSpaceState>,
@@ -94,6 +101,7 @@ pub struct AiWorkspaceView {
     active_tab: WorkspaceTab,
     is_busy: bool,
     notice: Option<(bool, SharedString)>,
+    pane_drag: Option<design::VerticalResizeDragState<WorkspaceSplitKey>>,
 
     // --- Tab 1: Workflow (Requirements & Worktrees) ---
     wf_status_filter: String,
@@ -158,6 +166,7 @@ impl AiWorkspaceView {
         }
 
         let observe = cx.observe(&state_entity, |this, _, cx| {
+            this.consume_pending_sidebar_intent(cx);
             this.reload_active_tab(cx);
         });
 
@@ -223,6 +232,7 @@ impl AiWorkspaceView {
             active_tab: WorkspaceTab::from_env(),
             is_busy: false,
             notice: None,
+            pane_drag: None,
             wf_status_filter: "active".to_string(),
             wf_search_input,
             wf_requirements: Vec::new(),
@@ -268,8 +278,36 @@ impl AiWorkspaceView {
             external_plugins: Vec::new(),
             probed_tools: HashMap::new(),
         };
+        view.consume_pending_sidebar_intent(cx);
         view.reload_active_tab(cx);
         view
+    }
+
+    fn consume_pending_sidebar_intent(&mut self, cx: &mut Context<Self>) {
+        let wd = self.context.repository.workdir().to_path_buf();
+        let (open_new, tab_opt, synced_req) = self.state_entity.update(cx, |s, _| {
+            let open_new = std::mem::take(&mut s.pending_open_new_req);
+            let tab = s.pending_workspace_tab.take();
+            let req = s
+                .workspace_for_path(&wd)
+                .and_then(|ws| s.selected_req.get(&ws.config.id).cloned());
+            (open_new, tab, req)
+        });
+        if let Some(tab) = tab_opt {
+            self.active_tab = match tab {
+                "knowledge" => WorkspaceTab::Knowledge,
+                "codegraph" => WorkspaceTab::CodeGraph,
+                "plugins" => WorkspaceTab::Plugins,
+                _ => WorkspaceTab::Workflow,
+            };
+            if let Some(req_id) = synced_req {
+                self.wf_selected_req_id = Some(req_id);
+            }
+        }
+        if open_new {
+            self.active_tab = WorkspaceTab::Workflow;
+            self.wf_show_create_form = true;
+        }
     }
 
     fn active_workspace(&self, cx: &App) -> Option<CachedWorkspace> {
@@ -1582,12 +1620,18 @@ impl AiWorkspaceView {
             }
         }
 
+        let wf_list_w = self.state_entity.read(cx).settings.layout.workflow_list_width;
+        let wf_list_collapsed = self
+            .state_entity
+            .read(cx)
+            .settings
+            .layout
+            .workflow_list_collapsed;
+
         let mut left_pane = div()
-            .w(px(310.0))
+            .w(px(wf_list_w))
             .flex_shrink_0()
             .h_full()
-            .border_r_1()
-            .border_color(theme.colors.stroke.subtle)
             .bg(theme.colors.surface.canvas)
             .flex()
             .flex_col()
@@ -1604,7 +1648,7 @@ impl AiWorkspaceView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap_1()
                             .child(
                                 div()
                                     .text_size(theme.ui_text(12.0))
@@ -1612,21 +1656,42 @@ impl AiWorkspaceView {
                                     .text_color(theme.colors.foreground.emphasis)
                                     .child(format!("需求列表 ({})", self.wf_requirements.len())),
                             )
-                            .child(design::compact_action(
-                                "wf_btn_new_req",
-                                Some("icons/plus.svg"),
-                                "新建需求",
-                                true,
-                                false,
-                                false,
-                                Some("自动生成防冲突 REQ ID 并创建新需求".into()),
-                                theme,
-                                cx,
-                                |this, _, _, cx| {
-                                    this.wf_show_create_form = !this.wf_show_create_form;
-                                    cx.notify();
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(design::compact_action(
+                                        "wf_btn_new_req",
+                                        Some("icons/plus.svg"),
+                                        "新建需求",
+                                        true,
+                                        false,
+                                        false,
+                                        Some("自动生成防冲突 REQ ID 并创建新需求".into()),
+                                        theme,
+                                        cx,
+                                        |this, _, _, cx| {
+                                            this.wf_show_create_form = !this.wf_show_create_form;
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(design::icon_toolbar_btn(
+                                        "wf_collapse_list_btn",
+                                        "icons/chevron_left.svg",
+                                        "收起需求列表以全宽浏览详情与命令",
+                                        false,
+                                        theme,
+                                        cx,
+                                        |this, _, _, cx| {
+                                            this.state_entity.update(cx, |s, cx| {
+                                                s.settings.layout.workflow_list_collapsed = true;
+                                                let _ = s.save_settings();
+                                                cx.notify();
+                                            });
+                                        },
+                                    )),
+                            ),
                     )
                     .child(self.wf_search_input.clone())
                     .child(filter_bar),
@@ -2616,13 +2681,53 @@ impl AiWorkspaceView {
             );
         }
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .child(left_pane)
-            .child(right_pane)
-            .into_any_element()
+        let mut row = div().flex_1().min_h_0().flex();
+        if wf_list_collapsed {
+            row = row.child(design::collapsed_pane_rail(
+                "wf_expand_list_rail",
+                "icons/git_worktree.svg",
+                format!("展开需求列表 ({})", self.wf_requirements.len()),
+                Some(self.wf_requirements.len()),
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.state_entity.update(cx, |s, cx| {
+                        s.settings.layout.workflow_list_collapsed = false;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                },
+            ));
+        } else {
+            let dragging = self
+                .pane_drag
+                .is_some_and(|d| d.key == WorkspaceSplitKey::WorkflowList);
+            row = row.child(left_pane).child(design::vertical_resize_splitter(
+                "wf_list_splitter",
+                WorkspaceSplitKey::WorkflowList,
+                200.0,
+                560.0,
+                296.0,
+                dragging,
+                theme,
+                cx,
+                |this, cx| this.state_entity.read(cx).settings.layout.workflow_list_width,
+                |this| &mut this.pane_drag,
+                |this, w, cx| {
+                    this.state_entity
+                        .update(cx, |s, _| s.settings.layout.workflow_list_width = w);
+                    cx.notify();
+                },
+                |this, w, cx| {
+                    this.state_entity.update(cx, |s, cx| {
+                        s.settings.layout.workflow_list_width = w;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+        row.child(right_pane).into_any_element()
     }
 
     fn render_knowledge_tab(
@@ -2812,12 +2917,23 @@ impl AiWorkspaceView {
             }
         }
 
+        let kn_w = self
+            .state_entity
+            .read(cx)
+            .settings
+            .layout
+            .knowledge_tree_width;
+        let kn_collapsed = self
+            .state_entity
+            .read(cx)
+            .settings
+            .layout
+            .knowledge_tree_collapsed;
+
         let left_pane = div()
-            .w(px(310.0))
+            .w(px(kn_w))
             .flex_shrink_0()
             .h_full()
-            .border_r_1()
-            .border_color(theme.colors.stroke.subtle)
             .bg(theme.colors.surface.canvas)
             .flex()
             .flex_col()
@@ -2834,8 +2950,14 @@ impl AiWorkspaceView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_1()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_size(theme.ui_text(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.colors.foreground.emphasis)
@@ -2847,9 +2969,10 @@ impl AiWorkspaceView {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(3.0))
                                     .child(design::icon_toolbar_btn(
                                         "kn_reindex_btn",
                                         "icons/refresh.svg",
@@ -2872,6 +2995,21 @@ impl AiWorkspaceView {
                                         |this, _, _, cx| {
                                             this.kn_show_new_form = !this.kn_show_new_form;
                                             cx.notify();
+                                        },
+                                    ))
+                                    .child(design::icon_toolbar_btn(
+                                        "kn_collapse_btn",
+                                        "icons/chevron_left.svg",
+                                        "收起文档目录以专注全宽阅读",
+                                        false,
+                                        theme,
+                                        cx,
+                                        |this, _, _, cx| {
+                                            this.state_entity.update(cx, |s, cx| {
+                                                s.settings.layout.knowledge_tree_collapsed = true;
+                                                let _ = s.save_settings();
+                                                cx.notify();
+                                            });
                                         },
                                     )),
                             ),
@@ -3045,13 +3183,59 @@ impl AiWorkspaceView {
             );
         }
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .child(left_pane)
-            .child(right_pane)
-            .into_any_element()
+        let mut row = div().flex_1().min_h_0().flex();
+        if kn_collapsed {
+            row = row.child(design::collapsed_pane_rail(
+                "kn_expand_rail",
+                "icons/book.svg",
+                format!("展开知识库文档目录 ({} 篇)", self.kn_stats.total_docs),
+                Some(self.kn_stats.total_docs),
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.state_entity.update(cx, |s, cx| {
+                        s.settings.layout.knowledge_tree_collapsed = false;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                },
+            ));
+        } else {
+            let dragging = self
+                .pane_drag
+                .is_some_and(|d| d.key == WorkspaceSplitKey::KnowledgeTree);
+            row = row.child(left_pane).child(design::vertical_resize_splitter(
+                "kn_tree_splitter",
+                WorkspaceSplitKey::KnowledgeTree,
+                200.0,
+                540.0,
+                288.0,
+                dragging,
+                theme,
+                cx,
+                |this, cx| {
+                    this.state_entity
+                        .read(cx)
+                        .settings
+                        .layout
+                        .knowledge_tree_width
+                },
+                |this| &mut this.pane_drag,
+                |this, w, cx| {
+                    this.state_entity
+                        .update(cx, |s, _| s.settings.layout.knowledge_tree_width = w);
+                    cx.notify();
+                },
+                |this, w, cx| {
+                    this.state_entity.update(cx, |s, cx| {
+                        s.settings.layout.knowledge_tree_width = w;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+        row.child(right_pane).into_any_element()
     }
 
     fn render_codegraph_tab(
@@ -3354,14 +3538,25 @@ impl AiWorkspaceView {
             }
         }
 
+        let cg_w = self
+            .state_entity
+            .read(cx)
+            .settings
+            .layout
+            .codegraph_rail_width;
+        let cg_collapsed = self
+            .state_entity
+            .read(cx)
+            .settings
+            .layout
+            .codegraph_rail_collapsed;
+
         let ws_cfg_inc = ws.config.clone();
         let ws_cfg_full = ws.config.clone();
         let left_pane = div()
-            .w(px(330.0))
+            .w(px(cg_w))
             .flex_shrink_0()
             .h_full()
-            .border_r_1()
-            .border_color(theme.colors.stroke.subtle)
             .bg(theme.colors.surface.canvas)
             .flex()
             .flex_col()
@@ -3378,7 +3573,7 @@ impl AiWorkspaceView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap_1()
                             .child(
                                 div()
                                     .text_size(theme.ui_text(12.0))
@@ -3390,7 +3585,7 @@ impl AiWorkspaceView {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(3.0))
                                     .when(is_indexing, |d| {
                                         d.child(design::busy_spinner(
                                             "cg_idx_spin",
@@ -3436,6 +3631,21 @@ impl AiWorkspaceView {
                                                 Some(&this.context.window),
                                                 cx,
                                             );
+                                        },
+                                    ))
+                                    .child(design::icon_toolbar_btn(
+                                        "cg_collapse_btn",
+                                        "icons/chevron_left.svg",
+                                        "收起索引列表以全宽查看拓扑图与详情",
+                                        false,
+                                        theme,
+                                        cx,
+                                        |this, _, _, cx| {
+                                            this.state_entity.update(cx, |s, cx| {
+                                                s.settings.layout.codegraph_rail_collapsed = true;
+                                                let _ = s.save_settings();
+                                                cx.notify();
+                                            });
                                         },
                                     )),
                             ),
@@ -3541,13 +3751,59 @@ impl AiWorkspaceView {
                     .when_some(self.cg_md_view.as_ref(), |d, mv| d.child(mv.view())),
             );
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .child(left_pane)
-            .child(right_pane)
-            .into_any_element()
+        let mut row = div().flex_1().min_h_0().flex();
+        if cg_collapsed {
+            row = row.child(design::collapsed_pane_rail(
+                "cg_expand_rail",
+                "icons/code.svg",
+                "展开代码图谱索引与检索面板",
+                self.cg_stats.as_ref().map(|s| s.total_endpoints),
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.state_entity.update(cx, |s, cx| {
+                        s.settings.layout.codegraph_rail_collapsed = false;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                },
+            ));
+        } else {
+            let dragging = self
+                .pane_drag
+                .is_some_and(|d| d.key == WorkspaceSplitKey::CodeGraphRail);
+            row = row.child(left_pane).child(design::vertical_resize_splitter(
+                "cg_rail_splitter",
+                WorkspaceSplitKey::CodeGraphRail,
+                220.0,
+                560.0,
+                312.0,
+                dragging,
+                theme,
+                cx,
+                |this, cx| {
+                    this.state_entity
+                        .read(cx)
+                        .settings
+                        .layout
+                        .codegraph_rail_width
+                },
+                |this| &mut this.pane_drag,
+                |this, w, cx| {
+                    this.state_entity
+                        .update(cx, |s, _| s.settings.layout.codegraph_rail_width = w);
+                    cx.notify();
+                },
+                |this, w, cx| {
+                    this.state_entity.update(cx, |s, cx| {
+                        s.settings.layout.codegraph_rail_width = w;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+        row.child(right_pane).into_any_element()
     }
 
     fn render_plugins_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {

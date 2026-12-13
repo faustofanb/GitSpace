@@ -8,16 +8,20 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gitcomet_ui_kit::components::{ResizeGripAxis, resize_grip};
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, BoxShadow, ClickEvent, ColorExt, Context, Div,
-    ElementId, FontWeight, Pixels, Point, Rgba, SharedString, Stateful, Window, div,
-    linear_color_stop, linear_gradient, point, px,
+    Animation, AnimationExt, AnyElement, Bounds, BoxShadow, ClickEvent, ColorExt, Context,
+    CursorStyle, Div, DragMoveEvent, DragMoveRefresh, ElementId, FontWeight, MouseButton,
+    MouseDownEvent, Pixels, Point, Rgba, SharedString, Stateful, Window, div, linear_color_stop,
+    linear_gradient, point, px,
 };
 use gitcomet_ui_kit::icons::{svg_icon, svg_spinner};
 use gitcomet_ui_kit::theme::{AppTheme, StatusColorSet};
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
+use gitcomet_ui_kit::ui_scale::UiScale;
 use gitspace_review::ReviewBucket;
+use gitspace_workspace::LayoutPreferences;
 
 /// Anchor point directly below a clicked button's bounds for `WindowHost::open_menu` / `open_popover`.
 pub fn anchor_below(bounds: Bounds<Pixels>) -> Point<Pixels> {
@@ -532,4 +536,240 @@ pub fn git_status_colors(code: &str, theme: AppTheme) -> StatusColorSet {
         "R" => theme.colors.status.info,
         _ => theme.colors.status.warning,
     }
+}
+
+/// Active drag state for a resizable vertical split pane.
+#[derive(Clone, Copy, Debug)]
+pub struct VerticalResizeDragState<K: Copy + Eq + 'static> {
+    pub key: K,
+    pub start_x: Pixels,
+    pub start_width: f32,
+}
+
+/// Invisible drag ghost so GPUI never draws a floating preview box while dragging a splitter.
+struct ResizeDragGhost;
+
+impl Render for ResizeDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Smooth 60fps draggable vertical pane divider with native `resize_grip`, hover tint,
+/// active accent line, double-click width reset, and zero-jank `DragMoveRefresh::Preview`.
+/// Resize direction is for a left-hand pane (dragging right increases width).
+#[allow(clippy::too_many_arguments)]
+pub fn vertical_resize_splitter<V: 'static, K: Copy + Eq + 'static>(
+    id: impl Into<SharedString>,
+    key: K,
+    min_width: f32,
+    max_width: f32,
+    default_width: f32,
+    dragging: bool,
+    theme: AppTheme,
+    cx: &mut Context<V>,
+    get_width: fn(&V, &Context<V>) -> f32,
+    drag_slot: fn(&mut V) -> &mut Option<VerticalResizeDragState<K>>,
+    on_resize: fn(&mut V, f32, &mut Context<V>),
+    on_commit: fn(&mut V, f32, &mut Context<V>),
+) -> Stateful<Div> {
+    vertical_resize_splitter_inner(
+        id,
+        key,
+        min_width,
+        max_width,
+        default_width,
+        false,
+        dragging,
+        theme,
+        cx,
+        get_width,
+        drag_slot,
+        on_resize,
+        on_commit,
+    )
+}
+
+/// Same smooth draggable vertical divider for a right-hand pane (dragging left increases width).
+#[allow(clippy::too_many_arguments)]
+pub fn vertical_resize_splitter_right<V: 'static, K: Copy + Eq + 'static>(
+    id: impl Into<SharedString>,
+    key: K,
+    min_width: f32,
+    max_width: f32,
+    default_width: f32,
+    dragging: bool,
+    theme: AppTheme,
+    cx: &mut Context<V>,
+    get_width: fn(&V, &Context<V>) -> f32,
+    drag_slot: fn(&mut V) -> &mut Option<VerticalResizeDragState<K>>,
+    on_resize: fn(&mut V, f32, &mut Context<V>),
+    on_commit: fn(&mut V, f32, &mut Context<V>),
+) -> Stateful<Div> {
+    vertical_resize_splitter_inner(
+        id,
+        key,
+        min_width,
+        max_width,
+        default_width,
+        true,
+        dragging,
+        theme,
+        cx,
+        get_width,
+        drag_slot,
+        on_resize,
+        on_commit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vertical_resize_splitter_inner<V: 'static, K: Copy + Eq + 'static>(
+    id: impl Into<SharedString>,
+    key: K,
+    min_width: f32,
+    max_width: f32,
+    default_width: f32,
+    invert_delta: bool,
+    dragging: bool,
+    theme: AppTheme,
+    cx: &mut Context<V>,
+    get_width: fn(&V, &Context<V>) -> f32,
+    drag_slot: fn(&mut V) -> &mut Option<VerticalResizeDragState<K>>,
+    on_resize: fn(&mut V, f32, &mut Context<V>),
+    on_commit: fn(&mut V, f32, &mut Context<V>),
+) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let group_id = id.clone();
+    let scale = UiScale::current(cx);
+
+    div()
+        .id(id)
+        .group(group_id.clone())
+        .relative()
+        .w(px(7.0))
+        .h_full()
+        .flex_shrink_0()
+        .cursor(CursorStyle::ResizeLeftRight)
+        .gitcomet_tooltip(theme, "拖拽调节面板宽度 · 双击恢复默认".into())
+        .child(resize_grip(
+            theme,
+            scale,
+            group_id,
+            ResizeGripAxis::Vertical,
+            dragging,
+            Some(theme.colors.stroke.subtle),
+        ))
+        .on_drag(key, |_handle, _offset, _window, cx| {
+            cx.new(|_| ResizeDragGhost)
+        })
+        .drag_move_refresh(DragMoveRefresh::Preview)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, e: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                if e.click_count >= 2 {
+                    *drag_slot(this) = None;
+                    on_commit(this, default_width, cx);
+                    return;
+                }
+                let start_width = get_width(this, cx);
+                *drag_slot(this) = Some(VerticalResizeDragState {
+                    key,
+                    start_x: e.position.x,
+                    start_width,
+                });
+                cx.notify();
+            }),
+        )
+        .on_drag_move(cx.listener(
+            move |this, e: &DragMoveEvent<K>, _window, cx| {
+                let Some(state) = *drag_slot(this) else {
+                    return;
+                };
+                if state.key != *e.drag(cx) {
+                    return;
+                }
+                let raw_delta = f32::from(e.event.position.x - state.start_x);
+                let delta = if invert_delta { -raw_delta } else { raw_delta };
+                let next = LayoutPreferences::clamp_width(state.start_width + delta, min_width, max_width);
+                if (get_width(this, cx) - next).abs() >= 0.5 {
+                    on_resize(this, next, cx);
+                }
+            },
+        ))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _e, _window, cx| {
+                if drag_slot(this).take().is_some() {
+                    let final_w = get_width(this, cx);
+                    on_commit(this, final_w, cx);
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(move |this, _e, _window, cx| {
+                if drag_slot(this).take().is_some() {
+                    let final_w = get_width(this, cx);
+                    on_commit(this, final_w, cx);
+                }
+            }),
+        )
+}
+
+/// Compact 30px vertical strip shown when a secondary left rail is collapsed,
+/// allowing instant 1-click re-expansion while giving the main content full width.
+pub fn collapsed_pane_rail<V: 'static>(
+    id: impl Into<SharedString>,
+    icon_path: &'static str,
+    tooltip: impl Into<SharedString>,
+    badge_count: Option<usize>,
+    theme: AppTheme,
+    cx: &mut Context<V>,
+    on_expand: impl Fn(&mut V, &ClickEvent, &mut Window, &mut Context<V>) + 'static,
+) -> Stateful<Div> {
+    let mut strip = div()
+        .id(id.into())
+        .w(px(30.0))
+        .h_full()
+        .flex_shrink_0()
+        .border_r_1()
+        .border_color(theme.colors.stroke.subtle)
+        .bg(theme.colors.surface.panel)
+        .hover_style(move |s| s.bg(theme.hover_overlay()))
+        .cursor_pointer()
+        .py_2()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .gitcomet_tooltip(theme, tooltip.into())
+        .on_click(cx.listener(on_expand))
+        .child(svg_icon(
+            "icons/chevron_right.svg",
+            theme.colors.foreground.secondary,
+            px(12.0),
+        ))
+        .child(svg_icon(
+            icon_path,
+            theme.colors.accent.foreground,
+            px(13.5),
+        ));
+    if let Some(count) = badge_count {
+        if count > 0 {
+            strip = strip.child(
+                div()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .bg(theme.colors.accent.subtle_background)
+                    .text_size(theme.ui_text(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.colors.accent.foreground)
+                    .child(count.to_string()),
+            );
+        }
+    }
+    strip
 }

@@ -11,6 +11,7 @@ pub mod matrix_view;
 pub mod review_view;
 pub mod settings_view;
 pub mod sidebar;
+pub mod sidebar_view;
 pub mod state;
 pub mod turns_panel;
 pub mod workspace_view;
@@ -19,8 +20,8 @@ use gitcomet_core::identity::{ProductBranding, ProductIdentity, ProductLinks, Wi
 use gitcomet_extension_api::{
     BottomPanelDescriptor, ChromeDescriptor, CommandContext, CommandDescriptor, Extension,
     ExtensionId, MenuLocation, Registrar, RepositoryViewDescriptor, SettingsPageDescriptor,
-    SettingsTarget, ShellEvent, SidebarDecorator, SidebarProvider, StatusItemDescriptor,
-    ViewTarget, WindowExtension, WindowHost,
+    SettingsTarget, ShellEvent, SidebarDecorator, SidebarProvider, SidebarTabDescriptor,
+    StatusItemDescriptor, ViewTarget, WindowExtension, WindowHost,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
@@ -37,6 +38,7 @@ use crate::matrix_view::WorkspaceHubView;
 use crate::review_view::AiReviewView;
 use crate::settings_view::GitSpaceSettingsView;
 use crate::sidebar::{sidebar_branch_overrides, sidebar_sections};
+use crate::sidebar_view::WorkspaceSidebarView;
 use crate::state::{
     GITSPACE_SIGNAL, GitSpaceState, build_workspace_switch_menu_items, gitspace_state,
     notify_gitspace_changed, open_in_external_app, refresh_workspace_for,
@@ -51,6 +53,7 @@ pub const EXECUTABLE_NAME: &str = "gitspace";
 pub const AI_REVIEW_VIEW: &str = "ai-review";
 pub const WORKSPACE_HUB_VIEW: &str = "workspace-hub";
 pub const AI_WORKSPACE_VIEW: &str = "ai-workspace";
+pub const WORKSPACE_SIDEBAR_TAB: &str = "workspace-sidebar";
 pub const AI_TURNS_PANEL: &str = "ai-turns";
 pub const SETTINGS_PAGE: &str = "gitspace-settings";
 
@@ -381,6 +384,16 @@ impl GitSpaceWindow {
                     let _ = host.open_settings_at(SettingsTarget::Extension(scid), cx);
                 }
             }
+            let open_ws_sidebar = match std::env::var("GITSPACE_SIDEBAR_TAB").ok().as_deref() {
+                Some("branches") | Some("files") => false,
+                Some("workspace") => true,
+                _ => model.read(cx).settings.layout.sidebar_default_workspace_tab,
+            };
+            if open_ws_sidebar {
+                if let Ok(sbtid) = extension_id().contribution(WORKSPACE_SIDEBAR_TAB) {
+                    let _ = host.show_sidebar_tab(&repo, &sbtid, cx);
+                }
+            }
             if let Ok(dir) = std::env::var("GITSPACE_OPEN_TERMINAL_DIR") {
                 let trimmed = dir.trim();
                 if !trimmed.is_empty() {
@@ -436,6 +449,13 @@ impl Extension for GitSpaceExtension {
                 RepositoryViewDescriptor::new("AI 工作区", ICON_WORKSPACE_PATH, |context, _, cx| {
                     cx.new(|cx| AiWorkspaceView::new(context, cx)).into()
                 }),
+            )
+            .sidebar_tab(
+                WORKSPACE_SIDEBAR_TAB,
+                SidebarTabDescriptor::new("工作区", |context, _, cx| {
+                    cx.new(|cx| WorkspaceSidebarView::new(context, cx)).into()
+                })
+                .with_icon(ICON_WORKSPACE_PATH),
             )
             .bottom_panel(
                 AI_TURNS_PANEL,
@@ -848,6 +868,7 @@ mod tests {
         let registry = Registry::build(vec![Box::new(GitSpaceExtension)])
             .expect("GitSpace extension registration must succeed");
         assert_eq!(registry.repository_views().len(), 3);
+        assert_eq!(registry.sidebar_tabs().len(), 1);
         assert_eq!(registry.bottom_panels().len(), 1);
         assert_eq!(registry.settings_pages().len(), 1);
         assert_eq!(registry.status_items().len(), 1);

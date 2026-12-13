@@ -689,6 +689,70 @@ index 4624b86..76d16b5 100644
          visible_indices.push(ix);
      }
      HistoryVisibleIndices::Filtered(visible_indices.into())
+diff --git a/crates/gitcomet-ui-gpui/src/view/gitcomet_view_render.rs b/crates/gitcomet-ui-gpui/src/view/gitcomet_view_render.rs
+index 45db9ec..6be18b0 100644
+--- a/crates/gitcomet-ui-gpui/src/view/gitcomet_view_render.rs
++++ b/crates/gitcomet-ui-gpui/src/view/gitcomet_view_render.rs
+@@ -950,11 +950,14 @@ impl GitCometView {
+             return div().id(id).w(px(0.0)).h_full();
+         }
+ 
+-        // Only the details divider shows an idle hairline: it separates two
+-        // regions inside the content card. The sidebar handle sits on the
+-        // bare canvas and stays invisible until hovered or dragged.
+-        let idle_line = matches!(handle, SidePane::Details);
++        // Show a subtle hairline on both dividers so the sidebar resize handle is
++        // immediately discoverable without cluttering the layout.
++        let idle_line = true;
+         let dragging = self.pane_resize.is_some_and(|state| state.handle == handle);
++        let tip = match handle {
++            SidePane::Sidebar => "拖拽调节左侧栏宽度 · 双击恢复默认",
++            SidePane::Details => "拖拽调节右侧详情宽度 · 双击恢复默认",
++        };
+         div()
+             .id(id)
+             .debug_selector(move || id.to_string())
+@@ -962,6 +965,7 @@ impl GitCometView {
+             .w(self.pane_resize_handle_width())
+             .h_full()
+             .cursor(CursorStyle::ResizeLeftRight)
++            .gitcomet_tooltip(theme, tip.into())
+             .child(components::resize_grip(
+                 theme,
+                 self.ui_scale_percent,
+@@ -977,6 +981,32 @@ impl GitCometView {
+                     cx.stop_propagation();
+                     crate::press_gesture::claim_press(cx);
+                     crate::text_selection_owner::preserve(cx);
++                    // Double-click resets the pane cleanly to its default width.
++                    if e.click_count >= 2 {
++                        this.pane_resize = None;
++                        let default_px = match handle {
++                            SidePane::Sidebar => this.scaled_px(296.0),
++                            SidePane::Details => this.scaled_px(420.0),
++                        };
++                        let (width, anim_seq, animating) = this.side_pane_width_anim(handle);
++                        *anim_seq = anim_seq.wrapping_add(1);
++                        *animating = false;
++                        *width = default_px;
++                        match handle {
++                            SidePane::Sidebar => {
++                                this.set_sidebar_width_from_pixels(default_px);
++                                this.sidebar_render_width = default_px;
++                            }
++                            SidePane::Details => {
++                                this.set_details_width_from_pixels(default_px);
++                                this.details_render_width = default_px;
++                            }
++                        }
++                        this.clamp_pane_widths_to_window();
++                        this.schedule_ui_settings_persist(cx);
++                        cx.notify();
++                        return;
++                    }
+                     // A drag cancels any running collapse animation.
+                     let committed = match handle {
+                         SidePane::Sidebar => this.sidebar_width,
 diff --git a/crates/gitcomet-ui-gpui/src/view/history_mode.rs b/crates/gitcomet-ui-gpui/src/view/history_mode.rs
 index 499992f..746d677 100644
 --- a/crates/gitcomet-ui-gpui/src/view/history_mode.rs
@@ -3183,7 +3247,7 @@ index 4d9270c..2dd35a9 100644
                  ))
                  .into_any();
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/header.rs b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/header.rs
-index a0447fb..4c8fdc2 100644
+index a0447fb..a385ffd 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/header.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/header.rs
 @@ -69,16 +69,16 @@ impl SidebarPaneView {
@@ -3216,6 +3280,43 @@ index a0447fb..4c8fdc2 100644
                  Some("icons/history.svg".into()),
                  title.into(),
              ));
+@@ -200,18 +200,14 @@ impl SidebarPaneView {
+                         })
+                         .w(components::control_height(ui_scale))
+                         .h(components::control_height(ui_scale))
+-                        .gitcomet_tooltip(theme, "Files settings".into())
++                        .gitcomet_tooltip(theme, "文件浏览器设置".into())
+                         .debug_selector(|| "sidebar_explorer_settings".to_string())
+                         .into_any_element()
+                 }
+                 SidebarTool::LocateBranch => {
+                     let tooltip = active_local_branch_name.clone().map_or_else(
+-                        || SharedString::from("No active local branch to show"),
+-                        |name| {
+-                            SharedString::from(format!(
+-                                "Show and select the active local branch: {name}"
+-                            ))
+-                        },
++                        || SharedString::from("当前没有可定位的本地分支"),
++                        |name| SharedString::from(format!("定位并选中当前本地分支：{name}")),
+                     );
+                     components::Button::new("sidebar_locate_active_branch", "")
+                         .borderless()
+@@ -257,12 +253,12 @@ impl SidebarPaneView {
+                         theme,
+                         if can_locate_open_file {
+                             format!(
+-                                "Show the open file in the explorer ({})",
++                                "在文件树中定位当前打开文件（{}）",
+                                 crate::kit::components::secondary_shortcut("Shift+L")
+                             )
+                             .into()
+                         } else {
+-                            SharedString::from("No file is open")
++                            SharedString::from("当前未打开文件")
+                         },
+                     )
+                     .debug_selector(|| "sidebar_locate_open_file".to_string())
 diff --git a/crates/gitcomet-ui-gpui/src/view/preferences.rs b/crates/gitcomet-ui-gpui/src/view/preferences.rs
 index ae897d6..3ad5bf1 100644
 --- a/crates/gitcomet-ui-gpui/src/view/preferences.rs

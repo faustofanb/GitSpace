@@ -64,8 +64,9 @@ pub use ops::{
 };
 pub use settings::{
     BranchVisibilityRule, CommandPreset, CommandPresetScope, CommandRunTarget, DefaultDiffLayout,
-    FileListGrouping, GitSpaceSettings, PullMode, ResolvedCommandPreset, TaskAggregationMode,
-    TaskAggregationRule, WorkflowConfigRule,
+    FileListGrouping, GitSpaceSettings, LayoutPreferences, PullMode, ResolvedCommandPreset,
+    SidebarDensity, SidebarReqTitleMode, TaskAggregationMode, TaskAggregationRule,
+    WorkflowConfigRule,
 };
 pub use taxonomy::{
     BranchRole, BranchTaxonomy, ClassifiedBranch, classify_repo_branches,
@@ -782,5 +783,33 @@ template_branches = ["auto/test"]
             GitSpaceSettings::suggest_label_for_command("mvn -B -T 4 clean install -DskipTests"),
             "Maven 编译安装"
         );
+    }
+
+    #[test]
+    fn persists_layout_widths_collapse_and_sidebar_customization() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let mut settings = GitSpaceSettings::default();
+        settings.layout.review_tree_width = LayoutPreferences::clamp_width(420.4, 200.0, 560.0);
+        settings.layout.workflow_list_width = LayoutPreferences::clamp_width(120.0, 200.0, 560.0);
+        settings.layout.knowledge_tree_collapsed = true;
+        settings.layout.sidebar_density = SidebarDensity::Compact;
+        settings.layout.sidebar_req_title_mode = SidebarReqTitleMode::IdFirst;
+        assert!(settings.layout.toggle_req_pin("aotu", "REQ-20261212-002"));
+        assert!(settings.layout.is_req_pinned("aotu", "REQ-20261212-002"));
+        settings.save_to(&cfg_path).unwrap();
+
+        let mut loaded = GitSpaceSettings::load_from(&cfg_path);
+        assert_eq!(loaded.layout.review_tree_width, 420.0);
+        assert_eq!(loaded.layout.workflow_list_width, 200.0);
+        assert!(loaded.layout.knowledge_tree_collapsed);
+        assert_eq!(loaded.layout.sidebar_density, SidebarDensity::Compact);
+        assert_eq!(loaded.layout.sidebar_req_title_mode, SidebarReqTitleMode::IdFirst);
+        assert!(loaded.layout.is_req_pinned("aotu", "REQ-20261212-002"));
+        assert!(!loaded.layout.toggle_req_pin("aotu", "REQ-20261212-002"));
+
+        loaded.layout.reset_all_pane_widths();
+        assert_eq!(loaded.layout.review_tree_width, 300.0);
+        assert!(!loaded.layout.knowledge_tree_collapsed);
     }
 }
