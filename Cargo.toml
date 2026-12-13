@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/gitspace-workspace",
+  "crates/gitspace-codegraph",
+  "crates/gitspace-turns",
+  "crates/gitspace-review",
+  "crates/gitspace-mcp",
+]
+exclude = [
+  "crates/gitspace-ext",
+  "crates/gitspace-app",
+  "upstream",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+rust-version = "1.95.0"
+
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+gitspace-workspace = { path = "crates/gitspace-workspace" }
+gitspace-codegraph = { path = "crates/gitspace-codegraph" }
+gitspace-turns = { path = "crates/gitspace-turns" }
+gitspace-review = { path = "crates/gitspace-review" }

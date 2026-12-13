@@ -1,0 +1,1114 @@
+//! Native-styled persistent settings page mounted inside GitComet's Settings window (100% Chinese).
+//!
+//! Includes:
+//! - Interactive local macOS app pickers for Default Text Editor, External Git Tool,
+//!   and per-repo-kind editor overrides (`java-maven`, `pnpm-web`, `pnpm-uniapp`),
+//! - Configurable Praxis requirement & worktree aggregation rules (mode, DB path, status filter,
+//!   branch prefix, ID delimiter, REQ prefix, clean/unbound worktree toggles),
+//! - AI Review, Branch Governance, Conditional Cleanup, and Local MCP Integration settings.
+
+use std::path::PathBuf;
+
+use gitcomet_extension_api::{HostedAction, HostedMenuItem, SettingsPageContext};
+use gitcomet_ui_kit::components::{
+    ControlActivation, ControlInteractionExt, TextInput, TextInputOptions, settings_card,
+    settings_card_with_action, settings_info_row, settings_summary_row, settings_toggle_row,
+};
+use gitcomet_ui_kit::gpui::prelude::*;
+use gitcomet_ui_kit::gpui::{
+    AnyElement, Bounds, ClipboardItem, Context, Entity, Pixels, SharedString, Window, div, px,
+};
+use gitcomet_ui_kit::ui_scale::UiScale;
+use gitspace_review::ReviewStore;
+use gitspace_turns::TurnStore;
+use gitspace_workspace::{
+    DefaultDiffLayout, FileListGrouping, GitSpaceSettings, LocalAppCategory, TaskAggregationMode,
+    praxis_status_label_zh,
+};
+
+use crate::design;
+use crate::state::{
+    GitSpaceState, gitspace_state, notify_gitspace_changed, refresh_all_loaded_workspaces,
+};
+
+const PRAXIS_STATUS_OPTIONS: &[(&str, &str)] = &[
+    ("in_progress", "开发中"),
+    ("implemented", "已实现"),
+    ("verifying", "验收中"),
+    ("investigating", "调查中"),
+    ("analyzed", "已分析"),
+    ("planned", "已规划"),
+    ("ready", "待开发"),
+    ("captured", "已登记"),
+    ("completed", "已完成"),
+];
+
+const REPO_KIND_OVERRIDES: &[(&str, &str)] = &[
+    ("java-maven", "Java 后端仓库 (java-maven)"),
+    ("pnpm-web", "Web 管理端仓库 (pnpm-web)"),
+    ("pnpm-uniapp", "UniApp 平板/PDA 仓库 (pnpm-uniapp)"),
+];
+
+/// Interactive GitSpace settings view persisted to `~/Library/Application Support/GitSpace/config.json`.
+pub struct GitSpaceSettingsView {
+    context: SettingsPageContext,
+    state: Entity<GitSpaceState>,
+    workspace_root_input: Entity<TextInput>,
+    git_bin_input: Entity<TextInput>,
+    praxis_db_input: Entity<TextInput>,
+    agg_branch_prefix_input: Entity<TextInput>,
+    agg_delimiter_input: Entity<TextInput>,
+    agg_req_prefix_input: Entity<TextInput>,
+    cleanup_prefix_input: Entity<TextInput>,
+    protected_branches_input: Entity<TextInput>,
+    risk_keywords_input: Entity<TextInput>,
+    cached_turn_count: usize,
+    cached_ann_total: usize,
+    cached_ann_open: usize,
+    saved_notice: Option<SharedString>,
+}
+
+impl GitSpaceSettingsView {
+    pub fn new(context: SettingsPageContext, cx: &mut Context<Self>) -> Self {
+        let state = gitspace_state(cx);
+        let (cfg, db_path) = {
+            let s = state.read(cx);
+            (s.settings.clone(), s.db_path.clone())
+        };
+
+        let cached_turn_count = TurnStore::open(&db_path)
+            .and_then(|s| s.total_turn_count())
+            .unwrap_or(0);
+        let (cached_ann_total, cached_ann_open) = ReviewStore::open(&db_path)
+            .and_then(|s| s.total_annotation_count())
+            .unwrap_or((0, 0));
+
+        let mk_input = |val: String, placeholder: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut input = TextInput::new_inert(
+                    TextInputOptions {
+                        placeholder: placeholder.into(),
+                        ..TextInputOptions::default()
+                    },
+                    cx,
+                );
+                if !val.is_empty() {
+                    input.set_text(val, cx);
+                }
+                input
+            })
+        };
+
+        let workspace_root_input = mk_input(
+            cfg.workspace_roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(", "),
+            "/Volumes/移动硬盘/Workplace/project/ifc（多个路径用逗号分隔）",
+            cx,
+        );
+        let git_bin_input = mk_input(
+            cfg.git_binary.clone(),
+            "留空自动检测（优先 /opt/homebrew/bin/git）",
+            cx,
+        );
+        let praxis_db_input = mk_input(
+            cfg.aggregation_rule.praxis_db_rel_path.clone(),
+            ".praxis/workspace.db",
+            cx,
+        );
+        let agg_branch_prefix_input = mk_input(
+            cfg.aggregation_rule.branch_prefix.clone(),
+            "praxis/",
+            cx,
+        );
+        let agg_delimiter_input = mk_input(
+            cfg.aggregation_rule.id_delimiter.clone(),
+            "__",
+            cx,
+        );
+        let agg_req_prefix_input = mk_input(
+            cfg.aggregation_rule.req_id_prefix.clone(),
+            "REQ-（留空不限前缀）",
+            cx,
+        );
+        let cleanup_prefix_input = mk_input(cfg.cleanup_branch_prefix.clone(), "praxis/", cx);
+        let protected_branches_input = mk_input(
+            cfg.protected_branches.join(", "),
+            "main, master, develop, local",
+            cx,
+        );
+        let risk_keywords_input = mk_input(
+            cfg.extra_risk_keywords.join(", "),
+            "@Transactional, FOR UPDATE, RLock",
+            cx,
+        );
+
+        Self {
+            context,
+            state,
+            workspace_root_input,
+            git_bin_input,
+            praxis_db_input,
+            agg_branch_prefix_input,
+            agg_delimiter_input,
+            agg_req_prefix_input,
+            cleanup_prefix_input,
+            protected_branches_input,
+            risk_keywords_input,
+            cached_turn_count,
+            cached_ann_total,
+            cached_ann_open,
+            saved_notice: None,
+        }
+    }
+
+    fn save_text_fields(&mut self, cx: &mut Context<Self>) {
+        let roots: Vec<PathBuf> = self
+            .workspace_root_input
+            .read(cx)
+            .text()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        let git_bin = self.git_bin_input.read(cx).text().trim().to_string();
+        let praxis_db = self.praxis_db_input.read(cx).text().trim().to_string();
+        let agg_branch_prefix = self
+            .agg_branch_prefix_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let agg_delimiter = self.agg_delimiter_input.read(cx).text().trim().to_string();
+        let agg_req_prefix = self
+            .agg_req_prefix_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let cleanup_prefix = self.cleanup_prefix_input.read(cx).text().trim().to_string();
+        let protected: Vec<String> = self
+            .protected_branches_input
+            .read(cx)
+            .text()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let keywords: Vec<String> = self
+            .risk_keywords_input
+            .read(cx)
+            .text()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        let res = self.state.update(cx, |s, cx| {
+            s.settings.workspace_roots = roots;
+            s.settings.git_binary = git_bin;
+            s.settings.aggregation_rule.praxis_db_rel_path = if praxis_db.is_empty() {
+                ".praxis/workspace.db".to_string()
+            } else {
+                praxis_db
+            };
+            s.settings.aggregation_rule.branch_prefix = agg_branch_prefix;
+            s.settings.aggregation_rule.id_delimiter = if agg_delimiter.is_empty() {
+                "__".to_string()
+            } else {
+                agg_delimiter
+            };
+            s.settings.aggregation_rule.req_id_prefix = agg_req_prefix;
+            s.settings.cleanup_branch_prefix = cleanup_prefix;
+            if !protected.is_empty() {
+                s.settings.protected_branches = protected;
+            }
+            s.settings.extra_risk_keywords = keywords;
+            let r = s.save_settings();
+            cx.notify();
+            r
+        });
+        notify_gitspace_changed(cx);
+        refresh_all_loaded_workspaces(cx);
+        self.saved_notice = Some(match res {
+            Ok(()) => format!(
+                "已保存配置并重新聚合工作空间（{}）",
+                GitSpaceSettings::default_path().display()
+            )
+            .into(),
+            Err(e) => format!("保存失败：{e}").into(),
+        });
+        cx.notify();
+    }
+
+    fn open_app_picker_menu(
+        &mut self,
+        title: &'static str,
+        current_value: String,
+        allow_follow_default: bool,
+        prefer_git_tools: bool,
+        bounds: Bounds<Pixels>,
+        on_pick: impl Fn(&mut GitSpaceState, String) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let apps = self.state.read(cx).installed_apps.clone();
+        let owner = cx.weak_entity();
+        let on_pick = std::rc::Rc::new(on_pick);
+        let mut items = vec![HostedMenuItem::Header(title.into())];
+
+        if allow_follow_default {
+            let o = owner.clone();
+            let cb = on_pick.clone();
+            let mut entry = HostedMenuItem::action(HostedAction::new("跟随默认文本编辑器", move |cx| {
+                let _ = o.update(cx, |this, cx| {
+                    this.state.update(cx, |s, cx| {
+                        cb(s, String::new());
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                    notify_gitspace_changed(cx);
+                    this.saved_notice = Some("已更新仓库类型默认编辑器覆盖规则".into());
+                    cx.notify();
+                });
+            }));
+            if current_value.is_empty() {
+                entry = entry.with_icon("icons/check.svg");
+            }
+            items.push(entry);
+            items.push(HostedMenuItem::Separator);
+        }
+
+        let categories = if prefer_git_tools {
+            [
+                LocalAppCategory::GitTool,
+                LocalAppCategory::Editor,
+                LocalAppCategory::Terminal,
+                LocalAppCategory::Other,
+            ]
+        } else {
+            [
+                LocalAppCategory::Editor,
+                LocalAppCategory::Terminal,
+                LocalAppCategory::GitTool,
+                LocalAppCategory::Other,
+            ]
+        };
+
+        let mut shown = 0usize;
+        for cat in categories {
+            let matching: Vec<_> = apps.iter().filter(|a| a.category == cat).collect();
+            if matching.is_empty() {
+                continue;
+            }
+            if cat == LocalAppCategory::Other && shown >= 14 {
+                break;
+            }
+            items.push(HostedMenuItem::Header(cat.label_zh().into()));
+            let limit = if cat == LocalAppCategory::Other { 10 } else { 20 };
+            for app in matching.into_iter().take(limit) {
+                let is_cur = current_value.eq_ignore_ascii_case(&app.name);
+                let name = app.name.clone();
+                let o = owner.clone();
+                let cb = on_pick.clone();
+                let mut entry = HostedMenuItem::action(HostedAction::new(name.clone(), move |cx| {
+                    let chosen = name.clone();
+                    let _ = o.update(cx, |this, cx| {
+                        this.state.update(cx, |s, cx| {
+                            cb(s, chosen.clone());
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                        this.saved_notice = Some(format!("已选择本机软件：{chosen}").into());
+                        cx.notify();
+                    });
+                }));
+                if is_cur {
+                    entry = entry.with_icon("icons/check.svg");
+                }
+                items.push(entry);
+                shown += 1;
+            }
+        }
+
+        let _ = self
+            .context
+            .host
+            .open_menu(design::anchor_below(bounds), items, cx);
+    }
+
+    fn open_aggregation_mode_menu(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let cur = self.state.read(cx).settings.aggregation_rule.mode;
+        let owner = cx.weak_entity();
+        let modes = [
+            TaskAggregationMode::PraxisFirst,
+            TaskAggregationMode::PraxisOnly,
+            TaskAggregationMode::WorktreeDir,
+            TaskAggregationMode::BranchPattern,
+        ];
+        let mut items = vec![HostedMenuItem::Header("选择需求与工作树聚合规则".into())];
+        for m in modes {
+            let o = owner.clone();
+            let mut entry = HostedMenuItem::action(HostedAction::new(m.label_zh(), move |cx| {
+                let _ = o.update(cx, |this, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.settings.aggregation_rule.mode = m;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                    refresh_all_loaded_workspaces(cx);
+                    this.saved_notice =
+                        Some(format!("已切换聚合规则为「{}」并重新扫描", m.label_zh()).into());
+                    cx.notify();
+                });
+            }));
+            if cur == m {
+                entry = entry.with_icon("icons/check.svg");
+            }
+            items.push(entry);
+        }
+        let _ = self
+            .context
+            .host
+            .open_menu(design::anchor_below(bounds), items, cx);
+    }
+
+    fn open_praxis_status_filter_menu(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let cur_list = self
+            .state
+            .read(cx)
+            .settings
+            .aggregation_rule
+            .praxis_include_statuses
+            .clone();
+        let owner = cx.weak_entity();
+        let o_all = owner.clone();
+        let mut items = vec![HostedMenuItem::Header("筛选参与审核的 Praxis 需求状态".into())];
+        let mut all_entry =
+            HostedMenuItem::action(HostedAction::new("全部活跃状态（自动排除已取消）", move |cx| {
+                let _ = o_all.update(cx, |this, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.settings.aggregation_rule.praxis_include_statuses.clear();
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                    refresh_all_loaded_workspaces(cx);
+                    this.saved_notice = Some("已恢复包含全部活跃 Praxis 需求状态".into());
+                    cx.notify();
+                });
+            }));
+        if cur_list.is_empty() {
+            all_entry = all_entry.with_icon("icons/check.svg");
+        }
+        items.push(all_entry);
+        items.push(HostedMenuItem::Separator);
+
+        for &(code, label_zh) in PRAXIS_STATUS_OPTIONS {
+            let selected = cur_list.iter().any(|s| s == code);
+            let o = owner.clone();
+            let mut entry = HostedMenuItem::action(HostedAction::new(
+                format!("{label_zh} ({code})"),
+                move |cx| {
+                    let _ = o.update(cx, |this, cx| {
+                        this.state.update(cx, |s, cx| {
+                            let list = &mut s.settings.aggregation_rule.praxis_include_statuses;
+                            if let Some(pos) = list.iter().position(|x| x == code) {
+                                list.remove(pos);
+                            } else {
+                                list.push(code.to_string());
+                            }
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        refresh_all_loaded_workspaces(cx);
+                        this.saved_notice = Some("已更新 Praxis 需求状态过滤并重新扫描".into());
+                        cx.notify();
+                    });
+                },
+            ));
+            if selected {
+                entry = entry.with_icon("icons/check.svg");
+            }
+            items.push(entry);
+        }
+
+        let _ = self
+            .context
+            .host
+            .open_menu(design::anchor_below(bounds), items, cx);
+    }
+}
+
+impl Render for GitSpaceSettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.context.theme;
+        let scale = UiScale::current(cx);
+        let (cfg, db_path, app_count) = {
+            let s = self.state.read(cx);
+            (
+                s.settings.clone(),
+                s.db_path.clone(),
+                s.installed_apps.len(),
+            )
+        };
+
+        let field_row = |label: &'static str, input: Entity<TextInput>| {
+            div()
+                .px_2()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(theme.ui_text(12.0))
+                        .text_color(theme.colors.foreground.secondary)
+                        .child(label),
+                )
+                .child(input)
+        };
+
+        let picker_row = |label: &'static str, sub: Option<&'static str>, trigger: AnyElement| {
+            let mut left = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.5))
+                .child(
+                    div()
+                        .text_size(theme.ui_text(12.5))
+                        .text_color(theme.colors.foreground.primary)
+                        .child(label),
+                );
+            if let Some(desc) = sub {
+                left = left.child(
+                    div()
+                        .text_size(theme.ui_text(11.0))
+                        .text_color(theme.colors.foreground.secondary)
+                        .child(desc),
+                );
+            }
+            div()
+                .px_2()
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(left)
+                .child(trigger)
+        };
+
+        let ws_root_hint = cfg
+            .workspace_roots
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "/Volumes/移动硬盘/Workplace/project/ifc".to_string());
+        let mcp_json = format!(
+            "{{\n  \"mcpServers\": {{\n    \"gitspace\": {{\n      \"command\": \"/Volumes/移动硬盘/Workplace/GitSpace/scripts/run-mcp.sh\",\n      \"env\": {{\n        \"GITSPACE_WORKSPACE_ROOT\": \"{ws_root_hint}\",\n        \"GITSPACE_DB_PATH\": \"{}\"\n      }}\n    }}\n  }}\n}}",
+            db_path.display()
+        );
+
+        let mut root = div()
+            .id("gitspace_settings_page")
+            .size_full()
+            .overflow_y_scroll()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .text_size(theme.ui_text(13.0))
+            .text_color(theme.colors.foreground.primary);
+
+        if let Some(ref notice) = self.saved_notice {
+            root = root.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.0))
+                    .bg(theme.colors.status.success.background)
+                    .text_size(theme.ui_text(12.0))
+                    .text_color(theme.colors.status.success.foreground)
+                    .child(notice.clone()),
+            );
+        }
+
+        // 1. Workspace & Local Software Pickers (Editor + Git Tool + Per-Repo-Kind Overrides).
+        let save_btn = design::compact_action(
+            "gs_cfg_save",
+            Some("icons/check.svg"),
+            "保存全部文本项",
+            true,
+            false,
+            false,
+            None,
+            theme,
+            cx,
+            |this, _, _, cx| this.save_text_fields(cx),
+        );
+        let cur_editor = cfg.external_editor_app.clone();
+        let cur_editor_for_menu = cur_editor.clone();
+        let editor_picker = design::dropdown_trigger(
+            "gs_pick_default_editor",
+            Some("icons/code.svg"),
+            if cur_editor.is_empty() {
+                "选择本机编辑器".to_string()
+            } else {
+                cur_editor
+            },
+            None,
+            false,
+            format!("已扫描本机 {app_count} 个软件，点击切换默认文本编辑器"),
+            theme,
+            cx,
+            move |this, _, bounds, _, cx| {
+                this.open_app_picker_menu(
+                    "选择默认文本编辑器",
+                    cur_editor_for_menu.clone(),
+                    false,
+                    false,
+                    bounds,
+                    |s, chosen| s.settings.external_editor_app = chosen,
+                    cx,
+                );
+            },
+        );
+
+        let cur_git_app = cfg.external_git_app.clone();
+        let cur_git_app_for_menu = cur_git_app.clone();
+        let git_app_picker = design::dropdown_trigger(
+            "gs_pick_git_app",
+            Some("icons/git_branch.svg"),
+            if cur_git_app.is_empty() {
+                "Fork".to_string()
+            } else {
+                cur_git_app
+            },
+            None,
+            false,
+            "选择用于交互式变基或外部查看的本机 Git 客户端",
+            theme,
+            cx,
+            move |this, _, bounds, _, cx| {
+                this.open_app_picker_menu(
+                    "选择外部 Git 客户端",
+                    cur_git_app_for_menu.clone(),
+                    false,
+                    true,
+                    bounds,
+                    |s, chosen| s.settings.external_git_app = chosen,
+                    cx,
+                );
+            },
+        );
+
+        let mut ws_card = settings_card_with_action(
+            "gs_sec_workspace",
+            "聚合工作空间与本机默认软件",
+            save_btn,
+            theme,
+        )
+        .child(picker_row(
+            "默认文本编辑器 / IDE",
+            Some("点击文件外部打开图标或右键打开工作树时优先使用"),
+            editor_picker.into_any_element(),
+        ))
+        .child(picker_row(
+            "外部 Git 兜底软件",
+            Some("用于复杂交互式变基或快速在外部客户端检视仓库"),
+            git_app_picker.into_any_element(),
+        ));
+
+        for (k_idx, &(kind_key, kind_label)) in REPO_KIND_OVERRIDES.iter().enumerate() {
+            let current_override = cfg
+                .repo_kind_editors
+                .get(kind_key)
+                .cloned()
+                .unwrap_or_default();
+            let display_val = if current_override.is_empty() {
+                format!("跟随默认（{}）", cfg.external_editor_app)
+            } else {
+                current_override.clone()
+            };
+            let kind_owned = kind_key.to_string();
+            let override_picker = design::dropdown_trigger(
+                format!("gs_pick_kind_{k_idx}"),
+                Some("icons/open_external.svg"),
+                display_val,
+                None,
+                false,
+                "可为不同技术栈子仓指定专用本机软件（如 UniApp 指定 HBuilderX）",
+                theme,
+                cx,
+                move |this, _, bounds, _, cx| {
+                    let k = kind_owned.clone();
+                    this.open_app_picker_menu(
+                        "按仓库类型指定打开软件",
+                        current_override.clone(),
+                        true,
+                        false,
+                        bounds,
+                        move |s, chosen| {
+                            if chosen.is_empty() {
+                                s.settings.repo_kind_editors.remove(&k);
+                            } else {
+                                s.settings.repo_kind_editors.insert(k.clone(), chosen);
+                            }
+                        },
+                        cx,
+                    );
+                },
+            );
+            ws_card = ws_card.child(picker_row(
+                kind_label,
+                None,
+                override_picker.into_any_element(),
+            ));
+        }
+
+        ws_card = ws_card
+            .child(field_row(
+                "工作空间父目录（逗号分隔，自动发现下级聚合项目）",
+                self.workspace_root_input.clone(),
+            ))
+            .child(field_row(
+                "Git 可执行文件路径（留空优先使用 Homebrew Git）",
+                self.git_bin_input.clone(),
+            ));
+        root = root.child(ws_card);
+
+        // 2. Praxis Requirement & Worktree Aggregation Rules.
+        let agg = &cfg.aggregation_rule;
+        let status_summary = if agg.praxis_include_statuses.is_empty() {
+            "全部活跃（排除已取消）".to_string()
+        } else {
+            agg.praxis_include_statuses
+                .iter()
+                .map(|s| praxis_status_label_zh(s))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let agg_mode_picker = design::dropdown_trigger(
+            "gs_pick_agg_mode",
+            Some("icons/git_worktree.svg"),
+            agg.mode.label_zh(),
+            None,
+            true,
+            "选择跨仓工作树如何关联到需求项",
+            theme,
+            cx,
+            |this, _, bounds, _, cx| this.open_aggregation_mode_menu(bounds, cx),
+        );
+        let agg_status_picker = design::dropdown_trigger(
+            "gs_pick_praxis_status",
+            Some("icons/list_groups.svg"),
+            status_summary,
+            None,
+            false,
+            "选择哪些 Praxis 状态的需求项显示在审核列表中",
+            theme,
+            cx,
+            |this, _, bounds, _, cx| this.open_praxis_status_filter_menu(bounds, cx),
+        );
+
+        let agg_card = settings_card("gs_sec_aggregation", "Praxis 需求项与聚合规则", theme)
+            .child(picker_row(
+                "需求工作树聚合模式",
+                Some("读取 .praxis/workspace.db 真实需求绑定，或按目录/分支名规则聚合"),
+                agg_mode_picker.into_any_element(),
+            ))
+            .child(picker_row(
+                "纳入审核的 Praxis 需求状态",
+                Some("仅在「Praxis 优先」或「仅按 Praxis 需求项」模式下生效"),
+                agg_status_picker.into_any_element(),
+            ))
+            .child(
+                settings_toggle_row(
+                    "cfg_agg_clean",
+                    "包含无未提交改动的工作树（便于审核已提交的分支净改动）",
+                    agg.include_clean_worktrees,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.aggregation_rule.include_clean_worktrees =
+                                !s.settings.aggregation_rule.include_clean_worktrees;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        refresh_all_loaded_workspaces(cx);
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_agg_unbound",
+                    "显示未在 Praxis 中登记的本地工作树（目录回退）",
+                    agg.include_unbound_worktrees,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.aggregation_rule.include_unbound_worktrees =
+                                !s.settings.aggregation_rule.include_unbound_worktrees;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        refresh_all_loaded_workspaces(cx);
+                    }),
+                ),
+            )
+            .child(field_row(
+                "Praxis 数据库相对路径（只读无锁接入）",
+                self.praxis_db_input.clone(),
+            ))
+            .child(field_row(
+                "开发分支前缀（分支名规则与回退提取使用）",
+                self.agg_branch_prefix_input.clone(),
+            ))
+            .child(field_row(
+                "需求 ID 与简称分隔符（默认 __）",
+                self.agg_delimiter_input.clone(),
+            ))
+            .child(field_row(
+                "需求 ID 前缀过滤（如 REQ-，留空不限）",
+                self.agg_req_prefix_input.clone(),
+            ));
+        root = root.child(agg_card);
+
+        // 3. AI Review preferences.
+        let review_card = settings_card("gs_sec_review", "代码阅读与 AI 智能审阅", theme)
+            .child(
+                settings_summary_row(
+                    "cfg_layout",
+                    "默认差异对比布局",
+                    cfg.default_diff_layout.label_zh(),
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.default_diff_layout = match s.settings.default_diff_layout {
+                                DefaultDiffLayout::Split => DefaultDiffLayout::Inline,
+                                DefaultDiffLayout::Inline => DefaultDiffLayout::Split,
+                            };
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_summary_row(
+                    "cfg_grouping",
+                    "默认文件列表分组",
+                    cfg.default_file_grouping.label_zh(),
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.default_file_grouping = match s.settings.default_file_grouping
+                            {
+                                FileListGrouping::RiskBucket => FileListGrouping::ByRepo,
+                                FileListGrouping::ByRepo => FileListGrouping::FlatPath,
+                                FileListGrouping::FlatPath => FileListGrouping::RiskBucket,
+                            };
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_review_tree_view",
+                    "智能审阅默认以树形目录展示文件",
+                    cfg.review_tree_view,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.review_tree_view = !s.settings.review_tree_view;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_review_compact_dirs",
+                    "树形目录自动压缩空目录平展显示（类似 IDEA / VS Code）",
+                    cfg.review_compact_empty_dirs,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.review_compact_empty_dirs =
+                                !s.settings.review_compact_empty_dirs;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_difftastic",
+                    "默认开启结构化语义对比",
+                    cfg.default_difftastic,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.default_difftastic = !s.settings.default_difftastic;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_local_files",
+                    "审阅时自动过滤本地环境配置文件",
+                    cfg.exclude_local_files,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.exclude_local_files = !s.settings.exclude_local_files;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(field_row(
+                "自定义高危代码关键字（命中自动归入 P1，逗号分隔）",
+                self.risk_keywords_input.clone(),
+            ));
+        root = root.child(review_card);
+
+        // 4. Branch Governance & Cleanup.
+        let gov_card = settings_card("gs_sec_gov", "分支治理与条件清理", theme)
+            .child(
+                settings_summary_row(
+                    "cfg_pull_mode",
+                    "默认拉取策略",
+                    cfg.pull_mode.label_zh(),
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.pull_mode = s.settings.pull_mode.next();
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_hide_rem",
+                    "侧边栏自动隐藏其他客户远端分支",
+                    cfg.hide_other_customer_remotes,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.hide_other_customer_remotes =
+                                !s.settings.hide_other_customer_remotes;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_hide_merged",
+                    "侧边栏自动隐藏已合入的需求分支",
+                    cfg.hide_merged_task_branches,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.hide_merged_task_branches =
+                                !s.settings.hide_merged_task_branches;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_wt_copy",
+                    "新建工作树时自动复制本地环境文件",
+                    cfg.copy_local_files_on_worktree_create,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.copy_local_files_on_worktree_create =
+                                !s.settings.copy_local_files_on_worktree_create;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(
+                settings_summary_row(
+                    "cfg_days",
+                    "条件清理默认天数阈值",
+                    if cfg.cleanup_default_days == 0 {
+                        "不限".to_string()
+                    } else {
+                        format!("≥ {} 天", cfg.cleanup_default_days)
+                    },
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.cleanup_default_days = match s.settings.cleanup_default_days {
+                                0 => 7,
+                                7 => 14,
+                                14 => 30,
+                                _ => 0,
+                            };
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                    }),
+                ),
+            )
+            .child(field_row(
+                "条件清理默认分支前缀",
+                self.cleanup_prefix_input.clone(),
+            ))
+            .child(field_row(
+                "受保护分支（清理时永不删除，逗号分隔）",
+                self.protected_branches_input.clone(),
+            ));
+        root = root.child(gov_card);
+
+        // 5. Local MCP Integration Center.
+        let copy_mcp_btn = design::compact_action(
+            "copy_mcp_cfg_json",
+            Some("icons/copy.svg"),
+            "复制 MCP 配置",
+            false,
+            false,
+            false,
+            Some("复制到剪贴板，用于 DSH / Codex / Claude Code".into()),
+            theme,
+            cx,
+            move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(mcp_json.clone()));
+                this.saved_notice = Some("已复制 MCP 接入配置到剪贴板".into());
+                cx.notify();
+            },
+        );
+        let mcp_card = settings_card_with_action(
+            "gs_sec_mcp",
+            "本地 MCP 协议服务与审阅账本",
+            copy_mcp_btn,
+            theme,
+        )
+        .child(settings_info_row(
+            "mcp_cap",
+            "协议能力",
+            "25 个安全工具 · 3 套智能提示词 · 4 项实时资源（含 Praxis 需求与提交前体检）",
+            theme,
+        ))
+        .child(settings_info_row(
+            "mcp_db_path",
+            "共享 SQLite 账本",
+            db_path.display().to_string(),
+            theme,
+        ))
+        .child(settings_info_row(
+            "mcp_stats",
+            "已记录数据",
+            format!(
+                "{} 轮快照 · {} 条批注（{} 待改）",
+                self.cached_turn_count, self.cached_ann_total, self.cached_ann_open
+            ),
+            theme,
+        ))
+        .child(settings_info_row(
+            "mcp_safety",
+            "安全边界",
+            "永久禁用自动提交、推送、强重置与丢弃改动，仅允许人工提交",
+            theme,
+        ));
+        root = root.child(mcp_card);
+
+        root
+    }
+}

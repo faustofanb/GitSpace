@@ -1,0 +1,816 @@
+//! Shared GPUI global state for GitSpace workspace aggregation, persistent settings,
+//! review progress, and AI turns.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use gitcomet_extension_api::{
+    HostNotifier, HostedAction, HostedMenuItem, Slot, SlotSignal, ViewTarget, WindowHost,
+};
+use gitcomet_ui_kit::gpui::{App, AppContext, AsyncApp, Entity, Global, PathPromptOptions};
+use gitspace_codegraph::{CodeGraphStore, IndexStats, default_codegraph_db_path};
+use gitspace_mcp::default_db_path;
+use gitspace_review::{AnnotationStatus, ReviewStore};
+use gitspace_workspace::{
+    GitSpaceSettings, HygieneReport, LocalApp, LocalAppCategory, WorkspaceConfig,
+    WorkspaceOverview, audit_workspace_hygiene_from_overview, discover_local_apps,
+    discover_workspaces, open_path_with_app, scan_workspace_with_rules,
+};
+
+/// Bumped whenever workspace overview, settings, branch filters, annotations, or turns change.
+pub static GITSPACE_SIGNAL: LazyLock<SlotSignal> = LazyLock::new(SlotSignal::default);
+
+/// Cached runtime snapshot for one loaded multi-repo workspace.
+#[derive(Clone)]
+pub struct CachedWorkspace {
+    pub config: WorkspaceConfig,
+    pub overview: WorkspaceOverview,
+    pub hygiene: Option<HygieneReport>,
+}
+
+/// Lightweight descriptor for sibling workspaces discovered under configured root dirs.
+#[derive(Clone, Debug)]
+pub struct KnownWorkspaceEntry {
+    pub id: String,
+    pub name: String,
+    pub root_dir: PathBuf,
+    pub repo_count: usize,
+}
+
+/// Shared GPUI model observed by all GitSpace views, sidebar providers, and status items.
+pub struct GitSpaceState {
+    pub db_path: PathBuf,
+    pub settings: GitSpaceSettings,
+    /// Active aggregate root override when launched directly on an aggregate folder like `haomei`.
+    pub explicit_workspace_root: Option<PathBuf>,
+    /// Loaded workspaces keyed by canonical root directory.
+    pub workspaces: BTreeMap<PathBuf, CachedWorkspace>,
+    /// Workspace roots currently scanning on a background thread (dedupes concurrent scans).
+    pub loading_roots: HashSet<PathBuf>,
+    /// Sibling workspaces discovered from configured workspace roots.
+    pub known_workspaces: Vec<KnownWorkspaceEntry>,
+    /// Selected REQ ID per workspace ID.
+    pub selected_req: HashMap<String, String>,
+    /// Cached open annotation counts by `(workspace_id, req_id)`.
+    pub open_annotation_counts: HashMap<(String, String), usize>,
+    /// Cached CodeGraph index stats keyed by `workspace_id`.
+    pub codegraph_stats: HashMap<String, IndexStats>,
+    /// Workspace IDs currently running a background CodeGraph index job.
+    pub codegraph_indexing: HashSet<String>,
+    /// Installed macOS desktop apps discovered once for editor selection & "Open With" menus.
+    pub installed_apps: Vec<LocalApp>,
+    /// Last status / action message shown to the user.
+    pub last_message: Option<String>,
+    /// Optional target view to navigate to once an async workspace switch activates the target repo tab.
+    pub pending_view_after_switch: Option<(PathBuf, ViewTarget)>,
+    /// Host notifiers for opened windows so background updates wake Sidebar/Status slots with zero idle polling.
+    pub notifiers: Vec<HostNotifier>,
+}
+
+impl Default for GitSpaceState {
+    fn default() -> Self {
+        let db_path = std::env::var("GITSPACE_DB_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| default_db_path());
+        let settings = GitSpaceSettings::load_default();
+        let explicit_workspace_root = std::env::var("GITSPACE_ACTIVE_WORKSPACE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        let installed_apps = discover_local_apps();
+        let mut state = Self {
+            db_path,
+            settings,
+            explicit_workspace_root,
+            workspaces: BTreeMap::new(),
+            loading_roots: HashSet::new(),
+            known_workspaces: Vec::new(),
+            selected_req: HashMap::new(),
+            open_annotation_counts: HashMap::new(),
+            codegraph_stats: HashMap::new(),
+            codegraph_indexing: HashSet::new(),
+            installed_apps,
+            last_message: None,
+            pending_view_after_switch: None,
+            notifiers: Vec::new(),
+        };
+        state.refresh_known_workspaces();
+        state
+    }
+}
+
+impl GitSpaceState {
+    /// Walk upward from any repository or linked worktree path to locate its aggregate workspace root.
+    /// Supports BOTH `praxis.toml` workspaces AND plain folders containing child Git repositories.
+    pub fn find_workspace_root(&self, any_repo_path: &Path) -> Option<PathBuf> {
+        let start = std::fs::canonicalize(any_repo_path)
+            .unwrap_or_else(|_| any_repo_path.to_path_buf());
+
+        if let Some(ref explicit) = self.explicit_workspace_root {
+            if start.starts_with(explicit) && explicit.is_dir() {
+                return Some(explicit.clone());
+            }
+        }
+
+        // Pass 1: look upward for an explicit `praxis.toml`.
+        let mut cur = Some(start.as_path());
+        while let Some(dir) = cur {
+            if dir.join("praxis.toml").is_file() {
+                return Some(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+
+        // Pass 2: if `start` itself is an aggregate dir (non-git folder containing child repos).
+        if WorkspaceConfig::is_aggregate_workspace_dir(&start) {
+            return Some(start);
+        }
+
+        // Pass 3: check immediate parent of a repo (e.g. `haomei/ifc-mom-column-max` -> `haomei`).
+        if let Some(parent) = start.parent() {
+            if WorkspaceConfig::is_aggregate_workspace_dir(parent) {
+                return Some(parent.to_path_buf());
+            }
+        }
+        None
+    }
+
+    /// Refresh sibling workspaces discovered under `settings.workspace_roots`.
+    pub fn refresh_known_workspaces(&mut self) {
+        let mut seen: BTreeMap<PathBuf, KnownWorkspaceEntry> = BTreeMap::new();
+        let mut roots = self.settings.workspace_roots.clone();
+        if let Some(ref explicit) = self.explicit_workspace_root {
+            if let Some(parent) = explicit.parent() {
+                roots.push(parent.to_path_buf());
+            }
+            roots.push(explicit.clone());
+        }
+        for ws_root in self.workspaces.keys() {
+            if let Some(parent) = ws_root.parent() {
+                roots.push(parent.to_path_buf());
+            }
+        }
+
+        for root in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            if let Ok(list) = discover_workspaces(&root) {
+                for ws in list {
+                    let canon = std::fs::canonicalize(&ws.root_dir).unwrap_or(ws.root_dir.clone());
+                    seen.entry(canon.clone()).or_insert(KnownWorkspaceEntry {
+                        id: ws.id,
+                        name: ws.name,
+                        root_dir: canon,
+                        repo_count: ws.repositories.len(),
+                    });
+                }
+            } else if WorkspaceConfig::is_aggregate_workspace_dir(&root) {
+                if let Ok(ws) = WorkspaceConfig::load_from_dir(&root) {
+                    let canon = std::fs::canonicalize(&ws.root_dir).unwrap_or(ws.root_dir.clone());
+                    seen.entry(canon.clone()).or_insert(KnownWorkspaceEntry {
+                        id: ws.id,
+                        name: ws.name,
+                        root_dir: canon,
+                        repo_count: ws.repositories.len(),
+                    });
+                }
+            }
+        }
+        self.known_workspaces = seen.into_values().collect();
+    }
+
+    /// Look up the already-cached workspace containing `any_repo_path`.
+    pub fn workspace_for_path(&self, any_repo_path: &Path) -> Option<&CachedWorkspace> {
+        let root = self.find_workspace_root(any_repo_path)?;
+        self.workspaces.get(&root)
+    }
+
+    /// Load or refresh the workspace rooted at or owning `any_repo_path`.
+    pub fn refresh_for_path(&mut self, any_repo_path: &Path) -> Option<CachedWorkspace> {
+        let root = self.find_workspace_root(any_repo_path)?;
+        self.load_workspace_dir(&root)
+    }
+
+    /// Explicitly load an aggregate workspace directory (e.g. `.../ifc/haomei`).
+    pub fn load_workspace_dir(&mut self, root_dir: &Path) -> Option<CachedWorkspace> {
+        let root = std::fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+        let config = WorkspaceConfig::load_from_dir(&root).ok()?;
+        let overview = scan_workspace_with_rules(&config, &self.settings.aggregation_rule).ok()?;
+        let hygiene = Some(audit_workspace_hygiene_from_overview(&config, &overview));
+
+        if !self.selected_req.contains_key(&config.id) {
+            if let Some(first) = overview.active_tasks.first() {
+                self.selected_req.insert(config.id.clone(), first.req_id.clone());
+            }
+        }
+
+        if let Ok(store) = ReviewStore::open(&self.db_path) {
+            for task in &overview.active_tasks {
+                if let Ok(list) = store.list_annotations(
+                    &config.id,
+                    &task.req_id,
+                    Some(AnnotationStatus::Open),
+                ) {
+                    self.open_annotation_counts
+                        .insert((config.id.clone(), task.req_id.clone()), list.len());
+                }
+            }
+        }
+
+        let cached = CachedWorkspace {
+            config,
+            overview,
+            hygiene,
+        };
+        self.workspaces.insert(root, cached.clone());
+        self.refresh_known_workspaces();
+        Some(cached)
+    }
+
+    /// Save current `GitSpaceSettings` to disk and sync custom git binary env if set.
+    pub fn save_settings(&mut self) -> std::io::Result<()> {
+        if !self.settings.git_binary.trim().is_empty() {
+            // Safety: single-threaded UI action writing process config.
+            unsafe { std::env::set_var("GITSPACE_GIT_BIN", self.settings.git_binary.trim()); }
+        }
+        self.refresh_known_workspaces();
+        self.settings.save_default()
+    }
+
+    /// Return the currently selected `req_id` for a workspace, falling back to the first active task.
+    pub fn active_req_id(&self, ws: &CachedWorkspace) -> Option<String> {
+        if let Some(sel) = self.selected_req.get(&ws.config.id) {
+            if ws.overview.active_tasks.iter().any(|t| &t.req_id == sel) {
+                return Some(sel.clone());
+            }
+        }
+        ws.overview.active_tasks.first().map(|t| t.req_id.clone())
+    }
+
+    /// Register a window's `HostNotifier` so async updates immediately invalidate Sidebar/Status slots.
+    pub fn register_notifier(&mut self, notifier: HostNotifier) {
+        self.notifiers.push(notifier);
+    }
+
+    /// Notify all windows that Sidebar & Status slots have fresh data.
+    pub fn invalidate_host_slots(&self) {
+        GITSPACE_SIGNAL.bump();
+        for n in &self.notifiers {
+            n.notify(Slot::Sidebar);
+            n.notify(Slot::Status);
+        }
+    }
+
+    /// Total open annotations across all tracked REQs in a workspace.
+    pub fn total_open_annotations(&self, workspace_id: &str) -> usize {
+        self.open_annotation_counts
+            .iter()
+            .filter(|((ws_id, _), _)| ws_id == workspace_id)
+            .map(|(_, count)| *count)
+            .sum()
+    }
+}
+
+struct GitSpaceGlobal(Entity<GitSpaceState>);
+impl Global for GitSpaceGlobal {}
+
+/// Retrieve or lazily initialize the global `GitSpaceState` entity.
+pub fn gitspace_state(cx: &mut App) -> Entity<GitSpaceState> {
+    if let Some(global) = cx.try_global::<GitSpaceGlobal>() {
+        return global.0.clone();
+    }
+    let entity = cx.new(|_| GitSpaceState::default());
+    cx.set_global(GitSpaceGlobal(entity.clone()));
+    entity
+}
+
+/// Read-only access to the global `GitSpaceState` entity when already initialized.
+pub fn try_gitspace_state(cx: &App) -> Option<Entity<GitSpaceState>> {
+    cx.try_global::<GitSpaceGlobal>().map(|g| g.0.clone())
+}
+
+/// Bump `GITSPACE_SIGNAL` and immediately wake host Sidebar/Status slots across open windows.
+pub fn notify_gitspace_changed(cx: &App) {
+    if let Some(model) = try_gitspace_state(cx) {
+        model.read(cx).invalidate_host_slots();
+    } else {
+        GITSPACE_SIGNAL.bump();
+    }
+}
+
+/// Scan a workspace completely off the GPUI UI thread (background worker), then commit
+/// results into `GitSpaceState` and wake host Sidebar/Status slots. Zero main-thread blocking!
+pub fn refresh_workspace_for(workdir: &Path, window: Option<&WindowHost>, cx: &mut App) {
+    let model = gitspace_state(cx);
+    let (root_opt, db_path, rule) = {
+        let s = model.read(cx);
+        let root = s.find_workspace_root(workdir);
+        (root, s.db_path.clone(), s.settings.aggregation_rule.clone())
+    };
+    let Some(root) = root_opt else { return };
+
+    // Deduplicate overlapping background scans for the same workspace root.
+    let already_loading = model.update(cx, |s, cx| {
+        if s.loading_roots.contains(&root) {
+            true
+        } else {
+            s.loading_roots.insert(root.clone());
+            s.invalidate_host_slots();
+            cx.notify();
+            false
+        }
+    });
+    if already_loading {
+        return;
+    }
+
+    let win_opt = window.cloned();
+    let root_bg = root.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let computed = cx
+            .background_executor()
+            .spawn(async move {
+                let config = WorkspaceConfig::load_from_dir(&root_bg).ok()?;
+                let overview = scan_workspace_with_rules(&config, &rule).ok()?;
+                let hygiene = Some(audit_workspace_hygiene_from_overview(&config, &overview));
+                let mut ann_counts: Vec<((String, String), usize)> = Vec::new();
+                if let Ok(store) = ReviewStore::open(&db_path) {
+                    for task in &overview.active_tasks {
+                        if let Ok(list) = store.list_annotations(
+                            &config.id,
+                            &task.req_id,
+                            Some(AnnotationStatus::Open),
+                        ) {
+                            ann_counts.push(((config.id.clone(), task.req_id.clone()), list.len()));
+                        }
+                    }
+                }
+                let cg_db = default_codegraph_db_path(&config.id, &config.root_dir);
+                let cg_stats = if cg_db.is_file() {
+                    CodeGraphStore::open(&cg_db)
+                        .ok()
+                        .map(|s| s.stats(&config.id, Some(&config)))
+                } else {
+                    None
+                };
+                Some((
+                    CachedWorkspace {
+                        config,
+                        overview,
+                        hygiene,
+                    },
+                    ann_counts,
+                    cg_stats,
+                ))
+            })
+            .await;
+
+        let _ = cx.update(|cx| {
+            let msg = model.update(cx, |state, cx| {
+                state.loading_roots.remove(&root);
+                if let Some((cached, ann_counts, cg_stats)) = computed {
+                    if !state.selected_req.contains_key(&cached.config.id) {
+                        if let Some(first) = cached.overview.active_tasks.first() {
+                            state
+                                .selected_req
+                                .insert(cached.config.id.clone(), first.req_id.clone());
+                        }
+                    }
+                    for (k, v) in ann_counts {
+                        state.open_annotation_counts.insert(k, v);
+                    }
+                    if let Some(st) = cg_stats {
+                        state.codegraph_stats.insert(cached.config.id.clone(), st);
+                    }
+                    let summary = format!(
+                        "GitSpace 已加载 {}（{} 仓 / {} 活跃需求 / {} 改动）",
+                        cached.config.id,
+                        cached.overview.repositories.len(),
+                        cached.overview.active_tasks.len(),
+                        cached.overview.total_dirty_files
+                    );
+                    state.workspaces.insert(root.clone(), cached);
+                    state.refresh_known_workspaces();
+                    state.last_message = Some(summary.clone());
+                    state.invalidate_host_slots();
+                    cx.notify();
+                    Some(summary)
+                } else {
+                    state.invalidate_host_slots();
+                    cx.notify();
+                    None
+                }
+            });
+            if let (Some(win), Some(text)) = (win_opt, msg) {
+                let _ = win.notify(text, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Re-scan every currently loaded workspace (used after changing aggregation rules in Settings).
+pub fn refresh_all_loaded_workspaces(cx: &mut App) {
+    let roots: Vec<PathBuf> = try_gitspace_state(cx)
+        .map(|m| m.read(cx).workspaces.keys().cloned().collect())
+        .unwrap_or_default();
+    for root in roots {
+        refresh_workspace_for(&root, None, cx);
+    }
+}
+
+/// Incrementally (or fully) build/refresh the SQLite CodeGraph index for a workspace off UI thread.
+pub fn rebuild_codegraph_for(
+    ws: WorkspaceConfig,
+    repo_id: Option<String>,
+    full_rebuild: bool,
+    window: Option<&WindowHost>,
+    cx: &mut App,
+) {
+    let model = gitspace_state(cx);
+    let ws_id = ws.id.clone();
+    let already = model.update(cx, |s, cx| {
+        if s.codegraph_indexing.contains(&ws_id) {
+            true
+        } else {
+            s.codegraph_indexing.insert(ws_id.clone());
+            cx.notify();
+            false
+        }
+    });
+    if already {
+        return;
+    }
+    let win_opt = window.cloned();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                let db = default_codegraph_db_path(&ws.id, &ws.root_dir);
+                let mut store = CodeGraphStore::open(&db)?;
+                store.index_workspace(&ws, repo_id.as_deref(), full_rebuild)
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            let msg = model.update(cx, |s, cx| {
+                s.codegraph_indexing.remove(&ws_id);
+                match res {
+                    Ok(stats) => {
+                        let summary = format!(
+                            "代码图谱索引完成：{} 文件 · {} 符号 · {} REST 端点 · {} SQL 表（耗时 {} ms）",
+                            stats.total_files,
+                            stats.total_symbols,
+                            stats.total_endpoints,
+                            stats.total_tables,
+                            stats.duration_ms
+                        );
+                        s.codegraph_stats.insert(ws_id.clone(), stats);
+                        s.last_message = Some(summary.clone());
+                        s.invalidate_host_slots();
+                        cx.notify();
+                        summary
+                    }
+                    Err(e) => {
+                        let err = format!("代码图谱索引失败：{e}");
+                        s.last_message = Some(err.clone());
+                        cx.notify();
+                        err
+                    }
+                }
+            });
+            if let Some(win) = win_opt {
+                let _ = win.notify(msg, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Launch a chosen local macOS app on `path`.
+pub fn open_in_external_app(app_name: &str, path: &Path) -> std::io::Result<()> {
+    open_path_with_app(app_name, path)
+}
+
+/// Build standardized "用本机软件打开" menu items for any worktree, repository, or file path.
+pub fn build_open_with_app_items(
+    target: PathBuf,
+    apps: &[LocalApp],
+    preferred_editor: Option<&str>,
+    external_git_app: Option<&str>,
+) -> Vec<HostedMenuItem> {
+    let mut items = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(ed) = preferred_editor.map(str::trim).filter(|s| !s.is_empty()) {
+        seen.insert(ed.to_lowercase());
+        let app_c = ed.to_string();
+        let path_c = target.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new(format!("默认编辑器 · {ed}"), move |_| {
+                let _ = open_in_external_app(&app_c, &path_c);
+            }))
+            .with_icon("icons/open_external.svg"),
+        );
+    }
+
+    if let Some(git_app) = external_git_app.map(str::trim).filter(|s| !s.is_empty()) {
+        if seen.insert(git_app.to_lowercase()) {
+            let app_c = git_app.to_string();
+            let path_c = target.clone();
+            items.push(
+                HostedMenuItem::action(HostedAction::new(format!("在 {git_app} 中打开"), move |_| {
+                    let _ = open_in_external_app(&app_c, &path_c);
+                }))
+                .with_icon("icons/git_branch.svg"),
+            );
+        }
+    }
+
+    // Add curated detected Editors, GitTools, and Terminals (up to 8 entries so menu stays clean).
+    let mut added = 0usize;
+    for app in apps {
+        if added >= 8 {
+            break;
+        }
+        if !matches!(
+            app.category,
+            LocalAppCategory::Editor | LocalAppCategory::GitTool | LocalAppCategory::Terminal
+        ) {
+            continue;
+        }
+        if !seen.insert(app.name.to_lowercase()) {
+            continue;
+        }
+        let icon = match app.category {
+            LocalAppCategory::Editor => "icons/code.svg",
+            LocalAppCategory::GitTool => "icons/git_branch.svg",
+            LocalAppCategory::Terminal => "icons/terminal.svg",
+            LocalAppCategory::Other => "icons/open_external.svg",
+        };
+        let app_name = app.name.clone();
+        let path_c = target.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new(format!("用 {app_name} 打开"), move |_| {
+                let _ = open_in_external_app(&app_name, &path_c);
+            }))
+            .with_icon(icon),
+        );
+        added += 1;
+    }
+
+    let path_finder = target;
+    items.push(
+        HostedMenuItem::action(HostedAction::new("在访达中显示", move |_| {
+            let _ = open_in_external_app("Finder", &path_finder);
+        }))
+        .with_icon("icons/folder.svg"),
+    );
+
+    items
+}
+
+/// Atomically switch the active GitSpace aggregate workspace (e.g. `aotu` -> `haomei`),
+/// updating persistent roots, opening/focusing the workspace's primary repository tab,
+/// preserving the desired view if supplied, and refreshing workspace overview off the UI thread.
+pub fn switch_to_workspace(
+    target_dir: PathBuf,
+    window: &WindowHost,
+    preserve_view: Option<ViewTarget>,
+    cx: &mut App,
+) -> Result<String, String> {
+    if !target_dir.is_dir() {
+        return Err(format!("目录不存在：{}", target_dir.display()));
+    }
+    let canon = std::fs::canonicalize(&target_dir).unwrap_or(target_dir);
+    let ws_cfg = WorkspaceConfig::load_from_dir(&canon)
+        .map_err(|e| format!("无法解析聚合目录 {}：{e}", canon.display()))?;
+    let repos = ws_cfg.existing_repo_paths();
+    let Some(first_repo) = repos.first().cloned() else {
+        return Err(format!("{} 下未发现 Git 子仓库", canon.display()));
+    };
+
+    let model = gitspace_state(cx);
+    model.update(cx, |s, cx| {
+        s.explicit_workspace_root = Some(canon.clone());
+        if let Some(view) = preserve_view.clone() {
+            s.pending_view_after_switch = Some((canon.clone(), view));
+        }
+        let mut roots_dirty = false;
+        if let Some(parent) = canon.parent() {
+            let p_buf = parent.to_path_buf();
+            if !s.settings.workspace_roots.contains(&p_buf) && !s.settings.workspace_roots.contains(&canon) {
+                s.settings.workspace_roots.push(canon.clone());
+                roots_dirty = true;
+            }
+        } else if !s.settings.workspace_roots.contains(&canon) {
+            s.settings.workspace_roots.push(canon.clone());
+            roots_dirty = true;
+        }
+        if roots_dirty {
+            let _ = s.save_settings();
+        } else {
+            s.refresh_known_workspaces();
+        }
+        s.invalidate_host_slots();
+        cx.notify();
+    });
+
+    // If the target repo is ALREADY the active repository, navigate directly; otherwise open/focus its tab.
+    let already_active = window
+        .active_repository(cx)
+        .ok()
+        .flatten()
+        .is_some_and(|r| {
+            let cur = std::fs::canonicalize(r.workdir()).unwrap_or_else(|_| r.workdir().to_path_buf());
+            cur.starts_with(&canon)
+        });
+    if already_active {
+        if let (Some(view), Ok(Some(repo))) = (preserve_view, window.active_repository(cx)) {
+            let _ = window.navigate(&repo, view, cx);
+        }
+        model.update(cx, |s, _| {
+            s.pending_view_after_switch = None;
+        });
+    } else {
+        let _ = window.open_workspace(vec![first_repo.clone()], cx);
+    }
+
+    refresh_workspace_for(&first_repo, None, cx);
+    let msg = format!("已切换至 {}（{} 仓）", ws_cfg.name, repos.len());
+    let _ = window.notify(msg.clone(), cx);
+    Ok(msg)
+}
+
+/// Open a native macOS folder picker to select and switch to any aggregate workspace directory.
+pub fn prompt_and_switch_workspace(
+    window: WindowHost,
+    preserve_view: Option<ViewTarget>,
+    cx: &mut App,
+) {
+    let initial_dir = try_gitspace_state(cx).and_then(|m| {
+        let s = m.read(cx);
+        s.explicit_workspace_root
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| s.known_workspaces.first().and_then(|k| k.root_dir.parent().map(Path::to_path_buf)))
+    });
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("选择聚合工作区目录".into()),
+        directory: initial_dir,
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let Ok(Ok(Some(paths))) = rx.await else {
+            return;
+        };
+        let Some(chosen) = paths.into_iter().next() else {
+            return;
+        };
+        let _ = cx.update(|cx| {
+            if let Err(err) = switch_to_workspace(chosen, &window, preserve_view, cx) {
+                let _ = window.notify(err, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Build the unified "快速切换聚合工作区" native dropdown menu shared by TitleBar, StatusBar,
+/// Command Palette, and WorkspaceHubView.
+pub fn build_workspace_switch_menu_items(
+    window: &WindowHost,
+    preserve_view: Option<ViewTarget>,
+    include_quick_nav: bool,
+    cx: &mut App,
+) -> Vec<HostedMenuItem> {
+    let model = gitspace_state(cx);
+    let active_workdir = window
+        .active_repository(cx)
+        .ok()
+        .flatten()
+        .map(|r| r.workdir().to_path_buf());
+    let (cur_root, known) = model.update(cx, |s, _| {
+        let root = active_workdir
+            .as_deref()
+            .and_then(|wd| s.find_workspace_root(wd))
+            .or_else(|| s.explicit_workspace_root.clone());
+        if let Some(ref r) = root {
+            if s.known_workspaces.is_empty() || !s.known_workspaces.iter().any(|k| &k.root_dir == r) {
+                if let Some(parent) = r.parent() {
+                    if !s.settings.workspace_roots.contains(&parent.to_path_buf()) {
+                        s.explicit_workspace_root = Some(r.clone());
+                    }
+                }
+                s.refresh_known_workspaces();
+            }
+        } else if s.known_workspaces.is_empty() {
+            s.refresh_known_workspaces();
+        }
+        (root, s.known_workspaces.clone())
+    });
+
+    let mut items = vec![HostedMenuItem::Header("快速切换聚合工作区".into())];
+    if known.is_empty() {
+        items.push(HostedMenuItem::Header("（暂未发现同级工作区，可点击下方选择目录）".into()));
+    } else {
+        for kw in known {
+            let is_cur = cur_root.as_ref().is_some_and(|r| r == &kw.root_dir);
+            let dir = kw.root_dir.clone();
+            let win_c = window.clone();
+            let pv = preserve_view.clone();
+            let label = if kw.name == kw.id || kw.name.is_empty() {
+                format!("{} ({} 仓)", kw.id, kw.repo_count)
+            } else {
+                format!("{} · {} ({} 仓)", kw.id, kw.name, kw.repo_count)
+            };
+            let mut item = HostedMenuItem::action(HostedAction::new(label, move |cx| {
+                if let Err(err) = switch_to_workspace(dir.clone(), &win_c, pv.clone(), cx) {
+                    let _ = win_c.notify(err, cx);
+                }
+            }));
+            item = if is_cur {
+                item.with_icon("icons/check.svg")
+            } else {
+                item.with_icon("icons/folder.svg")
+            };
+            items.push(item);
+        }
+    }
+
+    items.push(HostedMenuItem::Separator);
+    let win_pick = window.clone();
+    let pv_pick = preserve_view.clone();
+    items.push(
+        HostedMenuItem::action(HostedAction::new("选择其他聚合目录…", move |cx| {
+            prompt_and_switch_workspace(win_pick.clone(), pv_pick.clone(), cx);
+        }))
+        .with_icon("icons/folder_plus.svg"),
+    );
+
+    let win_ref = window.clone();
+    items.push(
+        HostedMenuItem::action(HostedAction::new("刷新工作区列表与状态", move |cx| {
+            let m = gitspace_state(cx);
+            m.update(cx, |s, cx| {
+                s.refresh_known_workspaces();
+                s.invalidate_host_slots();
+                cx.notify();
+            });
+            if let Ok(Some(repo)) = win_ref.active_repository(cx) {
+                refresh_workspace_for(repo.workdir(), Some(&win_ref), cx);
+            }
+        }))
+        .with_icon("icons/refresh.svg"),
+    );
+
+    if include_quick_nav {
+        items.push(HostedMenuItem::Separator);
+        let win_rev = window.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("进入智能审阅", move |cx| {
+                if let (Ok(Some(repo)), Ok(cid)) = (
+                    win_rev.active_repository(cx),
+                    crate::extension_id().contribution(crate::AI_REVIEW_VIEW),
+                ) {
+                    let _ = win_rev.navigate(&repo, ViewTarget::Extension(cid), cx);
+                }
+            }))
+            .with_icon(crate::ICON_REVIEW_PATH),
+        );
+        let win_hub = window.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("打开聚合工作台", move |cx| {
+                if let (Ok(Some(repo)), Ok(cid)) = (
+                    win_hub.active_repository(cx),
+                    crate::extension_id().contribution(crate::WORKSPACE_HUB_VIEW),
+                ) {
+                    let _ = win_hub.navigate(&repo, ViewTarget::Extension(cid), cx);
+                }
+            }))
+            .with_icon(crate::ICON_MATRIX_PATH),
+        );
+        let win_turns = window.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("切换 AI 轮次时间线", move |cx| {
+                if let (Ok(Some(repo)), Ok(cid)) = (
+                    win_turns.active_repository(cx),
+                    crate::extension_id().contribution(crate::AI_TURNS_PANEL),
+                ) {
+                    if win_turns.is_bottom_panel_open(&repo, &cid, cx) {
+                        let _ = win_turns.close_bottom_panel(&repo, &cid, cx);
+                    } else {
+                        let _ = win_turns.open_bottom_panel(&repo, &cid, cx);
+                    }
+                }
+            }))
+            .with_icon(crate::ICON_TURN_PATH),
+        );
+    }
+
+    items
+}

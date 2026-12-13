@@ -1,0 +1,18 @@
+[package]
+name = "gitspace-app"
+description = "GitSpace macOS desktop binary built on GitComet (Rust + GPUI) + embedded MCP server."
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+workspace = "../../upstream/gitcomet"
+
+[[bin]]
+name = "gitspace"
+path = "src/main.rs"
+
+[dependencies]
+gitcomet-app = { path = "../../upstream/gitcomet/crates/gitcomet-app", default-features = false, features = ["ui-gpui", "gix"] }
+gitspace-ext = { path = "../gitspace-ext" }
+gitspace-mcp = { path = "../gitspace-mcp" }
+gitspace-workspace = { path = "../gitspace-workspace" }

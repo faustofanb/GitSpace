@@ -1,0 +1,144 @@
+//! Serialized, fail-closed Git subprocess runner.
+//!
+//! Coordinates concurrent operations against worktrees sharing the same common `.git`
+//! directory to avoid `.git/index.lock` races, and disables interactive prompts so
+//! background workers never hang.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::error::{Result, WorkspaceError};
+
+/// Process-wide lock registry keyed by canonical Git common directory.
+fn repo_locks() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Acquire a per-repository lock guard for mutating Git operations.
+pub fn lock_repo(repo_dir: &Path) -> Arc<Mutex<()>> {
+    let common = resolve_common_dir(repo_dir).unwrap_or_else(|| repo_dir.to_path_buf());
+    let mut map = repo_locks().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(common)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Resolve the shared `.git` common directory for any main checkout or linked worktree.
+pub fn resolve_common_dir(dir: &Path) -> Option<PathBuf> {
+    let out = run_git_raw(dir, &["rev-parse", "--git-common-dir"], &[], None).ok()?;
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    let abs = if path.is_absolute() { path } else { dir.join(path) };
+    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
+}
+
+/// Resolve the Git executable path, preferring `GITSPACE_GIT_BIN` or Homebrew Git before `PATH`.
+pub fn git_executable() -> PathBuf {
+    if let Ok(explicit) = std::env::var("GITSPACE_GIT_BIN") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    for candidate in ["/opt/homebrew/bin/git", "/usr/local/bin/git"] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    PathBuf::from("git")
+}
+
+/// Run a read-only Git command in `dir` and return decoded UTF-8 stdout.
+pub fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+    run_git_raw(dir, args, &[], None)
+}
+
+/// Run a Git command with extra environment variables and optional stdin payload.
+pub fn run_git_with_env(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<String> {
+    run_git_raw(dir, args, envs, stdin_bytes)
+}
+
+/// Run a mutating Git command serialized by the repository common-dir lock.
+pub fn run_git_locked(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<String> {
+    let mutex = lock_repo(dir);
+    let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    run_git_raw(dir, args, envs, stdin_bytes)
+}
+
+fn run_git_raw(
+    dir: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin_bytes: Option<&[u8]>,
+) -> Result<String> {
+    let mut cmd = Command::new(git_executable());
+    cmd.arg("-c")
+        .arg("core.quotePath=false")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C.UTF-8")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn()?;
+    if let Some(payload) = stdin_bytes {
+        use std::io::Write;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(payload)?;
+        }
+    }
+
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(WorkspaceError::GitCommand {
+            repo_dir: dir.to_path_buf(),
+            args: args.join(" "),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Check whether `git -C dir <args>` exits with code 0 without treating non-zero as an error.
+pub fn run_git_status_ok(dir: &Path, args: &[&str]) -> bool {
+    Command::new(git_executable())
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}

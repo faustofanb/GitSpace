@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="gs_bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2559"/>
+      <stop offset="55%" stop-color="#121C3A"/>
+      <stop offset="100%" stop-color="#0A0F20"/>
+    </linearGradient>
+    <linearGradient id="gs_prism" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="gs_arc" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#CBD5E1" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#E2E8F0" stop-opacity="0.95"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#gs_bg)" stroke="#60A5FA" stroke-opacity="0.28" stroke-width="1.2"/>
+  <rect x="17.5" y="17.5" width="29" height="29" rx="5.5" transform="rotate(45 32 32)" fill="none" stroke="#94A3B8" stroke-opacity="0.55" stroke-width="2"/>
+  <path d="M22.5 41.5 V36 C22.5 29.8 27 27 32 24.5 M41.5 41.5 V36 C41.5 29.8 37 27 32 24.5" fill="none" stroke="url(#gs_arc)" stroke-width="3.6" stroke-linecap="round"/>
+  <circle cx="22.5" cy="43" r="4.6" fill="#E0F2FE" stroke="#7DD3FC" stroke-width="1.6"/>
+  <circle cx="41.5" cy="43" r="4.6" fill="#E0F2FE" stroke="#7DD3FC" stroke-width="1.6"/>
+  <polygon points="32,16.5 38.2,20.1 38.2,27.3 32,30.9 25.8,27.3 25.8,20.1" fill="url(#gs_prism)" stroke="#E0F2FE" stroke-opacity="0.6" stroke-width="0.9"/>
+</svg>
