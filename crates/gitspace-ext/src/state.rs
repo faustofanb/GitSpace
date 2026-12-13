@@ -6,10 +6,29 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 
 static INITIAL_ACTIVE_WORKSPACE: OnceLock<PathBuf> = OnceLock::new();
+static INITIAL_EXTRA_WORKSPACES: OnceLock<std::sync::Mutex<Vec<PathBuf>>> = OnceLock::new();
 
 /// Record the initial aggregate workspace directory passed on CLI launch (safe, zero `unsafe`).
 pub fn set_initial_active_workspace(root: PathBuf) {
     let _ = INITIAL_ACTIVE_WORKSPACE.set(root);
+}
+
+/// Queue additional aggregate workspace anchor paths passed via CLI to open as side-by-side tabs.
+pub fn queue_initial_extra_workspace_anchor(anchor_repo: PathBuf) {
+    let lock = INITIAL_EXTRA_WORKSPACES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut guard) = lock.lock() {
+        guard.push(anchor_repo);
+    }
+}
+
+/// Drain any queued extra workspace anchors once the main window is attached.
+pub fn take_initial_extra_workspace_anchors() -> Vec<PathBuf> {
+    let Some(lock) = INITIAL_EXTRA_WORKSPACES.get() else {
+        return Vec::new();
+    };
+    lock.lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
 }
 
 use gitcomet_extension_api::{
@@ -126,8 +145,42 @@ impl Default for GitSpaceState {
             notifiers: Vec::new(),
         };
         state.refresh_known_workspaces();
+        state.sync_runtime_host_prefs();
         state
     }
+}
+
+/// Register an aggregate workspace's anchor repository path with the host tab bar so it renders
+/// as a first-class Workspace Root Tab (e.g. `haomei · 5仓`) instead of a single child repo.
+pub fn register_workspace_tab_from_config(ws_cfg: &WorkspaceConfig) {
+    let repos = ws_cfg.existing_repo_paths();
+    let Some(first_repo) = repos.first() else {
+        return;
+    };
+    let root_canon = std::fs::canonicalize(&ws_cfg.root_dir)
+        .unwrap_or_else(|_| ws_cfg.root_dir.clone());
+    gitcomet_ui_kit::workspace_chrome::register_workspace_tab(
+        first_repo,
+        gitcomet_ui_kit::workspace_chrome::WorkspaceTabMeta {
+            workspace_id: ws_cfg.id.clone(),
+            workspace_name: ws_cfg.name.clone(),
+            workspace_root: root_canon,
+            repo_count: repos.len(),
+        },
+    );
+}
+
+/// Convert `GitSpaceSettings::workspace_default_view` into a `ViewTarget`.
+pub fn default_workspace_view_target(settings: &GitSpaceSettings) -> Option<ViewTarget> {
+    let view_id = match settings.workspace_default_view {
+        gitspace_workspace::WorkspaceDefaultView::AiReview => crate::AI_REVIEW_VIEW,
+        gitspace_workspace::WorkspaceDefaultView::WorkspaceHub => crate::WORKSPACE_HUB_VIEW,
+        gitspace_workspace::WorkspaceDefaultView::AiWorkspace => crate::AI_WORKSPACE_VIEW,
+    };
+    crate::extension_id()
+        .contribution(view_id)
+        .ok()
+        .map(ViewTarget::Extension)
 }
 
 impl GitSpaceState {
@@ -143,10 +196,10 @@ impl GitSpaceState {
             }
         }
 
-        // Pass 1: look upward for an explicit `praxis.toml`.
+        // Pass 1: look upward for an explicit workspace manifest (`gitspace.toml` preferred, `praxis.toml` fallback).
         let mut cur = Some(start.as_path());
         while let Some(dir) = cur {
-            if dir.join("praxis.toml").is_file() {
+            if dir.join("gitspace.toml").is_file() || dir.join("praxis.toml").is_file() {
                 return Some(dir.to_path_buf());
             }
             cur = dir.parent();
@@ -259,9 +312,36 @@ impl GitSpaceState {
         Some(cached)
     }
 
-    /// Save current `GitSpaceSettings` to disk and sync custom git binary override safely.
+    /// Sync lightweight runtime host preferences (diff highlight style, window-open policy, workspace tab labels).
+    pub fn sync_runtime_host_prefs(&self) {
+        let style = match self.settings.diff_highlight_mode {
+            gitspace_workspace::DiffHighlightMode::FullLineAndWord => {
+                gitcomet_ui_kit::theme::DiffHighlightStyle::FullLineAndWord
+            }
+            gitspace_workspace::DiffHighlightMode::FullLineOnly => {
+                gitcomet_ui_kit::theme::DiffHighlightStyle::FullLineOnly
+            }
+            gitspace_workspace::DiffHighlightMode::WordOnly => {
+                gitcomet_ui_kit::theme::DiffHighlightStyle::WordOnly
+            }
+        };
+        gitcomet_ui_kit::theme::set_diff_highlight_style(style);
+        gitcomet_ui_kit::workspace_chrome::set_repo_open_in_new_window(
+            self.settings.repo_open_window_mode == gitspace_workspace::OpenTargetWindowMode::NewWindow,
+        );
+        gitcomet_ui_kit::workspace_chrome::set_workspace_open_in_new_window(
+            self.settings.workspace_open_window_mode
+                == gitspace_workspace::OpenTargetWindowMode::NewWindow,
+        );
+        gitcomet_ui_kit::workspace_chrome::set_workspace_tab_use_root_label(
+            self.settings.workspace_tab_use_root_label,
+        );
+    }
+
+    /// Save current `GitSpaceSettings` to disk and sync runtime overrides safely.
     pub fn save_settings(&mut self) -> std::io::Result<()> {
         gitspace_workspace::git_cmd::set_git_binary_override(Some(self.settings.git_binary.trim()));
+        self.sync_runtime_host_prefs();
         self.refresh_known_workspaces();
         self.settings.save_default()
     }
@@ -281,12 +361,13 @@ impl GitSpaceState {
         self.notifiers.push(notifier);
     }
 
-    /// Notify all windows that Sidebar & Status slots have fresh data.
+    /// Notify all windows that Sidebar, Status & TitleBar slots have fresh data.
     pub fn invalidate_host_slots(&self) {
         GITSPACE_SIGNAL.bump();
         for n in &self.notifiers {
             n.notify(Slot::Sidebar);
             n.notify(Slot::Status);
+            n.notify(Slot::TitleBar);
         }
     }
 
@@ -948,11 +1029,15 @@ pub fn switch_to_workspace(
     let Some(first_repo) = repos.first().cloned() else {
         return Err(format!("{} 下未发现 Git 子仓库", canon.display()));
     };
+    register_workspace_tab_from_config(&ws_cfg);
 
     let model = gitspace_state(cx);
+    let target_view_after = preserve_view
+        .clone()
+        .or_else(|| default_workspace_view_target(&model.read(cx).settings));
     model.update(cx, |s, cx| {
         s.explicit_workspace_root = Some(canon.clone());
-        if let Some(view) = preserve_view.clone() {
+        if let Some(view) = target_view_after.clone() {
             s.pending_view_after_switch = Some((canon.clone(), view));
         }
         let mut roots_dirty = false;

@@ -41,16 +41,18 @@ use gitspace_review::{
     ReviewBucket, ReviewFileItem, ReviewGroup, ReviewScope, ReviewStore, RiskAuditReport,
     TaskReviewBundle, aggregate_task_review_with_keywords, build_ai_review_brief,
     classify_file_risk_with_keywords, evaluate_commit_readiness, extract_changed_symbols,
-    generate_commit_message_draft, run_static_risk_audit,
+    generate_commit_message_with_template, run_static_risk_audit,
 };
 use gitspace_turns::{TurnRecord, TurnRepoInput, TurnSource, TurnStore};
 use gitspace_workspace::git_cmd::{run_git, run_git_locked, run_git_status_ok};
 use gitspace_workspace::scanner::TaskGroup;
+use gitspace_workflow::WorkflowStore;
 use gitspace_workspace::{
-    DefaultDiffLayout, FileHistoryEntry, FileListGrouping, LineBlameInfo, app_display_name,
-    blame_file_lines, commit_staged, discard_file_changes, list_file_history,
-    list_recent_commit_messages, resolve_editor_for_repo_kind, run_custom_command, stage_all,
-    unstage_all,
+    AiAgentLaunchMode, DefaultDiffLayout, FileHistoryEntry, FileListGrouping, LineBlameInfo,
+    RequirementDocItem, app_display_name, blame_file_lines, commit_staged, discard_file_changes,
+    discover_requirement_docs, launch_agent_externally, list_file_history,
+    list_recent_commit_messages, read_requirement_doc_preview, resolve_editor_for_repo_kind,
+    run_agent_prompt_cli, run_custom_command, stage_all, unstage_all,
 };
 
 use crate::design;
@@ -60,7 +62,9 @@ use crate::state::{
     build_terminal_and_command_items_for_repo, gitspace_state, open_in_external_app,
     prompt_and_switch_workspace, refresh_workspace_for, switch_to_workspace,
 };
-use crate::{AI_REVIEW_VIEW, AI_TURNS_PANEL, SETTINGS_WORKFLOW_PAGE, extension_id};
+use crate::{
+    AI_REVIEW_VIEW, AI_TURNS_PANEL, SETTINGS_REVIEW_PAGE, SETTINGS_WORKFLOW_PAGE, extension_id,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReviewSplitKey {
@@ -88,11 +92,16 @@ pub struct AiReviewView {
     show_commit_drawer: bool,
     commit_amend: bool,
     commit_msg_input: Entity<TextInput>,
+    commit_msg_multiline: bool,
     recent_messages: Vec<String>,
     armed_discard_key: Option<(String, String)>,
     show_file_history: bool,
     file_history: Vec<FileHistoryEntry>,
     show_praxis_drawer: bool,
+    show_docs_drawer: bool,
+    req_docs: Vec<RequirementDocItem>,
+    selected_doc_path: Option<PathBuf>,
+    selected_doc_preview: Option<String>,
     show_risk_audit: bool,
     risk_audit: Option<RiskAuditReport>,
     show_readiness_drawer: bool,
@@ -153,10 +162,18 @@ impl AiReviewView {
             cx.notify();
         });
 
+        let commit_multiline = settings.commit_message_multiline;
         let commit_msg_input = cx.new(|cx| {
             TextInput::new_inert(
                 TextInputOptions {
-                    placeholder: "输入提交说明（如 feat(mes): ...）".into(),
+                    placeholder: if commit_multiline {
+                        "输入提交说明（支持多行：首行主题，空行后可写正文）".into()
+                    } else {
+                        "输入提交说明（如 feat(mes): ...）".into()
+                    },
+                    multiline: commit_multiline,
+                    soft_wrap: commit_multiline,
+                    min_lines: if commit_multiline { 3 } else { 1 },
                     ..TextInputOptions::default()
                 },
                 cx,
@@ -187,11 +204,16 @@ impl AiReviewView {
             show_commit_drawer: false,
             commit_amend: false,
             commit_msg_input,
+            commit_msg_multiline: commit_multiline,
             recent_messages: Vec::new(),
             armed_discard_key: None,
             show_file_history: false,
             file_history: Vec::new(),
             show_praxis_drawer: false,
+            show_docs_drawer: false,
+            req_docs: Vec::new(),
+            selected_doc_path: None,
+            selected_doc_preview: None,
             show_risk_audit: false,
             risk_audit: None,
             show_readiness_drawer: false,
@@ -227,7 +249,7 @@ impl AiReviewView {
     /// Reload cross-repo diff bundle asynchronously off the UI thread.
     pub fn reload_bundle(&mut self, cx: &mut Context<Self>) {
         let workdir = self.context.repository.workdir().to_path_buf();
-        let (db_path, extra_kw, ws_opt, req_opt, is_ws_loading) = {
+        let (db_path, extra_kw, req_doc_cfg, want_multiline, ws_opt, req_opt, is_ws_loading) = {
             let s = self.state_entity.read(cx);
             let ws = s.workspace_for_path(&workdir).cloned();
             let req = ws.as_ref().and_then(|w| s.active_req_id(w));
@@ -237,19 +259,46 @@ impl AiReviewView {
             (
                 s.db_path.clone(),
                 s.settings.extra_risk_keywords.clone(),
+                s.settings.requirement_docs.clone(),
+                s.settings.commit_message_multiline,
                 ws,
                 req,
                 loading,
             )
         };
+        if self.commit_msg_multiline != want_multiline {
+            let preserved = self.commit_msg_input.read(cx).text().to_string();
+            self.commit_msg_multiline = want_multiline;
+            self.commit_msg_input = cx.new(|cx| {
+                let mut inp = TextInput::new_inert(
+                    TextInputOptions {
+                        placeholder: if want_multiline {
+                            "输入提交说明（支持多行：首行主题，空行后可写正文）".into()
+                        } else {
+                            "输入提交说明（如 feat(mes): ...）".into()
+                        },
+                        multiline: want_multiline,
+                        soft_wrap: want_multiline,
+                        min_lines: if want_multiline { 3 } else { 1 },
+                        ..TextInputOptions::default()
+                    },
+                    cx,
+                );
+                if !preserved.is_empty() {
+                    inp.set_text(preserved, cx);
+                }
+                inp
+            });
+        }
 
         let Some(ws) = ws_opt else {
             self.bundle = None;
+            self.req_docs.clear();
             self.is_loading_bundle = is_ws_loading;
             self.status_banner = Some(if is_ws_loading {
                 "正在后台扫描聚合工作空间…".into()
             } else {
-                "未检测到聚合工作空间（请通过含 praxis.toml 的项目目录打开）。".into()
+                "未检测到聚合工作空间（请打开含子仓库或 gitspace.toml 清单的项目根目录）。".into()
             });
             cx.notify();
             return;
@@ -283,6 +332,11 @@ impl AiReviewView {
             self.status_banner = Some(format!("正在聚合 {} 跨仓变更…", task.req_id).into());
         }
         let ws_id = ws.config.id.clone();
+        let ws_root = ws.config.root_dir.clone();
+        let task_dir = task
+            .repos
+            .first()
+            .and_then(|r| r.worktree_path.parent().map(Path::to_path_buf));
         let scope = self.scope;
         let exclude_local = self.exclude_local_files;
         let turn_filter = self.selected_turn_filter;
@@ -326,7 +380,32 @@ impl AiReviewView {
                         .as_ref()
                         .and_then(|s| s.list_annotations(&bundle.workspace_id, &bundle.req_id, None).ok())
                         .unwrap_or_default();
-                    Ok::<_, gitspace_review::ReviewError>((bundle, audit, anns, turns, active_turn_no, ref_map))
+                    let registered_artifacts: Vec<String> = {
+                        let wf_db = gitspace_workflow::default_workflow_db_path(&ws_id, &ws_root);
+                        WorkflowStore::open(&wf_db)
+                            .ok()
+                            .and_then(|wf| wf.list_artifacts_for_req(&task.req_id).ok())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|a| a.rel_path)
+                            .collect()
+                    };
+                    let docs = discover_requirement_docs(
+                        &ws_root,
+                        &task.req_id,
+                        task_dir.as_deref(),
+                        &registered_artifacts,
+                        &req_doc_cfg,
+                    );
+                    Ok::<_, gitspace_review::ReviewError>((
+                        bundle,
+                        audit,
+                        anns,
+                        turns,
+                        active_turn_no,
+                        ref_map,
+                        docs,
+                    ))
                 })
                 .await;
 
@@ -336,12 +415,24 @@ impl AiReviewView {
                 }
                 this.is_loading_bundle = false;
                 match bg_res {
-                    Ok((bundle, audit, anns, turns, active_turn_no, ref_map)) => {
+                    Ok((bundle, audit, anns, turns, active_turn_no, ref_map, docs)) => {
                         this.available_turns = turns;
                         this.selected_turn_filter = active_turn_no;
                         this.turn_ref_map = ref_map;
                         this.risk_audit = Some(audit);
                         this.task_annotations = anns;
+                        this.req_docs = docs;
+                        if let Some(sel) = &this.selected_doc_path {
+                            if !this.req_docs.iter().any(|d| &d.abs_path == sel) {
+                                this.selected_doc_path = None;
+                                this.selected_doc_preview = None;
+                            }
+                        }
+                        if this.selected_doc_path.is_none() {
+                            if let Some(first_doc) = this.req_docs.first().cloned() {
+                                this.open_req_doc_preview(first_doc.abs_path, cx);
+                            }
+                        }
                         this.bundle = Some(bundle);
                         this.status_banner = None;
                         let filter_q = this.filter_input.read(cx).text().trim().to_lowercase();
@@ -726,17 +817,31 @@ impl AiReviewView {
         .detach();
     }
 
-    /// Minimal, high-signal 3-action bottom bar (zero duplication with top bar or file menu).
+    /// Minimal, high-signal bottom bar: conditionally omits redundant stage button when auto-stage is active.
     fn build_diff_bar(&self, cx: &mut Context<Self>) -> DiffBar {
         let annotate_view = cx.weak_entity();
         let reviewed_next_view = cx.weak_entity();
         let stage_view = cx.weak_entity();
 
+        let (show_stage_btn, auto_stage) = {
+            let s = self.state_entity.read(cx);
+            (
+                s.settings.review_show_stage_button_in_footer,
+                s.settings.review_auto_stage_on_reviewed,
+            )
+        };
+
         let cur = self.current_file();
         let is_rev = cur.map(|f| f.reviewed).unwrap_or(false);
         let is_fully_staged = cur.map(|f| f.staged && !f.unstaged).unwrap_or(false);
 
-        let rev_label = if is_rev { "取消已审" } else { "已审并下一未审" };
+        let rev_label = if is_rev {
+            "取消已审"
+        } else if auto_stage {
+            "已审暂存并下一"
+        } else {
+            "已审并下一未审"
+        };
         let stage_label = if is_fully_staged { "取消暂存" } else { "暂存此文件" };
         let stage_icon = if is_fully_staged {
             "icons/minus.svg"
@@ -744,18 +849,19 @@ impl AiReviewView {
             "icons/plus.svg"
         };
 
-        let mut bar = DiffBar::new()
-            .with_item(
-                DiffBarItem::new("add-annotation", "添加批注", move |range, cx| {
-                    if let Some(range) = range {
-                        let _ = annotate_view.update(cx, |this, cx| this.open_composer(range, cx));
-                    }
-                })
-                .with_icon("icons/pin.svg")
-                .with_tooltip("选中代码行或直接点击行号槽添加批注（同步至 MCP）")
-                .enabled_when(Option::is_some),
-            )
-            .with_item(
+        let mut bar = DiffBar::new().with_item(
+            DiffBarItem::new("add-annotation", "添加批注", move |range, cx| {
+                if let Some(range) = range {
+                    let _ = annotate_view.update(cx, |this, cx| this.open_composer(range, cx));
+                }
+            })
+            .with_icon("icons/pin.svg")
+            .with_tooltip("选中代码行或直接点击行号槽添加批注（同步至 MCP）")
+            .enabled_when(Option::is_some),
+        );
+
+        if show_stage_btn {
+            bar = bar.with_item(
                 DiffBarItem::new("toggle-stage-file", stage_label, move |_, cx| {
                     let _ = stage_view.update(cx, |this, cx| {
                         if is_fully_staged {
@@ -771,15 +877,21 @@ impl AiReviewView {
                 } else {
                     "将当前文件加入 Git 暂存区"
                 }),
-            )
-            .with_item(
-                DiffBarItem::new("reviewed-and-next", rev_label, move |_, cx| {
-                    let _ = reviewed_next_view.update(cx, |this, cx| this.mark_reviewed_and_advance(cx));
-                })
-                .with_icon("icons/check.svg")
-                .framed()
-                .with_tooltip("标记当前文件已审并自动跳转下一个未审文件"),
             );
+        }
+
+        bar = bar.with_item(
+            DiffBarItem::new("reviewed-and-next", rev_label, move |_, cx| {
+                let _ = reviewed_next_view.update(cx, |this, cx| this.mark_reviewed_and_advance(cx));
+            })
+            .with_icon("icons/check.svg")
+            .framed()
+            .with_tooltip(if auto_stage {
+                "标记当前文件已审、自动加入 Git 暂存区并跳转下一个未审文件（快捷键 V）"
+            } else {
+                "标记当前文件已审并自动跳转下一个未审文件（快捷键 V）"
+            }),
+        );
 
         let q = self.filter_input.read(cx).text().trim().to_lowercase();
         let files = self.filtered_flat_files(&q);
@@ -915,7 +1027,11 @@ impl AiReviewView {
 
     fn toggle_file_reviewed(&mut self, file: &ReviewFileItem, cx: &mut Context<Self>) {
         let Some(bundle) = self.bundle.clone() else { return };
-        let db_path = self.state_entity.read(cx).db_path.clone();
+        let (db_path, auto_stage) = {
+            let s = self.state_entity.read(cx);
+            (s.db_path.clone(), s.settings.review_auto_stage_on_reviewed)
+        };
+        let next_reviewed = !file.reviewed;
         if let Ok(store) = ReviewStore::open(&db_path) {
             let _ = store.set_file_reviewed(
                 &bundle.workspace_id,
@@ -923,8 +1039,23 @@ impl AiReviewView {
                 &file.repo_id,
                 &file.rel_path,
                 &file.diff_fingerprint,
-                !file.reviewed,
+                next_reviewed,
             );
+        }
+        if next_reviewed && auto_stage && (!file.staged || file.unstaged) {
+            let wt = PathBuf::from(&file.worktree_path);
+            let rel = file.rel_path.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move { run_git_locked(&wt, &["add", "--", &rel], &[], None) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reload_bundle(cx);
+                });
+            })
+            .detach();
+            return;
         }
         self.reload_bundle(cx);
     }
@@ -975,7 +1106,11 @@ impl AiReviewView {
     ) {
         let Some(bundle) = self.bundle.clone() else { return };
         let key_set: BTreeSet<(String, String)> = keys.into_iter().collect();
-        let db_path = self.state_entity.read(cx).db_path.clone();
+        let (db_path, auto_stage) = {
+            let s = self.state_entity.read(cx);
+            (s.db_path.clone(), s.settings.review_auto_stage_on_reviewed)
+        };
+        let mut to_stage: Vec<(PathBuf, String)> = Vec::new();
         if let Ok(store) = ReviewStore::open(&db_path) {
             for g in &bundle.groups {
                 for f in &g.files {
@@ -988,16 +1123,37 @@ impl AiReviewView {
                             &f.diff_fingerprint,
                             reviewed,
                         );
+                        if reviewed && auto_stage && (!f.staged || f.unstaged) {
+                            to_stage.push((PathBuf::from(&f.worktree_path), f.rel_path.clone()));
+                        }
                     }
                 }
             }
         }
-        let msg = if reviewed {
+        let msg = if reviewed && !to_stage.is_empty() {
+            format!("已标记目录下 {} 个文件为已审并自动暂存", key_set.len())
+        } else if reviewed {
             format!("已标记目录下 {} 个文件为已审", key_set.len())
         } else {
             format!("已取消目录下 {} 个文件的已审状态", key_set.len())
         };
         let _ = self.context.window.notify(msg, cx);
+        if !to_stage.is_empty() {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .spawn(async move {
+                        for (wt, rel) in to_stage {
+                            let _ = run_git_locked(&wt, &["add", "--", &rel], &[], None);
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reload_bundle(cx);
+                });
+            })
+            .detach();
+            return;
+        }
         self.reload_bundle(cx);
     }
 
@@ -1468,6 +1624,7 @@ impl AiReviewView {
             "escape" => {
                 let any_open = self.show_commit_drawer
                     || self.show_praxis_drawer
+                    || self.show_docs_drawer
                     || self.show_risk_audit
                     || self.show_readiness_drawer
                     || self.show_file_history
@@ -1476,6 +1633,7 @@ impl AiReviewView {
                     cx.stop_propagation();
                     self.show_commit_drawer = false;
                     self.show_praxis_drawer = false;
+                    self.show_docs_drawer = false;
                     self.show_risk_audit = false;
                     self.show_readiness_drawer = false;
                     self.show_file_history = false;
@@ -1487,17 +1645,155 @@ impl AiReviewView {
         }
     }
 
-    /// Fill the commit message box with an AI-synthesized Conventional Commit draft.
+    pub(super) fn open_req_doc_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.selected_doc_path = Some(path.clone());
+        self.selected_doc_preview = None;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let content = cx
+                .background_executor()
+                .spawn(async move { read_requirement_doc_preview(&path, 32 * 1024) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.selected_doc_preview = Some(match content {
+                    Ok((txt, truncated)) => {
+                        if truncated {
+                            format!("{txt}\n\n…（文档较大，已截断预览，点击右上角「编辑」查看完整文件）")
+                        } else {
+                            txt
+                        }
+                    }
+                    Err(e) => format!("读取文档失败：{e}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn launch_default_agent_on_worktree(
+        &mut self,
+        with_handoff_clipboard: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.state_entity.read(cx).settings.default_ai_agent().cloned() else {
+            let _ = self.context.window.notify("尚未启用任何外部 AI Agent（请前往「智能审阅与 AI」设置）", cx);
+            return;
+        };
+        let target_dir = self
+            .current_file()
+            .map(|f| PathBuf::from(&f.worktree_path))
+            .unwrap_or_else(|| self.context.repository.workdir().to_path_buf());
+        let prompt = if with_handoff_clipboard {
+            self.copy_feedback_prompt(cx);
+            self.bundle
+                .as_ref()
+                .map(|b| format!("请阅读剪贴板中的 {} 审阅交接包并处理待解决批注", b.req_id))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let ext_term = self.state_entity.read(cx).settings.external_terminal_app.clone();
+        match agent.mode {
+            AiAgentLaunchMode::InteractiveTerminal | AiAgentLaunchMode::CliPrompt => {
+                let cmd = gitspace_workspace::format_agent_command_line(
+                    &agent,
+                    &target_dir,
+                    if prompt.is_empty() { None } else { Some(prompt.as_str()) },
+                );
+                if self
+                    .context
+                    .window
+                    .open_terminal_with_command(&self.context.repository, &target_dir, &cmd, cx)
+                    .is_ok()
+                {
+                    let _ = self
+                        .context
+                        .window
+                        .notify(format!("已在内置终端启动 {}（{}）", agent.name, cmd), cx);
+                    return;
+                }
+                match launch_agent_externally(&agent, &target_dir, (!prompt.is_empty()).then_some(prompt.as_str()), &ext_term) {
+                    Ok(msg) => {
+                        let _ = self.context.window.notify(msg, cx);
+                    }
+                    Err(e) => {
+                        let _ = self.context.window.notify(format!("启动 {} 失败：{e}", agent.name), cx);
+                    }
+                }
+            }
+            AiAgentLaunchMode::DesktopApp => {
+                match launch_agent_externally(&agent, &target_dir, (!prompt.is_empty()).then_some(prompt.as_str()), &ext_term) {
+                    Ok(msg) => {
+                        let _ = self.context.window.notify(msg, cx);
+                    }
+                    Err(e) => {
+                        let _ = self.context.window.notify(format!("启动 {} 失败：{e}", agent.name), cx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fill the commit message box with a configurable-template draft (and optionally refine via configured CLI Agent).
     fn fill_ai_commit_draft(&mut self, cx: &mut Context<Self>) {
-        let Some(ref bundle) = self.bundle else { return };
-        let cur_repo = self.current_file().map(|f| f.repo_id.as_str());
-        let draft = generate_commit_message_draft(bundle, cur_repo);
+        let Some(bundle) = self.bundle.clone() else { return };
+        let cur_repo = self.current_file().map(|f| f.repo_id.clone());
+        let (template, use_agent, agent_opt) = {
+            let s = self.state_entity.read(cx);
+            (
+                s.settings.active_commit_template(),
+                s.settings.use_ai_agent_for_commit_msg,
+                s.settings.default_ai_agent().cloned(),
+            )
+        };
+        let draft = generate_commit_message_with_template(
+            &bundle,
+            cur_repo.as_deref(),
+            &template,
+            None,
+        );
         self.commit_msg_input
             .update(cx, |inp, cx| inp.set_text(draft.full_message.clone(), cx));
         let _ = self
             .context
             .window
-            .notify(format!("已生成提交说明：{}", draft.subject), cx);
+            .notify(format!("已按配置模板生成提交说明：{}", draft.subject), cx);
+
+        if use_agent {
+            if let Some(agent) = agent_opt.filter(|a| a.mode == AiAgentLaunchMode::CliPrompt) {
+                let cwd = self
+                    .current_file()
+                    .map(|f| PathBuf::from(&f.worktree_path))
+                    .unwrap_or_else(|| self.context.repository.workdir().to_path_buf());
+                let prompt = format!(
+                    "请基于以下变更生成简洁规范的中文 Git 提交说明（仅输出提交说明本身，不要 Markdown 代码块）。\n要求模板：{template}\n需求：{} {}\n当前参考草稿：\n{}",
+                    bundle.req_id, bundle.title, draft.full_message
+                );
+                let agent_name = agent.name.clone();
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { run_agent_prompt_cli(&agent, &cwd, &prompt) })
+                        .await;
+                    if let Ok(generated) = res {
+                        let cleaned = generated.trim().trim_matches('`').trim().to_string();
+                        if !cleaned.is_empty() {
+                            let _ = this.update(cx, |this, cx| {
+                                this.commit_msg_input
+                                    .update(cx, |inp, cx| inp.set_text(cleaned, cx));
+                                let _ = this
+                                    .context
+                                    .window
+                                    .notify(format!("已由 {agent_name} 润色提交说明"), cx);
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
         cx.notify();
     }
 
@@ -1537,7 +1833,7 @@ impl AiReviewView {
             let _ = self
                 .context
                 .window
-                .notify(format!("[{}] 未在 praxis.toml 中配置编译校验命令", cur.repo_id), cx);
+                .notify(format!("[{}] 未在工作区清单中配置编译校验命令", cur.repo_id), cx);
             return;
         };
         self.is_busy_op = true;

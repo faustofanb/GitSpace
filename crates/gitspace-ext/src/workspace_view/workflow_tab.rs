@@ -69,9 +69,9 @@ impl AiWorkspaceView {
                     _ => theme.colors.status.info,
                 };
                 let src_label = if req.source == "praxis_legacy" {
-                    "Praxis"
+                    "外部账本"
                 } else {
-                    "v2"
+                    "本地"
                 };
 
                 req_list = req_list.child(
@@ -101,6 +101,9 @@ impl AiWorkspaceView {
                             this.wf_show_create_form = false;
                             this.wf_preview = None;
                             this.wf_cmd_target_repo = None;
+                            this.wf_selected_doc = None;
+                            this.wf_selected_doc_preview = None;
+                            this.reload_selected_req_docs_async(cx);
                             cx.notify();
                         }))
                         .child(
@@ -243,7 +246,7 @@ impl AiWorkspaceView {
                         div()
                             .text_size(theme.ui_text(11.0))
                             .text_color(theme.colors.foreground.secondary)
-                            .child("已兼容显示历史 Praxis 需求"),
+                            .child("已兼容显示外部历史账本需求"),
                     )
                     .child(design::compact_action(
                         "wf_import_all_praxis",
@@ -252,7 +255,7 @@ impl AiWorkspaceView {
                         false,
                         false,
                         false,
-                        Some("幂等导入历史 .praxis/workspace.db 至轻量 GitSpace 账本".into()),
+                        Some("幂等导入外部兼容账本记录至本地 GitSpace 工作流账本".into()),
                         theme,
                         cx,
                         |this, _, _, cx| this.import_praxis_async(None, cx),
@@ -287,7 +290,7 @@ impl AiWorkspaceView {
                         div()
                             .text_size(theme.ui_text(11.5))
                             .text_color(theme.colors.foreground.secondary)
-                            .child("自动按日期生成防冲突 REQ-YYYYMMDD-NNN（同时扫描本地账本与历史 Praxis 避免重号）。"),
+                            .child("自动按日期生成防冲突 REQ-YYYYMMDD-NNN（同时扫描本地账本与外部兼容账本避免重号）。"),
                     )
                     .child(self.wf_new_short_input.clone())
                     .child(self.wf_new_domains_input.clone())
@@ -416,7 +419,7 @@ impl AiWorkspaceView {
                     false,
                     false,
                     false,
-                    Some("将此历史 Praxis 需求导入本地 GitSpace 账本".into()),
+                    Some("将此外部历史账本需求导入本地 GitSpace 工作流账本".into()),
                     theme,
                     cx,
                     move |this, _, _, cx| this.import_praxis_async(Some(rid_imp.clone()), cx),
@@ -475,6 +478,189 @@ impl AiWorkspaceView {
             }
             right_pane = right_pane.child(head_card);
 
+            // Card 1.5: Requirement Associated Documents (Artifacts, Migrations, Test Reports, Docs)
+            if settings.requirement_docs.enabled {
+                let doc_cnt = self.wf_req_docs.len();
+                let mut docs_card = design::flat_card(theme).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(theme.ui_text(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.colors.foreground.emphasis)
+                                .child(svg_icon("icons/file.svg", theme.colors.accent.foreground, px(13.5)))
+                                .child(format!("需求关联文档 ({doc_cnt})")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(design::compact_action(
+                                    "wf_docs_reload_btn",
+                                    Some("icons/refresh.svg"),
+                                    "重新扫描",
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    theme,
+                                    cx,
+                                    |this, _, _, cx| this.reload_selected_req_docs_async(cx),
+                                ))
+                                .child(design::compact_action(
+                                    "wf_docs_settings_btn",
+                                    Some("icons/cog.svg"),
+                                    "检索规则",
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    theme,
+                                    cx,
+                                    |this, _, _, cx| {
+                                        if let Ok(cid) = extension_id().contribution(SETTINGS_WORKFLOW_PAGE) {
+                                            let _ = this.context.window.open_settings_at(
+                                                SettingsTarget::Extension(cid),
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )),
+                        ),
+                );
+                if self.wf_req_docs.is_empty() {
+                    docs_card = docs_card.child(
+                        div()
+                            .text_size(theme.ui_text(11.5))
+                            .text_color(theme.colors.foreground.secondary)
+                            .child("未在当前配置的目录规则中发现该需求的文档产物（支持自定义目录与扩展名）。"),
+                    );
+                } else {
+                    let mut chips = div()
+                        .id("wf_req_docs_chips")
+                        .max_h(px(72.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_wrap();
+                    for (d_idx, doc) in self.wf_req_docs.iter().enumerate() {
+                        let is_sel = self.wf_selected_doc.as_ref() == Some(&doc.abs_path);
+                        let p_click = doc.abs_path.clone();
+                        let lbl = format!("[{}] {}", doc.category.label_zh(), doc.name);
+                        chips = chips.child(design::compact_action(
+                            format!("wf_req_doc_{d_idx}"),
+                            Some("icons/file.svg"),
+                            lbl,
+                            false,
+                            is_sel,
+                            false,
+                            Some(doc.rel_path.clone().into()),
+                            theme,
+                            cx,
+                            move |this, _, _, cx| this.open_wf_doc_preview(p_click.clone(), cx),
+                        ));
+                    }
+                    docs_card = docs_card.child(chips);
+
+                    if let Some(sel_doc_path) = self.wf_selected_doc.clone() {
+                        let p_edit = sel_doc_path.clone();
+                        let p_finder = sel_doc_path.clone();
+                        let ed_app = settings.external_editor_app.clone();
+                        let preview = self
+                            .wf_selected_doc_preview
+                            .clone()
+                            .unwrap_or_else(|| "正在读取文档预览…".to_string());
+                        docs_card = docs_card.child(
+                            div()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.colors.stroke.subtle)
+                                .bg(theme.colors.surface.canvas)
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(5.0))
+                                        .border_b_1()
+                                        .border_color(theme.colors.stroke.subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(theme.ui_text(11.0))
+                                                .text_color(theme.colors.foreground.secondary)
+                                                .child(sel_doc_path.display().to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(design::compact_action(
+                                                    "wf_doc_edit_ext",
+                                                    Some("icons/open_external.svg"),
+                                                    "编辑",
+                                                    false,
+                                                    false,
+                                                    false,
+                                                    Some(format!("用 {} 打开", app_display_name(&ed_app)).into()),
+                                                    theme,
+                                                    cx,
+                                                    move |_, _, _, _| {
+                                                        let _ = open_in_external_app(&ed_app, &p_edit);
+                                                    },
+                                                ))
+                                                .child(design::compact_action(
+                                                    "wf_doc_finder",
+                                                    Some("icons/folder.svg"),
+                                                    "访达",
+                                                    false,
+                                                    false,
+                                                    false,
+                                                    None,
+                                                    theme,
+                                                    cx,
+                                                    move |_, _, _, _| {
+                                                        let _ = std::process::Command::new("open")
+                                                            .arg("-R")
+                                                            .arg(&p_finder)
+                                                            .spawn();
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("wf_req_doc_preview_body")
+                                        .max_h(px(220.0))
+                                        .overflow_y_scroll()
+                                        .p_2()
+                                        .text_size(theme.ui_text(11.5))
+                                        .text_color(theme.colors.foreground.primary)
+                                        .child(preview),
+                                ),
+                        );
+                    }
+                }
+                right_pane = right_pane.child(docs_card);
+            }
+
             // Card 2: Bound Worktrees + Embedded/External Terminal & Command Runner
             let mut wt_card = design::flat_card(theme).child(
                 div()
@@ -528,6 +714,8 @@ impl AiWorkspaceView {
                         .unwrap_or("default");
                     let ed_app = resolve_editor_for_repo_kind(&settings, repo_kind);
                     let wt_dir_ed = wt.worktree_path.clone();
+                    let wt_dir_agent = wt.worktree_path.clone();
+                    let default_agent_name = settings.default_ai_agent().map(|a| a.name.clone());
 
                     wt_card = wt_card.child(
                         div()
@@ -607,6 +795,22 @@ impl AiWorkspaceView {
                                             cx.notify();
                                         },
                                     ))
+                                    .when_some(default_agent_name, |d, agent_lbl| {
+                                        d.child(design::compact_action(
+                                            format!("wf_wt_agent_{idx}"),
+                                            Some("icons/terminal.svg"),
+                                            agent_lbl.clone(),
+                                            false,
+                                            false,
+                                            false,
+                                            Some(format!("在该工作树中启动 {agent_lbl}").into()),
+                                            theme,
+                                            cx,
+                                            move |this, _, _, cx| {
+                                                this.launch_agent_for_dir(wt_dir_agent.clone(), cx);
+                                            },
+                                        ))
+                                    })
                                     .child(design::icon_toolbar_btn(
                                         format!("wf_wt_term_{idx}"),
                                         "icons/terminal.svg",

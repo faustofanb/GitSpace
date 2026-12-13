@@ -4,6 +4,7 @@
 //! three-tier branch taxonomy with multi-customer remote filtering, safe local-template
 //! synchronization, release cherry-pick/revert matrix tracking, and worktree hygiene.
 
+pub mod ai_agent;
 pub mod apps;
 pub mod config;
 pub mod error;
@@ -13,11 +14,16 @@ pub mod hygiene;
 pub mod matrix;
 pub mod ops;
 pub mod praxis;
+pub mod req_docs;
 pub mod scanner;
 pub mod settings;
 pub mod sync;
 pub mod taxonomy;
 
+pub use ai_agent::{
+    DetectedAgent, detect_configured_agents, format_agent_command_line, launch_agent_externally,
+    resolve_agent_executable, run_agent_prompt_cli,
+};
 pub use apps::{
     LocalApp, LocalAppCategory, app_display_name, discover_local_apps, discover_local_apps_in_dirs,
     open_path_with_app, resolve_editor_for_repo_kind, run_command_in_external_terminal,
@@ -62,12 +68,18 @@ pub use ops::{
     read_file_at_ref, revert_commits, run_custom_command, save_stash, search_workspace_commits,
     stage_all, stash_action, unstage_all,
 };
+pub use req_docs::{
+    RequirementDocCategory, RequirementDocItem, discover_requirement_docs,
+    read_requirement_doc_preview,
+};
 pub use settings::{
-    BackdropFit, BackdropFrost, BackdropSettings, BranchVisibilityRule, CommandPreset,
-    CommandPresetScope, CommandRunTarget, CompoundCommandGroup, CompoundCommandStep,
-    DefaultDiffLayout, FileListGrouping, GitSpaceSettings, LayoutPreferences, PullMode,
-    ResolvedCommandPreset, SidebarDensity, SidebarReqTitleMode, TaskAggregationMode,
-    TaskAggregationRule, WorkflowConfigRule,
+    AiAgentLaunchMode, AiAgentProfile, BackdropFit, BackdropFrost, BackdropSettings,
+    BranchVisibilityRule, CommandPreset, CommandPresetScope, CommandRunTarget,
+    CommitMessagePreset, CompoundCommandGroup, CompoundCommandStep, DefaultDiffLayout,
+    DiffHighlightMode, FileListGrouping, GitSpaceSettings, LayoutPreferences,
+    OpenTargetWindowMode, PullMode, RequirementDocConfig, ResolvedCommandPreset, SidebarDensity,
+    SidebarReqTitleMode, TaskAggregationMode, TaskAggregationRule, WorkflowConfigRule,
+    WorkspaceDefaultView,
 };
 pub use taxonomy::{
     BranchRole, BranchTaxonomy, ClassifiedBranch, classify_repo_branches,
@@ -858,5 +870,104 @@ template_branches = ["auto/test"]
         assert!(loaded.backdrop.has_source());
         let resolved = loaded.backdrop.resolved_image_path().unwrap();
         assert!(resolved.ends_with("Pictures/wallpaper.png"));
+    }
+
+    #[test]
+    fn discovers_requirement_docs_and_prefers_gitspace_toml() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_repo(&root.join("svc-a"), "main");
+
+        // Write both praxis.toml and gitspace.toml; native gitspace.toml must win.
+        fs::write(
+            root.join("praxis.toml"),
+            "schema_version = 3\n[workspace]\nid = \"legacy\"\nname = \"Legacy\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("gitspace.toml"),
+            "schema_version = 3\n[workspace]\nid = \"native\"\nname = \"NativeWS\"\n[[systems]]\nid = \"s\"\nname = \"S\"\n[[systems.repositories]]\nid = \"svc\"\nname = \"Service\"\nkind = \"rust\"\npath = \"svc-a\"\n",
+        )
+        .unwrap();
+        let cfg = WorkspaceConfig::load_from_dir(root).unwrap();
+        assert_eq!(cfg.id, "native");
+        assert_eq!(cfg.name, "NativeWS");
+
+        // Populate requirement artifact docs + migration SQL + worktree doc.
+        let req_id = "REQ-20261213-001";
+        fs::create_dir_all(root.join(format!(".gitspace/artifacts/{req_id}/code-change"))).unwrap();
+        fs::create_dir_all(root.join(format!(".praxis/artifacts/{req_id}/database-migration")))
+            .unwrap();
+        fs::create_dir_all(root.join("产出物")).unwrap();
+        fs::write(
+            root.join(format!(".gitspace/artifacts/{req_id}/code-change/summary.md")),
+            "# 变更说明\n新增多行提交消息支持\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!(".praxis/artifacts/{req_id}/database-migration/V1__init.sql")),
+            "ALTER TABLE t ADD COLUMN x INT;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("产出物/{req_id}_验收清单.md")),
+            "- [x] 验收通过\n",
+        )
+        .unwrap();
+
+        let docs = discover_requirement_docs(
+            root,
+            req_id,
+            None,
+            &[],
+            &RequirementDocConfig::default(),
+        );
+        assert_eq!(docs.len(), 3);
+        assert!(docs.iter().any(|d| d.category == RequirementDocCategory::CodeChange));
+        assert!(docs.iter().any(|d| d.category == RequirementDocCategory::DatabaseMigration));
+        let (preview, _truncated) = read_requirement_doc_preview(&docs[0].abs_path, 4096).unwrap();
+        assert!(!preview.is_empty());
+    }
+
+    #[test]
+    fn persists_v2_review_window_and_agent_settings() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let mut s = GitSpaceSettings::default();
+        assert!(s.commit_message_multiline);
+        assert!(s.review_auto_stage_on_reviewed);
+        assert!(!s.review_show_stage_button_in_footer);
+        assert!(s.review_highlight_staged_files);
+        assert_eq!(s.diff_highlight_mode, DiffHighlightMode::FullLineAndWord);
+        assert_eq!(s.repo_open_window_mode, OpenTargetWindowMode::CurrentWindowTab);
+        assert_eq!(s.workspace_open_window_mode, OpenTargetWindowMode::CurrentWindowTab);
+        assert!(s.workspace_tab_use_root_label);
+        assert!(s.ai_agents.iter().any(|a| a.id == "codex"));
+        assert!(s.ai_agents.iter().any(|a| a.id == "antigravity"));
+        assert!(s.ai_agents.iter().any(|a| a.id == "dsh"));
+
+        s.diff_highlight_mode = DiffHighlightMode::FullLineOnly;
+        s.repo_open_window_mode = OpenTargetWindowMode::NewWindow;
+        s.commit_message_preset = CommitMessagePreset::MultilineDetailed;
+        s.upsert_ai_agent(AiAgentProfile {
+            id: "my-cli".to_string(),
+            name: "My CLI".to_string(),
+            command: "my-cli".to_string(),
+            args_template: "ask {prompt}".to_string(),
+            mode: AiAgentLaunchMode::CliPrompt,
+            enabled: true,
+        });
+        s.default_ai_agent_id = "my-cli".to_string();
+        s.save_to(&cfg_path).unwrap();
+
+        let loaded = GitSpaceSettings::load_from(&cfg_path);
+        assert_eq!(loaded.diff_highlight_mode, DiffHighlightMode::FullLineOnly);
+        assert_eq!(loaded.repo_open_window_mode, OpenTargetWindowMode::NewWindow);
+        assert_eq!(loaded.commit_message_preset, CommitMessagePreset::MultilineDetailed);
+        let agent = loaded.default_ai_agent().unwrap();
+        assert_eq!(agent.id, "my-cli");
+        let cmdline = format_agent_command_line(agent, tmp.path(), Some("review diff"));
+        assert!(cmdline.contains("my-cli"));
+        assert!(cmdline.contains("review diff"));
     }
 }

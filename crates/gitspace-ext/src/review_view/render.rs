@@ -4,13 +4,25 @@ impl Render for AiReviewView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.context.window.theme(cx);
         let workdir = self.context.repository.workdir().to_path_buf();
-        let (task_count, external_editor) = {
+        let (
+            task_count,
+            external_editor,
+            req_docs_enabled,
+            highlight_staged,
+            commit_preset_label,
+        ) = {
             let s = self.state_entity.read(cx);
             let cnt = s
                 .workspace_for_path(&workdir)
                 .map(|ws| ws.overview.active_tasks.len())
                 .unwrap_or(0);
-            (cnt, s.settings.external_editor_app.clone())
+            (
+                cnt,
+                s.settings.external_editor_app.clone(),
+                s.settings.requirement_docs.enabled,
+                s.settings.review_highlight_staged_files,
+                s.settings.commit_message_preset.label_zh(),
+            )
         };
 
         // 1. Single 36px calm top command bar (zero wrapping, zero duplicate tabs).
@@ -97,11 +109,35 @@ impl Render for AiReviewView {
                 false,
                 self.show_praxis_drawer,
                 false,
-                Some("展开 / 收起 Praxis 需求描述、约束、实施计划与关联工作树".into()),
+                Some("展开 / 收起需求描述、约束、实施计划与关联工作树".into()),
                 theme,
                 cx,
                 |this, _, _, cx| {
                     this.show_praxis_drawer = !this.show_praxis_drawer;
+                    cx.notify();
+                },
+            ));
+        }
+
+        if req_docs_enabled && self.bundle.is_some() {
+            let doc_cnt = self.req_docs.len();
+            let doc_lbl = if doc_cnt > 0 {
+                format!("文档 ({doc_cnt})")
+            } else {
+                "文档".to_string()
+            };
+            left_cluster = left_cluster.child(design::compact_action(
+                "toggle_req_docs_drawer",
+                Some("icons/file.svg"),
+                doc_lbl,
+                false,
+                self.show_docs_drawer,
+                false,
+                Some("查看当前需求的关联文档、变更说明、数据库迁移与测试报告".into()),
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.show_docs_drawer = !this.show_docs_drawer;
                     cx.notify();
                 },
             ));
@@ -292,8 +328,14 @@ impl Render for AiReviewView {
 
             left_panel = left_panel.child(search_row);
 
-            // Quiet borderless review progress strip.
+            // Quiet borderless review progress strip (reviewed + staged counts).
             if let Some(ref bundle) = self.bundle {
+                let staged_total: usize = bundle
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.files.iter())
+                    .filter(|f| f.staged)
+                    .count();
                 let pct = if bundle.total_files == 0 {
                     0.0
                 } else {
@@ -334,7 +376,19 @@ impl Render for AiReviewView {
                                                     theme.colors.accent.foreground
                                                 })
                                                 .child(format!("{:.0}%", pct * 100.0)),
-                                        ),
+                                        )
+                                        .when(staged_total > 0, |d| {
+                                            d.child(
+                                                div()
+                                                    .px(px(4.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.colors.status.success.background)
+                                                    .text_size(theme.ui_text(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.colors.status.success.foreground)
+                                                    .child(format!("已暂 {staged_total}")),
+                                            )
+                                        }),
                                 )
                                 .child(design::diff_delta_text(
                                     bundle.total_insertions,
@@ -625,6 +679,8 @@ impl Render for AiReviewView {
 
                                         let row_bg = if is_selected {
                                             theme.colors.accent.solid.opacity(if theme.is_dark { 0.18 } else { 0.12 })
+                                        } else if file.staged && highlight_staged {
+                                            theme.colors.status.success.background.opacity(if theme.is_dark { 0.24 } else { 0.34 })
                                         } else {
                                             theme.colors.surface.canvas.opacity(0.0)
                                         };
@@ -691,7 +747,7 @@ impl Render for AiReviewView {
                                                     );
                                                 }),
                                             )
-                                            .when(is_selected, |d| {
+                                            .when(is_selected || (file.staged && highlight_staged), |d| {
                                                 d.child(
                                                     div()
                                                         .absolute()
@@ -700,7 +756,11 @@ impl Render for AiReviewView {
                                                         .bottom(px(4.5))
                                                         .w(px(2.5))
                                                         .rounded(px(999.0))
-                                                        .bg(theme.colors.accent.solid),
+                                                        .bg(if is_selected {
+                                                            theme.colors.accent.solid
+                                                        } else {
+                                                            theme.colors.status.success.foreground.opacity(0.78)
+                                                        }),
                                                 )
                                             })
                                             .child(guides)
@@ -795,7 +855,23 @@ impl Render for AiReviewView {
                                                         file.deletions,
                                                         theme,
                                                     ))
-                                                    .when(file.staged, |d| {
+                                                    .when(file.staged && highlight_staged, |d| {
+                                                        let badge_txt = if file.unstaged { "部暂" } else { "已暂" };
+                                                        d.child(
+                                                            div()
+                                                                .px(px(4.0))
+                                                                .py(px(0.5))
+                                                                .rounded(px(3.5))
+                                                                .bg(theme.colors.status.success.background)
+                                                                .border_1()
+                                                                .border_color(theme.colors.status.success.foreground.opacity(0.32))
+                                                                .text_size(theme.ui_text(9.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme.colors.status.success.foreground)
+                                                                .child(badge_txt),
+                                                        )
+                                                    })
+                                                    .when(file.staged && !highlight_staged, |d| {
                                                         d.child(design::status_dot(
                                                             theme.colors.status.success.foreground,
                                                             5.0,
@@ -841,6 +917,8 @@ impl Render for AiReviewView {
 
                                 let row_bg = if is_selected {
                                     theme.colors.accent.solid.opacity(if theme.is_dark { 0.18 } else { 0.12 })
+                                } else if file.staged && highlight_staged {
+                                    theme.colors.status.success.background.opacity(if theme.is_dark { 0.24 } else { 0.34 })
                                 } else {
                                     theme.colors.surface.canvas.opacity(0.0)
                                 };
@@ -886,6 +964,8 @@ impl Render for AiReviewView {
                                             .rounded(px(999.0))
                                             .bg(if is_selected {
                                                 theme.colors.accent.solid
+                                            } else if file.staged && highlight_staged {
+                                                theme.colors.status.success.foreground.opacity(0.78)
                                             } else {
                                                 theme.colors.surface.canvas.opacity(0.0)
                                             }),
@@ -974,7 +1054,23 @@ impl Render for AiReviewView {
                                                                 file.deletions,
                                                                 theme,
                                                             ))
-                                                            .when(file.staged, |d| {
+                                                            .when(file.staged && highlight_staged, |d| {
+                                                                let badge_txt = if file.unstaged { "部暂" } else { "已暂" };
+                                                                d.child(
+                                                                    div()
+                                                                        .px(px(4.0))
+                                                                        .py(px(0.5))
+                                                                        .rounded(px(3.5))
+                                                                        .bg(theme.colors.status.success.background)
+                                                                        .border_1()
+                                                                        .border_color(theme.colors.status.success.foreground.opacity(0.32))
+                                                                        .text_size(theme.ui_text(9.0))
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(theme.colors.status.success.foreground)
+                                                                        .child(badge_txt),
+                                                                )
+                                                            })
+                                                            .when(file.staged && !highlight_staged, |d| {
                                                                 d.child(design::status_dot(
                                                                     theme.colors.status.success.foreground,
                                                                     5.0,
@@ -1136,7 +1232,7 @@ impl Render for AiReviewView {
                     false,
                     true,
                     false,
-                    Some("结合 Praxis 需求与改动文件自动生成提交说明".into()),
+                    Some(format!("按配置模板（{commit_preset_label}）生成提交说明").into()),
                     theme,
                     cx,
                     |this, _, _, cx| this.fill_ai_commit_draft(cx),
@@ -1175,9 +1271,47 @@ impl Render for AiReviewView {
                         )),
                 );
 
+                let commit_input_wrap = if self.commit_msg_multiline {
+                    div()
+                        .w_full()
+                        .h(px(78.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.colors.stroke.default)
+                        .bg(theme.colors.surface.input)
+                        .overflow_hidden()
+                        .child(self.commit_msg_input.clone())
+                } else {
+                    div().w_full().child(self.commit_msg_input.clone())
+                };
                 drawer = drawer
                     .child(chip_row)
-                    .child(self.commit_msg_input.clone())
+                    .child(commit_input_wrap)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(theme.ui_text(10.0))
+                            .text_color(theme.colors.foreground.secondary)
+                            .child(format!("格式：{commit_preset_label}"))
+                            .child(
+                                div()
+                                    .id("open_commit_fmt_settings")
+                                    .cursor_pointer()
+                                    .text_color(theme.colors.accent.foreground)
+                                    .hover_style(move |s| s.underline())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Ok(cid) = extension_id().contribution(SETTINGS_REVIEW_PAGE) {
+                                            let _ = this.context.window.open_settings_at(
+                                                SettingsTarget::Extension(cid),
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child("配置模板 →"),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1301,7 +1435,267 @@ impl Render for AiReviewView {
         // 3. Right pane: Optional drawers + 1 ultra-slim contextual file ribbon + native DiffPane.
         let mut right_col = div().flex_1().min_w_0().h_full().flex().flex_col();
 
-        // Praxis Requirement Context Drawer (spec, active constraints, plan steps, bound worktrees + local app picker).
+        // Requirement Associated Documents Drawer (discovered artifacts, migrations, reports, docs).
+        if self.show_docs_drawer && req_docs_enabled {
+            let doc_count = self.req_docs.len();
+            let selected_doc = self.selected_doc_path.clone();
+            let editor_for_docs = external_editor.clone();
+            let mut doc_list = div()
+                .id("review_req_docs_list")
+                .w(px(260.0))
+                .flex_shrink_0()
+                .h_full()
+                .overflow_y_scroll()
+                .border_r_1()
+                .border_color(theme.colors.stroke.subtle)
+                .p_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            if self.req_docs.is_empty() {
+                doc_list = doc_list.child(
+                    div()
+                        .p_2()
+                        .text_size(theme.ui_text(11.0))
+                        .text_color(theme.colors.foreground.secondary)
+                        .child("未发现关联文档，可在「需求流与工作树」设置中调整检索目录。"),
+                );
+            } else {
+                for (d_idx, doc) in self.req_docs.iter().enumerate() {
+                    let is_sel = selected_doc.as_ref() == Some(&doc.abs_path);
+                    let path_click = doc.abs_path.clone();
+                    let cat_colors = match doc.category {
+                        gitspace_workspace::RequirementDocCategory::DatabaseMigration => theme.colors.status.warning,
+                        gitspace_workspace::RequirementDocCategory::TestReport => theme.colors.status.success,
+                        gitspace_workspace::RequirementDocCategory::CodeChange => theme.colors.status.info,
+                        _ => theme.colors.status.info,
+                    };
+                    doc_list = doc_list.child(
+                        div()
+                            .id(SharedString::from(format!("rev_doc_item_{d_idx}")))
+                            .w_full()
+                            .px_2()
+                            .py(px(4.5))
+                            .rounded(px(5.0))
+                            .bg(if is_sel {
+                                theme.colors.accent.solid.opacity(if theme.is_dark { 0.18 } else { 0.12 })
+                            } else {
+                                theme.colors.surface.raised.opacity(0.0)
+                            })
+                            .hover_style(move |s| s.bg(theme.hover_overlay()))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_req_doc_preview(path_click.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(theme.ui_text(11.5))
+                                            .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                            .text_color(theme.colors.foreground.primary)
+                                            .child(doc.name.clone()),
+                                    )
+                                    .child(design::semantic_pill(
+                                        doc.category.label_zh(),
+                                        cat_colors,
+                                        theme,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(theme.ui_text(10.0))
+                                    .text_color(theme.colors.foreground.secondary)
+                                    .child(doc.rel_path.clone()),
+                            ),
+                    );
+                }
+            }
+
+            let preview_text = self
+                .selected_doc_preview
+                .clone()
+                .unwrap_or_else(|| "点击左侧文档项预览内容…".to_string());
+            let mut preview_hdr = div()
+                .h(px(28.0))
+                .px_2()
+                .border_b_1()
+                .border_color(theme.colors.stroke.subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(theme.ui_text(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.colors.foreground.primary)
+                        .child(
+                            selected_doc
+                                .as_ref()
+                                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                                .unwrap_or_else(|| "文档预览".to_string()),
+                        ),
+                );
+            if let Some(sel_path) = selected_doc {
+                let p_edit = sel_path.clone();
+                let p_finder = sel_path;
+                let ed_name = editor_for_docs.clone();
+                preview_hdr = preview_hdr.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(design::compact_action(
+                            "rev_doc_open_editor",
+                            Some("icons/external_link.svg"),
+                            "编辑",
+                            false,
+                            false,
+                            false,
+                            Some(format!("用 {} 打开文档", app_display_name(&ed_name)).into()),
+                            theme,
+                            cx,
+                            move |this, _, _, cx| {
+                                let _ = open_in_external_app(&ed_name, &p_edit);
+                                let _ = this.context.window.notify("已在编辑器中打开需求文档", cx);
+                            },
+                        ))
+                        .child(design::compact_action(
+                            "rev_doc_reveal_finder",
+                            Some("icons/folder.svg"),
+                            "访达",
+                            false,
+                            false,
+                            false,
+                            Some("在访达中显示此文档".into()),
+                            theme,
+                            cx,
+                            move |_, _, _, _| {
+                                let _ = std::process::Command::new("open").arg("-R").arg(&p_finder).spawn();
+                            },
+                        )),
+                );
+            }
+
+            let docs_panel = div()
+                .w_full()
+                .h(px(230.0))
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(theme.colors.stroke.subtle)
+                .bg(theme.colors.surface.raised)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .h(px(30.0))
+                        .px_3()
+                        .border_b_1()
+                        .border_color(theme.colors.stroke.subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(theme.ui_text(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.colors.foreground.emphasis)
+                                .child(svg_icon("icons/file.svg", theme.colors.accent.foreground, px(13.0)))
+                                .child(format!("需求关联文档 ({doc_count})")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(design::compact_action(
+                                    "rev_docs_cfg_link",
+                                    Some("icons/cog.svg"),
+                                    "配置规则",
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    theme,
+                                    cx,
+                                    |this, _, _, cx| {
+                                        if let Ok(cid) = extension_id().contribution(SETTINGS_WORKFLOW_PAGE) {
+                                            let _ = this.context.window.open_settings_at(
+                                                SettingsTarget::Extension(cid),
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                ))
+                                .child(design::icon_toolbar_btn(
+                                    "close_req_docs_drawer",
+                                    "icons/generic_close.svg",
+                                    "收起需求文档面板",
+                                    false,
+                                    theme,
+                                    cx,
+                                    |this, _, _, cx| {
+                                        this.show_docs_drawer = false;
+                                        cx.notify();
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .child(doc_list)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .child(preview_hdr)
+                                .child(
+                                    div()
+                                        .id("review_req_doc_preview_scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .p_2()
+                                        .text_size(theme.ui_text(11.0))
+                                        .text_color(theme.colors.foreground.primary)
+                                        .child(preview_text),
+                                ),
+                        ),
+                );
+            right_col = right_col.child(design::smooth_enter("rev_docs_drawer_in", docs_panel));
+        }
+
+        // Requirement Context Drawer (spec, active constraints, plan steps, bound worktrees + local app picker).
         if self.show_praxis_drawer {
             if let Some(ref bundle) = self.bundle {
                 if let Some(ref praxis) = bundle.praxis {
@@ -1337,7 +1731,7 @@ impl Render for AiReviewView {
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.colors.foreground.emphasis)
-                                .child(format!("Praxis 需求 · {} {}", praxis.requirement_id, bundle.title)),
+                                .child(format!("需求详情 · {} {}", praxis.requirement_id, bundle.title)),
                         )
                         .child(design::semantic_pill(
                             praxis.status_label_zh.clone(),

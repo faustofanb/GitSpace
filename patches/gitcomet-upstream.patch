@@ -348,25 +348,49 @@ index 3004a32..9a16b94 100644
              disabled: false,
          },
 diff --git a/crates/gitcomet-ui-gpui/src/app/routing.rs b/crates/gitcomet-ui-gpui/src/app/routing.rs
-index dd19b78..68a9d46 100644
+index dd19b78..5bf056f 100644
 --- a/crates/gitcomet-ui-gpui/src/app/routing.rs
 +++ b/crates/gitcomet-ui-gpui/src/app/routing.rs
-@@ -366,6 +366,56 @@ pub(super) fn repository_entry_allowed(
+@@ -366,6 +366,111 @@ pub(super) fn repository_entry_allowed(
      false
  }
  
-+/// If `path` is a non-git aggregate workspace directory (e.g. `haomei` containing child Git repos
-+/// or `praxis.toml`), discover all immediate child Git repositories in deterministic order.
++/// If `path` is a non-git aggregate workspace directory (e.g. `haomei` containing child Git repos,
++/// `gitspace.toml`, or `praxis.toml`), discover all immediate child Git repositories in deterministic order.
 +pub(crate) fn expand_aggregate_workspace_dir(path: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
 +    if !path.is_dir() || path.join(".git").exists() {
 +        return None;
 +    }
 +    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 +    let mut ordered_from_manifest: Vec<PathBuf> = Vec::new();
-+    let manifest = canon.join("praxis.toml");
++    let manifest = if canon.join("gitspace.toml").is_file() {
++        canon.join("gitspace.toml")
++    } else {
++        canon.join("praxis.toml")
++    };
++    let mut parsed_ws_id: Option<String> = None;
++    let mut parsed_ws_name: Option<String> = None;
 +    if let Ok(raw) = std::fs::read_to_string(&manifest) {
++        let mut in_workspace_section = false;
 +        for line in raw.lines() {
 +            let trimmed = line.trim();
++            if trimmed.starts_with('[') {
++                in_workspace_section = trimmed == "[workspace]";
++                continue;
++            }
++            if in_workspace_section {
++                if let Some(rest) = trimmed.strip_prefix("id").and_then(|r| r.trim().strip_prefix('=')) {
++                    let val = rest.trim().trim_matches('"').trim_matches('\'');
++                    if !val.is_empty() {
++                        parsed_ws_id = Some(val.to_string());
++                    }
++                } else if let Some(rest) = trimmed.strip_prefix("name").and_then(|r| r.trim().strip_prefix('=')) {
++                    let val = rest.trim().trim_matches('"').trim_matches('\'');
++                    if !val.is_empty() {
++                        parsed_ws_name = Some(val.to_string());
++                    }
++                }
++            }
 +            if let Some(rest) = trimmed.strip_prefix("path") {
 +                let rest = rest.trim();
 +                if let Some(val) = rest.strip_prefix('=') {
@@ -401,14 +425,45 @@ index dd19b78..68a9d46 100644
 +    if ordered_from_manifest.is_empty() {
 +        None
 +    } else {
++        let dir_label = canon
++            .file_name()
++            .map(|n| n.to_string_lossy().to_string())
++            .unwrap_or_else(|| "workspace".to_string());
++        crate::kit::workspace_chrome::register_workspace_tab(
++            &ordered_from_manifest[0],
++            crate::kit::workspace_chrome::WorkspaceTabMeta {
++                workspace_id: parsed_ws_id.unwrap_or_else(|| dir_label.clone()),
++                workspace_name: parsed_ws_name.unwrap_or(dir_label),
++                workspace_root: canon.clone(),
++                repo_count: ordered_from_manifest.len(),
++            },
++        );
 +        Some((canon, ordered_from_manifest))
++    }
++}
++
++fn open_path_in_new_window_or_fallback(
++    cx: &mut App,
++    fallback: &GitCometWindowEntry,
++    path: PathBuf,
++) {
++    if let Some(backend) = cx
++        .try_global::<GitCometBackendGlobal>()
++        .map(|b| Arc::clone(&b.0))
++    {
++        let launch = normal_launch_config_with_initial_repository(path, None);
++        let window = open_gitcomet_window(cx, backend, &launch);
++        activate_gitcomet_window(cx, window.into());
++        cx.activate(true);
++    } else {
++        open_repository_in_window(cx, fallback, path);
 +    }
 +}
 +
  pub(crate) fn open_repository_from_view<T>(
      cx: &mut gpui::Context<T>,
      source_window_id: gpui::WindowId,
-@@ -375,6 +425,28 @@ pub(crate) fn open_repository_from_view<T>(
+@@ -375,6 +480,31 @@ pub(crate) fn open_repository_from_view<T>(
  {
      cx.defer(move |cx| {
          let path = normalize_repository_open_path(path);
@@ -418,9 +473,8 @@ index dd19b78..68a9d46 100644
 +            return;
 +        };
 +
-+        // Native aggregate directory support: open ONLY the primary child repo tab immediately
-+        // (avoids 9x simultaneous gix indexers & RAM spike); all sibling repos load asynchronously
-+        // in the GitSpace sidebar, AI Review, and Workspace Hub!
++        // Native aggregate directory support: register workspace root tab metadata and open
++        // in the current window as a side-by-side workspace tab (or in a new window if configured).
 +        if let Some((_ws_root, children)) = expand_aggregate_workspace_dir(&path) {
 +            let first = children[0].clone();
 +            if repository_entry_allowed(
@@ -429,7 +483,11 @@ index dd19b78..68a9d46 100644
 +                gitcomet_extension_api::EntryOrigin::Chooser,
 +                Some(source_window_id),
 +            ) {
-+                open_repository_in_window(cx, &source, first);
++                if crate::kit::workspace_chrome::workspace_open_in_new_window() {
++                    open_path_in_new_window_or_fallback(cx, &source, first);
++                } else {
++                    open_repository_in_window(cx, &source, first);
++                }
 +            }
 +            return;
 +        }
@@ -437,31 +495,52 @@ index dd19b78..68a9d46 100644
          if !repository_entry_allowed(
              cx,
              &path,
-@@ -383,11 +455,7 @@ pub(crate) fn open_repository_from_view<T>(
+@@ -383,9 +513,9 @@ pub(crate) fn open_repository_from_view<T>(
          ) {
              return;
          }
 -        let source = normal_gitcomet_window_by_id(cx, source_window_id)
 -            .or_else(|| find_normal_gitcomet_window(cx));
 -        if let Some(source) = source {
--            open_repository_in_window(cx, &source, path);
--        }
-+        open_repository_in_window(cx, &source, path);
++        if crate::kit::workspace_chrome::repo_open_in_new_window() {
++            open_path_in_new_window_or_fallback(cx, &source, path);
++        } else {
+             open_repository_in_window(cx, &source, path);
+         }
      });
- }
- 
-@@ -403,6 +471,11 @@ pub(crate) fn open_dropped_repository_from_view<T>(
+@@ -403,6 +533,15 @@ pub(crate) fn open_dropped_repository_from_view<T>(
      cx.defer(move |cx| {
          let path = normalize_repository_open_path(path);
          if let Some(source) = normal_gitcomet_window_by_id(cx, source_window_id) {
 +            if let Some((_ws_root, children)) = expand_aggregate_workspace_dir(&path) {
 +                let first = children[0].clone();
-+                open_repository_in_window(cx, &source, first);
++                if crate::kit::workspace_chrome::workspace_open_in_new_window() {
++                    open_path_in_new_window_or_fallback(cx, &source, first);
++                } else {
++                    open_repository_in_window(cx, &source, first);
++                }
 +                return;
 +            }
              if entry_contains_repo_path(&source, &path) {
                  // Already open here: a focus change, not an entry.
                  focus_existing_repository_window(cx, &source, &path);
+@@ -412,9 +551,13 @@ pub(crate) fn open_dropped_repository_from_view<T>(
+                 gitcomet_extension_api::EntryOrigin::Drop,
+                 Some(source_window_id),
+             ) {
+-                let _ = source
+-                    .view
+-                    .update(cx, |view, cx| view.open_dropped_repo_locally(path, cx));
++                if crate::kit::workspace_chrome::repo_open_in_new_window() {
++                    open_path_in_new_window_or_fallback(cx, &source, path);
++                } else {
++                    let _ = source
++                        .view
++                        .update(cx, |view, cx| view.open_dropped_repo_locally(path, cx));
++                }
+             }
+         }
+     });
 diff --git a/crates/gitcomet-ui-gpui/src/external_editor.rs b/crates/gitcomet-ui-gpui/src/external_editor.rs
 index 16cf69d..4b5288b 100644
 --- a/crates/gitcomet-ui-gpui/src/external_editor.rs
@@ -710,6 +789,50 @@ index d8e390c..8bae023 100644
  
          // Browser-style: when repositories are open, the repo tabs live in the
          // title bar's middle. Keep a fixed draggable strip beside them so the
+diff --git a/crates/gitcomet-ui-gpui/src/view/extension_host.rs b/crates/gitcomet-ui-gpui/src/view/extension_host.rs
+index 45ed9da..76a9ce4 100644
+--- a/crates/gitcomet-ui-gpui/src/view/extension_host.rs
++++ b/crates/gitcomet-ui-gpui/src/view/extension_host.rs
+@@ -986,6 +986,27 @@ impl WindowHostImpl for HostWindow {
+         cx: &mut App,
+     ) -> Result<WindowHost, HostError> {
+         self.live()?;
++        let is_aggregate_ws = paths.iter().any(|p| {
++            crate::kit::workspace_chrome::lookup_workspace_tab_raw(p).is_some()
++        });
++        let open_new_window = if is_aggregate_ws {
++            crate::kit::workspace_chrome::workspace_open_in_new_window()
++        } else {
++            crate::kit::workspace_chrome::repo_open_in_new_window()
++        };
++        if !open_new_window {
++            if let Some(view) = self.view.upgrade() {
++                return view.update(cx, |root, cx| {
++                    for path in paths {
++                        root.activate_or_open_repo_path(path, cx);
++                    }
++                    root.extension_window
++                        .as_ref()
++                        .map(ExtensionWindow::host)
++                        .ok_or(HostError::Unsupported)
++                });
++            }
++        }
+         crate::app::open_extension_workspace(paths, cx)
+     }
+     fn set_branch_search(
+@@ -1842,7 +1863,10 @@ impl GitCometView {
+                 cx.notify();
+             }
+             Slot::ActionBar | Slot::Navigation => self.action_bar.update(cx, |_, cx| cx.notify()),
+-            Slot::TitleBar => self.title_bar.update(cx, |_, cx| cx.notify()),
++            Slot::TitleBar => {
++                self.title_bar.update(cx, |_, cx| cx.notify());
++                self.repo_tabs_bar.update(cx, |_, cx| cx.notify());
++            }
+             Slot::Status => {
+                 self.bottom_status_bar.update(cx, |_, cx| cx.notify());
+                 if registry(cx).is_some_and(|registry| {
 diff --git a/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs b/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs
 index 1ceb520..58c6aeb 100644
 --- a/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs
@@ -882,6 +1005,22 @@ index 45db9ec..02f31d1 100644
                      // A drag cancels any running collapse animation.
                      let committed = match handle {
                          SidePane::Sidebar => this.sidebar_width,
+diff --git a/crates/gitcomet-ui-gpui/src/view/history_focus.rs b/crates/gitcomet-ui-gpui/src/view/history_focus.rs
+index 89671c8..79c350d 100644
+--- a/crates/gitcomet-ui-gpui/src/view/history_focus.rs
++++ b/crates/gitcomet-ui-gpui/src/view/history_focus.rs
+@@ -60,9 +60,9 @@ fn count(
+     }
+ }
+ 
+-/// `1 ref`, `8 refs`.
++/// `1 个引用`, `8 个引用`.
+ pub(crate) fn refs_label(count: usize) -> String {
+-    format!("{count} {}", if count == 1 { "ref" } else { "refs" })
++    format!("{count} 个引用")
+ }
+ 
+ /// What the REF header chip says after "Focus: " — the ref's own name when one
 diff --git a/crates/gitcomet-ui-gpui/src/view/history_mode.rs b/crates/gitcomet-ui-gpui/src/view/history_mode.rs
 index 499992f..746d677 100644
 --- a/crates/gitcomet-ui-gpui/src/view/history_mode.rs
@@ -1402,7 +1541,7 @@ index 8b3270b..ba2f53d 100644
      }
  
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs b/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
-index 0a7ff1e..fe0b136 100644
+index 0a7ff1e..7421541 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
 @@ -227,15 +227,15 @@ fn upstream_badge_state<'a>(
@@ -1425,18 +1564,15 @@ index 0a7ff1e..fe0b136 100644
      }
  }
  
-@@ -449,16 +449,30 @@ impl ActionBarView {
+@@ -449,16 +449,25 @@ impl ActionBarView {
      ) -> gpui::Stateful<gpui::Div> {
          let theme = AppTheme::current(cx);
          let ui_scale = crate::ui_scale::UiScale::current(cx);
-+        let track_bg = with_alpha(
-+            theme.colors.surface.panel,
-+            if theme.is_dark { 0.72 } else { 0.68 },
-+        );
-+        let track_border = with_alpha(
-+            theme.colors.stroke.subtle,
-+            if theme.is_dark { 0.60 } else { 0.72 },
-+        );
++        let track_bg = if theme.is_dark {
++            gpui::rgba(0xffffff12)
++        } else {
++            gpui::rgba(0x0f172a0d)
++        };
          let mut group = div()
              .id("repository_view_tabs")
              .debug_selector(|| "repository_view_tabs".to_string())
@@ -1444,13 +1580,11 @@ index 0a7ff1e..fe0b136 100644
              .flex_none()
              .items_center()
 -            .h_full();
-+            .h(ui_scale.px(29.0))
-+            .px(px(2.5))
++            .h(ui_scale.px(28.0))
++            .px(px(3.0))
 +            .gap(px(2.0))
-+            .rounded(px(7.5))
-+            .bg(track_bg)
-+            .border_1()
-+            .border_color(track_border);
++            .rounded(px(8.0))
++            .bg(track_bg);
          let history = (
              None,
 -            SharedString::from("History"),
@@ -1458,7 +1592,7 @@ index 0a7ff1e..fe0b136 100644
              Some(SharedString::from("icons/history.svg")),
          );
          let entries = std::iter::once(history).chain(
-@@ -509,7 +523,7 @@ impl ActionBarView {
+@@ -509,7 +518,7 @@ impl ActionBarView {
                      tab = tab.label(view.title.clone());
                  }
              }
@@ -1467,7 +1601,7 @@ index 0a7ff1e..fe0b136 100644
              None => tab = tab.icon("icons/more_vertical.svg"),
          }
          // The menu opens below the tab, so keep where it was drawn.
-@@ -530,7 +544,7 @@ impl ActionBarView {
+@@ -530,7 +539,7 @@ impl ActionBarView {
                      });
                  }),
              )
@@ -1476,7 +1610,7 @@ index 0a7ff1e..fe0b136 100644
          group.child(
              div()
                  .flex()
-@@ -871,7 +885,7 @@ impl BarItemOwner for ActionBarView {
+@@ -871,7 +880,7 @@ impl BarItemOwner for ActionBarView {
                  })
                  .min_w(badge_min_width)
                  .debug_selector(|| "worktree_badge".to_string())
@@ -1485,7 +1619,7 @@ index 0a7ff1e..fe0b136 100644
          });
  
          let branch_badge = self.active_repo().and_then(|repo| {
-@@ -885,9 +899,9 @@ impl BarItemOwner for ActionBarView {
+@@ -885,9 +894,9 @@ impl BarItemOwner for ActionBarView {
              // commits made here propagate to the base via git-annex.
              let adjusted = gitcomet_core::annex::adjusted_branch(head);
              let label: SharedString = if detached {
@@ -1497,7 +1631,7 @@ index 0a7ff1e..fe0b136 100644
              } else {
                  truncate_badge_label_to(head, badge_label_max_chars)
              };
-@@ -898,11 +912,11 @@ impl BarItemOwner for ActionBarView {
+@@ -898,11 +907,11 @@ impl BarItemOwner for ActionBarView {
              let tooltip: SharedString = if repo.is_bare() {
                  format!("HEAD: {head}\n{}", gitcomet_core::domain::WORKING_TREE_REQUIRED_MESSAGE).into()
              } else if detached {
@@ -1512,7 +1646,7 @@ index 0a7ff1e..fe0b136 100644
              };
              Some(
                  components::Button::new("branch_badge", label)
-@@ -937,16 +951,16 @@ impl BarItemOwner for ActionBarView {
+@@ -937,16 +946,16 @@ impl BarItemOwner for ActionBarView {
              let label = upstream
                  .as_deref()
                  .map(|upstream| truncate_badge_label_to(upstream, badge_label_max_chars))
@@ -1532,7 +1666,7 @@ index 0a7ff1e..fe0b136 100644
                  },
              );
              let invoker: SharedString = "upstream_badge".into();
-@@ -1000,7 +1014,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1000,7 +1009,7 @@ impl BarItemOwner for ActionBarView {
          } else {
              icon_muted
          };
@@ -1541,7 +1675,7 @@ index 0a7ff1e..fe0b136 100644
              .busy(pull_loading)
              .start_slot(if pull_loading {
                  spinner(("pull_spinner", active_repo_key), pull_color)
-@@ -1080,7 +1094,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1080,7 +1089,7 @@ impl BarItemOwner for ActionBarView {
          } else {
              icon_muted
          };
@@ -1550,7 +1684,7 @@ index 0a7ff1e..fe0b136 100644
              .busy(push_loading)
              .start_slot(if push_loading {
                  spinner(("push_spinner", active_repo_key), push_color)
-@@ -1168,7 +1182,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1168,7 +1177,7 @@ impl BarItemOwner for ActionBarView {
              .as_ref()
              .is_some_and(|id| id.as_ref() == stash_prompt_invoker.as_ref());
          let stash = div().debug_selector(|| "stash".to_string()).child(
@@ -1559,7 +1693,7 @@ index 0a7ff1e..fe0b136 100644
                  .start_slot(icon(crate::view::icons::STASH_ICON_PATH, icon_primary))
                  .style(components::ButtonStyle::Subtle)
                  .open(stash_prompt_active)
-@@ -1187,9 +1201,9 @@ impl BarItemOwner for ActionBarView {
+@@ -1187,9 +1196,9 @@ impl BarItemOwner for ActionBarView {
                      if is_bare {
                          gitcomet_core::domain::WORKING_TREE_REQUIRED_MESSAGE.into()
                      } else if can_stash {
@@ -1571,7 +1705,7 @@ index 0a7ff1e..fe0b136 100644
                      },
                  ),
          );
-@@ -1200,7 +1214,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1200,7 +1209,7 @@ impl BarItemOwner for ActionBarView {
              .as_ref()
              .is_some_and(|id| id.as_ref() == create_branch_invoker.as_ref());
          let create_branch = div().debug_selector(|| "create_branch".to_string()).child(
@@ -1580,7 +1714,7 @@ index 0a7ff1e..fe0b136 100644
                  .start_slot(icon("icons/git_branch.svg", icon_primary))
                  .style(components::ButtonStyle::Subtle)
                  .open(create_branch_active)
-@@ -1231,13 +1245,14 @@ impl BarItemOwner for ActionBarView {
+@@ -1231,13 +1240,14 @@ impl BarItemOwner for ActionBarView {
                          );
                      }
                  })
@@ -1596,7 +1730,7 @@ index 0a7ff1e..fe0b136 100644
          let tracking_actions = div()
              .id("tracking_actions")
              .debug_selector(|| "tracking_actions".to_string())
-@@ -1248,6 +1263,16 @@ impl BarItemOwner for ActionBarView {
+@@ -1248,6 +1258,16 @@ impl BarItemOwner for ActionBarView {
              .children(branch_badge)
              .children(upstream_arrow)
              .children(upstream_badge)
@@ -1613,7 +1747,19 @@ index 0a7ff1e..fe0b136 100644
              .child(pull)
              .child(push);
  
-@@ -1461,7 +1486,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1447,8 +1467,9 @@ impl BarItemOwner for ActionBarView {
+                     div()
+                         .flex_none()
+                         .w(px(1.0))
+-                        .h(scaled_px(17.0))
+-                        .bg(theme.colors.stroke.subtle),
++                        .h(scaled_px(15.0))
++                        .mx(px(2.0))
++                        .bg(with_alpha(theme.colors.stroke.subtle, 0.55)),
+                 )
+         });
+ 
+@@ -1461,7 +1482,7 @@ impl BarItemOwner for ActionBarView {
                  .active_repo_id()
                  .is_some_and(|repo| self.open_terminal_repo_ids.contains(&repo));
          let terminal = div().debug_selector(|| "terminal".to_string()).child(
@@ -1622,7 +1768,7 @@ index 0a7ff1e..fe0b136 100644
                  .start_slot(icon("icons/terminal.svg", icon_primary))
                  .style(components::ButtonStyle::Subtle)
                  .selected(terminal_is_open)
-@@ -1475,11 +1500,11 @@ impl BarItemOwner for ActionBarView {
+@@ -1475,11 +1496,11 @@ impl BarItemOwner for ActionBarView {
                  .gitcomet_tooltip(
                      theme,
                      if terminal_opens_external {
@@ -1637,7 +1783,7 @@ index 0a7ff1e..fe0b136 100644
                      },
                  ),
          );
-@@ -1515,6 +1540,8 @@ impl Render for ActionBarView {
+@@ -1515,6 +1536,8 @@ impl Render for ActionBarView {
              .justify_between()
              .px(scale.px(if dense { 4.0 } else { 8.0 }))
              .bg(theme.colors.surface.chrome)
@@ -2153,6 +2299,19 @@ index 798b1bf..7e3b3e5 100644
                  status_action_file_count(selected_staged)
              )
              .into(),
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/layout/worktree_uncommitted.rs b/crates/gitcomet-ui-gpui/src/view/panels/layout/worktree_uncommitted.rs
+index c8326b4..85f4798 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/layout/worktree_uncommitted.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/layout/worktree_uncommitted.rs
+@@ -54,7 +54,7 @@ impl DetailsPaneView {
+                     .font_weight(FontWeight::BOLD)
+                     // Not "Uncommitted changes": that is the current repo's
+                     // own row, and these are somebody else's.
+-                    .child(SharedString::from("Worktree changes")),
++                    .child(SharedString::from("工作区改动")),
+             )
+             .child(div().flex_1().min_w(px(0.0)))
+             .child({
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/main/diff_bar.rs b/crates/gitcomet-ui-gpui/src/view/panels/main/diff_bar.rs
 index b1d44b9..8a3d905 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/main/diff_bar.rs
@@ -2820,6 +2979,20 @@ index 4aa578c..ddc0b8b 100644
          let diff_bar = self.diff_bar(repo_id, window, cx);
  
          div()
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/mod.rs b/crates/gitcomet-ui-gpui/src/view/panels/mod.rs
+index 848791f..6e55b3a 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/mod.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/mod.rs
+@@ -431,6 +431,9 @@ pub(in crate::view) enum ContextMenuAction {
+     SetDiffEngineOverride {
+         engine: Option<DiffEngine>,
+     },
++    SetDiffHighlightStyle {
++        style: crate::theme::DiffHighlightStyle,
++    },
+     SetDiffRevealWhitespaceChars {
+         enabled: bool,
+     },
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/app_menu.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/app_menu.rs
 index 7767575..d5bdcef 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/popover/app_menu.rs
@@ -2899,6 +3072,26 @@ index f8402c6..66e4878 100644
  
  /// What activating a row in the branch picker does. Shared with the branch
  /// search input, whose subscription is generic over a single payload type and
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/activate.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/activate.rs
+index 3795b00..16d4220 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/activate.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/activate.rs
+@@ -799,6 +799,15 @@ impl PopoverHost {
+                     renderer.update(cx, |pane, cx| pane.set_diff_engine_override(engine, cx));
+                 });
+             }
++            ContextMenuAction::SetDiffHighlightStyle { style } => {
++                close_after_action = false;
++                restore_diff_panel_focus_after_action = true;
++                crate::theme::set_diff_highlight_style(style);
++                let renderer = self.diff_renderer.clone();
++                cx.defer(move |cx| {
++                    renderer.update(cx, |pane, cx| pane.refresh_diff_highlight_style(cx));
++                });
++            }
+             ContextMenuAction::SetDiffRevealWhitespaceChars { enabled } => {
+                 close_after_action = false;
+                 restore_diff_panel_focus_after_action = true;
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/change_tracking_settings.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/change_tracking_settings.rs
 index 96f6380..1e26b95 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/change_tracking_settings.rs
@@ -2915,7 +3108,7 @@ index 96f6380..1e26b95 100644
          ContextMenuItem::Entry {
              label: ChangeTrackingView::Combined.menu_label().into(),
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_actions.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_actions.rs
-index cbc2134..dbfce96 100644
+index cbc2134..f5851c7 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_actions.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_actions.rs
 @@ -22,14 +22,14 @@ pub(super) fn model(host: &PopoverHost, cx: &gpui::App) -> ContextMenuModel {
@@ -2944,7 +3137,32 @@ index cbc2134..dbfce96 100644
          model.items.push(ContextMenuItem::Entry {
              label: label.into(),
              icon: (pane.diff_engine_override() == engine).then_some("icons/check.svg".into()),
-@@ -59,17 +59,17 @@ fn model_for_diff_actions(
+@@ -46,6 +46,24 @@ pub(super) fn model(host: &PopoverHost, cx: &gpui::App) -> ContextMenuModel {
+             action: Box::new(ContextMenuAction::SetDiffEngineOverride { engine }),
+         });
+     }
++    model.items.push(ContextMenuItem::Separator);
++    model
++        .items
++        .push(ContextMenuItem::Header("差异高亮".into()));
++    let active_highlight = crate::theme::diff_highlight_style();
++    for style in [
++        crate::theme::DiffHighlightStyle::FullLineAndWord,
++        crate::theme::DiffHighlightStyle::FullLineOnly,
++        crate::theme::DiffHighlightStyle::WordOnly,
++    ] {
++        model.items.push(ContextMenuItem::Entry {
++            label: style.label_zh().into(),
++            icon: (active_highlight == style).then_some("icons/check.svg".into()),
++            shortcut: None,
++            disabled: false,
++            action: Box::new(ContextMenuAction::SetDiffHighlightStyle { style }),
++        });
++    }
+     model
+ }
+ 
+@@ -59,17 +77,17 @@ fn model_for_diff_actions(
      let next_mode = mode.toggled();
  
      ContextMenuModel::new(vec![
@@ -2965,7 +3183,7 @@ index cbc2134..dbfce96 100644
              icon: reveal_whitespace_chars.then_some("icons/check.svg".into()),
              shortcut: None,
              disabled: false,
-@@ -78,7 +78,7 @@ fn model_for_diff_actions(
+@@ -78,7 +96,7 @@ fn model_for_diff_actions(
              }),
          },
          ContextMenuItem::Entry {
@@ -2974,7 +3192,7 @@ index cbc2134..dbfce96 100644
              icon: word_wrap.then_some("icons/check.svg".into()),
              shortcut: None,
              disabled: false,
-@@ -87,7 +87,7 @@ fn model_for_diff_actions(
+@@ -87,7 +105,7 @@ fn model_for_diff_actions(
              }),
          },
          ContextMenuItem::Entry {
@@ -3475,11 +3693,31 @@ index 8e1de1e..d512b92 100644
          icon: Some("icons/trash.svg".into()),
          shortcut: None,
          disabled: false,
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/repository_requirements.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/repository_requirements.rs
+index 947fe36..8cec44d 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/repository_requirements.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/repository_requirements.rs
+@@ -362,6 +362,7 @@ impl PopoverHost {
+             | ContextMenuAction::SetDiffContentMode { .. }
+             | ContextMenuAction::SetDiffWhitespaceMode { .. }
+             | ContextMenuAction::SetDiffEngineOverride { .. }
++            | ContextMenuAction::SetDiffHighlightStyle { .. }
+             | ContextMenuAction::SetDiffRevealWhitespaceChars { .. }
+             | ContextMenuAction::SetDiffWordWrap { .. }
+             | ContextMenuAction::SetDiffShowLineNumbers { .. }
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/repo_tabs_bar.rs b/crates/gitcomet-ui-gpui/src/view/panels/repo_tabs_bar.rs
-index 36dd33b..166a0fb 100644
+index 36dd33b..6cfb73a 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/repo_tabs_bar.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/repo_tabs_bar.rs
-@@ -396,22 +396,51 @@ impl RepoTabsBarView {
+@@ -113,6 +113,7 @@ const REPO_TAB_FONT_SIZE_PX: f32 = 13.0;
+ const REPO_TAB_CONTENT_HEIGHT_PX: f32 = 18.0;
+ const REPO_TAB_STATUS_SIZE_PX: f32 = components::REPOSITORY_BADGE_SIZE_PX;
+ const REPO_TAB_LABEL_GAP_PX: f32 = 6.0;
++#[allow(dead_code)]
+ const REPO_TAB_CLOSE_FADE_WIDTH_PX: f32 = 16.0;
+ /// Counts above this show as `↓99+`; the tooltip keeps the exact number.
+ const REPO_TAB_INCOMING_MAX_SHOWN: usize = 99;
+@@ -396,22 +397,60 @@ impl RepoTabsBarView {
          })
      }
  
@@ -3514,6 +3752,15 @@ index 36dd33b..166a0fb 100644
 +    }
 +
      fn repo_tab_tooltip(repo: &RepoState) -> SharedString {
++        if let Some(ws) = crate::kit::workspace_chrome::lookup_workspace_tab(&repo.spec.workdir) {
++            return format!(
++                "{}（聚合工作区根目录）\n{}\n包含 {} 个子仓库 · 点击切换工作区上下文",
++                ws.workspace_name,
++                path_display::home_relative_display(&ws.workspace_root),
++                ws.repo_count
++            )
++            .into();
++        }
 +        let raw_name = path_display::repo_path_name(&repo.spec.workdir);
          if repo.feedback.missing_on_disk {
              return format!(
@@ -3537,7 +3784,7 @@ index 36dd33b..166a0fb 100644
              }
              Some(HeadTracking::Tracking {
                  branch,
-@@ -419,45 +448,35 @@ impl RepoTabsBarView {
+@@ -419,45 +458,35 @@ impl RepoTabsBarView {
                  divergence,
              }) => match divergence {
                  None => format!(
@@ -3590,28 +3837,121 @@ index 36dd33b..166a0fb 100644
              path_display::home_relative_display(&repo.spec.workdir)
          )
          .into()
-@@ -905,7 +924,10 @@ impl Render for RepoTabsBarView {
+@@ -901,11 +930,25 @@ impl Render for RepoTabsBarView {
+         self.drive_repo_tab_drag_scroll(window);
+ 
+         let tab_horizontal_padding = px(REPO_TAB_SIDE_PADDING_PX);
++        let repo_tab_ws_meta = self
++            .state
++            .repos
++            .iter()
++            .map(|repo| crate::kit::workspace_chrome::lookup_workspace_tab(&repo.spec.workdir))
++            .collect::<Vec<_>>();
+         let repo_tab_labels = self
              .state
              .repos
              .iter()
 -            .map(|repo| path_display::repo_path_name(&repo.spec.workdir))
-+            .map(|repo| {
-+                let raw = path_display::repo_path_name(&repo.spec.workdir);
-+                Self::compact_repo_tab_label(raw.as_ref())
++            .enumerate()
++            .map(|(ix, repo)| {
++                if let Some(ws) = &repo_tab_ws_meta[ix] {
++                    SharedString::from(format!("{} · {}仓", ws.workspace_id, ws.repo_count))
++                } else {
++                    let raw = path_display::repo_path_name(&repo.spec.workdir);
++                    Self::compact_repo_tab_label(raw.as_ref())
++                }
 +            })
              .collect::<Vec<_>>();
          let incoming_labels = self
              .state
-@@ -993,7 +1015,7 @@ impl Render for RepoTabsBarView {
+@@ -992,8 +1035,13 @@ impl Render for RepoTabsBarView {
+                 .filter(|drag| drag.repo_id == repo_id)
                  .map(|drag| drag.left);
  
++            let is_ws_root_tab = repo_tab_ws_meta[ix].is_some();
              let tooltip = Self::repo_tab_tooltip(repo);
 -            let close_tooltip: SharedString = "Close repository".into();
-+            let close_tooltip: SharedString = "关闭仓库".into();
++            let close_tooltip: SharedString = if is_ws_root_tab {
++                "关闭工作区标签".into()
++            } else {
++                "关闭仓库".into()
++            };
  
              let close_button = div()
                  .id(("repo_tab_close", repo_id.0))
-@@ -1342,7 +1364,7 @@ impl Render for RepoTabsBarView {
+@@ -1002,17 +1050,19 @@ impl Render for RepoTabsBarView {
+                 .items_center()
+                 .justify_center()
+                 .size(px(components::REMOVE_BUTTON_SIZE_PX))
+-                .rounded(px(theme.radii.row))
+-                // Fully cover any label ink beneath the button; the sibling
+-                // ramp transitions into this exact background.
+-                .bg(label_bg)
+-                .control_interaction(
+-                    controls::InteractionStyle::destructive(theme).on_surface(label_bg),
+-                    controls::InteractionState::default(),
+-                )
++                .rounded(px(5.0))
++                .text_color(theme.colors.foreground.secondary)
++                .hover_style(move |s| {
++                    s.bg(with_alpha(theme.colors.status.danger.foreground, 0.16))
++                        .text_color(theme.colors.status.danger.foreground)
++                })
++                .active_style(move |s| {
++                    s.bg(with_alpha(theme.colors.status.danger.foreground, 0.26))
++                        .text_color(theme.colors.status.danger.foreground)
++                })
+                 .child(svg_icon(
+                     components::REMOVE_BUTTON_ICON,
+-                    theme.colors.status.danger.foreground,
++                    theme.colors.foreground.secondary,
+                     px(components::REMOVE_BUTTON_ICON_SIZE_PX),
+                 ))
+                 .on_activate(
+@@ -1027,10 +1077,6 @@ impl Render for RepoTabsBarView {
+                 .flex()
+                 .items_center()
+                 .h(px(components::REMOVE_BUTTON_SIZE_PX))
+-                .child(
+-                    components::trailing_fade(label_bg, px(REPO_TAB_CLOSE_FADE_WIDTH_PX))
+-                        .debug_selector(move || format!("repo_tab_close_fade_{}", repo_id.0)),
+-                )
+                 .child(close_button);
+ 
+             let mut tab = components::Tab::new(("repo_tab", repo_id.0))
+@@ -1111,7 +1157,30 @@ impl Render for RepoTabsBarView {
+                                 .debug_selector(move || format!("repo_tab_incoming_{}", repo_id.0)),
+                             )
+                         })
+-                        .when(show_initials, |d| {
++                        .when(show_initials && is_ws_root_tab, |d| {
++                            d.child(
++                                div()
++                                    .size(px(REPO_TAB_STATUS_SIZE_PX))
++                                    .rounded(px(4.5))
++                                    .flex()
++                                    .items_center()
++                                    .justify_center()
++                                    .bg(if is_active {
++                                        theme.colors.accent.subtle_background
++                                    } else {
++                                        with_alpha(theme.colors.accent.subtle_background, 0.65)
++                                    })
++                                    .child(svg_icon(
++                                        "icons/folder_check.svg",
++                                        theme.colors.accent.foreground,
++                                        px(11.5),
++                                    ))
++                                    .debug_selector(move || {
++                                        format!("repo_tab_workspace_icon_{}", repo_id.0)
++                                    }),
++                            )
++                        })
++                        .when(show_initials && !is_ws_root_tab, |d| {
+                             d.child(
+                                 components::repository_initials_box(
+                                     theme,
+@@ -1342,7 +1411,7 @@ impl Render for RepoTabsBarView {
                      })
                      .debug_selector(|| "add_repo_menu".to_string())
                      .block_mouse_except_scroll()
@@ -3667,6 +4007,107 @@ index 81790c8..a07a0a1 100644
                      DiffEngineFallback::MissingSources.label()
                  )
                  .into(),
+diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/mod.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/mod.rs
+index eb78c65..6844a8e 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/mod.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/mod.rs
+@@ -1023,6 +1023,13 @@ impl DiffRenderer {
+         });
+     }
+ 
++    pub(in crate::view) fn refresh_diff_highlight_style(&mut self, cx: &mut gpui::Context<Self>) {
++        self.clear_diff_text_style_caches();
++        self.clear_diff_text_query_overlay_cache();
++        self.reset_file_diff_word_highlight_caches();
++        cx.notify();
++    }
++
+     pub(in crate::view) fn set_diff_content_mode(
+         &mut self,
+         next: DiffContentMode,
+diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/rendered_target.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/rendered_target.rs
+index a86b891..3631a3e 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/rendered_target.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/rendered_target.rs
+@@ -94,6 +94,8 @@ impl DiffRenderer {
+             return DiffContentMode::Full;
+         }
+         if self.diff_content_mode == DiffContentMode::Collapsed
++            && self.hosted_decor.is_none()
++            && !self.structural_diff_active()
+             && matches!(
+                 self.rendered_patch_diff_loadable(),
+                 Some(Loadable::NotLoaded)
+@@ -148,8 +150,10 @@ impl DiffRenderer {
+     pub(in crate::view) fn is_collapsed_diff_projection_active(&self) -> bool {
+         self.effective_diff_content_mode() == DiffContentMode::Collapsed
+             && self.current_main_diff_supports_diff_content_toggle()
+-            && self.rendered_patch_diff_cache_is_current()
+             && self.rendered_file_diff_cache_is_current()
++            && (self.rendered_patch_diff_cache_is_current()
++                || self.hosted_decor.is_some()
++                || self.structural_diff_active())
+     }
+ 
+     /// Batches a pass over the visible rows' source-backed text.
+diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/collapsed_projection.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/collapsed_projection.rs
+index 014266d..bc1e026 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/collapsed_projection.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/collapsed_projection.rs
+@@ -124,13 +124,19 @@ impl DiffRenderer {
+         }
+     }
+ 
++    pub(super) fn uses_synthetic_collapsed_hunks(&self) -> bool {
++        self.has_large_file_text_diff()
++            || self.structural_diff_active()
++            || !self.rendered_patch_diff_cache_is_current()
++    }
++
+     pub(super) fn ensure_collapsed_diff_hunks_initialized(&mut self) {
+         if !self.collapsed_diff_hunks.is_empty() {
+             self.ensure_collapsed_diff_hunk_index();
+             return;
+         }
+ 
+-        if self.has_large_file_text_diff() || self.structural_diff_active() {
++        if self.uses_synthetic_collapsed_hunks() {
+             // The Git patch addresses pointer lines. Build payload hunks from
+             // the content diff, with the usual three lines of context.
+             let blocks = match self.diff_view {
+@@ -608,7 +614,7 @@ impl DiffRenderer {
+                 .min(total_rows.saturating_sub(hunk.base_row_end_exclusive))
+                 > 0
+         };
+-        let managed = self.has_large_file_text_diff();
++        let managed = self.uses_synthetic_collapsed_hunks();
+         if !managed && !has_revealed_above && !has_revealed_below {
+             return None;
+         }
+diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/word_highlight.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/word_highlight.rs
+index 5985afb..8679490 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/word_highlight.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/word_highlight.rs
+@@ -6,6 +6,9 @@ impl DiffRenderer {
+         &mut self,
+         inline_ix: usize,
+     ) -> Arc<[Range<usize>]> {
++        if !crate::theme::diff_highlight_style().marks_words() {
++            return Arc::from(Vec::new());
++        }
+         if let Some(ranges) = self
+             .file_diff_inline_row_provider
+             .as_ref()
+@@ -52,6 +55,9 @@ impl DiffRenderer {
+         row_ix: usize,
+         region: DiffTextRegion,
+     ) -> Arc<[Range<usize>]> {
++        if !crate::theme::diff_highlight_style().marks_words() {
++            return Arc::from(Vec::new());
++        }
+         let is_left = match region {
+             DiffTextRegion::SplitLeft => true,
+             DiffTextRegion::SplitRight => false,
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff/file_editor.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff/file_editor.rs
 index 4b8c872..8845d8c 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/diff/file_editor.rs
@@ -3867,7 +4308,7 @@ index c406a0f..d52de1c 100644
                          ..Default::default()
                      },
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/history/history_panel.rs b/crates/gitcomet-ui-gpui/src/view/panes/history/history_panel.rs
-index ed9e641..b1b2aa3 100644
+index ed9e641..7521925 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/history/history_panel.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panes/history/history_panel.rs
 @@ -1,4 +1,5 @@
@@ -3927,7 +4368,33 @@ index ed9e641..b1b2aa3 100644
              .child(
                  div()
                      .flex()
-@@ -923,7 +936,7 @@ impl HistoryView {
+@@ -901,7 +914,7 @@ impl HistoryView {
+             .active_repo()
+             .and_then(crate::view::history_focus::history_focus_label);
+         let scope_label: SharedString = match &history_focus_label {
+-            Some(focused_on) => format!("Focus: {focused_on}").into(),
++            Some(focused_on) => format!("聚焦: {focused_on}").into(),
+             None => history_mode_label.clone(),
+         };
+         let scope_repo_id = self.active_repo_id();
+@@ -909,21 +922,21 @@ impl HistoryView {
+             .active_repo()
+             .is_some_and(|repo| repo.history_state.indexed.error.is_some());
+         let message_label: Option<SharedString> = if index_error {
+-            Some("Full history unavailable · retry".into())
++            Some("完整历史不可用 · 重试".into())
+         } else if self.loading.status_visible(cx.background_executor().now()) {
+             Some(
+                 self.active_repo()
+                     .filter(|repo| repo.history_state.indexed.loading)
+                     .and_then(|repo| repo.history_state.indexed.progress.as_ref())
+-                    .map(|progress| format!("Loading history · {} commits found", progress.matched))
+-                    .unwrap_or_else(|| "Loading history…".to_owned())
++                    .map(|progress| format!("正在加载历史 · 已找到 {} 条提交", progress.matched))
++                    .unwrap_or_else(|| "正在加载历史…".to_owned())
+                     .into(),
+             )
+         } else {
              self.indexed
                  .presentation
                  .as_ref()
@@ -4785,6 +5252,109 @@ index 471ac30..8c2fec7 100644
          (
              when,
              ctx.initials_label(&line.author),
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff/file_rows.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff/file_rows.rs
+index 3610cd1..22c8f89 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/diff/file_rows.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/diff/file_rows.rs
+@@ -231,7 +231,7 @@ pub(super) fn render_collapsed_diff_rows(
+ ) -> Vec<AnyElement> {
+     this.ensure_file_diff_side_syntax(DiffTextRegion::SplitLeft, cx);
+     this.ensure_file_diff_side_syntax(DiffTextRegion::SplitRight, cx);
+-    let mark_lines = !this.structural_diff_active();
++    let mark_lines = crate::theme::diff_highlight_style().marks_full_line();
+     let DiffRowsRenderPass {
+         tab_width,
+         annot_hover,
+@@ -498,7 +498,7 @@ pub(super) fn render_file_diff_rows(
+ ) -> Vec<AnyElement> {
+     this.ensure_file_diff_side_syntax(DiffTextRegion::SplitLeft, cx);
+     this.ensure_file_diff_side_syntax(DiffTextRegion::SplitRight, cx);
+-    let mark_lines = !this.structural_diff_active();
++    let mark_lines = crate::theme::diff_highlight_style().marks_full_line();
+     let DiffRowsRenderPass {
+         tab_width,
+         annot_hover,
+@@ -848,7 +848,7 @@ pub(super) fn render_collapsed_diff_split_rows(
+     pass: SplitDiffRowsRenderPass,
+     cx: &mut gpui::Context<DiffRenderer>,
+ ) -> Vec<AnyElement> {
+-    let mark_lines = !this.structural_diff_active();
++    let mark_lines = crate::theme::diff_highlight_style().marks_full_line();
+     let SplitDiffRowsRenderPass {
+         common,
+         column,
+@@ -1093,7 +1093,7 @@ pub(super) fn render_file_diff_split_rows(
+     pass: SplitDiffRowsRenderPass,
+     cx: &mut gpui::Context<DiffRenderer>,
+ ) -> Vec<AnyElement> {
+-    let mark_lines = !this.structural_diff_active();
++    let mark_lines = crate::theme::diff_highlight_style().marks_full_line();
+     let SplitDiffRowsRenderPass {
+         common,
+         column,
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff/patch_rows.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff/patch_rows.rs
+index a91956c..9caa43e 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/diff/patch_rows.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/diff/patch_rows.rs
+@@ -1618,11 +1618,15 @@ pub(super) fn render_patch_diff_rows(
+                 .unwrap_or(DiffClickKind::Line);
+ 
+             this.ensure_patch_diff_word_highlight_for_src_ix(src_ix);
+-            let word_ranges: &[Range<usize>] = this
+-                .diff_word_highlights
+-                .get(src_ix)
+-                .and_then(|r| r.as_ref().map(Vec::as_slice))
+-                .unwrap_or(&[]);
++            let highlight_style = crate::theme::diff_highlight_style();
++            let word_ranges: &[Range<usize>] = if highlight_style.marks_words() {
++                this.diff_word_highlights
++                    .get(src_ix)
++                    .and_then(|r| r.as_ref().map(Vec::as_slice))
++                    .unwrap_or(&[])
++            } else {
++                &[]
++            };
+ 
+             let file_stat = this.diff_file_stats.get(src_ix).and_then(|s| *s);
+ 
+@@ -1727,7 +1731,7 @@ pub(super) fn render_patch_diff_rows(
+                     tint: row_tint,
+                     selected,
+                     visual_kind,
+-                    mark_lines: true,
++                    mark_lines: highlight_style.marks_full_line(),
+                     file_stat,
+                     header_display,
+                     styled,
+@@ -1843,11 +1847,14 @@ pub(super) fn render_patch_diff_split_rows(
+                     let (streamed_spec, styled) = if let Some(src_ix) = src_ix {
+                         let language = this.diff_language_for_src_ix.get(src_ix).copied().flatten();
+                         this.ensure_patch_diff_word_highlight_for_src_ix(src_ix);
+-                        let word_ranges = this
+-                            .diff_word_highlights
+-                            .get(src_ix)
+-                            .and_then(|r| r.as_ref().cloned())
+-                            .unwrap_or_default();
++                        let word_ranges = if crate::theme::diff_highlight_style().marks_words() {
++                            this.diff_word_highlights
++                                .get(src_ix)
++                                .and_then(|r| r.as_ref().cloned())
++                                .unwrap_or_default()
++                        } else {
++                            Vec::new()
++                        };
+                         let word_kind = diff_line_word_kind(this.patch_visual_line_kind(src_ix));
+                         let streamed_spec = file_diff_split_side_text_owned(&row, is_left)
+                             .and_then(|raw_text| {
+@@ -1919,7 +1926,7 @@ pub(super) fn render_patch_diff_split_rows(
+                         min_width,
+                         &row,
+                         visual_kind,
+-                        true,
++                        crate::theme::diff_highlight_style().marks_full_line(),
+                         styled,
+                         streamed_spec,
+                         reveal_whitespace_chars,
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs
 index e4105e8..23f5f36 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs
@@ -5110,6 +5680,19 @@ index 992fa0f..ed0ec34 100644
                  None => None,
              };
  
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/history/mod.rs b/crates/gitcomet-ui-gpui/src/view/rows/history/mod.rs
+index 90cdd18..4086925 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/history/mod.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/history/mod.rs
+@@ -1139,7 +1139,7 @@ fn worktree_uncommitted_history_row(
+                     .text_color(label_color)
+                     .line_clamp(1)
+                     .whitespace_nowrap()
+-                    .child("Worktree changes"),
++                    .child("工作区改动"),
+             );
+             if !parts.is_empty() {
+                 summary = summary.child(div().flex().items_center().gap_2().children(parts));
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/history/worktree_preview.rs b/crates/gitcomet-ui-gpui/src/view/rows/history/worktree_preview.rs
 index c4fabb4..eb469c5 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/history/worktree_preview.rs
@@ -8007,6 +8590,54 @@ index a3372d7..387b0c8 100644
                          )
                          .child(
                              // Sidebar resize grab strip, straddling the card's left
+diff --git a/crates/gitcomet-ui-gpui/src/view/state_apply.rs b/crates/gitcomet-ui-gpui/src/view/state_apply.rs
+index 7583c0b..033487b 100644
+--- a/crates/gitcomet-ui-gpui/src/view/state_apply.rs
++++ b/crates/gitcomet-ui-gpui/src/view/state_apply.rs
+@@ -244,18 +244,31 @@ impl GitCometView {
+         if self.view_mode != GitCometViewMode::Normal {
+             return;
+         }
+-        let title = crate::workspaces::with_workspace_for_window(
+-            cx,
+-            self.window_handle.window_id(),
+-            |workspace| {
+-                format!(
+-                    "{} — {}",
+-                    workspace.display_name(),
+-                    crate::view::product_name()
+-                )
+-            },
+-        )
+-        .unwrap_or_else(|| crate::view::product_name().to_string());
++        let active_ws_title = self
++            .active_repo()
++            .and_then(|repo| crate::kit::workspace_chrome::lookup_workspace_tab(&repo.spec.workdir))
++            .map(|ws| {
++                let extra = self.state.repos.len().saturating_sub(1);
++                if extra > 0 {
++                    format!("{} +{extra} — {}", ws.workspace_id, crate::view::product_name())
++                } else {
++                    format!("{} — {}", ws.workspace_id, crate::view::product_name())
++                }
++            });
++        let title = active_ws_title.unwrap_or_else(|| {
++            crate::workspaces::with_workspace_for_window(
++                cx,
++                self.window_handle.window_id(),
++                |workspace| {
++                    format!(
++                        "{} — {}",
++                        workspace.display_name(),
++                        crate::view::product_name()
++                    )
++                },
++            )
++            .unwrap_or_else(|| crate::view::product_name().to_string())
++        });
+         if self.native_window_title != title {
+             self.native_window_title.clone_from(&title);
+             let window_handle = self.window_handle;
 diff --git a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
 index 9ad0c02..6296dfb 100644
 --- a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
@@ -8260,7 +8891,7 @@ index 80eff4e..37813ad 100644
          .border_color(theme.colors.stroke.default)
          .rounded(px(theme.radii.popover))
 diff --git a/crates/gitcomet-ui-kit/src/components/navigation.rs b/crates/gitcomet-ui-kit/src/components/navigation.rs
-index 7967154..fed3a80 100644
+index 7967154..7839400 100644
 --- a/crates/gitcomet-ui-kit/src/components/navigation.rs
 +++ b/crates/gitcomet-ui-kit/src/components/navigation.rs
 @@ -6,7 +6,9 @@ use super::{ControlInteractionExt, InteractionState, InteractionStyle};
@@ -8283,7 +8914,7 @@ index 7967154..fed3a80 100644
                  theme.colors.accent.foreground,
              )
          } else {
-@@ -112,11 +114,21 @@ impl BarTab {
+@@ -112,11 +114,33 @@ impl BarTab {
              let selector = format!("{id}_{part}");
              gpui::svg()
                  .path(path)
@@ -8294,34 +8925,46 @@ index 7967154..fed3a80 100644
                  .debug_selector(move || selector)
          };
 +        let selected_bg = if theme.is_dark {
-+            theme.colors.accent.solid.opacity(0.22)
++            theme.colors.accent.solid.opacity(0.24)
 +        } else {
-+            theme.colors.surface.canvas.opacity(0.94)
++            gpui::rgba(0xffffffeb)
 +        };
 +        let selected_border = if theme.is_dark {
-+            theme.colors.accent.foreground.opacity(0.36)
++            theme.colors.accent.foreground.opacity(0.32)
 +        } else {
-+            theme.colors.stroke.subtle.opacity(0.90)
++            gpui::rgba(0x0f172a18)
++        };
++        let inactive_hover_bg = if theme.is_dark {
++            gpui::rgba(0xffffff10)
++        } else {
++            gpui::rgba(0x0f172a0b)
++        };
++        let hover_refinement = if self.selected {
++            StyleRefinement::default().text_color(primary)
++        } else {
++            StyleRefinement::default()
++                .text_color(primary)
++                .bg(inactive_hover_bg)
 +        };
          let mut tab = div()
              .id(self.id.clone())
              .debug_selector(move || selector)
-@@ -124,12 +136,21 @@ impl BarTab {
+@@ -124,16 +148,25 @@ impl BarTab {
              .flex()
              .flex_none()
              .items_center()
 -            .h_full()
 -            .gap(scale.px(6.0))
 -            .px(scale.px(theme.metrics.ramp(9.0, 13.0)))
-+            .h(scale.px(24.0))
-+            .rounded(px(5.5))
++            .h(scale.px(22.0))
++            .rounded(px(6.0))
 +            .gap(scale.px(5.0))
-+            .px(scale.px(theme.metrics.ramp(8.5, 11.5)))
++            .px(scale.px(theme.metrics.ramp(9.0, 11.5)))
 +            .border_1()
 +            .border_color(if self.selected {
 +                selected_border
 +            } else {
-+                selected_border.opacity(0.0)
++                gpui::rgba(0x00000000)
 +            })
 +            .when(self.selected, |tab| {
 +                tab.bg(selected_bg).font_weight(FontWeight::MEDIUM)
@@ -8332,7 +8975,12 @@ index 7967154..fed3a80 100644
              .control_interaction(
                  InteractionStyle::new(theme)
                      .selection_outline(false)
-@@ -152,19 +173,6 @@ impl BarTab {
+-                    .hover(StyleRefinement::default().text_color(primary))
++                    .hover(hover_refinement)
+                     .pressed(StyleRefinement::default().text_color(primary)),
+                 InteractionState::default().open(self.open),
+             );
+@@ -152,19 +185,6 @@ impl BarTab {
          if let Some(path) = self.end_icon {
              tab = tab.child(icon(path, "end_icon"));
          }
@@ -8352,6 +9000,28 @@ index 7967154..fed3a80 100644
          tab
      }
  }
+diff --git a/crates/gitcomet-ui-kit/src/components/tab.rs b/crates/gitcomet-ui-kit/src/components/tab.rs
+index 75896c0..63b669a 100644
+--- a/crates/gitcomet-ui-kit/src/components/tab.rs
++++ b/crates/gitcomet-ui-kit/src/components/tab.rs
+@@ -252,12 +252,13 @@ impl Tab {
+             )
+         });
+ 
++        // Place end_slot in normal flex flow right after the tab label so
++        // trailing controls (like the close button) cleanly reserve their own
++        // width and never overlap or bleed over translucent tab text.
+         let end_slot = self.end_slot.map(|slot| {
+             div()
+-                .absolute()
+-                .top(px(Self::TAB_TOP_PADDING_PX))
+-                .bottom(px(Self::TAB_BOTTOM_FUSE_PAD_PX))
+-                .right(horizontal_padding)
++                .flex_none()
++                .ml(px(4.0))
+                 .flex()
+                 .items_center()
+                 .justify_center()
 diff --git a/crates/gitcomet-ui-kit/src/components/toast.rs b/crates/gitcomet-ui-kit/src/components/toast.rs
 index 3953dd4..62dbf64 100644
 --- a/crates/gitcomet-ui-kit/src/components/toast.rs
@@ -8420,7 +9090,7 @@ index d3963bb..be426d1 100644
          }
          self
 diff --git a/crates/gitcomet-ui-kit/src/lib.rs b/crates/gitcomet-ui-kit/src/lib.rs
-index 74c1a92..eb41ec7 100644
+index 74c1a92..8abcf1e 100644
 --- a/crates/gitcomet-ui-kit/src/lib.rs
 +++ b/crates/gitcomet-ui-kit/src/lib.rs
 @@ -22,6 +22,7 @@ pub const GPUI_REVISION: &str = include_str!("../gpui-revision").trim_ascii();
@@ -8431,12 +9101,71 @@ index 74c1a92..eb41ec7 100644
  pub mod bundled_fonts;
  pub mod click;
  pub mod clipboard;
+@@ -57,6 +58,7 @@ pub mod ui_scale;
+ pub mod variable_height_list;
+ pub mod window_chrome;
+ pub mod window_focus;
++pub mod workspace_chrome;
+ pub mod zoom_wheel;
+ 
+ #[cfg(any(test, feature = "test-support"))]
 diff --git a/crates/gitcomet-ui-kit/src/theme.rs b/crates/gitcomet-ui-kit/src/theme.rs
-index 718103a..b90dfca 100644
+index 718103a..f09cafb 100644
 --- a/crates/gitcomet-ui-kit/src/theme.rs
 +++ b/crates/gitcomet-ui-kit/src/theme.rs
-@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
+@@ -10,9 +10,61 @@ use std::fmt;
+ use std::fs;
+ use std::path::{Path, PathBuf};
  use std::sync::{Arc, Mutex, OnceLock};
++use std::sync::atomic::{AtomicU8, Ordering};
++
++/// Configurable diff line / word highlight mode shared between host DiffRenderer and extensions.
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
++pub enum DiffHighlightStyle {
++    /// Highlight both the entire changed row AND changed words/tokens (default).
++    #[default]
++    FullLineAndWord = 0,
++    /// Highlight only the full changed row without inline word-level pills.
++    FullLineOnly = 1,
++    /// Highlight only changed characters/tokens (classic Difftastic style).
++    WordOnly = 2,
++}
++
++impl DiffHighlightStyle {
++    pub const fn marks_full_line(self) -> bool {
++        !matches!(self, Self::WordOnly)
++    }
++
++    pub const fn marks_words(self) -> bool {
++        !matches!(self, Self::FullLineOnly)
++    }
++
++    pub const fn label_zh(self) -> &'static str {
++        match self {
++            Self::FullLineAndWord => "整行 + 词级强调",
++            Self::FullLineOnly => "仅整行高亮",
++            Self::WordOnly => "仅词级高亮",
++        }
++    }
++
++    fn from_u8(v: u8) -> Self {
++        match v {
++            1 => Self::FullLineOnly,
++            2 => Self::WordOnly,
++            _ => Self::FullLineAndWord,
++        }
++    }
++}
++
++static DIFF_HIGHLIGHT_STYLE: AtomicU8 = AtomicU8::new(DiffHighlightStyle::FullLineAndWord as u8);
++
++pub fn diff_highlight_style() -> DiffHighlightStyle {
++    DiffHighlightStyle::from_u8(DIFF_HIGHLIGHT_STYLE.load(Ordering::Relaxed))
++}
++
++pub fn set_diff_highlight_style(style: DiffHighlightStyle) {
++    DIFF_HIGHLIGHT_STYLE.store(style as u8, Ordering::Relaxed);
++}
  
  mod window;
 -pub use window::{ThemeGeneration, follow_window_theme, forget_window_theme, set_window_theme};
@@ -8447,7 +9176,7 @@ index 718103a..b90dfca 100644
  
  pub const DEFAULT_DARK_THEME_KEY: &str = "gitcomet_dark";
  pub const DEFAULT_LIGHT_THEME_KEY: &str = "gitcomet_light";
-@@ -427,6 +430,54 @@ impl AppTheme {
+@@ -427,6 +479,58 @@ impl AppTheme {
          self
      }
  
@@ -8485,9 +9214,13 @@ index 718103a..b90dfca 100644
 +        self.colors.editor.background.alpha = 0.0;
 +        self.colors.editor.gutter_background.alpha *= (chrome_a * 0.45).clamp(0.12, 0.38);
 +
-+        self.colors.diff.added.background.alpha *= diff_scale;
-+        self.colors.diff.removed.background.alpha *= diff_scale;
-+        self.colors.diff.modified.background.alpha *= diff_scale;
++        let min_diff_alpha = if self.is_dark { 0.24 } else { 0.20 };
++        self.colors.diff.added.background.alpha =
++            (self.colors.diff.added.background.alpha * diff_scale).max(min_diff_alpha);
++        self.colors.diff.removed.background.alpha =
++            (self.colors.diff.removed.background.alpha * diff_scale).max(min_diff_alpha);
++        self.colors.diff.modified.background.alpha =
++            (self.colors.diff.modified.background.alpha * diff_scale).max(min_diff_alpha * 0.85);
 +
 +        // Keep hairline separators clearly legible over photographic backgrounds.
 +        self.colors.stroke.subtle.alpha =
@@ -9977,4 +10710,97 @@ index 0000000..fa36cff
 +        assert_eq!(dims_blur, (16, 12));
 +        assert_eq!(img_blur.size(0).height, gpui::DevicePixels(12));
 +    }
++}
+diff --git a/crates/gitcomet-ui-kit/src/workspace_chrome.rs b/crates/gitcomet-ui-kit/src/workspace_chrome.rs
+new file mode 100644
+index 0000000..26f1394
+--- /dev/null
++++ b/crates/gitcomet-ui-kit/src/workspace_chrome.rs
+@@ -0,0 +1,87 @@
++//! Shared runtime metadata & window-routing preferences for aggregate workspace tabs.
++//!
++//! Keeps host chrome (`repo_tabs_bar`, `routing`, `extension_host`) decoupled from
++//! extension internals while allowing aggregate workspaces (such as `haomei` or `aotu`)
++//! to appear as first-class root tabs side by side in the same window.
++
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{OnceLock, RwLock};
++
++/// Display metadata attached to a repository tab that represents an aggregate workspace root.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct WorkspaceTabMeta {
++    pub workspace_id: String,
++    pub workspace_name: String,
++    pub workspace_root: PathBuf,
++    pub repo_count: usize,
++}
++
++static WORKSPACE_TAB_REGISTRY: OnceLock<RwLock<HashMap<PathBuf, WorkspaceTabMeta>>> =
++    OnceLock::new();
++static WORKSPACE_TAB_USE_ROOT_LABEL: AtomicBool = AtomicBool::new(true);
++static REPO_OPEN_IN_NEW_WINDOW: AtomicBool = AtomicBool::new(false);
++static WORKSPACE_OPEN_IN_NEW_WINDOW: AtomicBool = AtomicBool::new(false);
++
++fn registry() -> &'static RwLock<HashMap<PathBuf, WorkspaceTabMeta>> {
++    WORKSPACE_TAB_REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
++}
++
++fn canonical_key(path: &Path) -> PathBuf {
++    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
++}
++
++/// Register an anchor repository path as representing an aggregate workspace root tab.
++pub fn register_workspace_tab(anchor_repo_path: impl AsRef<Path>, meta: WorkspaceTabMeta) {
++    let key = canonical_key(anchor_repo_path.as_ref());
++    if let Ok(mut guard) = registry().write() {
++        guard.insert(key, meta);
++    }
++}
++
++/// Unregister an anchor repository path (e.g., if explicitly opened as a plain sub-repo tab).
++pub fn unregister_workspace_tab(anchor_repo_path: impl AsRef<Path>) {
++    let key = canonical_key(anchor_repo_path.as_ref());
++    if let Ok(mut guard) = registry().write() {
++        guard.remove(&key);
++    }
++}
++
++/// Look up workspace root metadata regardless of the tab-label display toggle.
++pub fn lookup_workspace_tab_raw(repo_workdir: &Path) -> Option<WorkspaceTabMeta> {
++    let key = canonical_key(repo_workdir);
++    registry().read().ok()?.get(&key).cloned()
++}
++
++/// Look up workspace root metadata for tab-bar rendering (honors the root-label toggle).
++pub fn lookup_workspace_tab(repo_workdir: &Path) -> Option<WorkspaceTabMeta> {
++    if !workspace_tab_use_root_label() {
++        return None;
++    }
++    lookup_workspace_tab_raw(repo_workdir)
++}
++
++pub fn workspace_tab_use_root_label() -> bool {
++    WORKSPACE_TAB_USE_ROOT_LABEL.load(Ordering::Relaxed)
++}
++
++pub fn set_workspace_tab_use_root_label(enabled: bool) {
++    WORKSPACE_TAB_USE_ROOT_LABEL.store(enabled, Ordering::Relaxed);
++}
++
++pub fn repo_open_in_new_window() -> bool {
++    REPO_OPEN_IN_NEW_WINDOW.load(Ordering::Relaxed)
++}
++
++pub fn set_repo_open_in_new_window(new_window: bool) {
++    REPO_OPEN_IN_NEW_WINDOW.store(new_window, Ordering::Relaxed);
++}
++
++pub fn workspace_open_in_new_window() -> bool {
++    WORKSPACE_OPEN_IN_NEW_WINDOW.load(Ordering::Relaxed)
++}
++
++pub fn set_workspace_open_in_new_window(new_window: bool) {
++    WORKSPACE_OPEN_IN_NEW_WINDOW.store(new_window, Ordering::Relaxed);
 +}

@@ -641,6 +641,98 @@ pub fn generate_commit_message_draft(
     }
 }
 
+/// Format a commit message according to a user-configured template supporting
+/// `{type}`, `{scope}`, `{title}`, `{req_id}`, `{repo}`, and `{files_summary}` placeholders.
+pub fn format_commit_message_with_template(
+    template: &str,
+    commit_type: &str,
+    scope: &str,
+    title: &str,
+    req_id: &str,
+    repo_id: &str,
+    files_summary: &str,
+) -> String {
+    let tpl = if template.trim().is_empty() {
+        "{type}({scope}): {title} [{req_id}]"
+    } else {
+        template
+    };
+    let mut rendered = tpl
+        .replace("\\n", "\n")
+        .replace("{type}", commit_type.trim())
+        .replace("{scope}", scope.trim())
+        .replace("{title}", title.trim())
+        .replace("{req_id}", req_id.trim())
+        .replace("{repo}", repo_id.trim())
+        .replace("{files_summary}", files_summary.trim());
+
+    // Clean empty brackets/parens when req_id or scope is omitted.
+    rendered = rendered
+        .replace(" ()", "")
+        .replace("()", "")
+        .replace(" []", "")
+        .replace("[] ", "")
+        .replace("[]", "");
+
+    // Collapse trailing whitespace per line and excessive trailing blank lines.
+    rendered
+        .lines()
+        .map(|l| l.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Synthesize a commit message draft honoring the user's configured format template & optional type override.
+pub fn generate_commit_message_with_template(
+    bundle: &TaskReviewBundle,
+    repo_id: Option<&str>,
+    template: &str,
+    type_override: Option<&str>,
+) -> CommitMessageDraft {
+    let base = generate_commit_message_draft(bundle, repo_id);
+    let commit_type = type_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(base.commit_type);
+    let title = if bundle.title.trim().is_empty() {
+        bundle.req_id.as_str()
+    } else {
+        bundle.title.trim()
+    };
+    let repo_label = repo_id.unwrap_or("workspace");
+    let full_message = format_commit_message_with_template(
+        template,
+        &commit_type,
+        &base.scope,
+        title,
+        &bundle.req_id,
+        repo_label,
+        &base.body,
+    );
+    let subject = full_message
+        .lines()
+        .next()
+        .unwrap_or(&base.subject)
+        .to_string();
+    let body = full_message
+        .lines()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    CommitMessageDraft {
+        commit_type,
+        scope: base.scope,
+        subject,
+        body,
+        full_message,
+    }
+}
+
 /// Evaluate whether a cross-repo requirement bundle is ready for manual human commit.
 pub fn evaluate_commit_readiness(
     bundle: &TaskReviewBundle,

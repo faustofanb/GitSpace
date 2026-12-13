@@ -622,7 +622,7 @@ impl WorkflowStore {
         Ok(rows.flatten().collect())
     }
 
-    fn list_artifacts_for_req(&self, req_id: &str) -> Result<Vec<WorkflowArtifact>> {
+    pub fn list_artifacts_for_req(&self, req_id: &str) -> Result<Vec<WorkflowArtifact>> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, req_id, kind, rel_path, summary, updated_at

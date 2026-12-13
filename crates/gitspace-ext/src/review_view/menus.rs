@@ -329,7 +329,14 @@ impl AiReviewView {
         let o5 = owner.clone();
         let o6 = owner.clone();
         let o7 = owner.clone();
-        let items = vec![
+        let default_agent = self
+            .state_entity
+            .read(cx)
+            .settings
+            .default_ai_agent()
+            .cloned();
+
+        let mut items = vec![
             HostedMenuItem::Header("AI 审阅与交付协同".into()),
             HostedMenuItem::action(HostedAction::new("提交前就绪度体检（风险 + 批注 + 暂存）", move |cx| {
                 let _ = o5.update(cx, |this, cx| this.run_readiness_check(cx));
@@ -342,10 +349,51 @@ impl AiReviewView {
                 });
             }))
             .with_icon("icons/git_commit.svg"),
-            HostedMenuItem::action(HostedAction::new("运行当前子仓编译校验（praxis.toml）", move |cx| {
+            HostedMenuItem::action(HostedAction::new("运行当前子仓编译校验（工作区清单）", move |cx| {
                 let _ = o7.update(cx, |this, cx| this.run_current_repo_typecheck(cx));
             }))
             .with_icon("icons/check.svg"),
+        ];
+
+        items.push(HostedMenuItem::Separator);
+        items.push(HostedMenuItem::Header("外部 AI / Agent 引擎".into()));
+        if let Some(agent) = default_agent {
+            let o_open = owner.clone();
+            let o_send = owner.clone();
+            items.push(
+                HostedMenuItem::action(HostedAction::new(
+                    format!("用 {} 打开当前需求工作树", agent.name),
+                    move |cx| {
+                        let _ = o_open.update(cx, |this, cx| {
+                            this.launch_default_agent_on_worktree(false, cx);
+                        });
+                    },
+                ))
+                .with_icon("icons/terminal.svg"),
+            );
+            items.push(
+                HostedMenuItem::action(HostedAction::new(
+                    format!("发送审阅交接包至 {}（剪贴板 + 启动）", agent.name),
+                    move |cx| {
+                        let _ = o_send.update(cx, |this, cx| {
+                            this.launch_default_agent_on_worktree(true, cx);
+                        });
+                    },
+                ))
+                .with_icon("icons/external_link.svg"),
+            );
+        }
+        let win_agent_cfg = self.context.window.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("配置 AI / Agent 引擎与提交模板…", move |cx| {
+                if let Ok(cid) = extension_id().contribution(SETTINGS_REVIEW_PAGE) {
+                    let _ = win_agent_cfg.open_settings_at(SettingsTarget::Extension(cid), cx);
+                }
+            }))
+            .with_icon("icons/cog.svg"),
+        );
+
+        items.extend(vec![
             HostedMenuItem::Separator,
             HostedMenuItem::action(HostedAction::new("复制 AI 审阅交接包（需求 + 批注 + 体检）", move |cx| {
                 let _ = o1.update(cx, |this, cx| this.copy_feedback_prompt(cx));
@@ -375,7 +423,7 @@ impl AiReviewView {
                 });
             }))
             .with_icon("icons/refresh.svg"),
-        ];
+        ]);
         let _ = self.context.window.open_menu(design::anchor_below(bounds), items, cx);
     }
 

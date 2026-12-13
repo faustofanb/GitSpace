@@ -26,9 +26,11 @@ use gitspace_plugin_api::builtin_plugins;
 use gitspace_review::ReviewStore;
 use gitspace_turns::TurnStore;
 use gitspace_workspace::{
-    BackdropFit, BackdropFrost, CommandPreset, CommandPresetScope, CommandRunTarget,
-    DefaultDiffLayout, FileListGrouping, GitSpaceSettings, LocalAppCategory, TaskAggregationMode,
-    app_display_name, praxis_status_label_zh,
+    AiAgentLaunchMode, AiAgentProfile, BackdropFit, BackdropFrost, CommandPreset,
+    CommandPresetScope, CommandRunTarget, CommitMessagePreset, DefaultDiffLayout,
+    DiffHighlightMode, FileListGrouping, GitSpaceSettings, LocalAppCategory, OpenTargetWindowMode,
+    TaskAggregationMode, WorkspaceDefaultView, app_display_name, detect_configured_agents,
+    praxis_status_label_zh,
 };
 
 use crate::design;
@@ -105,6 +107,14 @@ pub struct GitSpaceSettingsView {
     cleanup_prefix_input: Entity<TextInput>,
     protected_branches_input: Entity<TextInput>,
     risk_keywords_input: Entity<TextInput>,
+    commit_template_input: Entity<TextInput>,
+    req_doc_roots_input: Entity<TextInput>,
+    req_doc_exts_input: Entity<TextInput>,
+    agent_id_input: Entity<TextInput>,
+    agent_name_input: Entity<TextInput>,
+    agent_cmd_input: Entity<TextInput>,
+    agent_args_input: Entity<TextInput>,
+    agent_launch_mode: AiAgentLaunchMode,
     cached_turn_count: usize,
     cached_ann_total: usize,
     cached_ann_open: usize,
@@ -222,6 +232,25 @@ impl GitSpaceSettingsView {
             "@Transactional, FOR UPDATE, RLock",
             cx,
         );
+        let commit_template_input = mk_input(
+            cfg.commit_message_template.clone(),
+            "{type}({scope}): {title} [{req_id}]",
+            cx,
+        );
+        let req_doc_roots_input = mk_input(
+            cfg.requirement_docs.search_roots.join(", "),
+            ".gitspace/artifacts/{req_id}, .praxis/artifacts/{req_id}, 产出物, 生成内容, docs",
+            cx,
+        );
+        let req_doc_exts_input = mk_input(
+            cfg.requirement_docs.extensions.join(", "),
+            "md, txt, sql, json, yaml, yml, html, pdf",
+            cx,
+        );
+        let agent_id_input = mk_input(String::new(), "标识 ID（如 my-agent）", cx);
+        let agent_name_input = mk_input(String::new(), "显示名称（如 Codex / Antigravity / DSH）", cx);
+        let agent_cmd_input = mk_input(String::new(), "命令或应用路径（如 codex / agy / dsh / /Applications/...）", cx);
+        let agent_args_input = mk_input(String::new(), "附加参数（可选，如 exec {prompt}）", cx);
 
         Self {
             section,
@@ -245,6 +274,14 @@ impl GitSpaceSettingsView {
             cleanup_prefix_input,
             protected_branches_input,
             risk_keywords_input,
+            commit_template_input,
+            req_doc_roots_input,
+            req_doc_exts_input,
+            agent_id_input,
+            agent_name_input,
+            agent_cmd_input,
+            agent_args_input,
+            agent_launch_mode: AiAgentLaunchMode::InteractiveTerminal,
             cached_turn_count,
             cached_ann_total,
             cached_ann_open,
@@ -364,6 +401,30 @@ impl GitSpaceSettingsView {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
+        let commit_template = self
+            .commit_template_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let req_doc_roots: Vec<String> = self
+            .req_doc_roots_input
+            .read(cx)
+            .text()
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let req_doc_exts: Vec<String> = self
+            .req_doc_exts_input
+            .read(cx)
+            .text()
+            .split([',', '，'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
+            .collect();
 
         let res = self.state.update(cx, |s, cx| {
             s.settings.workspace_roots = roots;
@@ -395,6 +456,15 @@ impl GitSpaceSettingsView {
                 s.settings.protected_branches = protected;
             }
             s.settings.extra_risk_keywords = keywords;
+            if !commit_template.is_empty() {
+                s.settings.commit_message_template = commit_template;
+            }
+            if !req_doc_roots.is_empty() {
+                s.settings.requirement_docs.search_roots = req_doc_roots;
+            }
+            if !req_doc_exts.is_empty() {
+                s.settings.requirement_docs.extensions = req_doc_exts;
+            }
             let r = s.save_settings();
             cx.notify();
             r
@@ -618,7 +688,7 @@ impl GitSpaceSettingsView {
             .clone();
         let owner = cx.weak_entity();
         let o_all = owner.clone();
-        let mut items = vec![HostedMenuItem::Header("筛选参与审核的 Praxis 需求状态".into())];
+        let mut items = vec![HostedMenuItem::Header("筛选参与审核的需求状态".into())];
         let mut all_entry =
             HostedMenuItem::action(HostedAction::new("全部活跃状态（自动排除已取消）", move |cx| {
                 let _ = o_all.update(cx, |this, cx| {
@@ -628,7 +698,7 @@ impl GitSpaceSettingsView {
                         cx.notify();
                     });
                     refresh_all_loaded_workspaces(cx);
-                    this.saved_notice = Some("已恢复包含全部活跃 Praxis 需求状态".into());
+                    this.saved_notice = Some("已恢复包含全部活跃需求状态".into());
                     cx.notify();
                 });
             }));
@@ -656,7 +726,7 @@ impl GitSpaceSettingsView {
                             cx.notify();
                         });
                         refresh_all_loaded_workspaces(cx);
-                        this.saved_notice = Some("已更新 Praxis 需求状态过滤并重新扫描".into());
+                        this.saved_notice = Some("已更新需求状态过滤并重新扫描".into());
                         cx.notify();
                     });
                 },
@@ -1110,6 +1180,125 @@ impl Render for GitSpaceSettingsView {
                 self.git_bin_input.clone(),
             ));
         root = root.child(ws_card);
+
+        // 1.1. Window & Multi-Workspace Tab Open Policy Card.
+        let win_tab_card = settings_card("gs_sec_window_tabs", "标签页与窗口打开策略", theme)
+            .child(
+                settings_summary_row(
+                    "cfg_repo_open_win",
+                    "新打开单个仓库 / 工作树的默认方式",
+                    cfg.repo_open_window_mode.label_zh(),
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        let next = this.state.update(cx, |s, cx| {
+                            s.settings.repo_open_window_mode =
+                                s.settings.repo_open_window_mode.toggle();
+                            let _ = s.save_settings();
+                            cx.notify();
+                            s.settings.repo_open_window_mode
+                        });
+                        notify_gitspace_changed(cx);
+                        this.saved_notice =
+                            Some(format!("新打开仓库策略：{}", next.label_zh()).into());
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                settings_summary_row(
+                    "cfg_ws_open_win",
+                    "打开或切换聚合工作区的默认方式",
+                    match cfg.workspace_open_window_mode {
+                        OpenTargetWindowMode::CurrentWindowTab => "当前窗口并排标签页（推荐）",
+                        OpenTargetWindowMode::NewWindow => "独立新窗口打开",
+                    },
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        let next = this.state.update(cx, |s, cx| {
+                            s.settings.workspace_open_window_mode =
+                                s.settings.workspace_open_window_mode.toggle();
+                            let _ = s.save_settings();
+                            cx.notify();
+                            s.settings.workspace_open_window_mode
+                        });
+                        notify_gitspace_changed(cx);
+                        this.saved_notice =
+                            Some(format!("工作区打开策略：{}", next.label_zh()).into());
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_ws_root_tab_label",
+                    "工作区直接以根目录标签页展示（不默认显示单个子仓名）",
+                    cfg.workspace_tab_use_root_label,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.workspace_tab_use_root_label =
+                                !s.settings.workspace_tab_use_root_label;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            )
+            .child(
+                settings_summary_row(
+                    "cfg_ws_default_view",
+                    "打开聚合工作区后的默认落点视图",
+                    cfg.workspace_default_view.label_zh(),
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        let next = this.state.update(cx, |s, cx| {
+                            s.settings.workspace_default_view =
+                                match s.settings.workspace_default_view {
+                                    WorkspaceDefaultView::AiReview => {
+                                        WorkspaceDefaultView::WorkspaceHub
+                                    }
+                                    WorkspaceDefaultView::WorkspaceHub => {
+                                        WorkspaceDefaultView::AiWorkspace
+                                    }
+                                    WorkspaceDefaultView::AiWorkspace => {
+                                        WorkspaceDefaultView::AiReview
+                                    }
+                                };
+                            let _ = s.save_settings();
+                            cx.notify();
+                            s.settings.workspace_default_view
+                        });
+                        this.saved_notice =
+                            Some(format!("工作区默认落点视图：{}", next.label_zh()).into());
+                        cx.notify();
+                    }),
+                ),
+            );
+        root = root.child(win_tab_card);
         }
 
         // 1.2. Translucent Background Image & Frosted Surface Appearance Card.
@@ -2067,7 +2256,7 @@ impl Render for GitSpaceSettingsView {
         .child(
             settings_toggle_row(
                 "cfg_wf_merge_praxis",
-                "需求列表自动兼容并合并历史 .praxis/workspace.db 记录（只读）",
+                "需求列表自动兼容外部只读历史账本（如 .praxis/workspace.db）",
                 wf_rule.merge_legacy_praxis_records,
                 theme,
                 scale,
@@ -2090,12 +2279,12 @@ impl Render for GitSpaceSettingsView {
             self.wf_req_prefix_input.clone(),
         ))
         .child(field_row(
-            "新建工作树分支前缀（默认 praxis/）",
+            "新建工作树分支前缀（如 feat/ 或 praxis/）",
             self.wf_branch_prefix_input.clone(),
         ));
         root = root.child(v2_card);
 
-        // 2. Praxis Requirement & Worktree Aggregation Rules.
+        // 2. Workflow Requirement & Worktree Aggregation Rules + Optional External Ledger Adapter.
         let agg = &cfg.aggregation_rule;
         let status_summary = if agg.praxis_include_statuses.is_empty() {
             "全部活跃（排除已取消）".to_string()
@@ -2123,27 +2312,27 @@ impl Render for GitSpaceSettingsView {
             status_summary,
             None,
             false,
-            "选择哪些 Praxis 状态的需求项显示在审核列表中",
+            "选择哪些状态的需求项显示在审阅列表中",
             theme,
             cx,
             |this, _, bounds, _, cx| this.open_praxis_status_filter_menu(bounds, cx),
         );
 
-        let agg_card = settings_card("gs_sec_aggregation", "Praxis 需求项与聚合规则", theme)
+        let agg_card = settings_card("gs_sec_aggregation", "需求项聚合规则与外部账本兼容", theme)
             .child(picker_row(
                 "需求工作树聚合模式",
-                Some("读取 .praxis/workspace.db 真实需求绑定，或按目录/分支名规则聚合"),
+                Some("支持工作流账本绑定、目录名分组或分支名模式匹配"),
                 agg_mode_picker.into_any_element(),
             ))
             .child(picker_row(
-                "纳入审核的 Praxis 需求状态",
-                Some("仅在「Praxis 优先」或「仅按 Praxis 需求项」模式下生效"),
+                "纳入审阅的需求状态",
+                Some("仅在「工作流账本优先」或「仅按工作流账本」模式下生效"),
                 agg_status_picker.into_any_element(),
             ))
             .child(
                 settings_toggle_row(
                     "cfg_agg_clean",
-                    "包含无未提交改动的工作树（便于审核已提交的分支净改动）",
+                    "包含无未提交改动的工作树（便于审阅已提交的分支净改动）",
                     agg.include_clean_worktrees,
                     theme,
                     scale,
@@ -2165,7 +2354,7 @@ impl Render for GitSpaceSettingsView {
             .child(
                 settings_toggle_row(
                     "cfg_agg_unbound",
-                    "显示未在 Praxis 中登记的本地工作树（目录回退）",
+                    "显示未在账本中登记的本地工作树（目录回退）",
                     agg.include_unbound_worktrees,
                     theme,
                     scale,
@@ -2185,7 +2374,7 @@ impl Render for GitSpaceSettingsView {
                 ),
             )
             .child(field_row(
-                "Praxis 数据库相对路径（只读无锁接入）",
+                "外部兼容账本相对路径（只读无锁兼容，如 .praxis/workspace.db）",
                 self.praxis_db_input.clone(),
             ))
             .child(field_row(
@@ -2201,6 +2390,79 @@ impl Render for GitSpaceSettingsView {
                 self.agg_req_prefix_input.clone(),
             ));
         root = root.child(agg_card);
+
+        // 2.5. Requirement Associated Documents Discovery & Preview Card.
+        let req_doc_cfg = &cfg.requirement_docs;
+        let docs_save_btn = design::compact_action(
+            "gs_req_docs_save",
+            Some("icons/check.svg"),
+            "保存文档检索规则",
+            true,
+            false,
+            false,
+            None,
+            theme,
+            cx,
+            |this, _, _, cx| this.save_text_fields(cx),
+        );
+        let req_docs_card = settings_card_with_action(
+            "gs_sec_req_docs",
+            "需求关联文档发现与预览",
+            docs_save_btn,
+            theme,
+        )
+        .child(
+            settings_toggle_row(
+                "cfg_req_docs_enabled",
+                "在「智能审阅」与「AI 工作区」中自动发现并预览需求关联文档",
+                req_doc_cfg.enabled,
+                theme,
+                scale,
+            )
+            .on_activate(
+                false,
+                ControlActivation::Action,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.settings.requirement_docs.enabled = !s.settings.requirement_docs.enabled;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                    notify_gitspace_changed(cx);
+                }),
+            ),
+        )
+        .child(
+            settings_toggle_row(
+                "cfg_req_docs_scan_wt",
+                "同时扫描需求关联工作树目录内的文档文件",
+                req_doc_cfg.include_worktree_docs,
+                theme,
+                scale,
+            )
+            .on_activate(
+                false,
+                ControlActivation::Action,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.settings.requirement_docs.include_worktree_docs =
+                            !s.settings.requirement_docs.include_worktree_docs;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                    notify_gitspace_changed(cx);
+                }),
+            ),
+        )
+        .child(field_row(
+            "文档检索目录模板（支持 {req_id} 占位符，逗号分隔）",
+            self.req_doc_roots_input.clone(),
+        ))
+        .child(field_row(
+            "允许展示的文档扩展名（逗号分隔）",
+            self.req_doc_exts_input.clone(),
+        ));
+        root = root.child(req_docs_card);
         }
 
         // 3. AI Review preferences.
@@ -2354,11 +2616,548 @@ impl Render for GitSpaceSettingsView {
                     }),
                 ),
             )
+            .child(
+                settings_summary_row(
+                    "cfg_diff_highlight",
+                    "差异改动行高亮模式（语义对比同样生效）",
+                    cfg.diff_highlight_mode.label_zh(),
+                    false,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        let next = this.state.update(cx, |s, cx| {
+                            s.settings.diff_highlight_mode =
+                                match s.settings.diff_highlight_mode {
+                                    DiffHighlightMode::FullLineAndWord => {
+                                        DiffHighlightMode::FullLineOnly
+                                    }
+                                    DiffHighlightMode::FullLineOnly => {
+                                        DiffHighlightMode::WordOnly
+                                    }
+                                    DiffHighlightMode::WordOnly => {
+                                        DiffHighlightMode::FullLineAndWord
+                                    }
+                                };
+                            let _ = s.save_settings();
+                            cx.notify();
+                            s.settings.diff_highlight_mode
+                        });
+                        notify_gitspace_changed(cx);
+                        this.saved_notice =
+                            Some(format!("差异高亮模式已切换为：{}", next.label_zh()).into());
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_auto_stage_rev",
+                    "标记文件「已审」后自动加入 Git 暂存区",
+                    cfg.review_auto_stage_on_reviewed,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.review_auto_stage_on_reviewed =
+                                !s.settings.review_auto_stage_on_reviewed;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_show_footer_stage",
+                    "审阅区右下角显示独立「暂存此文件」按钮（自动暂存时可关闭）",
+                    cfg.review_show_stage_button_in_footer,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.review_show_stage_button_in_footer =
+                                !s.settings.review_show_stage_button_in_footer;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_highlight_staged",
+                    "文件树中以「已暂」徽标与浅绿底色显著区分已暂存文件",
+                    cfg.review_highlight_staged_files,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.review_highlight_staged_files =
+                                !s.settings.review_highlight_staged_files;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            )
             .child(field_row(
                 "自定义高危代码关键字（命中自动归入 P1，逗号分隔）",
                 self.risk_keywords_input.clone(),
             ));
         root = root.child(review_card);
+
+        // 3.2. Commit Message Formatting & Multiline Editor Card.
+        let commit_save_btn = design::compact_action(
+            "gs_commit_tpl_save",
+            Some("icons/check.svg"),
+            "保存提交模板",
+            true,
+            false,
+            false,
+            None,
+            theme,
+            cx,
+            |this, _, _, cx| this.save_text_fields(cx),
+        );
+        let commit_fmt_card = settings_card_with_action(
+            "gs_sec_commit_fmt",
+            "提交说明格式与多行编辑",
+            commit_save_btn,
+            theme,
+        )
+        .child(
+            settings_summary_row(
+                "cfg_commit_preset",
+                "提交说明格式预设",
+                cfg.commit_message_preset.label_zh(),
+                false,
+                theme,
+                scale,
+            )
+            .on_activate(
+                false,
+                ControlActivation::Action,
+                cx.listener(|this, _, _, cx| {
+                    let next = this.state.update(cx, |s, cx| {
+                        s.settings.commit_message_preset = match s.settings.commit_message_preset {
+                            CommitMessagePreset::ConventionalWithReq => {
+                                CommitMessagePreset::ConventionalSimple
+                            }
+                            CommitMessagePreset::ConventionalSimple => {
+                                CommitMessagePreset::ReqPrefix
+                            }
+                            CommitMessagePreset::ReqPrefix => {
+                                CommitMessagePreset::MultilineDetailed
+                            }
+                            CommitMessagePreset::MultilineDetailed => CommitMessagePreset::Custom,
+                            CommitMessagePreset::Custom => {
+                                CommitMessagePreset::ConventionalWithReq
+                            }
+                        };
+                        let _ = s.save_settings();
+                        cx.notify();
+                        s.settings.commit_message_preset
+                    });
+                    if next != CommitMessagePreset::Custom {
+                        let tpl = next.template().to_string();
+                        this.commit_template_input
+                            .update(cx, |i, cx| i.set_text(tpl, cx));
+                    }
+                    notify_gitspace_changed(cx);
+                    this.saved_notice =
+                        Some(format!("提交说明格式预设：{}", next.label_zh()).into());
+                    cx.notify();
+                }),
+            ),
+        )
+        .child(
+            settings_toggle_row(
+                "cfg_commit_multiline",
+                "审阅提交框启用多行编辑与自动换行（完整查看长提交说明与正文）",
+                cfg.commit_message_multiline,
+                theme,
+                scale,
+            )
+            .on_activate(
+                false,
+                ControlActivation::Action,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.settings.commit_message_multiline =
+                            !s.settings.commit_message_multiline;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                    notify_gitspace_changed(cx);
+                }),
+            ),
+        )
+        .child(
+            settings_toggle_row(
+                "cfg_commit_include_req",
+                "生成提交说明时自动附带需求编号（{req_id}）",
+                cfg.commit_message_include_req_id,
+                theme,
+                scale,
+            )
+            .on_activate(
+                false,
+                ControlActivation::Action,
+                cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.settings.commit_message_include_req_id =
+                            !s.settings.commit_message_include_req_id;
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                    notify_gitspace_changed(cx);
+                }),
+            ),
+        )
+        .child(field_row(
+            "自定义格式模板（占位符：{type} {scope} {title} {req_id} {repo} {files_summary}）",
+            self.commit_template_input.clone(),
+        ));
+        root = root.child(commit_fmt_card);
+
+        // 3.3. Configurable External AI / Agent Engines (Codex / Antigravity / DSH / Claude / Custom).
+        let detected_agents = detect_configured_agents(&cfg.ai_agents);
+        let default_agent_id = cfg.default_ai_agent_id.clone();
+        let default_agent_label = cfg
+            .default_ai_agent()
+            .map(|a| format!("{} ({})", a.name, a.command))
+            .unwrap_or_else(|| "仅内置规则（不调用外部 Agent）".to_string());
+
+        let mut agents_card = settings_card("gs_sec_ai_agents", "AI / Agent 引擎配置", theme)
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_size(theme.ui_text(11.5))
+                    .text_color(theme.colors.foreground.secondary)
+                    .child("支持配置 Codex、Antigravity、DSH、Claude Code、OpenCode 或自定义 CLI/桌面 Agent，用于工作树一键唤起、交接审阅批注及润色提交说明。"),
+            )
+            .child(
+                settings_info_row(
+                    "cfg_default_agent_info",
+                    "当前默认 Agent",
+                    default_agent_label,
+                    theme,
+                ),
+            )
+            .child(
+                settings_toggle_row(
+                    "cfg_agent_commit_msg",
+                    "点击「AI 生成」时优先调用所选 CLI Agent 润色提交说明（失败自动回退本地模板）",
+                    cfg.use_ai_agent_for_commit_msg,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.use_ai_agent_for_commit_msg =
+                                !s.settings.use_ai_agent_for_commit_msg;
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            );
+
+        for (a_idx, status) in detected_agents.iter().enumerate() {
+            let prof = status.profile.clone();
+            let is_default = default_agent_id == prof.id;
+            let pid_def = prof.id.clone();
+            let pname_def = prof.name.clone();
+            let pid_tog = prof.id.clone();
+            let pid_del = prof.id.clone();
+            let pname_del = prof.name.clone();
+            let detect_lbl = if status.available {
+                "已检测"
+            } else {
+                "未检测到"
+            };
+            let detect_colors = if status.available {
+                theme.colors.status.success
+            } else {
+                theme.colors.status.warning
+            };
+            agents_card = agents_card.child(
+                div()
+                    .px_2()
+                    .py(px(6.0))
+                    .border_t_1()
+                    .border_color(theme.colors.stroke.subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_size(theme.ui_text(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.colors.foreground.primary)
+                                            .child(prof.name.clone()),
+                                    )
+                                    .child(design::semantic_pill(
+                                        detect_lbl,
+                                        detect_colors,
+                                        theme,
+                                    ))
+                                    .child(design::semantic_pill(
+                                        prof.mode.label_zh(),
+                                        theme.colors.status.info,
+                                        theme,
+                                    ))
+                                    .when(is_default, |d| {
+                                        d.child(design::semantic_pill(
+                                            "默认",
+                                            theme.colors.status.success,
+                                            theme,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.ui_text(11.0))
+                                    .text_color(theme.colors.foreground.secondary)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(if let Some(ref resolved) = status.resolved_path {
+                                        format!("{}  ({})", prof.command, resolved)
+                                    } else {
+                                        format!("命令：{}", prof.command)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(design::compact_action(
+                                format!("gs_agent_def_{a_idx}"),
+                                None,
+                                if is_default { "取消默认" } else { "设为默认" },
+                                false,
+                                is_default,
+                                false,
+                                None,
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        if s.settings.default_ai_agent_id == pid_def {
+                                            s.settings.default_ai_agent_id.clear();
+                                        } else {
+                                            s.settings.default_ai_agent_id = pid_def.clone();
+                                            if let Some(p) = s.settings.ai_agents.iter_mut().find(|a| a.id == pid_def) {
+                                                p.enabled = true;
+                                            }
+                                        }
+                                        let _ = s.save_settings();
+                                        cx.notify();
+                                    });
+                                    notify_gitspace_changed(cx);
+                                    this.saved_notice =
+                                        Some(format!("已更新默认 Agent：{pname_def}").into());
+                                    cx.notify();
+                                },
+                            ))
+                            .child(design::compact_action(
+                                format!("gs_agent_tog_{a_idx}"),
+                                None,
+                                if prof.enabled { "已启用" } else { "已停用" },
+                                false,
+                                prof.enabled,
+                                false,
+                                None,
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        if let Some(p) = s.settings.ai_agents.iter_mut().find(|a| a.id == pid_tog) {
+                                            p.enabled = !p.enabled;
+                                        }
+                                        let _ = s.save_settings();
+                                        cx.notify();
+                                    });
+                                    notify_gitspace_changed(cx);
+                                },
+                            ))
+                            .child(design::icon_toolbar_btn(
+                                format!("gs_agent_del_{a_idx}"),
+                                "icons/trash.svg",
+                                "移除此 Agent 配置",
+                                false,
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.settings.remove_ai_agent(&pid_del);
+                                        let _ = s.save_settings();
+                                        cx.notify();
+                                    });
+                                    notify_gitspace_changed(cx);
+                                    this.saved_notice =
+                                        Some(format!("已移除 Agent：{pname_del}").into());
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
+        }
+
+        // Inline form to add/update any custom Agent profile.
+        let cur_mode = self.agent_launch_mode;
+        agents_card = agents_card.child(
+            div()
+                .mt_1()
+                .pt_2()
+                .px_2()
+                .pb_2()
+                .border_t_1()
+                .border_color(theme.colors.stroke.subtle)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(theme.ui_text(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.colors.foreground.primary)
+                        .child("新增或覆盖自定义 Agent（支持任意本机命令行或桌面应用）"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(140.0)).child(self.agent_id_input.clone()))
+                        .child(div().flex_1().child(self.agent_name_input.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(self.agent_cmd_input.clone()))
+                        .child(div().flex_1().child(self.agent_args_input.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(design::compact_action(
+                            "gs_agent_mode_cycle",
+                            Some("icons/terminal.svg"),
+                            format!("启动方式：{}", cur_mode.label_zh()),
+                            false,
+                            false,
+                            false,
+                            Some("点击切换交互式终端 / 非交互式 CLI / 桌面应用".into()),
+                            theme,
+                            cx,
+                            |this, _, _, cx| {
+                                this.agent_launch_mode = this.agent_launch_mode.next();
+                                cx.notify();
+                            },
+                        ))
+                        .child(design::compact_action(
+                            "gs_agent_add_submit",
+                            Some("icons/plus.svg"),
+                            "保存 Agent",
+                            true,
+                            false,
+                            false,
+                            None,
+                            theme,
+                            cx,
+                            |this, _, _, cx| {
+                                let raw_id = this.agent_id_input.read(cx).text().trim().to_string();
+                                let name = this.agent_name_input.read(cx).text().trim().to_string();
+                                let cmd = this.agent_cmd_input.read(cx).text().trim().to_string();
+                                let args = this.agent_args_input.read(cx).text().trim().to_string();
+                                if cmd.is_empty() {
+                                    this.saved_notice = Some("请先填写 Agent 的命令或应用路径".into());
+                                    cx.notify();
+                                    return;
+                                }
+                                let id = if raw_id.is_empty() {
+                                    cmd.split('/')
+                                        .next_back()
+                                        .unwrap_or("custom-agent")
+                                        .trim_end_matches(".app")
+                                        .to_ascii_lowercase()
+                                } else {
+                                    raw_id
+                                };
+                                let disp = if name.is_empty() { id.clone() } else { name };
+                                let mode = this.agent_launch_mode;
+                                this.state.update(cx, |s, cx| {
+                                    s.settings.upsert_ai_agent(AiAgentProfile {
+                                        id: id.clone(),
+                                        name: disp.clone(),
+                                        command: cmd,
+                                        args_template: args,
+                                        mode,
+                                        enabled: true,
+                                    });
+                                    let _ = s.save_settings();
+                                    cx.notify();
+                                });
+                                this.agent_id_input.update(cx, |i, cx| i.set_text("", cx));
+                                this.agent_name_input.update(cx, |i, cx| i.set_text("", cx));
+                                this.agent_cmd_input.update(cx, |i, cx| i.set_text("", cx));
+                                this.agent_args_input.update(cx, |i, cx| i.set_text("", cx));
+                                notify_gitspace_changed(cx);
+                                this.saved_notice =
+                                    Some(format!("已保存 AI Agent：{disp}（{id}）").into());
+                                cx.notify();
+                            },
+                        )),
+                ),
+        );
+        root = root.child(agents_card);
         }
 
         // 3.5. Layout & Sidebar Personalization Card (grouped under BackdropLayout).

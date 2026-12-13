@@ -108,13 +108,26 @@ pub struct ResolvedRepoConfig {
 }
 
 impl WorkspaceConfig {
-    /// Load a workspace from a directory containing `praxis.toml`, or fall back to
-    /// scanning direct child Git repositories if no manifest exists.
+    /// Locate the workspace manifest file: prefers native `gitspace.toml`, falling back
+    /// seamlessly to legacy `praxis.toml` when present.
+    pub fn find_manifest_in_dir(root_dir: &Path) -> Option<PathBuf> {
+        let native = root_dir.join("gitspace.toml");
+        if native.is_file() {
+            return Some(native);
+        }
+        let legacy = root_dir.join("praxis.toml");
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+        None
+    }
+
+    /// Load a workspace from a directory containing `gitspace.toml` or `praxis.toml`,
+    /// or fall back to scanning direct child Git repositories if no manifest exists.
     pub fn load_from_dir(root_dir: impl AsRef<Path>) -> Result<Self> {
         let root_dir = fs::canonicalize(root_dir.as_ref())
             .unwrap_or_else(|_| root_dir.as_ref().to_path_buf());
-        let manifest_path = root_dir.join("praxis.toml");
-        if manifest_path.is_file() {
+        if let Some(manifest_path) = Self::find_manifest_in_dir(&root_dir) {
             Self::load_from_manifest(&root_dir, &manifest_path)
         } else {
             Self::discover_plain_workspace(&root_dir)
@@ -225,13 +238,13 @@ impl WorkspaceConfig {
         })
     }
 
-    /// Return true if `dir` is an aggregate workspace root (either has `praxis.toml` or is
-    /// a non-git directory whose immediate children include at least one Git repository).
+    /// Return true if `dir` is an aggregate workspace root (either has `gitspace.toml` /
+    /// `praxis.toml` or is a non-git directory whose immediate children include at least one Git repo).
     pub fn is_aggregate_workspace_dir(dir: &Path) -> bool {
         if !dir.is_dir() {
             return false;
         }
-        if dir.join("praxis.toml").is_file() {
+        if Self::find_manifest_in_dir(dir).is_some() {
             return true;
         }
         if dir.join(".git").exists() {
@@ -277,7 +290,7 @@ impl WorkspaceConfig {
 /// Any direct child directory containing `praxis.toml` is loaded as a workspace.
 pub fn discover_workspaces(parent_dir: impl AsRef<Path>) -> Result<Vec<WorkspaceConfig>> {
     let parent = parent_dir.as_ref();
-    if parent.join("praxis.toml").is_file() {
+    if WorkspaceConfig::find_manifest_in_dir(parent).is_some() {
         return Ok(vec![WorkspaceConfig::load_from_dir(parent)?]);
     }
 
@@ -293,7 +306,7 @@ pub fn discover_workspaces(parent_dir: impl AsRef<Path>) -> Result<Vec<Workspace
                 .is_some_and(|n| !n.starts_with('.'));
             not_hidden
                 && p.is_dir()
-                && (p.join("praxis.toml").is_file()
+                && (WorkspaceConfig::find_manifest_in_dir(p).is_some()
                     || WorkspaceConfig::is_aggregate_workspace_dir(p))
         })
         .collect();

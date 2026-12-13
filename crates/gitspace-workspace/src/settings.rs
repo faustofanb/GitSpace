@@ -91,8 +91,8 @@ pub enum TaskAggregationMode {
 impl TaskAggregationMode {
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::PraxisFirst => "Praxis 需求优先（目录回退）",
-            Self::PraxisOnly => "仅按 Praxis 需求项聚合",
+            Self::PraxisFirst => "工作流账本优先（目录回退）",
+            Self::PraxisOnly => "仅按工作流需求项聚合",
             Self::WorktreeDir => "按工作树目录规则聚合",
             Self::BranchPattern => "按分支名规则聚合",
         }
@@ -100,8 +100,8 @@ impl TaskAggregationMode {
 
     pub fn short_label_zh(self) -> &'static str {
         match self {
-            Self::PraxisFirst => "Praxis 优先",
-            Self::PraxisOnly => "仅 Praxis",
+            Self::PraxisFirst => "账本优先",
+            Self::PraxisOnly => "仅需求项",
             Self::WorktreeDir => "目录规则",
             Self::BranchPattern => "分支规则",
         }
@@ -734,6 +734,288 @@ impl BackdropSettings {
     }
 }
 
+/// Diff line / word highlight style applied across line-by-line & structural (Difftastic) diffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffHighlightMode {
+    /// Highlight the full row background AND accent changed words/tokens (IDEA / Fork style).
+    #[default]
+    FullLineAndWord,
+    /// Highlight the full row background cleanly without extra token highlight pills.
+    FullLineOnly,
+    /// Highlight changed characters/tokens only (legacy Difftastic style).
+    WordOnly,
+}
+
+impl DiffHighlightMode {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::FullLineAndWord => "整行 + 词级强调（推荐）",
+            Self::FullLineOnly => "仅整行高亮",
+            Self::WordOnly => "仅字符/词级高亮",
+        }
+    }
+
+    pub fn short_label_zh(self) -> &'static str {
+        match self {
+            Self::FullLineAndWord => "整行+词级",
+            Self::FullLineOnly => "整行高亮",
+            Self::WordOnly => "词级高亮",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::FullLineAndWord => Self::FullLineOnly,
+            Self::FullLineOnly => Self::WordOnly,
+            Self::WordOnly => Self::FullLineAndWord,
+        }
+    }
+}
+
+/// Built-in commit message formatting preset for Smart Review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitMessagePreset {
+    /// Conventional Commits + requirement ID suffix: `feat(scope): title [REQ-xxx]`
+    #[default]
+    ConventionalWithReq,
+    /// Clean Conventional Commits without requirement suffix: `feat(scope): title`
+    ConventionalSimple,
+    /// Requirement ID leading: `[REQ-xxx] feat(scope): title`
+    ReqPrefix,
+    /// Multi-line subject + body listing requirement ID, repo, and changed file summary.
+    MultilineDetailed,
+    /// Custom user-defined template string.
+    Custom,
+}
+
+impl CommitMessagePreset {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::ConventionalWithReq => "约定式 + 需求号",
+            Self::ConventionalSimple => "约定式简洁",
+            Self::ReqPrefix => "需求号前置",
+            Self::MultilineDetailed => "多行详述（含文件摘要）",
+            Self::Custom => "自定义模板",
+        }
+    }
+
+    pub fn template(self) -> &'static str {
+        match self {
+            Self::ConventionalWithReq => "{type}({scope}): {title} [{req_id}]",
+            Self::ConventionalSimple => "{type}({scope}): {title}",
+            Self::ReqPrefix => "[{req_id}] {type}({scope}): {title}",
+            Self::MultilineDetailed => {
+                "{type}({scope}): {title}\n\n需求编号：{req_id}\n涉及仓库：{repo}\n主要改动：\n{files_summary}"
+            }
+            Self::Custom => "{type}({scope}): {title} [{req_id}]",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::ConventionalWithReq => Self::ConventionalSimple,
+            Self::ConventionalSimple => Self::ReqPrefix,
+            Self::ReqPrefix => Self::MultilineDetailed,
+            Self::MultilineDetailed => Self::Custom,
+            Self::Custom => Self::ConventionalWithReq,
+        }
+    }
+}
+
+/// How an external AI / coding agent is invoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiAgentLaunchMode {
+    /// Run a non-interactive CLI prompt (e.g. `codex exec "{prompt}"` / `claude -p "{prompt}"`).
+    #[default]
+    CliPrompt,
+    /// Launch interactive CLI agent inside embedded/external terminal at the target directory.
+    InteractiveTerminal,
+    /// Open target directory with a desktop AI IDE / app (e.g. Antigravity / Cursor / Windsurf).
+    DesktopApp,
+}
+
+impl AiAgentLaunchMode {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::CliPrompt => "命令行无头调用",
+            Self::InteractiveTerminal => "终端交互启动",
+            Self::DesktopApp => "桌面应用打开",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::CliPrompt => Self::InteractiveTerminal,
+            Self::InteractiveTerminal => Self::DesktopApp,
+            Self::DesktopApp => Self::CliPrompt,
+        }
+    }
+}
+
+/// Configurable AI / Coding Agent profile (Codex, Antigravity, DSH, Claude Code, OpenCode, or custom).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiAgentProfile {
+    pub id: String,
+    pub name: String,
+    /// Executable binary name or full path / `.app` bundle path (e.g. `codex`, `agy`, `dsh`, `claude`).
+    pub command: String,
+    /// Arguments template supporting `{prompt}` and `{path}` placeholders.
+    #[serde(default)]
+    pub args_template: String,
+    #[serde(default)]
+    pub mode: AiAgentLaunchMode,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+impl AiAgentProfile {
+    pub fn default_profiles() -> Vec<Self> {
+        vec![
+            Self {
+                id: "codex".to_string(),
+                name: "Codex".to_string(),
+                command: "codex".to_string(),
+                args_template: "exec \"{prompt}\"".to_string(),
+                mode: AiAgentLaunchMode::CliPrompt,
+                enabled: true,
+            },
+            Self {
+                id: "antigravity".to_string(),
+                name: "Antigravity".to_string(),
+                command: "agy".to_string(),
+                args_template: "\"{path}\"".to_string(),
+                mode: AiAgentLaunchMode::DesktopApp,
+                enabled: true,
+            },
+            Self {
+                id: "dsh".to_string(),
+                name: "DSH".to_string(),
+                command: "dsh".to_string(),
+                args_template: "--cwd \"{path}\" \"{prompt}\"".to_string(),
+                mode: AiAgentLaunchMode::InteractiveTerminal,
+                enabled: true,
+            },
+            Self {
+                id: "claude".to_string(),
+                name: "Claude Code".to_string(),
+                command: "claude".to_string(),
+                args_template: "-p \"{prompt}\"".to_string(),
+                mode: AiAgentLaunchMode::CliPrompt,
+                enabled: true,
+            },
+            Self {
+                id: "opencode".to_string(),
+                name: "OpenCode".to_string(),
+                command: "opencode".to_string(),
+                args_template: "\"{path}\"".to_string(),
+                mode: AiAgentLaunchMode::InteractiveTerminal,
+                enabled: true,
+            },
+        ]
+    }
+}
+
+/// Target window strategy when opening a repository or workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenTargetWindowMode {
+    /// Open as a new tab in the current active window (default, supports side-by-side workspaces).
+    #[default]
+    CurrentWindowTab,
+    /// Always open in a dedicated new window.
+    NewWindow,
+}
+
+impl OpenTargetWindowMode {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::CurrentWindowTab => "当前窗口新建标签页（推荐）",
+            Self::NewWindow => "在独立新窗口打开",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::CurrentWindowTab => Self::NewWindow,
+            Self::NewWindow => Self::CurrentWindowTab,
+        }
+    }
+}
+
+/// Default landing view when opening an aggregate workspace root tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceDefaultView {
+    #[default]
+    AiReview,
+    WorkspaceHub,
+    AiWorkspace,
+}
+
+impl WorkspaceDefaultView {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::AiReview => "智能审阅",
+            Self::WorkspaceHub => "聚合工作台",
+            Self::AiWorkspace => "AI 工作区",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::AiReview => Self::WorkspaceHub,
+            Self::WorkspaceHub => Self::AiWorkspace,
+            Self::AiWorkspace => Self::AiReview,
+        }
+    }
+}
+
+/// Generic, configurable discovery rules for requirement-associated documents & artifacts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequirementDocConfig {
+    /// Master switch for discovering & previewing requirement-linked documents.
+    pub enabled: bool,
+    /// Relative paths or `{req_id}` templates scanned under each workspace root.
+    pub search_roots: Vec<String>,
+    /// Allowed document file extensions (case-insensitive, without leading dot).
+    pub extensions: Vec<String>,
+    /// Also include standalone doc files placed inside a requirement's `.worktrees/<REQ>` folder.
+    pub include_worktree_docs: bool,
+}
+
+impl Default for RequirementDocConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            search_roots: vec![
+                ".gitspace/artifacts/{req_id}".to_string(),
+                ".praxis/artifacts/{req_id}".to_string(),
+                "产出物/{req_id}".to_string(),
+                "产出物".to_string(),
+                "生成内容".to_string(),
+                "docs".to_string(),
+            ],
+            extensions: vec![
+                "md".to_string(),
+                "sql".to_string(),
+                "txt".to_string(),
+                "toml".to_string(),
+                "yaml".to_string(),
+                "yml".to_string(),
+            ],
+            include_worktree_docs: true,
+        }
+    }
+}
+
 /// Full user-editable GitSpace configuration persisted as JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -806,6 +1088,38 @@ pub struct GitSpaceSettings {
     pub layout: LayoutPreferences,
     /// Persistent translucent background image & panel frost configuration.
     pub backdrop: BackdropSettings,
+    /// Commit message formatting preset used in Smart Review.
+    pub commit_message_preset: CommitMessagePreset,
+    /// Commit message format template (`{type}`, `{scope}`, `{title}`, `{req_id}`, `{repo}`, `{files_summary}`).
+    pub commit_message_template: String,
+    /// Show multi-line commit message editor in Smart Review.
+    pub commit_message_multiline: bool,
+    /// Append requirement ID tag when formatting commit messages.
+    pub commit_message_include_req_id: bool,
+    /// Automatically stage a file in Git when marked as reviewed.
+    pub review_auto_stage_on_reviewed: bool,
+    /// Show standalone Stage/Unstage button in the bottom-right Smart Review diff bar.
+    pub review_show_stage_button_in_footer: bool,
+    /// Visually highlight staged files with a distinct badge and emerald tint in the review tree.
+    pub review_highlight_staged_files: bool,
+    /// Diff highlight rendering mode (`FullLineAndWord`, `FullLineOnly`, `WordOnly`).
+    pub diff_highlight_mode: DiffHighlightMode,
+    /// Configured AI / Coding Agent profiles (Codex, Antigravity, DSH, Claude, OpenCode, custom).
+    pub ai_agents: Vec<AiAgentProfile>,
+    /// Selected default AI / Agent ID (`"codex"`, `"antigravity"`, `"dsh"`, `"builtin"`, etc.).
+    pub default_ai_agent_id: String,
+    /// Prefer calling the configured external CLI Agent for generating commit messages.
+    pub use_ai_agent_for_commit_msg: bool,
+    /// Default window target when opening a standalone Git repository (`CurrentWindowTab` by default).
+    pub repo_open_window_mode: OpenTargetWindowMode,
+    /// Default window target when opening/switching an aggregate workspace (`CurrentWindowTab` by default).
+    pub workspace_open_window_mode: OpenTargetWindowMode,
+    /// Display aggregate workspaces as root workspace tabs (`haomei`) instead of opening a sub-repo tab by default.
+    pub workspace_tab_use_root_label: bool,
+    /// Default view to open when entering a workspace root tab.
+    pub workspace_default_view: WorkspaceDefaultView,
+    /// Configurable requirement-associated document discovery & preview rules.
+    pub requirement_docs: RequirementDocConfig,
 }
 
 impl Default for GitSpaceSettings {
@@ -943,6 +1257,24 @@ impl Default for GitSpaceSettings {
             external_plugin_dirs: Vec::new(),
             layout: LayoutPreferences::default(),
             backdrop: BackdropSettings::default(),
+            commit_message_preset: CommitMessagePreset::ConventionalWithReq,
+            commit_message_template: CommitMessagePreset::ConventionalWithReq
+                .template()
+                .to_string(),
+            commit_message_multiline: true,
+            commit_message_include_req_id: true,
+            review_auto_stage_on_reviewed: true,
+            review_show_stage_button_in_footer: false,
+            review_highlight_staged_files: true,
+            diff_highlight_mode: DiffHighlightMode::FullLineAndWord,
+            ai_agents: AiAgentProfile::default_profiles(),
+            default_ai_agent_id: "codex".to_string(),
+            use_ai_agent_for_commit_msg: false,
+            repo_open_window_mode: OpenTargetWindowMode::CurrentWindowTab,
+            workspace_open_window_mode: OpenTargetWindowMode::CurrentWindowTab,
+            workspace_tab_use_root_label: true,
+            workspace_default_view: WorkspaceDefaultView::AiReview,
+            requirement_docs: RequirementDocConfig::default(),
         }
     }
 }
@@ -1278,6 +1610,63 @@ impl GitSpaceSettings {
         list.retain(|g| g.id != group_id);
         list.len() != before
     }
+    /// Resolve the active commit message template honoring preset & req-id toggle.
+    pub fn active_commit_template(&self) -> String {
+        let base = match self.commit_message_preset {
+            CommitMessagePreset::Custom => {
+                if self.commit_message_template.trim().is_empty() {
+                    CommitMessagePreset::ConventionalWithReq.template().to_string()
+                } else {
+                    self.commit_message_template.clone()
+                }
+            }
+            preset => preset.template().to_string(),
+        };
+        if !self.commit_message_include_req_id {
+            base.replace(" [{req_id}]", "")
+                .replace("[{req_id}] ", "")
+                .replace("{req_id}", "")
+                .trim()
+                .to_string()
+        } else {
+            base
+        }
+    }
+
+    /// Return the currently selected enabled AI / Agent profile (if any).
+    pub fn default_ai_agent(&self) -> Option<&AiAgentProfile> {
+        if self.default_ai_agent_id.eq_ignore_ascii_case("builtin") {
+            return None;
+        }
+        self.ai_agents
+            .iter()
+            .find(|a| a.enabled && a.id == self.default_ai_agent_id)
+            .or_else(|| self.ai_agents.iter().find(|a| a.enabled))
+    }
+
+    /// Insert or update a configured AI / Agent profile by `id`.
+    pub fn upsert_ai_agent(&mut self, profile: AiAgentProfile) {
+        if let Some(existing) = self.ai_agents.iter_mut().find(|a| a.id == profile.id) {
+            *existing = profile;
+        } else {
+            self.ai_agents.push(profile);
+        }
+    }
+
+    /// Remove an AI / Agent profile by `id`.
+    pub fn remove_ai_agent(&mut self, id: &str) -> bool {
+        let before = self.ai_agents.len();
+        self.ai_agents.retain(|a| a.id != id);
+        if self.default_ai_agent_id == id {
+            self.default_ai_agent_id = self
+                .ai_agents
+                .first()
+                .map(|a| a.id.clone())
+                .unwrap_or_else(|| "builtin".to_string());
+        }
+        self.ai_agents.len() != before
+    }
+
     /// Default macOS configuration file path: `~/Library/Application Support/GitSpace/config.json`.
     pub fn default_path() -> PathBuf {
         if let Ok(explicit) = std::env::var("GITSPACE_CONFIG_PATH") {

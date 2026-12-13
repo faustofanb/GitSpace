@@ -428,7 +428,36 @@ impl GitSpaceWindow {
         let wd = repo.workdir().to_path_buf();
         let canon_wd = std::fs::canonicalize(&wd).unwrap_or_else(|_| wd.clone());
         let model = gitspace_state(cx);
-        let (needs_load, pending_view) = {
+
+        // Keep explicit_workspace_root in sync when clicking between side-by-side Workspace Root Tabs!
+        let ws_meta = gitcomet_ui_kit::workspace_chrome::lookup_workspace_tab_raw(&canon_wd);
+        let detected_root = ws_meta
+            .as_ref()
+            .map(|m| m.workspace_root.clone())
+            .or_else(|| model.read(cx).find_workspace_root(&canon_wd));
+        if let Some(ref root) = detected_root {
+            // Auto-register Workspace Root Tab metadata on session restore when opening a workspace's anchor repo.
+            if ws_meta.is_none() {
+                if let Ok(ws_cfg) = gitspace_workspace::WorkspaceConfig::load_from_dir(root) {
+                    let repos = ws_cfg.existing_repo_paths();
+                    if repos.first().is_some_and(|first| {
+                        std::fs::canonicalize(first).unwrap_or_else(|_| first.clone()) == canon_wd
+                    }) {
+                        crate::state::register_workspace_tab_from_config(&ws_cfg);
+                    }
+                }
+            }
+            let needs_root_sync = model.read(cx).explicit_workspace_root.as_ref() != Some(root);
+            if needs_root_sync {
+                model.update(cx, |s, cx| {
+                    s.explicit_workspace_root = Some(root.clone());
+                    s.invalidate_host_slots();
+                    cx.notify();
+                });
+            }
+        }
+
+        let (needs_load, pending_view, default_view) = {
             let s = model.read(cx);
             let load = s.workspace_for_path(&wd).is_none()
                 && s.find_workspace_root(&wd)
@@ -436,7 +465,8 @@ impl GitSpaceWindow {
             let pending = s.pending_view_after_switch.as_ref().and_then(|(root, view)| {
                 canon_wd.starts_with(root).then(|| view.clone())
             });
-            (load, pending)
+            let def_view = s.settings.workspace_default_view;
+            (load, pending, def_view)
         };
         if needs_load {
             refresh_workspace_for(&wd, None, cx);
@@ -449,6 +479,13 @@ impl GitSpaceWindow {
         }
         if !self.initial_navigated {
             self.initial_navigated = true;
+            // Open any additional aggregate workspaces passed via CLI as side-by-side root tabs.
+            let extra_anchors = crate::state::take_initial_extra_workspace_anchors();
+            if !extra_anchors.is_empty() {
+                let _ = host.open_workspace(extra_anchors, cx);
+                // Re-focus the primary workspace tab so the first CLI arg stays active.
+                let _ = host.open_workspace(vec![canon_wd.clone()], cx);
+            }
             match std::env::var("GITSPACE_INITIAL_VIEW").ok().as_deref() {
                 Some("history") => {
                     // Stay on native History commit graph view.
@@ -463,8 +500,18 @@ impl GitSpaceWindow {
                         let _ = host.navigate(&repo, gitcomet_extension_api::ViewTarget::Extension(cid), cx);
                     }
                 }
-                _ => {
+                Some("review") => {
                     if let Ok(cid) = extension_id().contribution(AI_REVIEW_VIEW) {
+                        let _ = host.navigate(&repo, gitcomet_extension_api::ViewTarget::Extension(cid), cx);
+                    }
+                }
+                _ => {
+                    let view_id = match default_view {
+                        gitspace_workspace::WorkspaceDefaultView::AiReview => AI_REVIEW_VIEW,
+                        gitspace_workspace::WorkspaceDefaultView::WorkspaceHub => WORKSPACE_HUB_VIEW,
+                        gitspace_workspace::WorkspaceDefaultView::AiWorkspace => AI_WORKSPACE_VIEW,
+                    };
+                    if let Ok(cid) = extension_id().contribution(view_id) {
                         let _ = host.navigate(&repo, gitcomet_extension_api::ViewTarget::Extension(cid), cx);
                     }
                 }

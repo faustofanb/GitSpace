@@ -253,10 +253,10 @@ impl WorkspaceHubView {
             cx.subscribe(&branch_search_input, |_this, _, _: &TextInputChanged, cx| {
                 cx.notify();
             });
-        let new_wt_branch_input = mk_input("新分支名（例：praxis/REQ-20261213-002__简称）", cx);
+        let new_wt_branch_input = mk_input("新分支名（例：feat/REQ-20261213-002__简称）", cx);
         let new_branch_name_input = mk_input("新分支名称（如 feat/wip-audit）", cx);
         let rename_branch_input = mk_input("输入重命名后的分支名称…", cx);
-        let hide_prefix_input = mk_input("输入要隐藏的分支前缀（如 archive/、praxis/）…", cx);
+        let hide_prefix_input = mk_input("输入要隐藏的分支前缀（如 archive/、feat/）…", cx);
         let new_tag_name_input = mk_input("标签名（如 v2.4.0）", cx);
         let new_tag_msg_input = mk_input("附注说明（可选，留空创建轻量标签）", cx);
         let new_remote_name_input = mk_input("远端名（如 origin / backup）", cx);
@@ -895,11 +895,11 @@ impl WorkspaceHubView {
                 this.is_busy = false;
                 match res {
                     Ok((true, rid)) => {
-                        this.notice = Some((true, format!("已从 praxis.toml 注销子仓 {rid}（磁盘文件已保留）").into()));
+                        this.notice = Some((true, format!("已从工作区清单注销子仓 {rid}（磁盘文件已保留）").into()));
                         refresh_workspace_for(this.context.repository.workdir(), None, cx);
                     }
                     Ok((false, rid)) => {
-                        this.notice = Some((false, format!("未在 praxis.toml 中找到子仓 {rid}").into()));
+                        this.notice = Some((false, format!("未在工作区清单中找到子仓 {rid}").into()));
                     }
                     Err(e) => {
                         this.notice = Some((false, format!("注销失败：{e}").into()));
@@ -1716,7 +1716,7 @@ impl WorkspaceHubView {
             .with_icon("icons/code.svg"),
         );
         items.push(
-            HostedMenuItem::action(HostedAction::new("从 praxis.toml 注销（保留本地文件）", move |cx| {
+            HostedMenuItem::action(HostedAction::new("从工作区清单注销（保留本地文件）", move |cx| {
                 let _ = o_unreg.update(cx, |this, cx| {
                     this.run_unregister_repo(rid_unreg.clone(), cx);
                 });
@@ -2211,7 +2211,7 @@ impl WorkspaceHubView {
                 if hide_other_cust { item.with_icon("icons/check.svg") } else { item }
             },
             {
-                let item = HostedMenuItem::action(HostedAction::new("隐藏已合入的 praxis/* 任务分支", move |cx| {
+                let item = HostedMenuItem::action(HostedAction::new("隐藏已合入的任务分支", move |cx| {
                     let _ = o3.update(cx, |this, cx| {
                         this.state_entity.update(cx, |s, cx| {
                             s.settings.hide_merged_task_branches = !s.settings.hide_merged_task_branches;
@@ -2644,7 +2644,7 @@ impl Render for WorkspaceHubView {
                         format!("{}", ws.overview.active_tasks.len()),
                         if ws.overview.praxis_db_detected {
                             format!(
-                                "Praxis {} 项 · {} 改动",
+                                "工作流 {} 项 · {} 改动",
                                 ws.overview.praxis_requirement_count, ws.overview.total_dirty_files
                             )
                         } else {
@@ -2791,7 +2791,7 @@ impl Render for WorkspaceHubView {
                                 false,
                                 self.show_add_repo_drawer,
                                 false,
-                                Some("克隆新仓库或将已有本地 Git 目录注册到 praxis.toml".into()),
+                                Some("克隆新仓库或将已有本地 Git 目录注册到工作区清单".into()),
                                 theme,
                                 cx,
                                 |this, _, _, cx| {
@@ -2818,7 +2818,7 @@ impl Render for WorkspaceHubView {
                                             div()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.colors.foreground.emphasis)
-                                                .child("纳管或克隆子仓库到当前聚合工作空间（praxis.toml）"),
+                                                .child("纳管或克隆子仓库到当前聚合工作空间（gitspace.toml / praxis.toml）"),
                                         )
                                         .child(design::icon_toolbar_btn(
                                             "close_add_repo",
@@ -4084,7 +4084,7 @@ impl Render for WorkspaceHubView {
                                                             false,
                                                             self.run_setup_on_wt_create,
                                                             false,
-                                                            Some("创建工作树后自动运行 praxis.toml 的 worktree_setup_commands".into()),
+                                                            Some("创建工作树后自动运行工作区清单的 worktree_setup_commands".into()),
                                                             theme,
                                                             cx,
                                                             |this, _, _, cx| {

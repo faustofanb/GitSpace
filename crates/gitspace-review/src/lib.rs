@@ -18,8 +18,9 @@ use sha2::{Digest, Sha256};
 
 pub use audit::{
     CommitMessageDraft, CommitReadinessReport, RepoReadinessSummary, RiskAuditReport, RiskFinding,
-    RiskLevel, build_ai_review_brief, evaluate_commit_readiness, generate_commit_message_draft,
-    read_annotation_context, run_static_risk_audit,
+    RiskLevel, build_ai_review_brief, evaluate_commit_readiness,
+    format_commit_message_with_template, generate_commit_message_draft,
+    generate_commit_message_with_template, read_annotation_context, run_static_risk_audit,
 };
 pub use classifier::{
     ChangedSymbol, ReviewBucket, classify_file_risk, classify_file_risk_with_keywords,
@@ -574,5 +575,24 @@ mod tests {
         let readiness = evaluate_commit_readiness(&bundle, &[], &report);
         assert!(!readiness.ready_to_commit);
         assert!(readiness.blockers.len() >= 2);
+
+        // Template-formatted multiline commit message generation.
+        let multi = generate_commit_message_with_template(
+            &bundle,
+            Some("backend"),
+            "{type}({scope}): {title} [{req_id}]\n\n关联需求：{req_id}\n涉及仓库：{repo}\n主要变更：\n{files_summary}",
+            None,
+        );
+        assert!(multi.subject.starts_with("fix(mes):"));
+        assert!(multi.full_message.contains("关联需求：REQ-9"));
+        assert!(multi.full_message.contains("OrderService.java"));
+        let feat_override = generate_commit_message_with_template(
+            &bundle,
+            Some("backend"),
+            "{type}({scope}): {title}",
+            Some("feat"),
+        );
+        assert!(feat_override.subject.starts_with("feat(mes):"));
+        assert!(!feat_override.subject.contains("REQ-9"));
     }
 }

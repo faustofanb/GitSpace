@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use gitcomet_extension_api::{
     HostedAction, HostedMenuItem, MarkdownTextStyle, MarkdownView, RepositoryViewContext,
-    ViewTarget,
+    SettingsTarget, ViewTarget,
 };
 use gitcomet_ui_kit::TextInputChanged;
 use gitcomet_ui_kit::components::{TextInput, TextInputOptions};
@@ -49,8 +49,10 @@ use gitspace_workflow::{
     preview_worktrees,
 };
 use gitspace_workspace::{
-    CommandPreset, CommandPresetScope, CommandRunTarget, GitSpaceSettings, ResolvedCommandPreset,
-    app_display_name, resolve_editor_for_repo_kind,
+    AiAgentLaunchMode, CommandPreset, CommandPresetScope, CommandRunTarget, GitSpaceSettings,
+    RequirementDocItem, ResolvedCommandPreset, app_display_name, discover_requirement_docs,
+    format_agent_command_line, launch_agent_externally, read_requirement_doc_preview,
+    resolve_editor_for_repo_kind,
 };
 
 use crate::design;
@@ -60,7 +62,7 @@ use crate::state::{
     gitspace_state, notify_gitspace_changed, open_in_external_app, open_terminal_or_run_command,
     rebuild_codegraph_for, refresh_workspace_for,
 };
-use crate::{AI_REVIEW_VIEW, extension_id};
+use crate::{AI_REVIEW_VIEW, SETTINGS_WORKFLOW_PAGE, extension_id};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTab {
@@ -127,6 +129,10 @@ pub struct AiWorkspaceView {
     wf_cmd_save_to_repo: bool,
     wf_cmd_run_target: CommandRunTarget,
     wf_cmd_editing: Option<(CommandPresetScope, usize)>,
+    wf_req_docs: Vec<RequirementDocItem>,
+    wf_req_docs_for: Option<String>,
+    wf_selected_doc: Option<PathBuf>,
+    wf_selected_doc_preview: Option<String>,
 
     // --- Tab 2: Knowledge Hub ---
     kn_search_input: Entity<TextInput>,
@@ -256,6 +262,10 @@ impl AiWorkspaceView {
             wf_cmd_save_to_repo: true,
             wf_cmd_run_target: CommandRunTarget::Embedded,
             wf_cmd_editing: None,
+            wf_req_docs: Vec::new(),
+            wf_req_docs_for: None,
+            wf_selected_doc: None,
+            wf_selected_doc_preview: None,
             kn_search_input,
             kn_category_filter: None,
             kn_loading: false,
@@ -387,11 +397,140 @@ impl AiWorkspaceView {
                         this.wf_cmd_target_repo = None;
                     }
                     this.wf_requirements = list;
+                    this.reload_selected_req_docs_async(cx);
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn reload_selected_req_docs_async(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.active_workspace(cx) else { return };
+        let req_doc_cfg = self.state_entity.read(cx).settings.requirement_docs.clone();
+        if !req_doc_cfg.enabled {
+            self.wf_req_docs.clear();
+            self.wf_req_docs_for = None;
+            return;
+        }
+        let Some(req) = self
+            .wf_selected_req_id
+            .as_deref()
+            .and_then(|id| self.wf_requirements.iter().find(|r| r.req_id == id))
+            .cloned()
+        else {
+            self.wf_req_docs.clear();
+            self.wf_req_docs_for = None;
+            return;
+        };
+        let req_id = req.req_id.clone();
+        let ws_root = ws.config.root_dir.clone();
+        let ws_id = ws.config.id.clone();
+        let task_dir = req
+            .worktrees
+            .first()
+            .and_then(|w| w.worktree_path.parent().map(std::path::Path::to_path_buf));
+        self.wf_req_docs_for = Some(req_id.clone());
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let docs = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = default_workflow_db_path(&ws_id, &ws_root);
+                    let registered: Vec<String> = WorkflowStore::open(&db)
+                        .ok()
+                        .and_then(|st| st.list_artifacts_for_req(&req_id).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|a| a.rel_path)
+                        .collect();
+                    discover_requirement_docs(&ws_root, &req_id, task_dir.as_deref(), &registered, &req_doc_cfg)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.wf_req_docs = docs;
+                if let Some(sel) = &this.wf_selected_doc {
+                    if !this.wf_req_docs.iter().any(|d| &d.abs_path == sel) {
+                        this.wf_selected_doc = None;
+                        this.wf_selected_doc_preview = None;
+                    }
+                }
+                if this.wf_selected_doc.is_none() {
+                    if let Some(first) = this.wf_req_docs.first().cloned() {
+                        this.open_wf_doc_preview(first.abs_path, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_wf_doc_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.wf_selected_doc = Some(path.clone());
+        self.wf_selected_doc_preview = None;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let content = cx
+                .background_executor()
+                .spawn(async move { read_requirement_doc_preview(&path, 32 * 1024) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.wf_selected_doc_preview = Some(match content {
+                    Ok((txt, truncated)) => {
+                        if truncated {
+                            format!("{txt}\n\n…（文档较大，已截断预览，点击「编辑」打开完整文件）")
+                        } else {
+                            txt
+                        }
+                    }
+                    Err(e) => format!("读取文档失败：{e}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn launch_agent_for_dir(&mut self, target_dir: PathBuf, cx: &mut Context<Self>) {
+        let (agent_opt, ext_term) = {
+            let s = self.state_entity.read(cx);
+            (
+                s.settings.default_ai_agent().cloned(),
+                s.settings.external_terminal_app.clone(),
+            )
+        };
+        let Some(agent) = agent_opt else {
+            self.notice = Some((false, "尚未启用默认 AI Agent（请前往「智能审阅与 AI」设置）".into()));
+            cx.notify();
+            return;
+        };
+        match agent.mode {
+            AiAgentLaunchMode::InteractiveTerminal | AiAgentLaunchMode::CliPrompt => {
+                let cmd = format_agent_command_line(&agent, &target_dir, None);
+                if self
+                    .context
+                    .window
+                    .open_terminal_with_command(&self.context.repository, &target_dir, &cmd, cx)
+                    .is_ok()
+                {
+                    self.notice = Some((true, format!("已在内置终端启动 {}（{}）", agent.name, cmd).into()));
+                    cx.notify();
+                    return;
+                }
+                match launch_agent_externally(&agent, &target_dir, None, &ext_term) {
+                    Ok(msg) => self.notice = Some((true, msg.into())),
+                    Err(e) => self.notice = Some((false, format!("启动 {} 失败：{e}", agent.name).into())),
+                }
+            }
+            AiAgentLaunchMode::DesktopApp => {
+                match launch_agent_externally(&agent, &target_dir, None, &ext_term) {
+                    Ok(msg) => self.notice = Some((true, msg.into())),
+                    Err(e) => self.notice = Some((false, format!("启动 {} 失败：{e}", agent.name).into())),
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn create_requirement_async(&mut self, cx: &mut Context<Self>) {
@@ -603,7 +742,7 @@ impl AiWorkspaceView {
                         this.notice = Some((
                             true,
                             format!(
-                                "已从 Praxis 导入 {} 条需求与 {} 个工作树绑定（跳过 {} 条已存在）",
+                                "已从外部账本导入 {} 条需求与 {} 个工作树绑定（跳过 {} 条已存在）",
                                 rep.imported_requirements, rep.imported_worktrees, rep.skipped_existing
                             )
                             .into(),
@@ -611,7 +750,7 @@ impl AiWorkspaceView {
                         this.reload_workflow_async(cx);
                     }
                     Err(e) => {
-                        this.notice = Some((false, format!("导入 Praxis 历史需求失败：{e}").into()));
+                        this.notice = Some((false, format!("导入外部历史需求失败：{e}").into()));
                     }
                 }
                 cx.notify();
@@ -1655,7 +1794,7 @@ impl Render for AiWorkspaceView {
                 .p_6()
                 .text_size(theme.ui_text(13.0))
                 .text_color(theme.colors.foreground.secondary)
-                .child("正在加载聚合工作空间，或请通过顶部工作区切换器打开包含 praxis.toml 的项目目录。")
+                .child("正在加载聚合工作空间，或请通过顶部工作区切换器打开包含多子仓或 gitspace.toml 清单的项目根目录。")
                 .into_any_element(),
         };
 
