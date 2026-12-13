@@ -11,8 +11,10 @@ pub mod store;
 pub use parser::{ExtractedEdge, ExtractedSymbol, FileExtraction, Language, extract_file};
 pub use query::{
     BlastRadiusSummary, ExploreResult, ExploredFileSlice, ImpactEdge, ProjectOverview,
-    RepoOverviewSummary, RouteBridge, SymbolHit, SymbolImpactReport, analyze_symbol_impact,
-    build_project_overview, explore_codebase, search_symbols, tokenize_query,
+    RepoOverviewSummary, RouteBridge, SqlTableSummary, SymbolHit, SymbolImpactReport,
+    analyze_symbol_impact, build_project_overview, explore_codebase, list_rest_endpoints,
+    list_sql_tables, render_impact_mermaid_markdown, render_overview_mermaid_markdown,
+    search_symbols, tokenize_query,
 };
 pub use store::{CodeGraphStore, IndexStats, default_codegraph_db_path};
 

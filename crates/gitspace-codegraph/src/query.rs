@@ -920,3 +920,370 @@ pub fn analyze_symbol_impact(
         sql_tables: sql_tables.into_iter().collect(),
     })
 }
+
+/// Summary row for an indexed SQL table and its cross-repo usage count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlTableSummary {
+    pub table_name: String,
+    pub repo_id: String,
+    pub rel_path: String,
+    pub ref_count: usize,
+}
+
+/// List indexed REST API endpoints matching optional substring `query` (ordered by route path).
+pub fn list_rest_endpoints(
+    store: &CodeGraphStore,
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<SymbolHit> {
+    let conn = store.conn();
+    let lim = if limit == 0 { 60 } else { limit.min(200) };
+    let q_like = query
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
+
+    let mut out = Vec::new();
+    let sql = if q_like.is_some() {
+        r#"
+        SELECT s.repo_id, f.rel_path, f.abs_path, f.language, s.name, s.qualified_name,
+               s.kind, s.start_line, s.end_line, s.signature, s.route_path, s.doc
+        FROM symbols s
+        JOIN files f ON f.id = s.file_id
+        WHERE s.route_path IS NOT NULL AND s.route_path != ''
+          AND (LOWER(s.route_path) LIKE ?1 OR LOWER(s.name) LIKE ?1 OR LOWER(f.rel_path) LIKE ?1)
+        ORDER BY s.route_path ASC
+        LIMIT ?2
+        "#
+    } else {
+        r#"
+        SELECT s.repo_id, f.rel_path, f.abs_path, f.language, s.name, s.qualified_name,
+               s.kind, s.start_line, s.end_line, s.signature, s.route_path, s.doc
+        FROM symbols s
+        JOIN files f ON f.id = s.file_id
+        WHERE s.route_path IS NOT NULL AND s.route_path != ''
+        ORDER BY s.route_path ASC
+        LIMIT ?1
+        "#
+    };
+
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        let mapper = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SymbolHit> {
+            Ok(SymbolHit {
+                repo_id: r.get(0)?,
+                rel_path: r.get(1)?,
+                abs_path: r.get(2)?,
+                language: r.get(3)?,
+                name: r.get(4)?,
+                qualified_name: r.get(5)?,
+                kind: r.get(6)?,
+                start_line: r.get::<_, i64>(7)? as usize,
+                end_line: r.get::<_, i64>(8)? as usize,
+                signature: r.get(9)?,
+                route_path: r.get(10)?,
+                doc: r.get(11)?,
+                score: 100,
+            })
+        };
+        if let Some(like) = q_like {
+            if let Ok(rows) = stmt.query_map(params![like, lim as i64], mapper) {
+                out.extend(rows.flatten());
+            }
+        } else if let Ok(rows) = stmt.query_map(params![lim as i64], mapper) {
+            out.extend(rows.flatten());
+        }
+    }
+    out
+}
+
+/// List indexed SQL tables (from DDL & Mapper/SQL edges) with reference counts.
+pub fn list_sql_tables(
+    store: &CodeGraphStore,
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<SqlTableSummary> {
+    let conn = store.conn();
+    let lim = if limit == 0 { 80 } else { limit.min(200) };
+    let q_lower = query.map(|s| s.trim().to_lowercase()).unwrap_or_default();
+
+    let mut counts: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        r#"
+        SELECT s.name, s.repo_id, f.rel_path
+        FROM symbols s
+        JOIN files f ON f.id = s.file_id
+        WHERE s.kind IN ('table', 'table_alter', 'sql_table')
+        "#,
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (name, repo, path) in rows.flatten() {
+                counts
+                    .entry(name)
+                    .and_modify(|e| e.2 += 1)
+                    .or_insert((repo, path, 1));
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        r#"
+        SELECT e.dst_name, f.repo_id, f.rel_path, COUNT(*)
+        FROM edges e
+        JOIN files f ON f.id = e.src_file_id
+        WHERE e.kind = 'sql_table'
+        GROUP BY e.dst_name, f.repo_id
+        "#,
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? as usize,
+            ))
+        }) {
+            for (name, repo, path, cnt) in rows.flatten() {
+                counts
+                    .entry(name)
+                    .and_modify(|e| e.2 += cnt)
+                    .or_insert((repo, path, cnt));
+            }
+        }
+    }
+
+    let mut list: Vec<SqlTableSummary> = counts
+        .into_iter()
+        .filter(|(name, _)| q_lower.is_empty() || name.to_lowercase().contains(&q_lower))
+        .map(|(table_name, (repo_id, rel_path, ref_count))| SqlTableSummary {
+            table_name,
+            repo_id,
+            rel_path,
+            ref_count,
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        b.ref_count
+            .cmp(&a.ref_count)
+            .then_with(|| a.table_name.cmp(&b.table_name))
+    });
+    list.truncate(lim);
+    list
+}
+
+fn mermaid_safe_label(raw: &str) -> String {
+    // Keep Mermaid SVG labels strictly ASCII-safe because resvg's bundled fallback font
+    // does not include CJK glyphs (surrounding Markdown prose/tables remain full Chinese).
+    let cleaned: String = raw
+        .replace('"', "'")
+        .replace('\n', " ")
+        .replace('\r', " ")
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_control())
+        .take(44)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "node".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Render a `SymbolImpactReport` into rich Markdown with an embedded Mermaid `flowchart LR`
+/// suitable for direct rendering inside GPUI's native `MarkdownView`.
+pub fn render_impact_mermaid_markdown(report: &SymbolImpactReport) -> String {
+    let mut md = String::new();
+    md.push_str(&format!("# 代码图谱影响链路 · `{}`\n\n", report.target));
+
+    // 1. Visual Mermaid Flowchart
+    md.push_str("```mermaid\nflowchart LR\n");
+    let target_label = mermaid_safe_label(&report.target);
+    md.push_str(&format!("  TARGET[\"{target_label}\"]\n"));
+
+    let mut emitted_nodes = 0usize;
+    for (idx, bridge) in report.api_bridges.iter().take(6).enumerate() {
+        let fe_id = format!("FE{idx}");
+        let fe_lbl = mermaid_safe_label(&format!("[{}] {}", bridge.frontend_repo, bridge.frontend_caller));
+        let route_lbl = mermaid_safe_label(&bridge.route_path);
+        md.push_str(&format!("  {fe_id}[\"{fe_lbl}\"] -->|\"{route_lbl}\"| TARGET\n"));
+        emitted_nodes += 1;
+    }
+
+    let mut caller_seen = HashSet::new();
+    for (idx, edge) in report.incoming_callers.iter().enumerate() {
+        if caller_seen.len() >= 8 {
+            break;
+        }
+        let key = format!("{}::{}", edge.repo_id, edge.symbol);
+        if !caller_seen.insert(key) {
+            continue;
+        }
+        let cid = format!("IN{idx}");
+        let lbl = mermaid_safe_label(&format!("[{}] {}", edge.repo_id, edge.symbol));
+        let kind = mermaid_safe_label(&edge.edge_kind);
+        md.push_str(&format!("  {cid}[\"{lbl}\"] -->|\"{kind}\"| TARGET\n"));
+        emitted_nodes += 1;
+    }
+
+    let mut callee_seen = HashSet::new();
+    for (idx, edge) in report.outgoing_callees.iter().enumerate() {
+        if callee_seen.len() >= 10 {
+            break;
+        }
+        if !callee_seen.insert(edge.target.clone()) {
+            continue;
+        }
+        let oid = format!("OUT{idx}");
+        let lbl = mermaid_safe_label(&edge.target);
+        let kind = mermaid_safe_label(&edge.edge_kind);
+        if edge.edge_kind == "sql_table" {
+            md.push_str(&format!("  TARGET -->|\"SQL\"| {oid}[(\"{lbl}\")]\n"));
+        } else {
+            md.push_str(&format!("  TARGET -->|\"{kind}\"| {oid}[\"{lbl}\"]\n"));
+        }
+        emitted_nodes += 1;
+    }
+
+    for (idx, tbl) in report.sql_tables.iter().take(8).enumerate() {
+        if callee_seen.contains(tbl) {
+            continue;
+        }
+        let tid = format!("TBL{idx}");
+        let lbl = mermaid_safe_label(tbl);
+        md.push_str(&format!("  TARGET -->|\"SQL\"| {tid}[(\"{lbl}\")]\n"));
+        emitted_nodes += 1;
+    }
+
+    if emitted_nodes == 0 {
+        md.push_str("  NOTE[\"No direct call edges indexed\"]\n  TARGET --- NOTE\n");
+    }
+    md.push_str("```\n\n");
+
+    // 2. Definitions Table
+    if !report.definitions.is_empty() {
+        md.push_str(&format!("## 定义位置（{} 处）\n\n", report.definitions.len()));
+        for def in report.definitions.iter().take(10) {
+            let route = def
+                .route_path
+                .as_deref()
+                .map(|r| format!(" · REST `{r}`"))
+                .unwrap_or_default();
+            md.push_str(&format!(
+                "- **[{}]** `{}:{}` — `{}` ({}){route}\n",
+                def.repo_id, def.rel_path, def.start_line, def.name, def.kind
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !report.api_bridges.is_empty() {
+        md.push_str(&format!("## 跨仓前后端 REST 契约（{} 条）\n\n", report.api_bridges.len()));
+        for b in report.api_bridges.iter().take(12) {
+            md.push_str(&format!(
+                "- `{}`: `[{}]` `{}` → `[{}]` `{}`\n",
+                b.route_path, b.frontend_repo, b.frontend_file, b.backend_repo, b.backend_file
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !report.incoming_callers.is_empty() {
+        md.push_str(&format!("## 上游调用方（{} 条）\n\n", report.incoming_callers.len()));
+        for e in report.incoming_callers.iter().take(15) {
+            md.push_str(&format!(
+                "- `[{}]` `{}:{}` — `{}` (`{}`)\n",
+                e.repo_id, e.rel_path, e.line, e.symbol, e.edge_kind
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !report.outgoing_callees.is_empty() {
+        md.push_str(&format!("## 下游依赖与 SQL（{} 条）\n\n", report.outgoing_callees.len()));
+        for e in report.outgoing_callees.iter().take(15) {
+            md.push_str(&format!(
+                "- `{}` → `{}` (`{}` · `{}:{}`)\n",
+                e.symbol, e.target, e.edge_kind, e.rel_path, e.line
+            ));
+        }
+        md.push('\n');
+    }
+
+    md
+}
+
+/// Render a `ProjectOverview` into visual Markdown with an embedded multi-repo Mermaid topology diagram.
+pub fn render_overview_mermaid_markdown(overview: &ProjectOverview) -> String {
+    let mut md = String::new();
+    md.push_str(&format!(
+        "# {} · 多仓代码图谱全景\n\n",
+        overview.workspace_name
+    ));
+    md.push_str(&format!(
+        "- **索引规模**：{} 文件 · {} 符号 · {} 引用边 · {} REST 端点 · {} SQL 表\n\n",
+        overview.stats.total_files,
+        overview.stats.total_symbols,
+        overview.stats.total_edges,
+        overview.stats.total_endpoints,
+        overview.stats.total_tables,
+    ));
+
+    md.push_str("```mermaid\nflowchart LR\n");
+    let ws_lbl = mermaid_safe_label(&format!("{} workspace", overview.workspace_id));
+    md.push_str(&format!("  WS[\"{ws_lbl}\"]\n"));
+    for (idx, repo) in overview.repositories.iter().enumerate() {
+        let rid = format!("R{idx}");
+        let lbl = mermaid_safe_label(&format!(
+            "{} ({}f / {}s)",
+            repo.repo_id, repo.file_count, repo.symbol_count
+        ));
+        md.push_str(&format!("  WS --> {rid}[\"{lbl}\"]\n"));
+    }
+
+    // Group cross-repo API bridges by (frontend_repo, backend_repo)
+    let mut bridge_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for b in &overview.cross_repo_api_bridges {
+        *bridge_counts
+            .entry((b.frontend_repo.as_str(), b.backend_repo.as_str()))
+            .or_insert(0) += 1;
+    }
+    let repo_idx: HashMap<&str, usize> = overview
+        .repositories
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.repo_id.as_str(), i))
+        .collect();
+    for ((fe, be), cnt) in bridge_counts {
+        if let (Some(&fi), Some(&bi)) = (repo_idx.get(fe), repo_idx.get(be)) {
+            md.push_str(&format!("  R{fi} -.->|\"{cnt} REST\"| R{bi}\n"));
+        }
+    }
+    md.push_str("```\n\n");
+
+    if !overview.cross_repo_api_bridges.is_empty() {
+        md.push_str(&format!(
+            "## 已识别前后端 REST 契约示例（共 {} 条）\n\n",
+            overview.cross_repo_api_bridges.len()
+        ));
+        for b in overview.cross_repo_api_bridges.iter().take(12) {
+            md.push_str(&format!(
+                "- `{}`: `[{}]` `{}` → `[{}]` `{}`\n",
+                b.route_path, b.frontend_repo, b.frontend_caller, b.backend_repo, b.backend_symbol
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !overview.top_sql_tables.is_empty() {
+        md.push_str("## 核心数据表\n\n");
+        md.push_str(&overview.top_sql_tables.iter().take(20).cloned().collect::<Vec<_>>().join(" · "));
+        md.push('\n');
+    }
+
+    md
+}

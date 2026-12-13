@@ -15,7 +15,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use gitspace_codegraph::{
     CodeGraphStore, analyze_symbol_impact, build_project_overview, default_codegraph_db_path,
-    explore_codebase, search_symbols,
+    explore_codebase, render_impact_mermaid_markdown, search_symbols,
+};
+use gitspace_knowledge::{KnowledgeStore, default_knowledge_db_path};
+use gitspace_plugin_api::{
+    LifecycleHookEvent, PLUGIN_KNOWLEDGE, PLUGIN_WORKFLOW, builtin_plugins,
+    call_external_plugin_tool, discover_external_plugins, dispatch_lifecycle_hook,
+    index_plugins_by_sanitized_id, parse_namespaced_tool, probe_external_plugin_tools,
 };
 use gitspace_review::{
     AnnotationSeverity, AnnotationStatus, NewAnnotation, ReviewScope, ReviewStore,
@@ -23,6 +29,11 @@ use gitspace_review::{
     read_annotation_context, run_static_risk_audit,
 };
 use gitspace_turns::{TurnRepoInput, TurnSource, TurnStore};
+use gitspace_workflow::{
+    CreateRequirementInput, RegisterArtifactInput, UpdateRequirementInput, WorkflowStore,
+    collect_legacy_praxis_ids, create_worktrees_for_requirement, default_workflow_db_path,
+    list_merged_requirements, preview_worktrees,
+};
 use gitspace_workspace::{
     GitSpaceSettings, TaskAggregationMode, TaskAggregationRule, WorkspaceConfig,
     audit_workspace_hygiene, compute_release_matrix, discover_workspaces, list_file_history,
@@ -129,7 +140,7 @@ impl McpServer {
                 }
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/list" => Ok(json!({ "tools": self.all_tool_definitions() })),
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
@@ -844,7 +855,12 @@ impl McpServer {
                 let repo_id = args.get("repo_id").and_then(Value::as_str);
                 let mut store = CodeGraphStore::open(&self.codegraph_db_path(&ws))?;
                 let report = analyze_symbol_impact(&mut store, &ws, target, repo_id)?;
-                Ok(serde_json::to_value(report)?)
+                let mermaid_markdown = render_impact_mermaid_markdown(&report);
+                let mut val = serde_json::to_value(report)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("mermaid_markdown".to_string(), json!(mermaid_markdown));
+                }
+                Ok(val)
             }
             "codegraph_rebuild_index" => {
                 let ws = self.resolve_workspace(args)?;
@@ -857,7 +873,417 @@ impl McpServer {
                 let stats = store.index_workspace(&ws, repo_id, full_rebuild)?;
                 Ok(serde_json::to_value(stats)?)
             }
-            unknown => Err(anyhow!("unknown or disallowed tool: {unknown}")),
+            // === GitSpace v2 Plugin: Workflow (Praxis Replacement) ===
+            "workflow_list_requirements" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_WORKFLOW, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_WORKFLOW}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let status = args.get("status").and_then(Value::as_str);
+                let query = args.get("query").and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(80) as usize;
+                let store = WorkflowStore::open(&self.workflow_db_path(&ws))?;
+                let list = list_merged_requirements(
+                    &store,
+                    &ws,
+                    &settings.workflow_rule,
+                    &settings.aggregation_rule.praxis_db_rel_path,
+                    status,
+                    query,
+                    limit,
+                )?;
+                Ok(json!({ "workspace_id": ws.id, "count": list.len(), "requirements": list }))
+            }
+            "workflow_get_requirement" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_WORKFLOW, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_WORKFLOW}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let req_id = require_str(args, "req_id")?;
+                let store = WorkflowStore::open(&self.workflow_db_path(&ws))?;
+                let list = list_merged_requirements(
+                    &store,
+                    &ws,
+                    &settings.workflow_rule,
+                    &settings.aggregation_rule.praxis_db_rel_path,
+                    None,
+                    Some(req_id),
+                    50,
+                )?;
+                let req = list
+                    .into_iter()
+                    .find(|r| r.req_id == req_id)
+                    .ok_or_else(|| anyhow!("requirement `{req_id}` not found in {}", ws.id))?;
+                Ok(serde_json::to_value(req)?)
+            }
+            "workflow_create_requirement" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_WORKFLOW, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_WORKFLOW}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let short_name = require_str(args, "short_name")?.to_string();
+                let title = args.get("title").and_then(Value::as_str).map(str::to_string);
+                let description = args
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let req_id = args.get("req_id").and_then(Value::as_str).map(str::to_string);
+                let status = args.get("status").and_then(Value::as_str).map(str::to_string);
+                let domains = json_str_vec(args.get("domains"));
+                let constraints = json_str_vec(args.get("constraints"));
+                let plan_steps = json_str_vec(args.get("plan_steps"));
+
+                let plugins = self.discover_plugins_for(Some(&ws.root_dir), &settings);
+                let hook_outcomes = dispatch_lifecycle_hook(
+                    &plugins,
+                    LifecycleHookEvent::RequirementCreated,
+                    &json!({ "workspace_id": ws.id, "short_name": short_name, "title": title }),
+                );
+                if let Some(blocked) = hook_outcomes.iter().find(|h| h.fail_closed && !h.ok) {
+                    return Err(anyhow!(
+                        "blocked by plugin `{}`: {}",
+                        blocked.plugin_id,
+                        blocked.stderr
+                    ));
+                }
+
+                let legacy_ids = collect_legacy_praxis_ids(&ws, &settings.aggregation_rule.praxis_db_rel_path);
+                let store = WorkflowStore::open(&self.workflow_db_path(&ws))?;
+                let created = store.create_requirement(
+                    &ws.id,
+                    &settings.workflow_rule,
+                    &legacy_ids,
+                    CreateRequirementInput {
+                        req_id,
+                        short_name,
+                        title,
+                        description,
+                        status,
+                        systems: vec![ws.id.clone()],
+                        domains,
+                        constraints,
+                        plan_steps,
+                    },
+                )?;
+                Ok(json!({ "requirement": created, "hooks": hook_outcomes }))
+            }
+            "workflow_update_requirement" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_WORKFLOW, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_WORKFLOW}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let req_id = require_str(args, "req_id")?.to_string();
+                let store = WorkflowStore::open(&self.workflow_db_path(&ws))?;
+                // Auto-import if updating a legacy Praxis requirement for the first time.
+                if store.get_native_requirement(&req_id)?.is_none() {
+                    let _ = store.import_from_praxis(
+                        &ws,
+                        &settings.aggregation_rule.praxis_db_rel_path,
+                        Some(&req_id),
+                    );
+                }
+                let updated = store.update_requirement(UpdateRequirementInput {
+                    req_id,
+                    title: args.get("title").and_then(Value::as_str).map(str::to_string),
+                    status: args.get("status").and_then(Value::as_str).map(str::to_string),
+                    description: args.get("description").and_then(Value::as_str).map(str::to_string),
+                    domains: args.get("domains").map(|v| json_str_vec(Some(v))),
+                    constraints: args.get("constraints").map(|v| json_str_vec(Some(v))),
+                    plan_steps: args.get("plan_steps").map(|v| json_str_vec(Some(v))),
+                    acceptance_status: args
+                        .get("acceptance_status")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    acceptance_note: args
+                        .get("acceptance_note")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    event_note: args.get("note").and_then(Value::as_str).map(str::to_string),
+                })?;
+                let plugins = self.discover_plugins_for(Some(&ws.root_dir), &settings);
+                let _ = dispatch_lifecycle_hook(
+                    &plugins,
+                    LifecycleHookEvent::RequirementUpdated,
+                    &serde_json::to_value(&updated).unwrap_or_else(|_| json!({})),
+                );
+                Ok(serde_json::to_value(updated)?)
+            }
+            "workflow_preview_worktrees" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_WORKFLOW, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_WORKFLOW}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let req_id = require_str(args, "req_id")?;
+                let repo_ids = json_str_vec(args.get("repo_ids"));
+                if repo_ids.is_empty() {
+                    return Err(anyhow!("missing non-empty 'repo_ids' array"));
+                }
+                let store = WorkflowStore::open(&self.workflow_db_path(&ws))?;
+                let short_name = match args.get("short_name").and_then(Value::as_str) {
+                    Some(s) if !s.trim().is_empty() => s.to_string(),
+                    _ => list_merged_requirements(
+                        &store,
+                        &ws,
+                        &settings.workflow_rule,
+                        &settings.aggregation_rule.praxis_db_rel_path,
+                        None,
+                        Some(req_id),
+                        20,
+                    )?
+                    .into_iter()
+                    .find(|r| r.req_id == req_id)
+                    .map(|r| r.short_name)
+                    .ok_or_else(|| anyhow!("requirement `{req_id}` not found; pass short_name or create requirement first"))?,
+                };
+                let plan = preview_worktrees(&ws, req_id, &short_name, &repo_ids, &settings.workflow_rule)?;
+                Ok(serde_json::to_value(plan)?)
+            }
+            "workflow_create_worktrees" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_WORKFLOW, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_WORKFLOW}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let req_id = require_str(args, "req_id")?;
+                let repo_ids = json_str_vec(args.get("repo_ids"));
+                if repo_ids.is_empty() {
+                    return Err(anyhow!("missing non-empty 'repo_ids' array"));
+                }
+                let sync_template = args.get("sync_template").and_then(Value::as_bool);
+                let run_setup = args.get("run_setup").and_then(Value::as_bool);
+                let store = WorkflowStore::open(&self.workflow_db_path(&ws))?;
+                let outcomes = create_worktrees_for_requirement(
+                    &store,
+                    &ws,
+                    req_id,
+                    &repo_ids,
+                    &settings.workflow_rule,
+                    &settings.aggregation_rule.praxis_db_rel_path,
+                    sync_template,
+                    run_setup,
+                )?;
+                let plugins = self.discover_plugins_for(Some(&ws.root_dir), &settings);
+                let _ = dispatch_lifecycle_hook(
+                    &plugins,
+                    LifecycleHookEvent::WorktreeCreated,
+                    &json!({ "workspace_id": ws.id, "req_id": req_id, "outcomes": outcomes }),
+                );
+                Ok(json!({ "workspace_id": ws.id, "req_id": req_id, "outcomes": outcomes }))
+            }
+            "workflow_register_artifact" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_WORKFLOW, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_WORKFLOW}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let req_id = require_str(args, "req_id")?.to_string();
+                let rel_path = require_str(args, "rel_path")?.to_string();
+                let kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("evidence")
+                    .to_string();
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let store = WorkflowStore::open(&self.workflow_db_path(&ws))?;
+                let art = store.register_artifact(RegisterArtifactInput {
+                    req_id,
+                    kind,
+                    rel_path,
+                    summary,
+                })?;
+                Ok(serde_json::to_value(art)?)
+            }
+            "workflow_import_from_praxis" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_WORKFLOW, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_WORKFLOW}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let only_req_id = args.get("req_id").and_then(Value::as_str);
+                let store = WorkflowStore::open(&self.workflow_db_path(&ws))?;
+                let report = store.import_from_praxis(
+                    &ws,
+                    &settings.aggregation_rule.praxis_db_rel_path,
+                    only_req_id,
+                )?;
+                Ok(serde_json::to_value(report)?)
+            }
+            // === GitSpace v2 Plugin: Knowledge Hub ===
+            "knowledge_list_docs" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_KNOWLEDGE, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_KNOWLEDGE}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let category = args.get("category").and_then(Value::as_str);
+                let query = args.get("query").and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+                let mut store = KnowledgeStore::open(&self.knowledge_db_path(&ws))?;
+                if store.stats(&ws.id)?.total_docs == 0 {
+                    let _ = store.index_workspace(&ws, false);
+                }
+                let docs = store.list_docs(&ws.id, category, query, limit)?;
+                let stats = store.stats(&ws.id)?;
+                Ok(json!({ "workspace_id": ws.id, "stats": stats, "docs": docs }))
+            }
+            "knowledge_search" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_KNOWLEDGE, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_KNOWLEDGE}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let query = require_str(args, "query")?;
+                let category = args.get("category").and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let mut store = KnowledgeStore::open(&self.knowledge_db_path(&ws))?;
+                if store.stats(&ws.id)?.total_docs == 0 {
+                    let _ = store.index_workspace(&ws, false);
+                }
+                let hits = store.search(&ws.id, query, category, limit)?;
+                Ok(json!({ "workspace_id": ws.id, "query": query, "count": hits.len(), "hits": hits }))
+            }
+            "knowledge_read_doc" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_KNOWLEDGE, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_KNOWLEDGE}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let rel_path = require_str(args, "rel_path")?;
+                let start_line = args.get("start_line").and_then(Value::as_u64).map(|v| v as usize);
+                let max_lines = args.get("max_lines").and_then(Value::as_u64).map(|v| v as usize);
+                let store = KnowledgeStore::open(&self.knowledge_db_path(&ws))?;
+                let doc = store.read_doc(&ws, rel_path, start_line, max_lines)?;
+                Ok(serde_json::to_value(doc)?)
+            }
+            "knowledge_upsert_doc" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_KNOWLEDGE, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_KNOWLEDGE}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let rel_path = require_str(args, "rel_path")?;
+                let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+                let mut store = KnowledgeStore::open(&self.knowledge_db_path(&ws))?;
+                let meta = store.upsert_doc(&ws, rel_path, content)?;
+                let plugins = self.discover_plugins_for(Some(&ws.root_dir), &settings);
+                let _ = dispatch_lifecycle_hook(
+                    &plugins,
+                    LifecycleHookEvent::KnowledgeUpdated,
+                    &serde_json::to_value(&meta).unwrap_or_else(|_| json!({})),
+                );
+                Ok(serde_json::to_value(meta)?)
+            }
+            "knowledge_rebuild_index" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_KNOWLEDGE, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_KNOWLEDGE}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let full_rebuild = args
+                    .get("full_rebuild")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut store = KnowledgeStore::open(&self.knowledge_db_path(&ws))?;
+                let stats = store.index_workspace(&ws, full_rebuild)?;
+                Ok(serde_json::to_value(stats)?)
+            }
+            // === GitSpace v2 Plugin Host ===
+            "plugins_list" => {
+                let settings = self.load_settings();
+                let ws_root = self.resolve_workspace(args).ok().map(|w| w.root_dir);
+                let builtin: Vec<Value> = builtin_plugins()
+                    .into_iter()
+                    .map(|p| {
+                        let enabled = settings.is_plugin_enabled(p.id, p.default_enabled);
+                        json!({
+                            "id": p.id,
+                            "name_zh": p.name_zh,
+                            "description_zh": p.description_zh,
+                            "version": p.version,
+                            "enabled": enabled,
+                            "provides_ui": p.provides_ui,
+                            "provides_mcp": p.provides_mcp
+                        })
+                    })
+                    .collect();
+                let external = self.discover_plugins_for(ws_root.as_deref(), &settings);
+                Ok(json!({ "builtin_plugins": builtin, "external_plugins": external }))
+            }
+            unknown => {
+                if let Some((plugin_seg, raw_tool)) = parse_namespaced_tool(unknown) {
+                    let settings = self.load_settings();
+                    let ws_root = self.resolve_workspace(args).ok().map(|w| w.root_dir);
+                    let plugins = self.discover_plugins_for(ws_root.as_deref(), &settings);
+                    let by_seg = index_plugins_by_sanitized_id(&plugins);
+                    if let Some(plugin) = by_seg.get(plugin_seg) {
+                        return call_external_plugin_tool(plugin, raw_tool, args.clone());
+                    }
+                }
+                Err(anyhow!("unknown or disallowed tool: {unknown}"))
+            }
+        }
+    }
+
+    fn all_tool_definitions(&self) -> Value {
+        let mut defs = tool_definitions()
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let settings = self.load_settings();
+        let plugins = self.discover_plugins_for(Some(&self.config.workspace_root), &settings);
+        for plugin in plugins.iter().filter(|p| p.enabled) {
+            if let Ok(specs) = probe_external_plugin_tools(plugin) {
+                for spec in specs {
+                    defs.push(json!({
+                        "name": spec.namespaced_name,
+                        "description": spec.description,
+                        "inputSchema": spec.input_schema
+                    }));
+                }
+            }
+        }
+        Value::Array(defs)
+    }
+
+    fn discover_plugins_for(
+        &self,
+        ws_root: Option<&Path>,
+        settings: &GitSpaceSettings,
+    ) -> Vec<gitspace_plugin_api::ExternalPluginRecord> {
+        discover_external_plugins(
+            ws_root,
+            &settings.external_plugin_dirs,
+            &settings.enabled_plugins,
+        )
+    }
+
+    fn workflow_db_path(&self, ws: &WorkspaceConfig) -> PathBuf {
+        if self.config.db_path == default_db_path() {
+            default_workflow_db_path(&ws.id, &ws.root_dir)
+        } else if let Some(parent) = self.config.db_path.parent() {
+            parent.join(format!("workflow-{}.db", ws.id))
+        } else {
+            default_workflow_db_path(&ws.id, &ws.root_dir)
+        }
+    }
+
+    fn knowledge_db_path(&self, ws: &WorkspaceConfig) -> PathBuf {
+        if self.config.db_path == default_db_path() {
+            default_knowledge_db_path(&ws.id, &ws.root_dir)
+        } else if let Some(parent) = self.config.db_path.parent() {
+            parent.join(format!("knowledge-{}.db", ws.id))
+        } else {
+            default_knowledge_db_path(&ws.id, &ws.root_dir)
         }
     }
 
@@ -990,6 +1416,19 @@ fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow!("missing required string argument '{key}'"))
 }
 
+fn json_str_vec(val: Option<&Value>) -> Vec<String> {
+    val.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn prompt_definitions() -> Value {
     json!([
         {
@@ -1095,7 +1534,21 @@ pub fn tool_definitions() -> Value {
         { "name": "codegraph_project_overview", "description": "Return a structured multi-repo project overview (sub-repos, languages, domains, entrypoints, frontend<->backend REST API contract bridges, SQL tables, and Markdown summary).", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "auto_index": { "type": "boolean" } } } },
         { "name": "codegraph_symbol_search", "description": "Fast SQLite symbol search across all repositories in a workspace (filterable by repo_id and symbol kind such as class, method, endpoint, sql_table, component).", "inputSchema": { "type": "object", "required": ["query"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "query": { "type": "string" }, "repo_id": { "type": "string" }, "kind": { "type": "string" }, "limit": { "type": "integer" } } } },
         { "name": "codegraph_impact", "description": "Analyze blast radius and dependency impact for a symbol, REST endpoint, or SQL table across all workspace repositories (incoming callers, outgoing callees, API bridges, touched SQL tables).", "inputSchema": { "type": "object", "required": ["target"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "target": { "type": "string" }, "repo_id": { "type": "string" } } } },
-        { "name": "codegraph_rebuild_index", "description": "Incrementally update (or full_rebuild=true) the local SQLite CodeGraph index stored outside the Git repos (~/.gitspace/codegraph/) and return index statistics.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "repo_id": { "type": "string" }, "full_rebuild": { "type": "boolean" } } } }
+        { "name": "codegraph_rebuild_index", "description": "Incrementally update (or full_rebuild=true) the local SQLite CodeGraph index stored outside the Git repos (~/.gitspace/codegraph/) and return index statistics.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "repo_id": { "type": "string" }, "full_rebuild": { "type": "boolean" } } } },
+        { "name": "workflow_list_requirements", "description": "List native GitSpace v2 requirements merged with read-only legacy Praxis requirements (filterable by status and query).", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "status": { "type": "string" }, "query": { "type": "string" }, "limit": { "type": "integer" } } } },
+        { "name": "workflow_get_requirement", "description": "Fetch full details of a requirement including description, constraints, plan steps, bound worktrees, and registered artifacts.", "inputSchema": { "type": "object", "required": ["req_id"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" } } } },
+        { "name": "workflow_create_requirement", "description": "Create a new structured requirement (auto-assigns collision-free REQ-YYYYMMDD-NNN) in GitSpace lightweight workflow store (Praxis replacement).", "inputSchema": { "type": "object", "required": ["short_name"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" }, "short_name": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" }, "status": { "type": "string" }, "domains": { "type": "array", "items": { "type": "string" } }, "constraints": { "type": "array", "items": { "type": "string" } }, "plan_steps": { "type": "array", "items": { "type": "string" } } } } },
+        { "name": "workflow_update_requirement", "description": "Update a requirement's status, plan steps, constraints, description, or acceptance status (auto-imports if legacy Praxis record).", "inputSchema": { "type": "object", "required": ["req_id"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" }, "title": { "type": "string" }, "status": { "type": "string" }, "description": { "type": "string" }, "domains": { "type": "array", "items": { "type": "string" } }, "constraints": { "type": "array", "items": { "type": "string" } }, "plan_steps": { "type": "array", "items": { "type": "string" } }, "acceptance_status": { "type": "string" }, "acceptance_note": { "type": "string" }, "note": { "type": "string" } } } },
+        { "name": "workflow_preview_worktrees", "description": "Dry-run preview of multi-repo linked worktree paths, branch names, local_files, setup commands, and conflict warnings for a requirement.", "inputSchema": { "type": "object", "required": ["req_id", "repo_ids"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" }, "short_name": { "type": "string" }, "repo_ids": { "type": "array", "items": { "type": "string" } } } } },
+        { "name": "workflow_create_worktrees", "description": "Create isolated multi-repo linked worktrees from configured template branches, copy local_files, optionally sync templates & run setup commands, and bind to the requirement.", "inputSchema": { "type": "object", "required": ["req_id", "repo_ids"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" }, "repo_ids": { "type": "array", "items": { "type": "string" } }, "sync_template": { "type": "boolean" }, "run_setup": { "type": "boolean" } } } },
+        { "name": "workflow_register_artifact", "description": "Register or upsert a requirement artifact path (test SQL, verification guide, doc, evidence).", "inputSchema": { "type": "object", "required": ["req_id", "rel_path"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" }, "kind": { "type": "string" }, "rel_path": { "type": "string" }, "summary": { "type": "string" } } } },
+        { "name": "workflow_import_from_praxis", "description": "Idempotently import historical requirements and worktree bindings from read-only .praxis/workspace.db into GitSpace workflow store.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" } } } },
+        { "name": "knowledge_list_docs", "description": "List indexed workspace knowledge/ and docs/ documents with categories, titles, and heading outlines.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "category": { "type": "string" }, "query": { "type": "string" }, "limit": { "type": "integer" } } } },
+        { "name": "knowledge_search", "description": "Full-text FTS5 + CJK bigram search across workspace knowledge/ and docs/, returning matched lines and concise snippets.", "inputSchema": { "type": "object", "required": ["query"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "query": { "type": "string" }, "category": { "type": "string" }, "limit": { "type": "integer" } } } },
+        { "name": "knowledge_read_doc", "description": "Read a workspace knowledge/ or docs/ file verbatim with optional line-range slicing and Markdown preview formatting.", "inputSchema": { "type": "object", "required": ["rel_path"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "rel_path": { "type": "string" }, "start_line": { "type": "integer" }, "max_lines": { "type": "integer" } } } },
+        { "name": "knowledge_upsert_doc", "description": "Safely create or update a document under workspace knowledge/ or docs/ and immediately update the FTS5 index.", "inputSchema": { "type": "object", "required": ["rel_path", "content"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "rel_path": { "type": "string" }, "content": { "type": "string" } } } },
+        { "name": "knowledge_rebuild_index", "description": "Incrementally update (or full_rebuild=true) the workspace knowledge FTS5 index.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "full_rebuild": { "type": "boolean" } } } },
+        { "name": "plugins_list", "description": "List all GitSpace v2 first-party modular plugins and discovered third-party external plugins with enabled status.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" } } } }
     ])
 }
 
@@ -1123,7 +1576,7 @@ mod tests {
             .handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 44);
         for t in tools {
             let n = t["name"].as_str().unwrap();
             assert!(!n.contains("commit") && !n.contains("push") && !n.contains("reset") && !n.contains("discard"), "forbidden tool: {n}");

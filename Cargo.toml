@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
   "crates/gitspace-workspace",
+  "crates/gitspace-plugin-api",
+  "crates/gitspace-workflow",
+  "crates/gitspace-knowledge",
   "crates/gitspace-codegraph",
   "crates/gitspace-turns",
   "crates/gitspace-review",
@@ -32,6 +35,9 @@ toml = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 gitspace-workspace = { path = "crates/gitspace-workspace" }
+gitspace-plugin-api = { path = "crates/gitspace-plugin-api" }
+gitspace-workflow = { path = "crates/gitspace-workflow" }
+gitspace-knowledge = { path = "crates/gitspace-knowledge" }
 gitspace-codegraph = { path = "crates/gitspace-codegraph" }
 gitspace-turns = { path = "crates/gitspace-turns" }
 gitspace-review = { path = "crates/gitspace-review" }

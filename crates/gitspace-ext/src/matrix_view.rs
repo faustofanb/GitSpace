@@ -44,8 +44,9 @@ use gitspace_workspace::{
 
 use crate::design;
 use crate::state::{
-    GITSPACE_SIGNAL, GitSpaceState, build_open_with_app_items, gitspace_state,
-    prompt_and_switch_workspace, rebuild_codegraph_for, refresh_workspace_for, switch_to_workspace,
+    GITSPACE_SIGNAL, GitSpaceState, build_open_with_app_items, build_terminal_and_command_items,
+    gitspace_state, prompt_and_switch_workspace, rebuild_codegraph_for, refresh_workspace_for,
+    switch_to_workspace,
 };
 use crate::{AI_REVIEW_VIEW, SETTINGS_PAGE, WORKSPACE_HUB_VIEW, extension_id};
 
@@ -1588,13 +1589,19 @@ impl WorkspaceHubView {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let (pull_mode, pref_editor, backup_editor, external_git_app) = {
+        let (settings_repo, pull_mode, pref_editor, backup_editor, external_git_app, tcmds, scmds) = {
             let s = self.state_entity.read(cx);
+            let repo_cfg = s
+                .workspace_for_path(self.context.repository.workdir())
+                .and_then(|w| w.config.find_repo(&repo_id));
             (
+                s.settings.clone(),
                 s.settings.pull_mode,
                 resolve_editor_for_repo_kind(&s.settings, &repo_kind),
                 s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
+                repo_cfg.map(|r| r.typecheck_commands.clone()).unwrap_or_default(),
+                repo_cfg.map(|r| r.worktree_setup_commands.clone()).unwrap_or_default(),
             )
         };
         let owner = cx.weak_entity();
@@ -1709,6 +1716,17 @@ impl WorkspaceHubView {
         );
 
         items.push(HostedMenuItem::Separator);
+        items.push(HostedMenuItem::Header("终端与快捷命令".into()));
+        items.extend(build_terminal_and_command_items(
+            repo_path.clone(),
+            &repo_kind,
+            &tcmds,
+            &scmds,
+            &settings_repo,
+            Some(self.context.window.clone()),
+            4,
+        ));
+        items.push(HostedMenuItem::Separator);
         items.push(HostedMenuItem::Header("打开仓库目录".into()));
         items.extend(build_open_with_app_items(
             repo_path,
@@ -1730,15 +1748,27 @@ impl WorkspaceHubView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let (pref_editor, backup_editor, ext_git) = {
+        let (settings_dir, pref_editor, backup_editor, ext_git) = {
             let s = self.state_entity.read(cx);
             (
+                s.settings.clone(),
                 resolve_editor_for_repo_kind(&s.settings, &repo_kind),
                 s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
             )
         };
-        let mut items = vec![HostedMenuItem::Header(title.into())];
+        let mut items = vec![HostedMenuItem::Header("终端与快捷命令".into())];
+        items.extend(build_terminal_and_command_items(
+            target_dir.clone(),
+            &repo_kind,
+            &[],
+            &[],
+            &settings_dir,
+            Some(self.context.window.clone()),
+            4,
+        ));
+        items.push(HostedMenuItem::Separator);
+        items.push(HostedMenuItem::Header(title.into()));
         items.extend(build_open_with_app_items(
             target_dir,
             Some(&pref_editor),
@@ -1768,9 +1798,10 @@ impl WorkspaceHubView {
         cx: &mut Context<Self>,
     ) {
         let repo_key = BranchVisibilityRule::repo_key(&ws_id, &repo_id);
-        let (pref_editor, backup_editor, ext_git, is_pinned, is_hidden) = {
+        let (settings_br, pref_editor, backup_editor, ext_git, is_pinned, is_hidden) = {
             let s = self.state_entity.read(cx);
             (
+                s.settings.clone(),
                 resolve_editor_for_repo_kind(&s.settings, &repo_kind),
                 s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
@@ -1929,6 +1960,18 @@ impl WorkspaceHubView {
             );
         }
 
+        let target_term_dir = linked_wt.clone().unwrap_or_else(|| repo_dir.clone());
+        items.push(HostedMenuItem::Separator);
+        items.push(HostedMenuItem::Header("终端与快捷命令".into()));
+        items.extend(build_terminal_and_command_items(
+            target_term_dir.clone(),
+            &repo_kind,
+            &[],
+            &[],
+            &settings_br,
+            Some(self.context.window.clone()),
+            3,
+        ));
         items.push(HostedMenuItem::Separator);
         items.push(HostedMenuItem::Header(if linked_wt.is_some() {
             "打开此分支工作树".into()
@@ -1936,7 +1979,7 @@ impl WorkspaceHubView {
             "打开主仓库".into()
         }));
         items.extend(build_open_with_app_items(
-            linked_wt.unwrap_or(repo_dir),
+            target_term_dir,
             Some(&pref_editor),
             Some(&backup_editor),
             Some(&ext_git),

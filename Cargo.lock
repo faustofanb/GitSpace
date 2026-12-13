@@ -224,17 +224,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "gitspace-knowledge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gitspace-workspace",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "gitspace-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "gitspace-codegraph",
+ "gitspace-knowledge",
+ "gitspace-plugin-api",
  "gitspace-review",
  "gitspace-turns",
+ "gitspace-workflow",
  "gitspace-workspace",
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "gitspace-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -263,6 +291,21 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "gitspace-workflow"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "gitspace-workspace",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "uuid",
 ]
 

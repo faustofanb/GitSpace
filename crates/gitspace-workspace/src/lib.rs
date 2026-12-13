@@ -63,8 +63,8 @@ pub use ops::{
     stage_all, stash_action, unstage_all,
 };
 pub use settings::{
-    BranchVisibilityRule, DefaultDiffLayout, FileListGrouping, GitSpaceSettings, PullMode,
-    TaskAggregationMode, TaskAggregationRule,
+    BranchVisibilityRule, CommandPreset, DefaultDiffLayout, FileListGrouping, GitSpaceSettings,
+    PullMode, TaskAggregationMode, TaskAggregationRule, WorkflowConfigRule,
 };
 pub use taxonomy::{
     BranchRole, BranchTaxonomy, ClassifiedBranch, classify_repo_branches,

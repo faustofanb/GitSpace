@@ -494,6 +494,115 @@ pub fn open_in_external_app(app_name: &str, path: &Path) -> std::io::Result<()> 
     open_path_with_app(app_name, path)
 }
 
+/// Open the embedded GitComet Alacritty terminal at `cwd` (optionally executing `command` immediately).
+/// Falls back to configured external terminal (e.g. `cmux`) if embedded terminal is unavailable.
+pub fn open_terminal_or_run_command(
+    cwd: &Path,
+    command: Option<&str>,
+    external_terminal_app: &str,
+    window: &WindowHost,
+    cx: &mut App,
+) {
+    if let Ok(Some(repo)) = window.active_repository(cx) {
+        let res = match command.map(str::trim).filter(|c| !c.is_empty()) {
+            Some(cmd) => window.open_terminal_with_command(&repo, cwd, cmd, cx),
+            None => window.open_terminal(&repo, cwd, cx),
+        };
+        if res.is_ok() {
+            if let Some(cmd) = command.map(str::trim).filter(|c| !c.is_empty()) {
+                let short: String = cmd.chars().take(48).collect();
+                let _ = window.notify(format!("已在内置终端启动：{short}"), cx);
+            }
+            return;
+        }
+    }
+    let term_app = if external_terminal_app.trim().is_empty() {
+        "Terminal"
+    } else {
+        external_terminal_app.trim()
+    };
+    let disp = app_display_name(term_app);
+    match open_in_external_app(term_app, cwd) {
+        Ok(()) => {
+            let _ = window.notify(format!("已在外部终端 {disp} 打开目录"), cx);
+        }
+        Err(e) => {
+            let _ = window.notify(format!("打开终端 {disp} 失败：{e}"), cx);
+        }
+    }
+}
+
+/// Build standardized "终端与命令" menu items for any worktree or repository directory:
+/// - Built-in GPU terminal tab (`open_terminal`)
+/// - Configured external terminal (e.g. `cmux`)
+/// - Per-repo-kind 1-click preset commands (`mvn -B -T 4 clean install`, `pnpm dev`, etc.)
+pub fn build_terminal_and_command_items(
+    target_dir: PathBuf,
+    repo_kind: &str,
+    typecheck_cmds: &[String],
+    setup_cmds: &[String],
+    settings: &GitSpaceSettings,
+    window: Option<WindowHost>,
+    max_presets: usize,
+) -> Vec<HostedMenuItem> {
+    let mut items = Vec::new();
+    let ext_term = settings.external_terminal_app.clone();
+    let ext_term_disp = {
+        let d = app_display_name(&ext_term);
+        if d.is_empty() { "Terminal".to_string() } else { d }
+    };
+
+    if let Some(win) = window.clone() {
+        let dir_t = target_dir.clone();
+        let ext_t = ext_term.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("在内置终端中打开", move |cx| {
+                open_terminal_or_run_command(&dir_t, None, &ext_t, &win, cx);
+            }))
+            .with_icon("icons/terminal.svg"),
+        );
+    }
+
+    {
+        let dir_ext = target_dir.clone();
+        let app_ext = if ext_term.trim().is_empty() {
+            "Terminal".to_string()
+        } else {
+            ext_term.clone()
+        };
+        items.push(
+            HostedMenuItem::action(HostedAction::new(
+                format!("在外部终端 ({ext_term_disp}) 打开"),
+                move |_| {
+                    let _ = open_in_external_app(&app_ext, &dir_ext);
+                },
+            ))
+            .with_icon("icons/open_external.svg"),
+        );
+    }
+
+    if let Some(win) = window {
+        let presets = settings.presets_for_repo_kind(repo_kind, typecheck_cmds, setup_cmds);
+        for preset in presets.into_iter().take(max_presets) {
+            let dir_p = target_dir.clone();
+            let cmd_p = preset.command.clone();
+            let ext_p = ext_term.clone();
+            let win_p = win.clone();
+            items.push(
+                HostedMenuItem::action(HostedAction::new(
+                    format!("运行 · {}", preset.label),
+                    move |cx| {
+                        open_terminal_or_run_command(&dir_p, Some(&cmd_p), &ext_p, &win_p, cx);
+                    },
+                ))
+                .with_icon("icons/lightning.svg"),
+            );
+        }
+    }
+
+    items
+}
+
 /// Open a native macOS app/executable picker dialog and launch the chosen software on `target`.
 pub fn prompt_and_open_with_app(
     target: PathBuf,

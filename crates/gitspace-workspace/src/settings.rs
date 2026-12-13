@@ -275,6 +275,48 @@ impl BranchVisibilityRule {
     }
 }
 
+/// Named shell command preset executable inside any repository or linked worktree terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandPreset {
+    pub label: String,
+    pub command: String,
+}
+
+/// Configurable rules for GitSpace v2 built-in Requirement & Worktree Workflow Engine
+/// (smooth drop-in replacement for Praxis worktree contracts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowConfigRule {
+    /// Prefix for newly generated requirement IDs (default `REQ-`, yielding `REQ-YYYYMMDD-NNN`).
+    pub req_id_prefix: String,
+    /// Delimiter separating REQ ID, short name, and repo ID (default `__`).
+    pub slug_delimiter: String,
+    /// Git branch prefix for task branches (default `praxis/`, compatible with existing Praxis worktrees).
+    pub branch_prefix: String,
+    /// Worktree container directory relative to workspace root (default `.worktrees`).
+    pub worktree_root: String,
+    /// Automatically sync upstream `template_branch` -> local `default_branch` (ff-only) before creating worktrees.
+    pub auto_sync_template_before_create: bool,
+    /// Automatically run `worktree_setup_commands` from manifest after creating worktrees.
+    pub auto_run_setup_commands: bool,
+    /// Automatically include legacy read-only `.praxis/workspace.db` requirements alongside native workflow records.
+    pub merge_legacy_praxis_records: bool,
+}
+
+impl Default for WorkflowConfigRule {
+    fn default() -> Self {
+        Self {
+            req_id_prefix: "REQ-".to_string(),
+            slug_delimiter: "__".to_string(),
+            branch_prefix: "praxis/".to_string(),
+            worktree_root: ".worktrees".to_string(),
+            auto_sync_template_before_create: false,
+            auto_run_setup_commands: true,
+            merge_legacy_praxis_records: true,
+        }
+    }
+}
+
 /// Full user-editable GitSpace configuration persisted as JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -289,6 +331,10 @@ pub struct GitSpaceSettings {
     pub external_editor_app: String,
     /// Optional backup/heavyweight IDE app (e.g. `IntelliJ IDEA`), shown as a secondary choice in context menus.
     pub backup_editor_app: String,
+    /// Preferred external terminal app (e.g. `cmux`, `iTerm`, `Ghostty`, `Terminal`).
+    pub external_terminal_app: String,
+    /// Per-repo-kind quick command presets (`java-maven`, `pnpm-web`, `pnpm-uniapp`, `npm-dashboard`, `default`).
+    pub repo_command_presets: BTreeMap<String, Vec<CommandPreset>>,
     /// Optional per-repo-kind default editor overrides (e.g. `java-maven` -> `IntelliJ IDEA`, `pnpm-uniapp` -> `HBuilderX`).
     pub repo_kind_editors: BTreeMap<String, String>,
     /// Optional pinned local applications shown first in "用本机软件打开" menus.
@@ -327,11 +373,75 @@ pub struct GitSpaceSettings {
     pub copy_local_files_on_worktree_create: bool,
     /// Extra high-risk code keywords highlighted during AI code review.
     pub extra_risk_keywords: Vec<String>,
+    /// Workflow & worktree creation rules for the v2 Praxis-replacement engine.
+    pub workflow_rule: WorkflowConfigRule,
+    /// Per-plugin enable/disable overrides keyed by plugin ID (`gitspace.workflow`, `gitspace.knowledge`, etc.).
+    pub enabled_plugins: BTreeMap<String, bool>,
+    /// Extra directories scanned for third-party external plugins (`*/plugin.toml`).
+    pub external_plugin_dirs: Vec<PathBuf>,
 }
 
 impl Default for GitSpaceSettings {
     fn default() -> Self {
         let has_winc = Path::new("/Applications/winc.app").exists();
+        let has_cmux = Path::new("/Applications/cmux.app").exists();
+        let mut presets: BTreeMap<String, Vec<CommandPreset>> = BTreeMap::new();
+        presets.insert(
+            "java-maven".to_string(),
+            vec![
+                CommandPreset {
+                    label: "Maven 极速安装 (-T 4)".to_string(),
+                    command: "mvn -B -T 4 clean install -DskipTests -Dmaven.test.skip=true".to_string(),
+                },
+                CommandPreset {
+                    label: "Maven 快速编译校验".to_string(),
+                    command: "mvn -q -DskipTests compile".to_string(),
+                },
+            ],
+        );
+        presets.insert(
+            "pnpm-web".to_string(),
+            vec![
+                CommandPreset {
+                    label: "启动前端 (pnpm dev)".to_string(),
+                    command: "pnpm dev".to_string(),
+                },
+                CommandPreset {
+                    label: "离线安装依赖".to_string(),
+                    command: "pnpm install --offline --frozen-lockfile".to_string(),
+                },
+                CommandPreset {
+                    label: "前端打包构建".to_string(),
+                    command: "pnpm build".to_string(),
+                },
+            ],
+        );
+        presets.insert(
+            "pnpm-uniapp".to_string(),
+            vec![
+                CommandPreset {
+                    label: "启动 H5 调试 (pnpm dev:h5)".to_string(),
+                    command: "pnpm dev:h5".to_string(),
+                },
+                CommandPreset {
+                    label: "离线安装依赖".to_string(),
+                    command: "pnpm install --offline --frozen-lockfile".to_string(),
+                },
+            ],
+        );
+        presets.insert(
+            "npm-dashboard".to_string(),
+            vec![
+                CommandPreset {
+                    label: "启动可视化大屏 (pnpm dev)".to_string(),
+                    command: "pnpm dev".to_string(),
+                },
+                CommandPreset {
+                    label: "离线安装依赖".to_string(),
+                    command: "pnpm install --offline --frozen-lockfile".to_string(),
+                },
+            ],
+        );
         Self {
             workspace_roots: Vec::new(),
             git_binary: String::new(),
@@ -346,6 +456,12 @@ impl Default for GitSpaceSettings {
             } else {
                 String::new()
             },
+            external_terminal_app: if has_cmux {
+                "/Applications/cmux.app".to_string()
+            } else {
+                "Terminal".to_string()
+            },
+            repo_command_presets: presets,
             repo_kind_editors: BTreeMap::new(),
             favorite_open_apps: Vec::new(),
             aggregation_rule: TaskAggregationRule::default(),
@@ -374,11 +490,74 @@ impl Default for GitSpaceSettings {
                 "FOR UPDATE".to_string(),
                 "RLock".to_string(),
             ],
+            workflow_rule: WorkflowConfigRule::default(),
+            enabled_plugins: BTreeMap::new(),
+            external_plugin_dirs: Vec::new(),
         }
     }
 }
 
 impl GitSpaceSettings {
+    /// Whether a plugin ID is enabled (defaults to `default_enabled` if not explicitly overridden).
+    pub fn is_plugin_enabled(&self, plugin_id: &str, default_enabled: bool) -> bool {
+        self.enabled_plugins
+            .get(plugin_id)
+            .copied()
+            .unwrap_or(default_enabled)
+    }
+
+    /// Set explicit enable/disable state for a plugin ID.
+    pub fn set_plugin_enabled(&mut self, plugin_id: &str, enabled: bool) {
+        self.enabled_plugins.insert(plugin_id.to_string(), enabled);
+    }
+
+    /// Resolve deduplicated quick command presets for a repository kind, merging
+    /// user-configured presets with manifest `typecheck_commands` and `worktree_setup_commands`.
+    pub fn presets_for_repo_kind(
+        &self,
+        repo_kind: &str,
+        typecheck_commands: &[String],
+        setup_commands: &[String],
+    ) -> Vec<CommandPreset> {
+        let mut out: Vec<CommandPreset> = Vec::new();
+        let mut seen_cmds: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        if let Some(list) = self.repo_command_presets.get(repo_kind) {
+            for p in list {
+                let cmd = p.command.trim();
+                if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
+                    out.push(p.clone());
+                }
+            }
+        }
+        if let Some(list) = self.repo_command_presets.get("default") {
+            for p in list {
+                let cmd = p.command.trim();
+                if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
+                    out.push(p.clone());
+                }
+            }
+        }
+        for cmd in typecheck_commands {
+            let trimmed = cmd.trim();
+            if !trimmed.is_empty() && seen_cmds.insert(trimmed.to_string()) {
+                out.push(CommandPreset {
+                    label: format!("项目校验 · {}", trimmed.chars().take(24).collect::<String>()),
+                    command: trimmed.to_string(),
+                });
+            }
+        }
+        for cmd in setup_commands {
+            let trimmed = cmd.trim();
+            if !trimmed.is_empty() && seen_cmds.insert(trimmed.to_string()) {
+                out.push(CommandPreset {
+                    label: format!("环境初始化 · {}", trimmed.chars().take(22).collect::<String>()),
+                    command: trimmed.to_string(),
+                });
+            }
+        }
+        out
+    }
     /// Default macOS configuration file path: `~/Library/Application Support/GitSpace/config.json`.
     pub fn default_path() -> PathBuf {
         if let Ok(explicit) = std::env::var("GITSPACE_CONFIG_PATH") {

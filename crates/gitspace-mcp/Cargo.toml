@@ -12,8 +12,11 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 gitspace-codegraph.workspace = true
+gitspace-knowledge.workspace = true
+gitspace-plugin-api.workspace = true
 gitspace-review.workspace = true
 gitspace-turns.workspace = true
+gitspace-workflow.workspace = true
 gitspace-workspace.workspace = true
 serde.workspace = true
 serde_json.workspace = true

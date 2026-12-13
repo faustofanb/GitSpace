@@ -13,6 +13,7 @@ pub mod settings_view;
 pub mod sidebar;
 pub mod state;
 pub mod turns_panel;
+pub mod workspace_view;
 
 use gitcomet_core::identity::{ProductBranding, ProductIdentity, ProductLinks, WindowKind};
 use gitcomet_extension_api::{
@@ -41,6 +42,7 @@ use crate::state::{
     notify_gitspace_changed, open_in_external_app, refresh_workspace_for,
 };
 use crate::turns_panel::AiTurnsPanel;
+use crate::workspace_view::AiWorkspaceView;
 
 pub const EXTENSION_ID: &str = "local.gitspace.workspace";
 pub const DISPLAY_NAME: &str = "GitSpace";
@@ -48,17 +50,20 @@ pub const EXECUTABLE_NAME: &str = "gitspace";
 
 pub const AI_REVIEW_VIEW: &str = "ai-review";
 pub const WORKSPACE_HUB_VIEW: &str = "workspace-hub";
+pub const AI_WORKSPACE_VIEW: &str = "ai-workspace";
 pub const AI_TURNS_PANEL: &str = "ai-turns";
 pub const SETTINGS_PAGE: &str = "gitspace-settings";
 
 pub const ICON_REVIEW_PATH: &str = "extensions/local.gitspace.workspace/icons/review.svg";
 pub const ICON_MATRIX_PATH: &str = "extensions/local.gitspace.workspace/icons/matrix.svg";
+pub const ICON_WORKSPACE_PATH: &str = "extensions/local.gitspace.workspace/icons/workspace.svg";
 pub const ICON_TURN_PATH: &str = "extensions/local.gitspace.workspace/icons/turn.svg";
 pub const ICON_BRAND_PATH: &str = "extensions/local.gitspace.workspace/icons/gitspace.svg";
 
 const ICON_BRAND_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="4.4" y="4.4" width="7.2" height="7.2" rx="1.5" transform="rotate(45 8 8)" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1"/><path d="M5.2 10.8 V9.2 C5.2 7.5 6.6 6.8 8 6.2 M10.8 10.8 V9.2 C10.8 7.5 9.4 6.8 8 6.2" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/><circle cx="5.2" cy="11.3" r="1.55" fill="currentColor"/><circle cx="10.8" cy="11.3" r="1.55" fill="currentColor"/><polygon points="8,3.2 10.2,4.45 10.2,6.95 8,8.2 5.8,6.95 5.8,4.45" fill="currentColor"/></svg>"#;
 const ICON_REVIEW_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M2 8l4 4 8-8" stroke="currentColor" fill="none" stroke-width="2"/></svg>"#;
 const ICON_MATRIX_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="5" stroke="currentColor" fill="none" stroke-width="1.5"/><rect x="9" y="2" width="5" height="5" stroke="currentColor" fill="none" stroke-width="1.5"/><rect x="2" y="9" width="5" height="5" stroke="currentColor" fill="none" stroke-width="1.5"/><rect x="9" y="9" width="5" height="5" stroke="currentColor" fill="none" stroke-width="1.5"/></svg>"#;
+const ICON_WORKSPACE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><polygon points="8,1.8 13.5,4.9 13.5,11.1 8,14.2 2.5,11.1 2.5,4.9" stroke="currentColor" fill="none" stroke-width="1.4"/><circle cx="8" cy="8" r="2.2" fill="currentColor"/></svg>"#;
 const ICON_TURN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" stroke="currentColor" fill="none" stroke-width="1.5"/><path d="M8 5v3l2 1.5" stroke="currentColor" fill="none" stroke-width="1.5"/></svg>"#;
 
 /// Brand assets for the GitSpace desktop binary (original sapphire prism-constellation identity).
@@ -355,6 +360,11 @@ impl GitSpaceWindow {
                         let _ = host.navigate(&repo, gitcomet_extension_api::ViewTarget::Extension(cid), cx);
                     }
                 }
+                Some("workspace") => {
+                    if let Ok(cid) = extension_id().contribution(AI_WORKSPACE_VIEW) {
+                        let _ = host.navigate(&repo, gitcomet_extension_api::ViewTarget::Extension(cid), cx);
+                    }
+                }
                 _ => {
                     if let Ok(cid) = extension_id().contribution(AI_REVIEW_VIEW) {
                         let _ = host.navigate(&repo, gitcomet_extension_api::ViewTarget::Extension(cid), cx);
@@ -408,6 +418,12 @@ impl Extension for GitSpaceExtension {
                 WORKSPACE_HUB_VIEW,
                 RepositoryViewDescriptor::new("聚合工作台", ICON_MATRIX_PATH, |context, _, cx| {
                     cx.new(|cx| WorkspaceHubView::new(context, cx)).into()
+                }),
+            )
+            .repository_view(
+                AI_WORKSPACE_VIEW,
+                RepositoryViewDescriptor::new("AI 工作区", ICON_WORKSPACE_PATH, |context, _, cx| {
+                    cx.new(|cx| AiWorkspaceView::new(context, cx)).into()
                 }),
             )
             .bottom_panel(
@@ -525,11 +541,17 @@ impl Extension for GitSpaceExtension {
                 CommandDescriptor::new("GitSpace: 切换至聚合工作台", "GitSpace", cmd_nav_hub)
                     .requiring_repository(),
             )
+            .command(
+                "nav-ai-workspace",
+                CommandDescriptor::new("GitSpace: 切换至 AI 工作区（需求/知识库/代码图谱/插件）", "GitSpace", cmd_nav_ai_workspace)
+                    .requiring_repository(),
+            )
             .key_binding("secondary-alt-g", "refresh-workspace", None)
             .key_binding("secondary-alt-w", "switch-workspace", None)
             .key_binding("secondary-alt-t", "toggle-ai-turns", None)
             .key_binding("secondary-alt-1", "nav-ai-review", None)
             .key_binding("secondary-alt-2", "nav-workspace-hub", None)
+            .key_binding("secondary-alt-3", "nav-ai-workspace", None)
             .menu_item(MenuLocation::Application, "switch-workspace")
             .menu_item(MenuLocation::Application, "open-settings")
             .menu_item(MenuLocation::RepositoryTab, "refresh-workspace")
@@ -539,6 +561,7 @@ impl Extension for GitSpaceExtension {
             .menu_item(MenuLocation::RepositoryTab, "open-in-fork")
             .asset("icons/review.svg", ICON_REVIEW_SVG)
             .asset("icons/matrix.svg", ICON_MATRIX_SVG)
+            .asset("icons/workspace.svg", ICON_WORKSPACE_SVG)
             .asset("icons/turn.svg", ICON_TURN_SVG)
             .asset("icons/gitspace.svg", ICON_BRAND_SVG);
     }
@@ -794,6 +817,16 @@ fn cmd_nav_hub(context: CommandContext, _window: &mut Window, cx: &mut App) {
     }
 }
 
+fn cmd_nav_ai_workspace(context: CommandContext, _window: &mut Window, cx: &mut App) {
+    if let Some(repo) = &context.repository {
+        if let Ok(cid) = extension_id().contribution(AI_WORKSPACE_VIEW) {
+            let _ = context
+                .window
+                .navigate(repo, gitcomet_extension_api::ViewTarget::Extension(cid), cx);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,12 +836,12 @@ mod tests {
     fn gitspace_extension_registers_cleanly() {
         let registry = Registry::build(vec![Box::new(GitSpaceExtension)])
             .expect("GitSpace extension registration must succeed");
-        assert_eq!(registry.repository_views().len(), 2);
+        assert_eq!(registry.repository_views().len(), 3);
         assert_eq!(registry.bottom_panels().len(), 1);
         assert_eq!(registry.settings_pages().len(), 1);
         assert_eq!(registry.status_items().len(), 1);
         assert_eq!(registry.sidebar_providers().len(), 1);
         assert_eq!(registry.sidebar_decorators().len(), 1);
-        assert_eq!(registry.commands().len(), 13);
+        assert_eq!(registry.commands().len(), 14);
     }
 }

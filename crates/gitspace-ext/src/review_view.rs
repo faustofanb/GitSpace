@@ -50,8 +50,9 @@ use gitspace_workspace::{
 use crate::design;
 use crate::file_tree::{FileTreeRow, build_section_tree_rows, collect_section_dir_keys};
 use crate::state::{
-    GITSPACE_SIGNAL, GitSpaceState, build_open_with_app_items, gitspace_state,
-    open_in_external_app, prompt_and_switch_workspace, refresh_workspace_for, switch_to_workspace,
+    GITSPACE_SIGNAL, GitSpaceState, build_open_with_app_items, build_terminal_and_command_items,
+    gitspace_state, open_in_external_app, prompt_and_switch_workspace, refresh_workspace_for,
+    switch_to_workspace,
 };
 use crate::{AI_REVIEW_VIEW, AI_TURNS_PANEL, SETTINGS_PAGE, extension_id};
 
@@ -1734,9 +1735,10 @@ impl AiReviewView {
         let keys_rev = descendant_keys;
         let copy_path = full_rel_path.clone();
         let win_copy = self.context.window.clone();
-        let (default_editor, backup_editor, ext_git) = {
+        let (settings_dir, default_editor, backup_editor, ext_git) = {
             let s = self.state_entity.read(cx);
             (
+                s.settings.clone(),
                 s.settings.external_editor_app.clone(),
                 s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
@@ -1783,6 +1785,17 @@ impl AiReviewView {
 
         if let Some(dir_abs) = abs_dir_path {
             items.push(HostedMenuItem::Separator);
+            items.push(HostedMenuItem::Header("终端与快捷命令".into()));
+            items.extend(build_terminal_and_command_items(
+                dir_abs.clone(),
+                "default",
+                &[],
+                &[],
+                &settings_dir,
+                Some(self.context.window.clone()),
+                2,
+            ));
+            items.push(HostedMenuItem::Separator);
             items.push(HostedMenuItem::Header("用本机软件打开目录".into()));
             items.extend(build_open_with_app_items(
                 dir_abs,
@@ -1808,11 +1821,18 @@ impl AiReviewView {
         let abs_path = Path::new(&file.worktree_path).join(&file.rel_path);
         let wt_path = PathBuf::from(&file.worktree_path);
         let is_fully_staged = file.staged && !file.unstaged;
-        let (backup_editor, ext_git) = {
+        let (settings_file, backup_editor, ext_git, repo_kind, tcmds, scmds) = {
             let s = self.state_entity.read(cx);
+            let repo_cfg = s
+                .workspace_for_path(self.context.repository.workdir())
+                .and_then(|w| w.config.find_repo(&file.repo_id));
             (
+                s.settings.clone(),
                 s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
+                repo_cfg.map(|r| r.kind.clone()).unwrap_or_else(|| "default".to_string()),
+                repo_cfg.map(|r| r.typecheck_commands.clone()).unwrap_or_default(),
+                repo_cfg.map(|r| r.worktree_setup_commands.clone()).unwrap_or_default(),
             )
         };
 
@@ -1879,9 +1899,20 @@ impl AiReviewView {
             }))
             .with_icon("icons/copy.svg"),
             HostedMenuItem::Separator,
-            HostedMenuItem::Header(format!("打开工作树 ({})", file.repo_id).into()),
+            HostedMenuItem::Header(format!("终端与命令 ({})", file.repo_id).into()),
         ];
 
+        items.extend(build_terminal_and_command_items(
+            wt_path.clone(),
+            &repo_kind,
+            &tcmds,
+            &scmds,
+            &settings_file,
+            Some(self.context.window.clone()),
+            3,
+        ));
+        items.push(HostedMenuItem::Separator);
+        items.push(HostedMenuItem::Header(format!("打开工作树 ({})", file.repo_id).into()));
         items.extend(build_open_with_app_items(
             wt_path,
             Some(&editor_name),
