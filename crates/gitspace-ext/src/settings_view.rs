@@ -24,8 +24,9 @@ use gitspace_plugin_api::builtin_plugins;
 use gitspace_review::ReviewStore;
 use gitspace_turns::TurnStore;
 use gitspace_workspace::{
-    CommandPreset, DefaultDiffLayout, FileListGrouping, GitSpaceSettings, LocalAppCategory,
-    TaskAggregationMode, app_display_name, praxis_status_label_zh,
+    CommandPreset, CommandPresetScope, CommandRunTarget, DefaultDiffLayout, FileListGrouping,
+    GitSpaceSettings, LocalAppCategory, TaskAggregationMode, app_display_name,
+    praxis_status_label_zh,
 };
 
 use crate::design;
@@ -72,6 +73,8 @@ pub struct GitSpaceSettingsView {
     wf_req_prefix_input: Entity<TextInput>,
     wf_branch_prefix_input: Entity<TextInput>,
     preset_stack_kind: String,
+    preset_run_target: CommandRunTarget,
+    preset_editing: Option<(CommandPresetScope, usize)>,
     preset_label_input: Entity<TextInput>,
     preset_cmd_input: Entity<TextInput>,
     cleanup_prefix_input: Entity<TextInput>,
@@ -188,6 +191,8 @@ impl GitSpaceSettingsView {
             wf_req_prefix_input,
             wf_branch_prefix_input,
             preset_stack_kind: "java-maven".to_string(),
+            preset_run_target: CommandRunTarget::Embedded,
+            preset_editing: None,
             preset_label_input,
             preset_cmd_input,
             cleanup_prefix_input,
@@ -994,78 +999,185 @@ impl Render for GitSpaceSettingsView {
             ));
         root = root.child(ws_card);
 
-        // 1.5. Worktree & Repository Command Presets Card.
-        let mut cmd_card = settings_card(
-            "gs_sec_cmd_presets",
-            "工作树与仓库快捷命令预设（右键菜单与 AI 工作区一键终端执行）",
-            theme,
+        // 1.5. Worktree & Repository Command Presets Card (Per-Repo + Per-Stack + Edit / Pin / Target).
+        let mut cmd_card = settings_card("gs_sec_cmd_presets", "工作树快捷命令预设", theme).child(
+            div()
+                .px_2()
+                .pb_1()
+                .text_size(theme.ui_text(11.5))
+                .text_color(theme.colors.foreground.secondary)
+                .child("支持按仓库或按技术栈保存、置顶与编辑，并分别指定在内置终端或外部终端（如 cmux）运行。"),
         );
+        let mut all_preset_rows: Vec<(CommandPresetScope, String, usize, CommandPreset)> = Vec::new();
+        for (repo_key, presets) in &cfg.repo_id_command_presets {
+            for (p_idx, preset) in presets.iter().enumerate() {
+                all_preset_rows.push((
+                    CommandPresetScope::Repo(repo_key.clone()),
+                    format!("专属 · {repo_key}"),
+                    p_idx,
+                    preset.clone(),
+                ));
+            }
+        }
         for (kind_key, presets) in &cfg.repo_command_presets {
             for (p_idx, preset) in presets.iter().enumerate() {
-                let k_del = kind_key.clone();
-                let lbl_del = preset.label.clone();
-                cmd_card = cmd_card.child(
-                    div()
-                        .px_2()
-                        .py(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(design::semantic_pill(
-                                    kind_key.clone(),
-                                    theme.colors.status.info,
-                                    theme,
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(theme.ui_text(12.0))
-                                        .text_color(theme.colors.foreground.emphasis)
-                                        .child(preset.label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(theme.ui_text(11.0))
-                                        .text_color(theme.colors.foreground.secondary)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(preset.command.clone()),
-                                ),
-                        )
-                        .child(design::icon_toolbar_btn(
-                            format!("gs_del_preset_{kind_key}_{p_idx}"),
-                            "icons/trash.svg",
-                            "删除此命令预设",
-                            false,
-                            theme,
-                            cx,
-                            move |this, _, _, cx| {
-                                this.state.update(cx, |s, cx| {
-                                    if let Some(list) = s.settings.repo_command_presets.get_mut(&k_del) {
-                                        if p_idx < list.len() {
-                                            list.remove(p_idx);
-                                        }
-                                    }
-                                    let _ = s.save_settings();
-                                    cx.notify();
-                                });
-                                notify_gitspace_changed(cx);
-                                this.saved_notice = Some(format!("已移除命令预设：{lbl_del}").into());
-                                cx.notify();
-                            },
-                        )),
-                );
+                all_preset_rows.push((
+                    CommandPresetScope::Stack(kind_key.clone()),
+                    kind_key.clone(),
+                    p_idx,
+                    preset.clone(),
+                ));
             }
+        }
+
+        for (row_idx, (scope, scope_badge, p_idx, preset)) in all_preset_rows.into_iter().enumerate() {
+            let sc_pin = scope.clone();
+            let sc_tgt = scope.clone();
+            let sc_edit = scope.clone();
+            let sc_del = scope.clone();
+            let lbl_edit = preset.label.clone();
+            let cmd_edit = preset.command.clone();
+            let tgt_edit = preset.target;
+            let lbl_del = preset.label.clone();
+            let is_repo_scope = matches!(scope, CommandPresetScope::Repo(_));
+            cmd_card = cmd_card.child(
+                div()
+                    .px_2()
+                    .py(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(design::semantic_pill(
+                                scope_badge,
+                                if is_repo_scope {
+                                    theme.colors.status.success
+                                } else {
+                                    theme.colors.status.info
+                                },
+                                theme,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(theme.ui_text(12.0))
+                                    .text_color(theme.colors.foreground.emphasis)
+                                    .child(preset.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(theme.ui_text(11.0))
+                                    .text_color(theme.colors.foreground.secondary)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(preset.command.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(design::compact_action(
+                                format!("gs_tgt_preset_{row_idx}"),
+                                Some(if preset.target == CommandRunTarget::External {
+                                    "icons/open_external.svg"
+                                } else {
+                                    "icons/terminal.svg"
+                                }),
+                                preset.target.label_zh(),
+                                false,
+                                preset.target == CommandRunTarget::External,
+                                false,
+                                Some("点击切换默认运行目标（内置终端 / 外部终端）".into()),
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        let list = match &sc_tgt {
+                                            CommandPresetScope::Repo(k) => s.settings.repo_id_command_presets.get_mut(k),
+                                            CommandPresetScope::Stack(k) => s.settings.repo_command_presets.get_mut(k),
+                                            CommandPresetScope::Manifest => None,
+                                        };
+                                        if let Some(item) = list.and_then(|l| l.get_mut(p_idx)) {
+                                            item.target = item.target.toggle();
+                                        }
+                                        let _ = s.save_settings();
+                                        cx.notify();
+                                    });
+                                    notify_gitspace_changed(cx);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(design::icon_toolbar_btn(
+                                format!("gs_pin_preset_{row_idx}"),
+                                "icons/pin.svg",
+                                if preset.pinned { "取消置顶" } else { "置顶优先显示" },
+                                preset.pinned,
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.settings.toggle_pin_command_preset(&sc_pin, p_idx);
+                                        let _ = s.save_settings();
+                                        cx.notify();
+                                    });
+                                    notify_gitspace_changed(cx);
+                                    cx.notify();
+                                },
+                            ))
+                            .child(design::icon_toolbar_btn(
+                                format!("gs_edit_preset_{row_idx}"),
+                                "icons/pencil.svg",
+                                "编辑此命令预设",
+                                false,
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    this.preset_label_input
+                                        .update(cx, |i, cx| i.set_text(lbl_edit.clone(), cx));
+                                    this.preset_cmd_input
+                                        .update(cx, |i, cx| i.set_text(cmd_edit.clone(), cx));
+                                    this.preset_run_target = tgt_edit;
+                                    if let CommandPresetScope::Stack(ref k) = sc_edit {
+                                        this.preset_stack_kind = k.clone();
+                                    }
+                                    this.preset_editing = Some((sc_edit.clone(), p_idx));
+                                    this.saved_notice =
+                                        Some("已载入预设至下方编辑栏，修改后点击「保存更新」".into());
+                                    cx.notify();
+                                },
+                            ))
+                            .child(design::icon_toolbar_btn(
+                                format!("gs_del_preset_{row_idx}"),
+                                "icons/trash.svg",
+                                "删除此命令预设",
+                                false,
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.settings.remove_command_preset(&sc_del, p_idx);
+                                        let _ = s.save_settings();
+                                        cx.notify();
+                                    });
+                                    notify_gitspace_changed(cx);
+                                    this.saved_notice =
+                                        Some(format!("已移除命令预设：{lbl_del}").into());
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
         }
         let mut stack_pills = div().px_2().pt_1().flex().items_center().gap(px(4.0)).flex_wrap();
         for &(sk, slabel) in PRESET_STACK_KINDS {
@@ -1075,17 +1187,38 @@ impl Render for GitSpaceSettingsView {
                 None,
                 slabel,
                 false,
-                self.preset_stack_kind == sk,
+                self.preset_stack_kind == sk && !matches!(self.preset_editing, Some((CommandPresetScope::Repo(_), _))),
                 false,
                 None,
                 theme,
                 cx,
                 move |this, _, _, cx| {
                     this.preset_stack_kind = sk_s.clone();
+                    this.preset_editing = None;
                     cx.notify();
                 },
             ));
         }
+        stack_pills = stack_pills.child(design::compact_action(
+            "gs_preset_new_target",
+            Some(if self.preset_run_target == CommandRunTarget::External {
+                "icons/open_external.svg"
+            } else {
+                "icons/terminal.svg"
+            }),
+            format!("默认：{}", self.preset_run_target.label_zh()),
+            false,
+            self.preset_run_target == CommandRunTarget::External,
+            false,
+            Some("点击切换新增/更新预设的默认终端目标".into()),
+            theme,
+            cx,
+            |this, _, _, cx| {
+                this.preset_run_target = this.preset_run_target.toggle();
+                cx.notify();
+            },
+        ));
+        let is_editing_preset = self.preset_editing.is_some();
         cmd_card = cmd_card
             .child(stack_pills)
             .child(
@@ -1099,8 +1232,8 @@ impl Render for GitSpaceSettingsView {
                     .child(div().flex_1().min_w_0().child(self.preset_cmd_input.clone()))
                     .child(design::compact_action(
                         "gs_add_preset_btn",
-                        Some("icons/plus.svg"),
-                        "添加命令",
+                        Some(if is_editing_preset { "icons/check.svg" } else { "icons/plus.svg" }),
+                        if is_editing_preset { "保存更新" } else { "添加命令" },
                         true,
                         false,
                         false,
@@ -1108,30 +1241,48 @@ impl Render for GitSpaceSettingsView {
                         theme,
                         cx,
                         |this, _, _, cx| {
-                            let label = this.preset_label_input.read(cx).text().trim().to_string();
+                            let raw_label = this.preset_label_input.read(cx).text().trim().to_string();
                             let command = this.preset_cmd_input.read(cx).text().trim().to_string();
-                            if label.is_empty() || command.is_empty() {
-                                this.saved_notice = Some("请填写命令名称与命令内容".into());
+                            if command.is_empty() {
+                                this.saved_notice = Some("请填写命令内容".into());
                                 cx.notify();
                                 return;
                             }
-                            let stack = this.preset_stack_kind.clone();
+                            let label = if raw_label.is_empty() {
+                                GitSpaceSettings::suggest_label_for_command(&command)
+                            } else {
+                                raw_label
+                            };
+                            let target = this.preset_run_target;
+                            let edit_state = this.preset_editing.take();
+                            let (scope, edit_idx) = match edit_state {
+                                Some((sc, idx)) => (sc, Some(idx)),
+                                None => (CommandPresetScope::Stack(this.preset_stack_kind.clone()), None),
+                            };
                             this.state.update(cx, |s, cx| {
-                                s.settings
-                                    .repo_command_presets
-                                    .entry(stack.clone())
-                                    .or_default()
-                                    .push(CommandPreset {
+                                s.settings.upsert_command_preset(
+                                    &scope,
+                                    edit_idx,
+                                    CommandPreset {
                                         label: label.clone(),
                                         command,
-                                    });
+                                        target,
+                                        pinned: edit_idx.is_none(),
+                                    },
+                                );
                                 let _ = s.save_settings();
                                 cx.notify();
                             });
                             this.preset_label_input.update(cx, |i, cx| i.set_text("", cx));
                             this.preset_cmd_input.update(cx, |i, cx| i.set_text("", cx));
                             notify_gitspace_changed(cx);
-                            this.saved_notice = Some(format!("已为 {stack} 添加快捷命令：{label}").into());
+                            this.saved_notice = Some(
+                                format!(
+                                    "已保存快捷命令「{label}」（{}，持久化至配置）",
+                                    target.label_zh()
+                                )
+                                .into(),
+                            );
                             cx.notify();
                         },
                     )),

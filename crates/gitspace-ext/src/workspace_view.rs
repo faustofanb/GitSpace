@@ -18,7 +18,8 @@ use gitcomet_ui_kit::components::{TextInput, TextInputOptions};
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
     AnyElement, App, AsyncApp, Bounds, ClipboardItem, ColorExt, Context, Entity, FontWeight,
-    Pixels, ScrollHandle, SharedString, Subscription, WeakEntity, Window, div, px,
+    MouseButton, MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Subscription,
+    WeakEntity, Window, div, px,
 };
 use gitspace_codegraph::{
     CodeGraphStore, IndexStats, ProjectOverview, SqlTableSummary, SymbolHit,
@@ -41,12 +42,16 @@ use gitspace_workflow::{
     create_worktrees_for_requirement, default_workflow_db_path, list_merged_requirements,
     preview_worktrees,
 };
-use gitspace_workspace::{app_display_name, resolve_editor_for_repo_kind};
+use gitspace_workspace::{
+    CommandPreset, CommandPresetScope, CommandRunTarget, GitSpaceSettings, ResolvedCommandPreset,
+    app_display_name, resolve_editor_for_repo_kind,
+};
 
 use crate::design;
 use crate::state::{
-    CachedWorkspace, GitSpaceState, build_open_with_app_items, build_terminal_and_command_items,
-    gitspace_state, notify_gitspace_changed, open_in_external_app, open_terminal_or_run_command,
+    CachedWorkspace, GitSpaceState, build_open_with_app_items,
+    build_terminal_and_command_items_for_repo, execute_worktree_command, gitspace_state,
+    notify_gitspace_changed, open_in_external_app, open_terminal_or_run_command,
     rebuild_codegraph_for, refresh_workspace_for,
 };
 use crate::{AI_REVIEW_VIEW, extension_id};
@@ -103,6 +108,11 @@ pub struct AiWorkspaceView {
     wf_preview: Option<WorktreePreviewPlan>,
     wf_cmd_target_repo: Option<String>,
     wf_custom_cmd_input: Entity<TextInput>,
+    wf_cmd_label_input: Entity<TextInput>,
+    wf_show_save_cmd: bool,
+    wf_cmd_save_to_repo: bool,
+    wf_cmd_run_target: CommandRunTarget,
+    wf_cmd_editing: Option<(CommandPresetScope, usize)>,
 
     // --- Tab 2: Knowledge Hub ---
     kn_search_input: Entity<TextInput>,
@@ -171,7 +181,9 @@ impl AiWorkspaceView {
         let wf_new_domains_input = mk_input("业务域（逗号分隔，如 mes, wms, quality）", cx);
         let wf_new_desc_input = mk_input("需求背景、边界约束或验收口径（可选）", cx);
         let wf_custom_cmd_input =
-            mk_input("在选中工作树运行命令（如 mvn -B -T 4 clean install -DskipTests 或 pnpm dev）…", cx);
+            mk_input("输入或粘贴命令（如 mvn -B -T 4 clean install -DskipTests 或 pnpm dev）…", cx);
+        let wf_cmd_label_input =
+            mk_input("预设名称（留空自动生成，如 Maven 安装 / 启动服务）", cx);
 
         let kn_search_input = mk_input("中文全文 / FTS5 检索知识库文档…", cx);
         let kn_search_sub = cx.subscribe(&kn_search_input, |this, _, _: &TextInputChanged, cx| {
@@ -223,6 +235,11 @@ impl AiWorkspaceView {
             wf_preview: None,
             wf_cmd_target_repo: None,
             wf_custom_cmd_input,
+            wf_cmd_label_input,
+            wf_show_save_cmd: false,
+            wf_cmd_save_to_repo: true,
+            wf_cmd_run_target: CommandRunTarget::Embedded,
+            wf_cmd_editing: None,
             kn_search_input,
             kn_category_filter: None,
             kn_loading: false,
@@ -720,11 +737,23 @@ impl AiWorkspaceView {
 
                         let need_auto_open = this.kn_selected_path.is_none();
                         if need_auto_open {
+                            let preferred_md = this
+                                .kn_docs
+                                .iter()
+                                .find(|d| {
+                                    d.kind == "markdown"
+                                        && (d.category == "系统画像"
+                                            || d.category == "业务域"
+                                            || d.category == "测试")
+                                })
+                                .or_else(|| this.kn_docs.iter().find(|d| d.kind == "markdown"))
+                                .or_else(|| this.kn_docs.first())
+                                .map(|d| d.rel_path.clone());
                             if let Some(first_path) = this
                                 .kn_hits
                                 .first()
                                 .map(|h| h.rel_path.clone())
-                                .or_else(|| this.kn_docs.first().map(|d| d.rel_path.clone()))
+                                .or(preferred_md)
                             {
                                 this.open_knowledge_doc_async(first_path, cx);
                             }
@@ -1061,14 +1090,16 @@ impl AiWorkspaceView {
         let pref_editor = resolve_editor_for_repo_kind(&settings, repo_kind);
 
         let mut items = vec![HostedMenuItem::Header(format!("终端与快捷命令 ({repo_id})").into())];
-        items.extend(build_terminal_and_command_items(
+        items.extend(build_terminal_and_command_items_for_repo(
             wt_path.clone(),
+            Some(&ws.config.id),
+            Some(repo_id),
             repo_kind,
             typechecks,
             setups,
             &settings,
             Some(self.context.window.clone()),
-            5,
+            6,
         ));
         items.push(HostedMenuItem::Separator);
         items.push(HostedMenuItem::Header("用本机软件打开工作树".into()));
@@ -1081,6 +1112,323 @@ impl AiWorkspaceView {
         ));
 
         let _ = self.context.window.open_menu(design::anchor_below(bounds), items, cx);
+    }
+
+    /// Right-click context menu on a saved command preset chip (Run / cmux / Edit / Pin / Copy / Delete).
+    fn open_preset_chip_menu(
+        &mut self,
+        resolved: ResolvedCommandPreset,
+        cwd: PathBuf,
+        ext_term: String,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.weak_entity();
+        let ext_disp = {
+            let d = app_display_name(&ext_term);
+            if d.is_empty() { "Terminal".to_string() } else { d }
+        };
+        let preset = resolved.preset.clone();
+        let cwd_emb = cwd.clone();
+        let cmd_emb = preset.command.clone();
+        let lbl_emb = preset.label.clone();
+        let ext_emb = ext_term.clone();
+        let win_emb = self.context.window.clone();
+
+        let cwd_ext = cwd;
+        let cmd_ext = preset.command.clone();
+        let lbl_ext = preset.label.clone();
+        let ext_ext = ext_term;
+        let win_ext = self.context.window.clone();
+
+        let cmd_copy = preset.command.clone();
+        let win_copy = self.context.window.clone();
+
+        let mut items = vec![
+            HostedMenuItem::Header(
+                format!("{} · {}", preset.label, resolved.scope.badge_zh()).into(),
+            ),
+            HostedMenuItem::action(HostedAction::new("在内置终端运行", move |cx| {
+                execute_worktree_command(
+                    &cwd_emb,
+                    Some(&cmd_emb),
+                    Some(&lbl_emb),
+                    CommandRunTarget::Embedded,
+                    &ext_emb,
+                    &win_emb,
+                    cx,
+                );
+            }))
+            .with_icon("icons/terminal.svg"),
+            HostedMenuItem::action(HostedAction::new(
+                format!("在外部终端 ({ext_disp}) 运行"),
+                move |cx| {
+                    execute_worktree_command(
+                        &cwd_ext,
+                        Some(&cmd_ext),
+                        Some(&lbl_ext),
+                        CommandRunTarget::External,
+                        &ext_ext,
+                        &win_ext,
+                        cx,
+                    );
+                },
+            ))
+            .with_icon("icons/open_external.svg"),
+            HostedMenuItem::Separator,
+        ];
+
+        {
+            let o_fill = owner.clone();
+            let res_edit = resolved.clone();
+            items.push(
+                HostedMenuItem::action(HostedAction::new(
+                    if res_edit.index.is_some() {
+                        "编辑此命令预设"
+                    } else {
+                        "复制到输入框并保存为自定义预设"
+                    },
+                    move |cx| {
+                        let _ = o_fill.update(cx, |this, cx| {
+                            this.wf_custom_cmd_input
+                                .update(cx, |i, cx| i.set_text(res_edit.preset.command.clone(), cx));
+                            this.wf_cmd_label_input
+                                .update(cx, |i, cx| i.set_text(res_edit.preset.label.clone(), cx));
+                            this.wf_cmd_run_target = res_edit.preset.target;
+                            this.wf_cmd_save_to_repo =
+                                matches!(res_edit.scope, CommandPresetScope::Repo(_));
+                            this.wf_cmd_editing =
+                                res_edit.index.map(|idx| (res_edit.scope.clone(), idx));
+                            this.wf_show_save_cmd = true;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .with_icon("icons/pencil.svg"),
+            );
+        }
+
+        if let Some(idx) = resolved.index {
+            let o_pin = owner.clone();
+            let sc_pin = resolved.scope.clone();
+            let is_pinned = preset.pinned;
+            items.push(
+                HostedMenuItem::action(HostedAction::new(
+                    if is_pinned { "取消置顶" } else { "置顶优先显示" },
+                    move |cx| {
+                        let _ = o_pin.update(cx, |this, cx| {
+                            this.state_entity.update(cx, |s, cx| {
+                                s.settings.toggle_pin_command_preset(&sc_pin, idx);
+                                let _ = s.save_settings();
+                                cx.notify();
+                            });
+                            notify_gitspace_changed(cx);
+                            cx.notify();
+                        });
+                    },
+                ))
+                .with_icon("icons/pin.svg"),
+            );
+        }
+
+        items.push(
+            HostedMenuItem::action(HostedAction::new("复制命令文本", move |cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(cmd_copy.clone()));
+                let _ = win_copy.notify("已复制命令到剪贴板", cx);
+            }))
+            .with_icon("icons/copy.svg"),
+        );
+
+        if let Some(idx) = resolved.index {
+            let o_del = owner;
+            let sc_del = resolved.scope;
+            let lbl_del = preset.label;
+            items.push(HostedMenuItem::Separator);
+            items.push(
+                HostedMenuItem::action(HostedAction::new("删除此命令预设", move |cx| {
+                    let _ = o_del.update(cx, |this, cx| {
+                        this.state_entity.update(cx, |s, cx| {
+                            s.settings.remove_command_preset(&sc_del, idx);
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                        this.notice = Some((true, format!("已删除命令预设：{lbl_del}").into()));
+                        cx.notify();
+                    });
+                }))
+                .with_icon("icons/trash.svg"),
+            );
+        }
+
+        let _ = self.context.window.open_menu(anchor, items, cx);
+    }
+
+    /// Dropdown menu of recently executed custom commands (click to fill into input bar).
+    fn open_recent_commands_menu(
+        &mut self,
+        cwd: PathBuf,
+        ext_term: String,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let recents = self.state_entity.read(cx).settings.recent_commands.clone();
+        let owner = cx.weak_entity();
+        let mut items = vec![HostedMenuItem::Header("最近运行过的命令（点击填入输入框）".into())];
+        if recents.is_empty() {
+            items.push(HostedMenuItem::Header("暂无历史记录".into()));
+        } else {
+            for cmd in recents {
+                let short: String = cmd.chars().take(54).collect();
+                let label = if cmd.chars().count() > 54 {
+                    format!("{short}…")
+                } else {
+                    short
+                };
+                let o = owner.clone();
+                let c_fill = cmd.clone();
+                items.push(
+                    HostedMenuItem::action(HostedAction::new(label, move |cx| {
+                        let _ = o.update(cx, |this, cx| {
+                            this.wf_custom_cmd_input
+                                .update(cx, |i, cx| i.set_text(c_fill.clone(), cx));
+                            cx.notify();
+                        });
+                    }))
+                    .with_icon("icons/clock.svg"),
+                );
+            }
+            let o_clr = owner;
+            let _ = (cwd, ext_term);
+            items.push(HostedMenuItem::Separator);
+            items.push(
+                HostedMenuItem::action(HostedAction::new("清空命令历史", move |cx| {
+                    let _ = o_clr.update(cx, |this, cx| {
+                        this.state_entity.update(cx, |s, cx| {
+                            s.settings.recent_commands.clear();
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        cx.notify();
+                    });
+                }))
+                .with_icon("icons/trash.svg"),
+            );
+        }
+        let _ = self.context.window.open_menu(design::anchor_below(bounds), items, cx);
+    }
+
+    /// Save (or update) the typed command as a persistent preset in `config.json`.
+    fn save_current_command_preset(
+        &mut self,
+        ws_id: &str,
+        repo_id: &str,
+        repo_kind: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let command = self.wf_custom_cmd_input.read(cx).text().trim().to_string();
+        if command.is_empty() {
+            self.notice = Some((false, "请先在命令框中输入要保存的命令".into()));
+            cx.notify();
+            return;
+        }
+        let raw_label = self.wf_cmd_label_input.read(cx).text().trim().to_string();
+        let label = if raw_label.is_empty() {
+            GitSpaceSettings::suggest_label_for_command(&command)
+        } else {
+            raw_label
+        };
+
+        let target_scope = if self.wf_cmd_save_to_repo {
+            CommandPresetScope::Repo(GitSpaceSettings::repo_preset_key(ws_id, repo_id))
+        } else {
+            CommandPresetScope::Stack(repo_kind.to_string())
+        };
+        let target_run = self.wf_cmd_run_target;
+        let editing = self.wf_cmd_editing.take();
+
+        let saved_ok = self.state_entity.update(cx, |s, cx| {
+            let mut preserved_pin = false;
+            if let Some((ref old_scope, old_idx)) = editing {
+                if old_scope == &target_scope {
+                    // Keep pin state when updating in place.
+                    preserved_pin = match old_scope {
+                        CommandPresetScope::Repo(k) => s
+                            .settings
+                            .repo_id_command_presets
+                            .get(k)
+                            .and_then(|l| l.get(old_idx))
+                            .is_some_and(|p| p.pinned),
+                        CommandPresetScope::Stack(k) => s
+                            .settings
+                            .repo_command_presets
+                            .get(k)
+                            .and_then(|l| l.get(old_idx))
+                            .is_some_and(|p| p.pinned),
+                        CommandPresetScope::Manifest => false,
+                    };
+                    s.settings.upsert_command_preset(
+                        &target_scope,
+                        Some(old_idx),
+                        CommandPreset {
+                            label: label.clone(),
+                            command: command.clone(),
+                            target: target_run,
+                            pinned: preserved_pin,
+                        },
+                    );
+                } else {
+                    if let Some(old) = s.settings.remove_command_preset(old_scope, old_idx) {
+                        preserved_pin = old.pinned;
+                    }
+                    s.settings.upsert_command_preset(
+                        &target_scope,
+                        None,
+                        CommandPreset {
+                            label: label.clone(),
+                            command: command.clone(),
+                            target: target_run,
+                            pinned: preserved_pin,
+                        },
+                    );
+                }
+            } else {
+                s.settings.upsert_command_preset(
+                    &target_scope,
+                    None,
+                    CommandPreset {
+                        label: label.clone(),
+                        command: command.clone(),
+                        target: target_run,
+                        pinned: true,
+                    },
+                );
+            }
+            let res = s.save_settings();
+            cx.notify();
+            res
+        });
+
+        notify_gitspace_changed(cx);
+        self.wf_show_save_cmd = false;
+        self.wf_cmd_label_input.update(cx, |i, cx| i.set_text("", cx));
+        let scope_desc = if self.wf_cmd_save_to_repo {
+            format!("专属仓库 {ws_id}/{repo_id}")
+        } else {
+            format!("技术栈 {repo_kind}")
+        };
+        self.notice = Some(match saved_ok {
+            Ok(()) => (
+                true,
+                format!(
+                    "已保存常用命令「{label}」至 {scope_desc}（默认{}，已持久化写入配置）",
+                    target_run.label_zh()
+                )
+                .into(),
+            ),
+            Err(e) => (false, format!("保存命令预设失败：{e}").into()),
+        });
+        cx.notify();
     }
 
     // =========================================================================
@@ -1715,7 +2063,7 @@ impl AiWorkspaceView {
                     );
                 }
 
-                // Inline Quick Preset & Custom Command Runner Bar for the chosen worktree
+                // Inline Saveable & Manageable Command Center for the chosen worktree
                 if let Some(target_wt) = active_target_repo
                     .as_deref()
                     .and_then(|rid| req.worktrees.iter().find(|w| w.repo_id == rid))
@@ -1726,116 +2074,361 @@ impl AiWorkspaceView {
                     let s_cmds = repo_cfg
                         .map(|r| r.worktree_setup_commands.as_slice())
                         .unwrap_or(&[]);
-                    let presets = settings.presets_for_repo_kind(r_kind, t_cmds, s_cmds);
+                    let resolved_presets = settings.resolve_commands_for_repo(
+                        Some(&ws.config.id),
+                        Some(&target_wt.repo_id),
+                        r_kind,
+                        t_cmds,
+                        s_cmds,
+                    );
                     let ext_term_bar = settings.external_terminal_app.clone();
+                    let ext_disp = {
+                        let d = app_display_name(&ext_term_bar);
+                        if d.is_empty() { "Terminal".to_string() } else { d }
+                    };
 
                     let mut preset_row = div().flex().items_center().gap(px(6.0)).flex_wrap();
-                    for (p_idx, preset) in presets.into_iter().take(5).enumerate() {
+                    for (p_idx, resolved) in resolved_presets.into_iter().take(10).enumerate() {
+                        let preset = resolved.preset.clone();
                         let cwd = target_wt.worktree_path.clone();
                         let cmd = preset.command.clone();
+                        let lbl = preset.label.clone();
+                        let run_target = preset.target;
                         let ext = ext_term_bar.clone();
-                        preset_row = preset_row.child(design::compact_action(
-                            format!("wf_preset_run_{p_idx}"),
-                            Some("icons/lightning.svg"),
-                            preset.label.clone(),
-                            false,
-                            false,
-                            false,
-                            Some(format!("在 [{}] 内置终端立即执行：{}", target_wt.repo_id, preset.command).into()),
-                            theme,
-                            cx,
-                            move |this, _, _, cx| {
-                                open_terminal_or_run_command(
-                                    &cwd,
-                                    Some(&cmd),
-                                    &ext,
-                                    &this.context.window,
-                                    cx,
-                                );
-                            },
-                        ));
+                        let res_for_menu = resolved.clone();
+                        let cwd_for_menu = target_wt.worktree_path.clone();
+                        let ext_for_menu = ext_term_bar.clone();
+                        let chip_label = if run_target == CommandRunTarget::External {
+                            format!("{} · {ext_disp}", preset.label)
+                        } else {
+                            preset.label.clone()
+                        };
+                        let icon = if preset.pinned {
+                            "icons/pin.svg"
+                        } else if run_target == CommandRunTarget::External {
+                            "icons/open_external.svg"
+                        } else {
+                            "icons/lightning.svg"
+                        };
+                        let tip = format!(
+                            "[{}] {}\n左键立即在{}执行 · 右键可编辑/置顶/切换终端/删除",
+                            resolved.scope.badge_zh(),
+                            preset.command,
+                            if run_target == CommandRunTarget::External {
+                                ext_disp.as_str()
+                            } else {
+                                "内置终端"
+                            }
+                        );
+                        preset_row = preset_row.child(
+                            design::compact_action(
+                                format!("wf_preset_run_{p_idx}"),
+                                Some(icon),
+                                chip_label,
+                                false,
+                                preset.pinned,
+                                false,
+                                Some(tip.into()),
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    execute_worktree_command(
+                                        &cwd,
+                                        Some(&cmd),
+                                        Some(&lbl),
+                                        run_target,
+                                        &ext,
+                                        &this.context.window,
+                                        cx,
+                                    );
+                                },
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_preset_chip_menu(
+                                        res_for_menu.clone(),
+                                        cwd_for_menu.clone(),
+                                        ext_for_menu.clone(),
+                                        e.position,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                        );
                     }
 
                     let cwd_custom = target_wt.worktree_path.clone();
                     let ext_custom = ext_term_bar.clone();
+                    let cwd_hist = target_wt.worktree_path.clone();
+                    let ext_hist = ext_term_bar.clone();
                     let cwd_cmux = target_wt.worktree_path.clone();
-                    let ext_cmux = ext_term_bar;
+                    let ext_cmux = ext_term_bar.clone();
+                    let run_target_now = self.wf_cmd_run_target;
+                    let target_repo_label = target_wt.repo_id.clone();
+                    let ws_id_save = ws.config.id.clone();
+                    let repo_id_save = target_wt.repo_id.clone();
+                    let repo_kind_save = r_kind.to_string();
+                    let recent_cnt = settings.recent_commands.len();
 
-                    wt_card = wt_card.child(
-                        div()
-                            .mt_1()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(theme.colors.stroke.subtle)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(theme.ui_text(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.colors.foreground.secondary)
-                                            .child(format!(
-                                                "快捷命令执行（当前目录：{}）",
-                                                target_wt.repo_id
-                                            )),
-                                    )
-                                    .child(design::compact_action(
-                                        "wf_open_ext_term",
-                                        Some("icons/open_external.svg"),
-                                        format!("在 {} 打开", app_display_name(&ext_cmux)),
-                                        false,
-                                        false,
-                                        false,
-                                        Some("在外部终端（如 cmux）打开此工作树目录".into()),
-                                        theme,
-                                        cx,
-                                        move |_, _, _, _| {
-                                            let _ = open_in_external_app(&ext_cmux, &cwd_cmux);
-                                        },
-                                    )),
-                            )
-                            .child(preset_row)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().flex_1().min_w_0().child(self.wf_custom_cmd_input.clone()))
-                                    .child(design::compact_action(
-                                        "wf_run_custom_cmd",
-                                        Some("icons/terminal.svg"),
-                                        "运行命令",
-                                        true,
-                                        false,
-                                        false,
-                                        Some("在当前工作树的内置终端中执行该命令".into()),
-                                        theme,
-                                        cx,
-                                        move |this, _, _, cx| {
-                                            let cmd = this
-                                                .wf_custom_cmd_input
-                                                .read(cx)
-                                                .text()
-                                                .trim()
-                                                .to_string();
-                                            open_terminal_or_run_command(
-                                                &cwd_custom,
-                                                (!cmd.is_empty()).then_some(cmd.as_str()),
-                                                &ext_custom,
-                                                &this.context.window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                            ),
-                    );
+                    let mut cmd_block = div()
+                        .mt_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.colors.stroke.subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(theme.ui_text(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.colors.foreground.secondary)
+                                                .child(format!(
+                                                    "快捷命令执行（当前目录：{} · 右键命令芯片可编辑/删除）",
+                                                    target_wt.repo_id
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(design::compact_action(
+                                            "wf_toggle_run_target",
+                                            Some(if run_target_now == CommandRunTarget::External {
+                                                "icons/open_external.svg"
+                                            } else {
+                                                "icons/terminal.svg"
+                                            }),
+                                            if run_target_now == CommandRunTarget::External {
+                                                format!("执行终端：{ext_disp}")
+                                            } else {
+                                                "执行终端：内置终端".to_string()
+                                            },
+                                            false,
+                                            run_target_now == CommandRunTarget::External,
+                                            false,
+                                            Some("点击切换自定义命令默认在内置终端还是外部终端 (cmux) 运行".into()),
+                                            theme,
+                                            cx,
+                                            |this, _, _, cx| {
+                                                this.wf_cmd_run_target = this.wf_cmd_run_target.toggle();
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(design::compact_action(
+                                            "wf_open_ext_term",
+                                            Some("icons/open_external.svg"),
+                                            format!("在 {ext_disp} 打开"),
+                                            false,
+                                            false,
+                                            false,
+                                            Some(format!("在外部终端 {ext_disp} 打开此工作树目录").into()),
+                                            theme,
+                                            cx,
+                                            move |this, _, _, cx| {
+                                                execute_worktree_command(
+                                                    &cwd_cmux,
+                                                    None,
+                                                    Some(&target_repo_label),
+                                                    CommandRunTarget::External,
+                                                    &ext_cmux,
+                                                    &this.context.window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(preset_row)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(div().flex_1().min_w_0().child(self.wf_custom_cmd_input.clone()))
+                                .child(design::dropdown_trigger(
+                                    "wf_recent_cmds",
+                                    Some("icons/clock.svg"),
+                                    if recent_cnt > 0 {
+                                        format!("历史 ({recent_cnt})")
+                                    } else {
+                                        "历史".to_string()
+                                    },
+                                    None,
+                                    false,
+                                    "从最近运行过的命令中快速回填",
+                                    theme,
+                                    cx,
+                                    move |this, _, bounds, _, cx| {
+                                        this.open_recent_commands_menu(
+                                            cwd_hist.clone(),
+                                            ext_hist.clone(),
+                                            bounds,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child(design::compact_action(
+                                    "wf_toggle_save_cmd",
+                                    Some("icons/disk.svg"),
+                                    "保存常用",
+                                    false,
+                                    self.wf_show_save_cmd,
+                                    false,
+                                    Some("将当前命令持久化保存为常用预设，支持按仓或按技术栈复用".into()),
+                                    theme,
+                                    cx,
+                                    |this, _, _, cx| {
+                                        this.wf_show_save_cmd = !this.wf_show_save_cmd;
+                                        if this.wf_show_save_cmd {
+                                            let cur_cmd =
+                                                this.wf_custom_cmd_input.read(cx).text().trim().to_string();
+                                            let cur_lbl =
+                                                this.wf_cmd_label_input.read(cx).text().trim().to_string();
+                                            if cur_lbl.is_empty() && !cur_cmd.is_empty() {
+                                                let suggested =
+                                                    GitSpaceSettings::suggest_label_for_command(&cur_cmd);
+                                                this.wf_cmd_label_input
+                                                    .update(cx, |i, cx| i.set_text(suggested, cx));
+                                            }
+                                        } else {
+                                            this.wf_cmd_editing = None;
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(design::compact_action(
+                                    "wf_run_custom_cmd",
+                                    Some("icons/terminal.svg"),
+                                    "运行命令",
+                                    true,
+                                    false,
+                                    false,
+                                    Some("立即在当前工作树终端中执行并记入历史".into()),
+                                    theme,
+                                    cx,
+                                    move |this, _, _, cx| {
+                                        let cmd = this
+                                            .wf_custom_cmd_input
+                                            .read(cx)
+                                            .text()
+                                            .trim()
+                                            .to_string();
+                                        let title = (!cmd.is_empty())
+                                            .then(|| GitSpaceSettings::suggest_label_for_command(&cmd));
+                                        execute_worktree_command(
+                                            &cwd_custom,
+                                            (!cmd.is_empty()).then_some(cmd.as_str()),
+                                            title.as_deref(),
+                                            this.wf_cmd_run_target,
+                                            &ext_custom,
+                                            &this.context.window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                        );
+
+                    if self.wf_show_save_cmd {
+                        let save_to_repo = self.wf_cmd_save_to_repo;
+                        let is_edit = self.wf_cmd_editing.is_some();
+                        cmd_block = cmd_block.child(
+                            div()
+                                .p_2()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.colors.accent.foreground.opacity(0.35))
+                                .bg(theme.colors.accent.subtle_background.opacity(0.35))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_wrap()
+                                .child(div().w(px(210.0)).child(self.wf_cmd_label_input.clone()))
+                                .child(design::compact_action(
+                                    "wf_save_scope_repo",
+                                    None,
+                                    format!("仅当前仓 ({}/{})", ws.config.id, target_wt.repo_id),
+                                    false,
+                                    save_to_repo,
+                                    false,
+                                    None,
+                                    theme,
+                                    cx,
+                                    |this, _, _, cx| {
+                                        this.wf_cmd_save_to_repo = true;
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(design::compact_action(
+                                    "wf_save_scope_stack",
+                                    None,
+                                    format!("同技术栈 ({r_kind})"),
+                                    false,
+                                    !save_to_repo,
+                                    false,
+                                    None,
+                                    theme,
+                                    cx,
+                                    |this, _, _, cx| {
+                                        this.wf_cmd_save_to_repo = false;
+                                        cx.notify();
+                                    },
+                                ))
+                                .child(design::compact_action(
+                                    "wf_save_cmd_confirm",
+                                    Some("icons/check.svg"),
+                                    if is_edit { "更新预设" } else { "确认保存" },
+                                    true,
+                                    false,
+                                    false,
+                                    None,
+                                    theme,
+                                    cx,
+                                    move |this, _, _, cx| {
+                                        this.save_current_command_preset(
+                                            &ws_id_save,
+                                            &repo_id_save,
+                                            &repo_kind_save,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child(design::compact_action(
+                                    "wf_save_cmd_cancel",
+                                    None,
+                                    "取消",
+                                    false,
+                                    false,
+                                    false,
+                                    None,
+                                    theme,
+                                    cx,
+                                    |this, _, _, cx| {
+                                        this.wf_show_save_cmd = false;
+                                        this.wf_cmd_editing = None;
+                                        cx.notify();
+                                    },
+                                )),
+                        );
+                    }
+
+                    wt_card = wt_card.child(cmd_block);
                 }
             }
             right_pane = right_pane.child(wt_card);
@@ -2520,6 +3113,12 @@ impl AiWorkspaceView {
                 if let Some(ref ov) = self.cg_overview {
                     for (idx, repo) in ov.repositories.iter().enumerate() {
                         let first_ep = repo.key_entrypoints.first().cloned();
+                        let has_endpoints = repo.endpoint_count > 0;
+                        let filter_seed = if has_endpoints {
+                            String::new()
+                        } else {
+                            repo.repo_id.clone()
+                        };
                         left_list = left_list.child(
                             div()
                                 .id(SharedString::from(format!("cg_ov_repo_{idx}")))
@@ -2529,6 +3128,21 @@ impl AiWorkspaceView {
                                 .border_1()
                                 .border_color(theme.colors.stroke.subtle)
                                 .bg(theme.colors.surface.raised)
+                                .hover_style(move |s| {
+                                    s.border_color(theme.colors.accent.foreground.opacity(0.45))
+                                        .bg(theme.hover_overlay())
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cg_perspective = if has_endpoints {
+                                        CodeGraphPerspective::Endpoints
+                                    } else {
+                                        CodeGraphPerspective::Symbols
+                                    };
+                                    this.cg_search_input
+                                        .update(cx, |i, cx| i.set_text(filter_seed.clone(), cx));
+                                    this.reload_codegraph_list_async(cx);
+                                }))
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))

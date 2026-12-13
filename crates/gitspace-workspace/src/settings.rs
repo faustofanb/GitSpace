@@ -275,11 +275,71 @@ impl BranchVisibilityRule {
     }
 }
 
+/// Where a saved command preset runs by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandRunTarget {
+    /// Run inside GitSpace's embedded GPU Alacritty terminal tab.
+    #[default]
+    Embedded,
+    /// Run inside the configured external terminal app (e.g. `cmux` or macOS `Terminal`).
+    External,
+}
+
+impl CommandRunTarget {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Embedded => "内置终端",
+            Self::External => "外部终端",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Embedded => Self::External,
+            Self::External => Self::Embedded,
+        }
+    }
+}
+
 /// Named shell command preset executable inside any repository or linked worktree terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandPreset {
     pub label: String,
     pub command: String,
+    #[serde(default)]
+    pub target: CommandRunTarget,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Storage scope of a resolved command preset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandPresetScope {
+    /// Dedicated to one workspace repository (`"<ws_id>/<repo_id>"`).
+    Repo(String),
+    /// Shared across all repositories of a technology stack (`"java-maven"`, `"pnpm-web"`, `"default"`, etc.).
+    Stack(String),
+    /// Derived read-only from `praxis.toml` (`typecheck_commands` / `worktree_setup_commands`).
+    Manifest,
+}
+
+impl CommandPresetScope {
+    pub fn badge_zh(&self) -> &'static str {
+        match self {
+            Self::Repo(_) => "专属",
+            Self::Stack(_) => "技术栈",
+            Self::Manifest => "清单",
+        }
+    }
+}
+
+/// A resolved command preset with its owning scope and index (for in-place edit/pin/delete).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCommandPreset {
+    pub scope: CommandPresetScope,
+    pub index: Option<usize>,
+    pub preset: CommandPreset,
 }
 
 /// Configurable rules for GitSpace v2 built-in Requirement & Worktree Workflow Engine
@@ -335,6 +395,10 @@ pub struct GitSpaceSettings {
     pub external_terminal_app: String,
     /// Per-repo-kind quick command presets (`java-maven`, `pnpm-web`, `pnpm-uniapp`, `npm-dashboard`, `default`).
     pub repo_command_presets: BTreeMap<String, Vec<CommandPreset>>,
+    /// Per-repository dedicated command presets keyed by `"<ws_id>/<repo_id>"` (e.g. `"aotu/backend"`).
+    pub repo_id_command_presets: BTreeMap<String, Vec<CommandPreset>>,
+    /// Most-recently executed custom commands (capped at 12, persisted across restarts).
+    pub recent_commands: Vec<String>,
     /// Optional per-repo-kind default editor overrides (e.g. `java-maven` -> `IntelliJ IDEA`, `pnpm-uniapp` -> `HBuilderX`).
     pub repo_kind_editors: BTreeMap<String, String>,
     /// Optional pinned local applications shown first in "用本机软件打开" menus.
@@ -392,10 +456,14 @@ impl Default for GitSpaceSettings {
                 CommandPreset {
                     label: "Maven 极速安装 (-T 4)".to_string(),
                     command: "mvn -B -T 4 clean install -DskipTests -Dmaven.test.skip=true".to_string(),
+                    target: CommandRunTarget::Embedded,
+                    pinned: true,
                 },
                 CommandPreset {
                     label: "Maven 快速编译校验".to_string(),
                     command: "mvn -q -DskipTests compile".to_string(),
+                    target: CommandRunTarget::Embedded,
+                    pinned: false,
                 },
             ],
         );
@@ -405,14 +473,20 @@ impl Default for GitSpaceSettings {
                 CommandPreset {
                     label: "启动前端 (pnpm dev)".to_string(),
                     command: "pnpm dev".to_string(),
+                    target: CommandRunTarget::Embedded,
+                    pinned: true,
                 },
                 CommandPreset {
                     label: "离线安装依赖".to_string(),
                     command: "pnpm install --offline --frozen-lockfile".to_string(),
+                    target: CommandRunTarget::Embedded,
+                    pinned: false,
                 },
                 CommandPreset {
                     label: "前端打包构建".to_string(),
                     command: "pnpm build".to_string(),
+                    target: CommandRunTarget::Embedded,
+                    pinned: false,
                 },
             ],
         );
@@ -422,10 +496,14 @@ impl Default for GitSpaceSettings {
                 CommandPreset {
                     label: "启动 H5 调试 (pnpm dev:h5)".to_string(),
                     command: "pnpm dev:h5".to_string(),
+                    target: CommandRunTarget::Embedded,
+                    pinned: true,
                 },
                 CommandPreset {
                     label: "离线安装依赖".to_string(),
                     command: "pnpm install --offline --frozen-lockfile".to_string(),
+                    target: CommandRunTarget::Embedded,
+                    pinned: false,
                 },
             ],
         );
@@ -435,10 +513,14 @@ impl Default for GitSpaceSettings {
                 CommandPreset {
                     label: "启动可视化大屏 (pnpm dev)".to_string(),
                     command: "pnpm dev".to_string(),
+                    target: CommandRunTarget::Embedded,
+                    pinned: true,
                 },
                 CommandPreset {
                     label: "离线安装依赖".to_string(),
                     command: "pnpm install --offline --frozen-lockfile".to_string(),
+                    target: CommandRunTarget::Embedded,
+                    pinned: false,
                 },
             ],
         );
@@ -462,6 +544,8 @@ impl Default for GitSpaceSettings {
                 "Terminal".to_string()
             },
             repo_command_presets: presets,
+            repo_id_command_presets: BTreeMap::new(),
+            recent_commands: Vec::new(),
             repo_kind_editors: BTreeMap::new(),
             favorite_open_apps: Vec::new(),
             aggregation_rule: TaskAggregationRule::default(),
@@ -511,6 +595,147 @@ impl GitSpaceSettings {
         self.enabled_plugins.insert(plugin_id.to_string(), enabled);
     }
 
+    /// Canonical key for per-repository command presets (`"<ws_id>/<repo_id>"`).
+    pub fn repo_preset_key(workspace_id: &str, repo_id: &str) -> String {
+        format!("{workspace_id}/{repo_id}")
+    }
+
+    /// Generate a crisp human-friendly default label when saving a command without an explicit title.
+    pub fn suggest_label_for_command(command: &str) -> String {
+        let trimmed = command.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("mvn") {
+            if lower.contains("install") {
+                return "Maven 编译安装".to_string();
+            }
+            if lower.contains("package") {
+                return "Maven 打包".to_string();
+            }
+            if lower.contains("spring-boot:run") {
+                return "启动 Spring Boot".to_string();
+            }
+            if lower.contains("compile") {
+                return "Maven 编译".to_string();
+            }
+            if lower.contains("test") {
+                return "Maven 测试".to_string();
+            }
+        } else if lower.starts_with("pnpm") || lower.starts_with("npm") || lower.starts_with("yarn") {
+            if lower.contains("dev") || lower.contains("serve") {
+                return "启动开发服务".to_string();
+            }
+            if lower.contains("build") {
+                return "前端构建打包".to_string();
+            }
+            if lower.contains("install") {
+                return "安装前端依赖".to_string();
+            }
+        } else if lower.starts_with("cargo") {
+            if lower.contains("test") {
+                return "Cargo 测试".to_string();
+            }
+            if lower.contains("build") {
+                return "Cargo 编译".to_string();
+            }
+        }
+        let short: String = trimmed.chars().take(20).collect();
+        if trimmed.chars().count() > 20 {
+            format!("{short}…")
+        } else {
+            short
+        }
+    }
+
+    /// Resolve all command presets for a specific repository & stack (pinned first,
+    /// then per-repo dedicated presets, then stack presets, then `default`, then manifest commands).
+    pub fn resolve_commands_for_repo(
+        &self,
+        workspace_id: Option<&str>,
+        repo_id: Option<&str>,
+        repo_kind: &str,
+        typecheck_commands: &[String],
+        setup_commands: &[String],
+    ) -> Vec<ResolvedCommandPreset> {
+        let mut out: Vec<ResolvedCommandPreset> = Vec::new();
+        let mut seen_cmds: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        if let (Some(ws), Some(rid)) = (workspace_id, repo_id) {
+            let key = Self::repo_preset_key(ws, rid);
+            if let Some(list) = self.repo_id_command_presets.get(&key) {
+                for (idx, p) in list.iter().enumerate() {
+                    let cmd = p.command.trim();
+                    if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
+                        out.push(ResolvedCommandPreset {
+                            scope: CommandPresetScope::Repo(key.clone()),
+                            index: Some(idx),
+                            preset: p.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(list) = self.repo_command_presets.get(repo_kind) {
+            for (idx, p) in list.iter().enumerate() {
+                let cmd = p.command.trim();
+                if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
+                    out.push(ResolvedCommandPreset {
+                        scope: CommandPresetScope::Stack(repo_kind.to_string()),
+                        index: Some(idx),
+                        preset: p.clone(),
+                    });
+                }
+            }
+        }
+        if repo_kind != "default" {
+            if let Some(list) = self.repo_command_presets.get("default") {
+                for (idx, p) in list.iter().enumerate() {
+                    let cmd = p.command.trim();
+                    if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
+                        out.push(ResolvedCommandPreset {
+                            scope: CommandPresetScope::Stack("default".to_string()),
+                            index: Some(idx),
+                            preset: p.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        for cmd in typecheck_commands {
+            let trimmed = cmd.trim();
+            if !trimmed.is_empty() && seen_cmds.insert(trimmed.to_string()) {
+                out.push(ResolvedCommandPreset {
+                    scope: CommandPresetScope::Manifest,
+                    index: None,
+                    preset: CommandPreset {
+                        label: format!("项目校验 · {}", trimmed.chars().take(20).collect::<String>()),
+                        command: trimmed.to_string(),
+                        target: CommandRunTarget::Embedded,
+                        pinned: false,
+                    },
+                });
+            }
+        }
+        for cmd in setup_commands {
+            let trimmed = cmd.trim();
+            if !trimmed.is_empty() && seen_cmds.insert(trimmed.to_string()) {
+                out.push(ResolvedCommandPreset {
+                    scope: CommandPresetScope::Manifest,
+                    index: None,
+                    preset: CommandPreset {
+                        label: format!("环境初始化 · {}", trimmed.chars().take(18).collect::<String>()),
+                        command: trimmed.to_string(),
+                        target: CommandRunTarget::Embedded,
+                        pinned: false,
+                    },
+                });
+            }
+        }
+
+        // Stable sort: pinned commands first, preserving scope priority within each group.
+        out.sort_by_key(|item| !item.preset.pinned);
+        out
+    }
+
     /// Resolve deduplicated quick command presets for a repository kind, merging
     /// user-configured presets with manifest `typecheck_commands` and `worktree_setup_commands`.
     pub fn presets_for_repo_kind(
@@ -519,44 +744,72 @@ impl GitSpaceSettings {
         typecheck_commands: &[String],
         setup_commands: &[String],
     ) -> Vec<CommandPreset> {
-        let mut out: Vec<CommandPreset> = Vec::new();
-        let mut seen_cmds: std::collections::HashSet<String> = std::collections::HashSet::new();
+        self.resolve_commands_for_repo(None, None, repo_kind, typecheck_commands, setup_commands)
+            .into_iter()
+            .map(|r| r.preset)
+            .collect()
+    }
 
-        if let Some(list) = self.repo_command_presets.get(repo_kind) {
-            for p in list {
-                let cmd = p.command.trim();
-                if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
-                    out.push(p.clone());
-                }
+    /// Add or update a command preset in the chosen scope (`Repo` or `Stack`).
+    pub fn upsert_command_preset(
+        &mut self,
+        scope: &CommandPresetScope,
+        edit_index: Option<usize>,
+        preset: CommandPreset,
+    ) {
+        let map = match scope {
+            CommandPresetScope::Repo(k) => self.repo_id_command_presets.entry(k.clone()).or_default(),
+            CommandPresetScope::Stack(k) => self.repo_command_presets.entry(k.clone()).or_default(),
+            CommandPresetScope::Manifest => return,
+        };
+        if let Some(idx) = edit_index {
+            if idx < map.len() {
+                map[idx] = preset;
+                return;
             }
         }
-        if let Some(list) = self.repo_command_presets.get("default") {
-            for p in list {
-                let cmd = p.command.trim();
-                if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
-                    out.push(p.clone());
-                }
-            }
+        if let Some(existing) = map.iter_mut().find(|p| p.command.trim() == preset.command.trim()) {
+            *existing = preset;
+        } else {
+            map.push(preset);
         }
-        for cmd in typecheck_commands {
-            let trimmed = cmd.trim();
-            if !trimmed.is_empty() && seen_cmds.insert(trimmed.to_string()) {
-                out.push(CommandPreset {
-                    label: format!("项目校验 · {}", trimmed.chars().take(24).collect::<String>()),
-                    command: trimmed.to_string(),
-                });
-            }
+    }
+
+    /// Delete a command preset by scope and index.
+    pub fn remove_command_preset(&mut self, scope: &CommandPresetScope, index: usize) -> Option<CommandPreset> {
+        let list = match scope {
+            CommandPresetScope::Repo(k) => self.repo_id_command_presets.get_mut(k)?,
+            CommandPresetScope::Stack(k) => self.repo_command_presets.get_mut(k)?,
+            CommandPresetScope::Manifest => return None,
+        };
+        if index < list.len() {
+            Some(list.remove(index))
+        } else {
+            None
         }
-        for cmd in setup_commands {
-            let trimmed = cmd.trim();
-            if !trimmed.is_empty() && seen_cmds.insert(trimmed.to_string()) {
-                out.push(CommandPreset {
-                    label: format!("环境初始化 · {}", trimmed.chars().take(22).collect::<String>()),
-                    command: trimmed.to_string(),
-                });
-            }
+    }
+
+    /// Toggle pinned state on a command preset.
+    pub fn toggle_pin_command_preset(&mut self, scope: &CommandPresetScope, index: usize) -> Option<bool> {
+        let list = match scope {
+            CommandPresetScope::Repo(k) => self.repo_id_command_presets.get_mut(k)?,
+            CommandPresetScope::Stack(k) => self.repo_command_presets.get_mut(k)?,
+            CommandPresetScope::Manifest => return None,
+        };
+        let item = list.get_mut(index)?;
+        item.pinned = !item.pinned;
+        Some(item.pinned)
+    }
+
+    /// Record a command into persisted recent history (deduplicated MRU, max 12 items).
+    pub fn record_recent_command(&mut self, cmd: &str) {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return;
         }
-        out
+        self.recent_commands.retain(|c| c != trimmed);
+        self.recent_commands.insert(0, trimmed.to_string());
+        self.recent_commands.truncate(12);
     }
     /// Default macOS configuration file path: `~/Library/Application Support/GitSpace/config.json`.
     pub fn default_path() -> PathBuf {

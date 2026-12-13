@@ -13,9 +13,10 @@ use gitspace_codegraph::{CodeGraphStore, IndexStats, default_codegraph_db_path};
 use gitspace_mcp::default_db_path;
 use gitspace_review::{AnnotationStatus, ReviewStore};
 use gitspace_workspace::{
-    GitSpaceSettings, HygieneReport, LocalApp, WorkspaceConfig, WorkspaceOverview,
-    app_display_name, audit_workspace_hygiene_from_overview, discover_local_apps,
-    discover_workspaces, open_path_with_app, scan_workspace_with_rules,
+    CommandRunTarget, GitSpaceSettings, HygieneReport, LocalApp, WorkspaceConfig,
+    WorkspaceOverview, app_display_name, audit_workspace_hygiene_from_overview,
+    discover_local_apps, discover_workspaces, open_path_with_app, run_command_in_external_terminal,
+    scan_workspace_with_rules,
 };
 
 /// Bumped whenever workspace overview, settings, branch filters, annotations, or turns change.
@@ -494,6 +495,93 @@ pub fn open_in_external_app(app_name: &str, path: &Path) -> std::io::Result<()> 
     open_path_with_app(app_name, path)
 }
 
+/// Run a shell command (or open a bare shell) inside either the embedded GPU terminal
+/// or the configured external terminal (`cmux` / `Terminal.app`), and persist MRU command history.
+pub fn execute_worktree_command(
+    cwd: &Path,
+    command: Option<&str>,
+    title: Option<&str>,
+    target: CommandRunTarget,
+    external_terminal_app: &str,
+    window: &WindowHost,
+    cx: &mut App,
+) {
+    let clean_cmd = command
+        .map(|c| c.replace(['\r', '\n'], " "))
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty());
+
+    if let Some(ref cmd_str) = clean_cmd {
+        if let Some(model) = try_gitspace_state(cx) {
+            model.update(cx, |s, cx| {
+                s.settings.record_recent_command(cmd_str);
+                let _ = s.save_settings();
+                cx.notify();
+            });
+        }
+    }
+
+    match target {
+        CommandRunTarget::Embedded => {
+            if let Ok(Some(repo)) = window.active_repository(cx) {
+                let res = match clean_cmd.as_deref() {
+                    Some(cmd) => window.open_terminal_with_command(&repo, cwd, cmd, cx),
+                    None => window.open_terminal(&repo, cwd, cx),
+                };
+                if res.is_ok() {
+                    if let Some(cmd) = clean_cmd.as_deref() {
+                        let short: String = cmd.chars().take(48).collect();
+                        let _ = window.notify(format!("已在内置终端启动：{short}"), cx);
+                    }
+                    return;
+                }
+            }
+            // Fallback to external terminal if embedded terminal unavailable.
+            execute_worktree_command(
+                cwd,
+                clean_cmd.as_deref(),
+                title,
+                CommandRunTarget::External,
+                external_terminal_app,
+                window,
+                cx,
+            );
+        }
+        CommandRunTarget::External => {
+            let term_app = if external_terminal_app.trim().is_empty() {
+                "Terminal"
+            } else {
+                external_terminal_app.trim()
+            };
+            let disp = app_display_name(term_app);
+            match run_command_in_external_terminal(term_app, cwd, title, clean_cmd.as_deref()) {
+                Ok(true) => {
+                    if let Some(cmd) = clean_cmd.as_deref() {
+                        let short: String = cmd.chars().take(44).collect();
+                        let _ = window.notify(format!("已在 {disp} 新页签启动：{short}"), cx);
+                    } else {
+                        let _ = window.notify(format!("已在 {disp} 打开目录"), cx);
+                    }
+                }
+                Ok(false) => {
+                    if let Some(cmd) = clean_cmd {
+                        cx.write_to_clipboard(gitcomet_ui_kit::gpui::ClipboardItem::new_string(cmd));
+                        let _ = window.notify(
+                            format!("已在 {disp} 打开目录（命令已复制到剪贴板，⌘V 粘贴运行）"),
+                            cx,
+                        );
+                    } else {
+                        let _ = window.notify(format!("已在 {disp} 打开目录"), cx);
+                    }
+                }
+                Err(e) => {
+                    let _ = window.notify(format!("打开外部终端 {disp} 失败：{e}"), cx);
+                }
+            }
+        }
+    }
+}
+
 /// Open the embedded GitComet Alacritty terminal at `cwd` (optionally executing `command` immediately).
 /// Falls back to configured external terminal (e.g. `cmux`) if embedded terminal is unavailable.
 pub fn open_terminal_or_run_command(
@@ -503,41 +591,48 @@ pub fn open_terminal_or_run_command(
     window: &WindowHost,
     cx: &mut App,
 ) {
-    if let Ok(Some(repo)) = window.active_repository(cx) {
-        let res = match command.map(str::trim).filter(|c| !c.is_empty()) {
-            Some(cmd) => window.open_terminal_with_command(&repo, cwd, cmd, cx),
-            None => window.open_terminal(&repo, cwd, cx),
-        };
-        if res.is_ok() {
-            if let Some(cmd) = command.map(str::trim).filter(|c| !c.is_empty()) {
-                let short: String = cmd.chars().take(48).collect();
-                let _ = window.notify(format!("已在内置终端启动：{short}"), cx);
-            }
-            return;
-        }
-    }
-    let term_app = if external_terminal_app.trim().is_empty() {
-        "Terminal"
-    } else {
-        external_terminal_app.trim()
-    };
-    let disp = app_display_name(term_app);
-    match open_in_external_app(term_app, cwd) {
-        Ok(()) => {
-            let _ = window.notify(format!("已在外部终端 {disp} 打开目录"), cx);
-        }
-        Err(e) => {
-            let _ = window.notify(format!("打开终端 {disp} 失败：{e}"), cx);
-        }
-    }
+    execute_worktree_command(
+        cwd,
+        command,
+        None,
+        CommandRunTarget::Embedded,
+        external_terminal_app,
+        window,
+        cx,
+    );
 }
 
 /// Build standardized "终端与命令" menu items for any worktree or repository directory:
 /// - Built-in GPU terminal tab (`open_terminal`)
 /// - Configured external terminal (e.g. `cmux`)
-/// - Per-repo-kind 1-click preset commands (`mvn -B -T 4 clean install`, `pnpm dev`, etc.)
+/// - Per-repo + per-stack 1-click saved preset commands (`mvn -B -T 4 clean install`, `pnpm dev`, etc.)
 pub fn build_terminal_and_command_items(
     target_dir: PathBuf,
+    repo_kind: &str,
+    typecheck_cmds: &[String],
+    setup_cmds: &[String],
+    settings: &GitSpaceSettings,
+    window: Option<WindowHost>,
+    max_presets: usize,
+) -> Vec<HostedMenuItem> {
+    build_terminal_and_command_items_for_repo(
+        target_dir,
+        None,
+        None,
+        repo_kind,
+        typecheck_cmds,
+        setup_cmds,
+        settings,
+        window,
+        max_presets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_terminal_and_command_items_for_repo(
+    target_dir: PathBuf,
+    workspace_id: Option<&str>,
+    repo_id: Option<&str>,
     repo_kind: &str,
     typecheck_cmds: &[String],
     setup_cmds: &[String],
@@ -557,24 +652,36 @@ pub fn build_terminal_and_command_items(
         let ext_t = ext_term.clone();
         items.push(
             HostedMenuItem::action(HostedAction::new("在内置终端中打开", move |cx| {
-                open_terminal_or_run_command(&dir_t, None, &ext_t, &win, cx);
+                execute_worktree_command(
+                    &dir_t,
+                    None,
+                    None,
+                    CommandRunTarget::Embedded,
+                    &ext_t,
+                    &win,
+                    cx,
+                );
             }))
             .with_icon("icons/terminal.svg"),
         );
     }
 
-    {
+    if let Some(win_ext) = window.clone() {
         let dir_ext = target_dir.clone();
-        let app_ext = if ext_term.trim().is_empty() {
-            "Terminal".to_string()
-        } else {
-            ext_term.clone()
-        };
+        let app_ext = ext_term.clone();
         items.push(
             HostedMenuItem::action(HostedAction::new(
                 format!("在外部终端 ({ext_term_disp}) 打开"),
-                move |_| {
-                    let _ = open_in_external_app(&app_ext, &dir_ext);
+                move |cx| {
+                    execute_worktree_command(
+                        &dir_ext,
+                        None,
+                        None,
+                        CommandRunTarget::External,
+                        &app_ext,
+                        &win_ext,
+                        cx,
+                    );
                 },
             ))
             .with_icon("icons/open_external.svg"),
@@ -582,20 +689,46 @@ pub fn build_terminal_and_command_items(
     }
 
     if let Some(win) = window {
-        let presets = settings.presets_for_repo_kind(repo_kind, typecheck_cmds, setup_cmds);
-        for preset in presets.into_iter().take(max_presets) {
+        let presets = settings.resolve_commands_for_repo(
+            workspace_id,
+            repo_id,
+            repo_kind,
+            typecheck_cmds,
+            setup_cmds,
+        );
+        for resolved in presets.into_iter().take(max_presets) {
+            let preset = resolved.preset;
             let dir_p = target_dir.clone();
             let cmd_p = preset.command.clone();
+            let lbl_p = preset.label.clone();
+            let target_p = preset.target;
             let ext_p = ext_term.clone();
             let win_p = win.clone();
+            let suffix = if target_p == CommandRunTarget::External {
+                format!(" ({ext_term_disp})")
+            } else {
+                String::new()
+            };
             items.push(
                 HostedMenuItem::action(HostedAction::new(
-                    format!("运行 · {}", preset.label),
+                    format!("运行 · {}{suffix}", preset.label),
                     move |cx| {
-                        open_terminal_or_run_command(&dir_p, Some(&cmd_p), &ext_p, &win_p, cx);
+                        execute_worktree_command(
+                            &dir_p,
+                            Some(&cmd_p),
+                            Some(&lbl_p),
+                            target_p,
+                            &ext_p,
+                            &win_p,
+                            cx,
+                        );
                     },
                 ))
-                .with_icon("icons/lightning.svg"),
+                .with_icon(if preset.pinned {
+                    "icons/pin.svg"
+                } else {
+                    "icons/lightning.svg"
+                }),
             );
         }
     }

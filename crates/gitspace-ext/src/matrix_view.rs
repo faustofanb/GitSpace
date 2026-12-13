@@ -45,8 +45,8 @@ use gitspace_workspace::{
 use crate::design;
 use crate::state::{
     GITSPACE_SIGNAL, GitSpaceState, build_open_with_app_items, build_terminal_and_command_items,
-    gitspace_state, prompt_and_switch_workspace, rebuild_codegraph_for, refresh_workspace_for,
-    switch_to_workspace,
+    build_terminal_and_command_items_for_repo, gitspace_state, prompt_and_switch_workspace,
+    rebuild_codegraph_for, refresh_workspace_for, switch_to_workspace,
 };
 use crate::{AI_REVIEW_VIEW, SETTINGS_PAGE, WORKSPACE_HUB_VIEW, extension_id};
 
@@ -1589,13 +1589,13 @@ impl WorkspaceHubView {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let (settings_repo, pull_mode, pref_editor, backup_editor, external_git_app, tcmds, scmds) = {
+        let (settings_repo, ws_id_repo, pull_mode, pref_editor, backup_editor, external_git_app, tcmds, scmds) = {
             let s = self.state_entity.read(cx);
-            let repo_cfg = s
-                .workspace_for_path(self.context.repository.workdir())
-                .and_then(|w| w.config.find_repo(&repo_id));
+            let ws_opt = s.workspace_for_path(self.context.repository.workdir());
+            let repo_cfg = ws_opt.and_then(|w| w.config.find_repo(&repo_id));
             (
                 s.settings.clone(),
+                ws_opt.map(|w| w.config.id.clone()),
                 s.settings.pull_mode,
                 resolve_editor_for_repo_kind(&s.settings, &repo_kind),
                 s.settings.backup_editor_app.clone(),
@@ -1717,14 +1717,16 @@ impl WorkspaceHubView {
 
         items.push(HostedMenuItem::Separator);
         items.push(HostedMenuItem::Header("终端与快捷命令".into()));
-        items.extend(build_terminal_and_command_items(
+        items.extend(build_terminal_and_command_items_for_repo(
             repo_path.clone(),
+            ws_id_repo.as_deref(),
+            Some(&repo_id),
             &repo_kind,
             &tcmds,
             &scmds,
             &settings_repo,
             Some(self.context.window.clone()),
-            4,
+            5,
         ));
         items.push(HostedMenuItem::Separator);
         items.push(HostedMenuItem::Header("打开仓库目录".into()));

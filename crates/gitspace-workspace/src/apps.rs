@@ -215,6 +215,98 @@ pub fn resolve_editor_for_repo_kind(settings: &GitSpaceSettings, repo_kind: &str
     "IntelliJ IDEA".to_string()
 }
 
+/// Launch `command` inside the configured external terminal app (`cmux`, macOS `Terminal`, `iTerm`, etc.)
+/// rooted at `cwd`.
+///
+/// Returns:
+/// - `Ok(true)` if the external terminal natively launched AND executed `command`,
+/// - `Ok(false)` if the external terminal opened `cwd` (and caller should copy `command` to clipboard).
+pub fn run_command_in_external_terminal(
+    terminal_app: &str,
+    cwd: &Path,
+    title: Option<&str>,
+    command: Option<&str>,
+) -> std::io::Result<bool> {
+    let app = if terminal_app.trim().is_empty() {
+        "Terminal"
+    } else {
+        terminal_app.trim().trim_end_matches('/')
+    };
+    let clean_cmd = command
+        .map(|c| c.replace(['\r', '\n'], " "))
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty());
+
+    #[cfg(target_os = "macos")]
+    {
+        let lower = app_display_name(app).to_lowercase();
+        // 1. Native `cmux` CLI support: `cmux new-workspace --name ... --cwd ... --command ... --focus true`
+        if lower == "cmux" {
+            let bundle_cli = if app.ends_with(".app") {
+                PathBuf::from(app).join("Contents/Resources/bin/cmux")
+            } else {
+                PathBuf::from("/Applications/cmux.app/Contents/Resources/bin/cmux")
+            };
+            if bundle_cli.is_file() {
+                if let Some(ref cmd_str) = clean_cmd {
+                    let mut proc = Command::new(&bundle_cli);
+                    proc.arg("new-workspace")
+                        .arg("--cwd")
+                        .arg(cwd)
+                        .arg("--command")
+                        .arg(cmd_str)
+                        .arg("--focus")
+                        .arg("true");
+                    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+                        proc.arg("--name").arg(t);
+                    }
+                    if let Ok(status) = proc.status() {
+                        if status.success() {
+                            return Ok(true);
+                        }
+                    }
+                } else {
+                    if let Ok(status) = Command::new(&bundle_cli).arg(cwd).status() {
+                        if status.success() {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Native macOS Terminal.app support via AppleScript `do script`
+        if lower == "terminal" {
+            if let Some(ref cmd_str) = clean_cmd {
+                let cwd_escaped = cwd.to_string_lossy().replace('\'', "'\\''");
+                let full_script = format!("cd '{cwd_escaped}' && {cmd_str}");
+                let as_escaped = full_script.replace('\\', "\\\\").replace('"', "\\\"");
+                let status = Command::new("osascript")
+                    .arg("-e")
+                    .arg(format!(
+                        "tell application \"Terminal\" to do script \"{as_escaped}\""
+                    ))
+                    .arg("-e")
+                    .arg("tell application \"Terminal\" to activate")
+                    .status()?;
+                if status.success() {
+                    return Ok(true);
+                }
+            }
+        }
+
+        // 3. Fallback: open directory in configured external terminal app.
+        open_path_with_app(app, cwd)?;
+        Ok(clean_cmd.is_none())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (title, clean_cmd);
+        open_path_with_app(app, cwd)?;
+        Ok(false)
+    }
+}
+
 /// Open a directory or file using a chosen local macOS application (name, `.app` bundle path, or executable path).
 ///
 /// Passing an empty string or `"Finder"` / `"访达"` reveals/opens the path in Finder.

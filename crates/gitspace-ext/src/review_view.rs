@@ -51,8 +51,8 @@ use crate::design;
 use crate::file_tree::{FileTreeRow, build_section_tree_rows, collect_section_dir_keys};
 use crate::state::{
     GITSPACE_SIGNAL, GitSpaceState, build_open_with_app_items, build_terminal_and_command_items,
-    gitspace_state, open_in_external_app, prompt_and_switch_workspace, refresh_workspace_for,
-    switch_to_workspace,
+    build_terminal_and_command_items_for_repo, gitspace_state, open_in_external_app,
+    prompt_and_switch_workspace, refresh_workspace_for, switch_to_workspace,
 };
 use crate::{AI_REVIEW_VIEW, AI_TURNS_PANEL, SETTINGS_PAGE, extension_id};
 
@@ -1821,13 +1821,13 @@ impl AiReviewView {
         let abs_path = Path::new(&file.worktree_path).join(&file.rel_path);
         let wt_path = PathBuf::from(&file.worktree_path);
         let is_fully_staged = file.staged && !file.unstaged;
-        let (settings_file, backup_editor, ext_git, repo_kind, tcmds, scmds) = {
+        let (settings_file, ws_id_file, backup_editor, ext_git, repo_kind, tcmds, scmds) = {
             let s = self.state_entity.read(cx);
-            let repo_cfg = s
-                .workspace_for_path(self.context.repository.workdir())
-                .and_then(|w| w.config.find_repo(&file.repo_id));
+            let ws_opt = s.workspace_for_path(self.context.repository.workdir());
+            let repo_cfg = ws_opt.and_then(|w| w.config.find_repo(&file.repo_id));
             (
                 s.settings.clone(),
+                ws_opt.map(|w| w.config.id.clone()),
                 s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
                 repo_cfg.map(|r| r.kind.clone()).unwrap_or_else(|| "default".to_string()),
@@ -1902,14 +1902,16 @@ impl AiReviewView {
             HostedMenuItem::Header(format!("终端与命令 ({})", file.repo_id).into()),
         ];
 
-        items.extend(build_terminal_and_command_items(
+        items.extend(build_terminal_and_command_items_for_repo(
             wt_path.clone(),
+            ws_id_file.as_deref(),
+            Some(&file.repo_id),
             &repo_kind,
             &tcmds,
             &scmds,
             &settings_file,
             Some(self.context.window.clone()),
-            3,
+            4,
         ));
         items.push(HostedMenuItem::Separator);
         items.push(HostedMenuItem::Header(format!("打开工作树 ({})", file.repo_id).into()));

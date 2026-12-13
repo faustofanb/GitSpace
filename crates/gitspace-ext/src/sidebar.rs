@@ -17,7 +17,7 @@ use gitcomet_ui_kit::gpui::{App, ClipboardItem};
 use gitspace_workspace::resolve_editor_for_repo_kind;
 
 use crate::state::{
-    build_open_with_app_items, build_terminal_and_command_items, gitspace_state,
+    build_open_with_app_items, build_terminal_and_command_items_for_repo, gitspace_state,
     notify_gitspace_changed, prompt_and_switch_workspace, switch_to_workspace, try_gitspace_state,
 };
 use crate::{
@@ -262,19 +262,23 @@ pub fn sidebar_sections(context: &RepositoryViewContext, cx: &App) -> Vec<Sideba
         let first_scmds = first_repo_cfg
             .map(|r| r.worktree_setup_commands.clone())
             .unwrap_or_default();
+        let first_repo_id = task.repos.first().map(|r| r.repo_id.clone());
+        let ws_id_task_menu = ws_id.clone();
         let settings_task = settings.clone();
         let win_menu = window.clone();
         row = row.with_menu(move |_| {
             let target_dir = first_wt.clone().unwrap_or_else(|| task_dir.clone());
             let mut items = vec![HostedMenuItem::Header("终端与快捷命令".into())];
-            items.extend(build_terminal_and_command_items(
+            items.extend(build_terminal_and_command_items_for_repo(
                 target_dir.clone(),
+                Some(&ws_id_task_menu),
+                first_repo_id.as_deref(),
                 &first_repo_kind,
                 &first_tcmds,
                 &first_scmds,
                 &settings_task,
                 Some(win_menu.clone()),
-                3,
+                4,
             ));
             items.push(HostedMenuItem::Separator);
             items.push(HostedMenuItem::Header("打开工作树".into()));
@@ -322,6 +326,8 @@ pub fn sidebar_sections(context: &RepositoryViewContext, cx: &App) -> Vec<Sideba
         let repo_scmds = repo_cfg_opt
             .map(|r| r.worktree_setup_commands.clone())
             .unwrap_or_default();
+        let ws_id_repo_menu = ws_id.clone();
+        let repo_id_menu = repo.repo_id.clone();
         let settings_repo = settings.clone();
         let head_br = repo
             .worktrees
@@ -341,14 +347,16 @@ pub fn sidebar_sections(context: &RepositoryViewContext, cx: &App) -> Vec<Sideba
         )
         .with_menu(move |_| {
             let mut items = vec![HostedMenuItem::Header("终端与快捷命令".into())];
-            items.extend(build_terminal_and_command_items(
+            items.extend(build_terminal_and_command_items_for_repo(
                 rp_menu.clone(),
+                Some(&ws_id_repo_menu),
+                Some(&repo_id_menu),
                 &repo_kind_menu,
                 &repo_tcmds,
                 &repo_scmds,
                 &settings_repo,
                 Some(win_repo_menu.clone()),
-                3,
+                4,
             ));
             items.push(HostedMenuItem::Separator);
             items.push(HostedMenuItem::Header("打开仓库".into()));

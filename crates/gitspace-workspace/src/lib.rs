@@ -20,7 +20,7 @@ pub mod taxonomy;
 
 pub use apps::{
     LocalApp, LocalAppCategory, app_display_name, discover_local_apps, discover_local_apps_in_dirs,
-    open_path_with_app, resolve_editor_for_repo_kind,
+    open_path_with_app, resolve_editor_for_repo_kind, run_command_in_external_terminal,
 };
 pub use config::{
     RegisterRepoRequest, ResolvedRepoConfig, WorkspaceConfig, discover_workspaces,
@@ -63,8 +63,9 @@ pub use ops::{
     stage_all, stash_action, unstage_all,
 };
 pub use settings::{
-    BranchVisibilityRule, CommandPreset, DefaultDiffLayout, FileListGrouping, GitSpaceSettings,
-    PullMode, TaskAggregationMode, TaskAggregationRule, WorkflowConfigRule,
+    BranchVisibilityRule, CommandPreset, CommandPresetScope, CommandRunTarget, DefaultDiffLayout,
+    FileListGrouping, GitSpaceSettings, PullMode, ResolvedCommandPreset, TaskAggregationMode,
+    TaskAggregationRule, WorkflowConfigRule,
 };
 pub use taxonomy::{
     BranchRole, BranchTaxonomy, ClassifiedBranch, classify_repo_branches,
@@ -739,5 +740,47 @@ template_branches = ["auto/test"]
         assert!(unregister_repo_from_manifest(&root, "backend").unwrap());
         assert!(WorkspaceConfig::load_from_dir(&root).unwrap().repositories.is_empty());
         assert!(repo.is_dir());
+    }
+
+    #[test]
+    fn persists_per_repo_and_stack_command_presets_with_pins_and_history() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        let mut settings = GitSpaceSettings::default();
+
+        let repo_scope = CommandPresetScope::Repo(GitSpaceSettings::repo_preset_key("aotu", "backend"));
+        settings.upsert_command_preset(
+            &repo_scope,
+            None,
+            CommandPreset {
+                label: "启动后台服务".to_string(),
+                command: "mvn -pl lamp-support/lamp-boot-server spring-boot:run".to_string(),
+                target: CommandRunTarget::External,
+                pinned: true,
+            },
+        );
+        settings.record_recent_command("pnpm dev");
+        settings.record_recent_command("mvn -B -T 4 clean install -DskipTests");
+        settings.record_recent_command("pnpm dev");
+        settings.save_to(&cfg_path).unwrap();
+
+        let loaded = GitSpaceSettings::load_from(&cfg_path);
+        assert_eq!(loaded.recent_commands[0], "pnpm dev");
+        assert_eq!(loaded.recent_commands.len(), 2);
+
+        let resolved = loaded.resolve_commands_for_repo(
+            Some("aotu"),
+            Some("backend"),
+            "java-maven",
+            &["mvn -q -DskipTests compile".to_string()],
+            &[],
+        );
+        assert_eq!(resolved[0].preset.label, "启动后台服务");
+        assert_eq!(resolved[0].preset.target, CommandRunTarget::External);
+        assert_eq!(resolved[0].scope, repo_scope);
+        assert_eq!(
+            GitSpaceSettings::suggest_label_for_command("mvn -B -T 4 clean install -DskipTests"),
+            "Maven 编译安装"
+        );
     }
 }

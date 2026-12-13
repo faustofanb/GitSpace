@@ -67,6 +67,35 @@ index 4851df0..f3a2829 100644
      }
  }
  
+diff --git a/crates/gitcomet-fonts/src/lib.rs b/crates/gitcomet-fonts/src/lib.rs
+index d8cf6a2..4719bca 100644
+--- a/crates/gitcomet-fonts/src/lib.rs
++++ b/crates/gitcomet-fonts/src/lib.rs
+@@ -24,8 +24,10 @@ const IBM_PLEX_SANS_BOLD_ITALIC_BYTES: &[u8] =
+ 
+ /// The editor face alone, for tests that shape text without the full family.
+ pub const LILEX_REGULAR_BYTES: &[u8] = include_bytes!("../assets/lilex/Lilex-Regular.ttf");
++#[allow(dead_code)]
+ const LILEX_ITALIC_BYTES: &[u8] = include_bytes!("../assets/lilex/Lilex-Italic.ttf");
+ const LILEX_SEMIBOLD_BYTES: &[u8] = include_bytes!("../assets/lilex/Lilex-SemiBold.ttf");
++#[allow(dead_code)]
+ const LILEX_SEMIBOLD_ITALIC_BYTES: &[u8] =
+     include_bytes!("../assets/lilex/Lilex-SemiBoldItalic.ttf");
+ const LILEX_BOLD_BYTES: &[u8] = include_bytes!("../assets/lilex/Lilex-Bold.ttf");
+@@ -95,9 +97,11 @@ pub const BUNDLED_FONT_BYTES: &[&[u8]] = &[
+     IBM_PLEX_SANS_BOLD_BYTES,
+     IBM_PLEX_SANS_BOLD_ITALIC_BYTES,
+     LILEX_REGULAR_BYTES,
+-    LILEX_ITALIC_BYTES,
++    // Note: Lilex-Italic.ttf and Lilex-SemiBoldItalic.ttf ship with broken
++    // OS/2 fsSelection=0x00c0 (REGULAR=1, ITALIC=0) and macStyle=0x0000,
++    // which causes macOS CoreText to overwrite Lilex-Regular with italic glyphs
++    // across code diffs, markdown code blocks, and the embedded terminal.
+     LILEX_SEMIBOLD_BYTES,
+-    LILEX_SEMIBOLD_ITALIC_BYTES,
+     LILEX_BOLD_BYTES,
+     LILEX_BOLD_ITALIC_BYTES,
+ ];
 diff --git a/crates/gitcomet-text/src/date_time.rs b/crates/gitcomet-text/src/date_time.rs
 index 6d42ea1..7d50510 100644
 --- a/crates/gitcomet-text/src/date_time.rs
@@ -5742,6 +5771,121 @@ index 6d19d3b..5dade1f 100644
                  .style(components::ButtonStyle::Danger)
                  .start_slot(trash())
                  .on_click(theme, cx, move |this, _e, _window, cx| {
+diff --git a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
+index 9ad0c02..6296dfb 100644
+--- a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
++++ b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
+@@ -1231,6 +1231,7 @@ impl GitCometView {
+         for (i, title) in tabs.iter().enumerate() {
+             let is_active = i == active_index;
+             let text_color = components::panel_tab_text_color(theme, is_active);
++            let compact_title = compact_terminal_tab_title(title.as_ref());
+ 
+             let close = components::on_nested_control_click(
+                 components::panel_tab_close(("terminal_tab_close", i), theme, ui_scale, text_color),
+@@ -1245,9 +1246,10 @@ impl GitCometView {
+                 theme,
+                 ui_scale,
+                 "icons/terminal.svg",
+-                title.clone(),
++                compact_title,
+                 is_active,
+             )
++            .max_w(ui_scale.px(260.0))
+             .child(close)
+             .gitcomet_tooltip(theme, title.clone())
+             .on_activate(
+@@ -1275,7 +1277,7 @@ impl GitCometView {
+                 theme.colors.foreground.primary,
+                 ui_scale.px(12.0),
+             ))
+-            .gitcomet_tooltip(theme, "New terminal".into())
++            .gitcomet_tooltip(theme, "新建终端标签页".into())
+             .on_activate(
+                 false,
+                 controls::ControlActivation::Action,
+@@ -1322,13 +1324,11 @@ impl GitCometView {
+                             div()
+                                 .text_size(theme.ui_text(11.0))
+                                 .text_color(theme.colors.foreground.primary)
+-                                .child("Keyboard captured"),
++                                .child("终端输入中"),
+                         )
+                         .gitcomet_tooltip(
+                             theme,
+-                            "Terminal has keyboard focus — app shortcuts are sent to the \
+-                             terminal. Click outside the terminal to release."
+-                                .into(),
++                            "终端当前捕获键盘输入，点击终端区域外可恢复全局快捷键。".into(),
+                         ),
+                 )
+             })
+@@ -1343,7 +1343,7 @@ impl GitCometView {
+                         icon_btn(
+                             "terminal_open_external",
+                             "icons/open_external.svg",
+-                            "Open in external terminal",
++                            "在外部终端打开",
+                             false,
+                         )
+                         .on_activate(
+@@ -1358,7 +1358,7 @@ impl GitCometView {
+                         icon_btn(
+                             "terminal_clear",
+                             "icons/broom.svg",
+-                            "Clear Screen and Scrollback",
++                            "清屏并清空滚屏",
+                             clear_session.is_none(),
+                         )
+                         .debug_selector(|| "terminal_clear".to_string())
+@@ -1387,7 +1387,7 @@ impl GitCometView {
+                         icon_btn(
+                             "terminal_close",
+                             "icons/generic_close.svg",
+-                            "Close terminal",
++                            "关闭终端",
+                             false,
+                         )
+                         .on_activate(
+@@ -1761,6 +1761,38 @@ fn terminate_terminal_process_group(child_pid: Option<u32>) {
+ #[cfg(not(unix))]
+ fn terminate_terminal_process_group(_child_pid: Option<u32>) {}
+ 
++/// Compact overly long shell titles (`user@host:/Volumes/.../.worktrees/REQ-20261212-002__...__backend`)
++/// into crisp tab labels (`backend · REQ-20261212-002` or last directory name) while preserving the
++/// full raw title in the tab's hover tooltip.
++fn compact_terminal_tab_title(raw: &str) -> String {
++    let trimmed = raw.trim();
++    if trimmed.chars().count() <= 30 {
++        return trimmed.to_string();
++    }
++    let path_part = trimmed
++        .split_once(':')
++        .map(|(_, rest)| rest.trim())
++        .filter(|rest| rest.starts_with('/') || rest.starts_with('~'))
++        .unwrap_or(trimmed);
++    let last_seg = path_part
++        .trim_end_matches('/')
++        .rsplit('/')
++        .next()
++        .unwrap_or(trimmed);
++    // Recognize `<REQ-ID>__<short>__<repo_id>` worktree folder naming -> `<repo_id> · <REQ-ID>`.
++    let parts: Vec<&str> = last_seg.split("__").collect();
++    if parts.len() >= 3 && !parts[0].is_empty() && !parts[parts.len() - 1].is_empty() {
++        let repo = parts[parts.len() - 1];
++        let req = parts[0];
++        return format!("{repo} · {req}");
++    }
++    if last_seg.chars().count() <= 28 {
++        return last_seg.to_string();
++    }
++    let prefix: String = last_seg.chars().take(25).collect();
++    format!("{prefix}…")
++}
++
+ #[cfg(test)]
+ mod terminal_title_tests {
+     use super::{MAX_TERMINAL_TITLE_CHARS, friendly_terminal_title, sanitize_terminal_title};
 diff --git a/crates/gitcomet-ui-gpui/src/view/terminal_preferences.rs b/crates/gitcomet-ui-gpui/src/view/terminal_preferences.rs
 index de1aa7c..8c2c843 100644
 --- a/crates/gitcomet-ui-gpui/src/view/terminal_preferences.rs
@@ -5869,6 +6013,164 @@ index e998d25..bd50f7c 100644
          }
      }
  }
+diff --git a/crates/gitcomet-ui-terminal/src/backend.rs b/crates/gitcomet-ui-terminal/src/backend.rs
+index 3e37ac3..915218b 100644
+--- a/crates/gitcomet-ui-terminal/src/backend.rs
++++ b/crates/gitcomet-ui-terminal/src/backend.rs
+@@ -249,7 +249,7 @@ pub fn spawn_alacritty_terminal(
+ ) -> Result<SpawnedAlacTerminal, String> {
+     let shell_program_str = shell_program.to_string_lossy().to_string();
+ 
+-    let env: Vec<(String, String)> = vec![
++    let mut env: Vec<(String, String)> = vec![
+         ("TERM".to_string(), "xterm-256color".to_string()),
+         ("COLORTERM".to_string(), "truecolor".to_string()),
+         (
+@@ -263,6 +263,19 @@ pub fn spawn_alacritty_terminal(
+             gitcomet_base::identity::current().version().to_string(),
+         ),
+     ];
++    // Guarantee UTF-8 locale when launched from macOS Finder / .app bundles where LANG is unset.
++    let lang_missing = std::env::var("LANG")
++        .map(|v| v.trim().is_empty() || matches!(v.trim(), "C" | "POSIX"))
++        .unwrap_or(true);
++    if lang_missing {
++        env.push(("LANG".to_string(), "zh_CN.UTF-8".to_string()));
++    }
++    let lc_ctype_missing = std::env::var("LC_CTYPE")
++        .map(|v| v.trim().is_empty() || matches!(v.trim(), "C" | "POSIX"))
++        .unwrap_or(true);
++    if lc_ctype_missing {
++        env.push(("LC_CTYPE".to_string(), "UTF-8".to_string()));
++    }
+ 
+     let (events_tx, events_rx) = smol::channel::unbounded();
+ 
+@@ -820,6 +833,11 @@ pub(super) fn build_alacritty_row(
+         prev_had_extras = matches!(cell.cell.zerowidth(), Some(chars) if !chars.is_empty());
+ 
+         let style = alacritty_cell_style(&cell.cell, &palette);
++        let cell_span = if cell.cell.flags.contains(Flags::WIDE_CHAR) {
++            2
++        } else {
++            1
++        };
+ 
+         if let Some(ref bg_color) = style.bg {
+             if let Some(last) = background_rects.last_mut()
+@@ -827,12 +845,12 @@ pub(super) fn build_alacritty_row(
+                 && last.col + last.num_cells as i32 == col as i32
+                 && last.color == *bg_color
+             {
+-                last.num_cells += 1;
++                last.num_cells += cell_span;
+             } else {
+                 background_rects.push(TerminalBackgroundRect {
+                     row,
+                     col: col as i32,
+-                    num_cells: 1,
++                    num_cells: cell_span,
+                     num_rows: 1,
+                     color: *bg_color,
+                 });
+diff --git a/crates/gitcomet-ui-terminal/src/backend/tests.rs b/crates/gitcomet-ui-terminal/src/backend/tests.rs
+index 92a6478..ceb4f7c 100644
+--- a/crates/gitcomet-ui-terminal/src/backend/tests.rs
++++ b/crates/gitcomet-ui-terminal/src/backend/tests.rs
+@@ -203,6 +203,32 @@ fn build_row_keeps_reading_cells_after_a_wide_char() {
+     );
+ }
+ 
++#[test]
++fn build_row_spans_colored_background_across_both_wide_char_cells() {
++    let base = default_text_style();
++    let blue = alacritty_terminal::vte::ansi::Color::Named(
++        alacritty_terminal::vte::ansi::NamedColor::Blue,
++    );
++    let mut a = make_cell('A', 0);
++    a.cell.bg = blue;
++    let mut wide = make_cell('工', 1);
++    wide.cell.flags = Flags::WIDE_CHAR;
++    wide.cell.bg = blue;
++    let mut spacer = make_cell(' ', 2);
++    spacer.cell.flags = Flags::WIDE_CHAR_SPACER;
++    spacer.cell.bg = blue;
++    let mut b = make_cell('B', 3);
++    b.cell.bg = blue;
++    let cells = vec![a, wide, spacer, b];
++
++    let (_text, _runs, bg_rects) =
++        build_alacritty_row(&cells, 0, 4, &base, AppTheme::gitcomet_dark());
++
++    assert_eq!(bg_rects.len(), 1, "contiguous colored row with CJK must merge into one rect");
++    assert_eq!(bg_rects[0].col, 0);
++    assert_eq!(bg_rects[0].num_cells, 4, "wide CJK char must cover both its lead and spacer cells");
++}
++
+ #[test]
+ fn build_row_does_not_reserve_per_column_for_runs_and_backgrounds() {
+     // `terminal_panel` stores both vecs on the cached row, so anything
+diff --git a/crates/gitcomet-ui-terminal/src/viewport.rs b/crates/gitcomet-ui-terminal/src/viewport.rs
+index 1037983..4fa07d3 100644
+--- a/crates/gitcomet-ui-terminal/src/viewport.rs
++++ b/crates/gitcomet-ui-terminal/src/viewport.rs
+@@ -1842,9 +1842,56 @@ impl Render for TerminalViewportView {
+     }
+ }
+ 
++fn terminal_preferred_fallbacks(window: &Window, cx: &gpui::App) -> gpui::FontFallbacks {
++    static INSTALLED_TERMINAL_FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
++    let discovered = INSTALLED_TERMINAL_FONTS.get_or_init(|| {
++        let all = window.text_system().all_font_names();
++        let candidates = [
++            "JetBrainsMonoNL NFM",
++            "JetBrainsMono NFM",
++            "JetBrainsMonoNL NF",
++            "JetBrainsMono NF",
++            "MesloLGS NF",
++            "MesloLGM Nerd Font",
++            "Hack Nerd Font",
++            "FiraCode Nerd Font",
++            "Symbols Nerd Font Mono",
++            "PingFang SC",
++            "Hiragino Sans GB",
++            "Noto Sans Mono CJK SC",
++            "Noto Sans CJK SC",
++            "Menlo",
++            "Apple Symbols",
++            "Apple Color Emoji",
++        ];
++        let mut found = Vec::new();
++        for cand in candidates {
++            if all.iter().any(|name| name.eq_ignore_ascii_case(cand)) {
++                found.push(cand.to_string());
++            }
++        }
++        found
++    });
++
++    let mut list: Vec<String> = Vec::new();
++    let mut push_unique = |name: &str| {
++        if !name.is_empty() && !list.iter().any(|s| s.eq_ignore_ascii_case(name)) {
++            list.push(name.to_string());
++        }
++    };
++    for name in discovered {
++        push_unique(name);
++    }
++    for name in gitcomet_ui_kit::font_preferences::current_fallbacks(cx).fallback_list() {
++        push_unique(name);
++    }
++    gpui::FontFallbacks::from_fonts(list)
++}
++
+ fn terminal_text_style(theme: AppTheme, window: &Window, cx: &mut gpui::App) -> gpui::TextStyle {
+     let mut style = window.text_style();
+     style.font_family = gitcomet_ui_kit::font_preferences::current_editor_font_family(cx).into();
++    style.font_fallbacks = Some(terminal_preferred_fallbacks(window, cx));
+     style.font_features = gpui::FontFeatures::disable_ligatures();
+     style.font_weight = FontWeight::NORMAL;
+     let appearance =
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/history/cond_filter.rs b/crates/gitcomet-ui-gpui/src/view/panes/history/cond_filter.rs
 new file mode 100644
 index 0000000..d120e51

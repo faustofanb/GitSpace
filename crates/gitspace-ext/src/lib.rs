@@ -381,6 +381,17 @@ impl GitSpaceWindow {
                     let _ = host.open_settings_at(SettingsTarget::Extension(scid), cx);
                 }
             }
+            if let Ok(dir) = std::env::var("GITSPACE_OPEN_TERMINAL_DIR") {
+                let trimmed = dir.trim();
+                if !trimmed.is_empty() {
+                    let cwd = std::path::PathBuf::from(trimmed);
+                    let cmd = std::env::var("GITSPACE_OPEN_TERMINAL_CMD").ok();
+                    let _ = match cmd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                        Some(c) => host.open_terminal_with_command(&repo, &cwd, c, cx),
+                        None => host.open_terminal(&repo, &cwd, cx),
+                    };
+                }
+            }
         }
     }
 }
