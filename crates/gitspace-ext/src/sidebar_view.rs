@@ -43,7 +43,7 @@ use crate::state::{
 };
 use crate::{
     AI_REVIEW_VIEW, AI_WORKSPACE_VIEW, ICON_MATRIX_PATH, ICON_REVIEW_PATH, ICON_WORKSPACE_PATH,
-    SETTINGS_PAGE, WORKSPACE_HUB_VIEW, extension_id,
+    SETTINGS_APPEARANCE_PAGE, SETTINGS_PAGE, WORKSPACE_HUB_VIEW, extension_id,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,7 +573,7 @@ impl WorkspaceSidebarView {
                     cx,
                 );
             }))
-            .with_icon("icons/sparkle.svg"),
+            .with_icon("icons/palette.svg"),
         );
 
         let win_bd_pick = win.clone();
@@ -641,9 +641,19 @@ impl WorkspaceSidebarView {
                             .notify(format!("面板磨砂已切换为：{}", next_frost.label_zh()), cx);
                     },
                 ))
-                .with_icon("icons/sliders.svg"),
+                .with_icon("icons/side_panel_left.svg"),
             );
         }
+
+        let win_bd_cfg = win.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("背景与界面布局设置…", move |cx| {
+                if let Ok(scid) = extension_id().contribution(SETTINGS_APPEARANCE_PAGE) {
+                    let _ = win_bd_cfg.open_settings_at(SettingsTarget::Extension(scid), cx);
+                }
+            }))
+            .with_icon("icons/palette.svg"),
+        );
 
         items.push(HostedMenuItem::Separator);
         items.push(
@@ -661,7 +671,7 @@ impl WorkspaceSidebarView {
 
         let win_cfg = win.clone();
         items.push(
-            HostedMenuItem::action(HostedAction::new("打开完整 GitSpace 配置中心…", move |cx| {
+            HostedMenuItem::action(HostedAction::new("聚合工作区与软件设置…", move |cx| {
                 if let Ok(scid) = extension_id().contribution(SETTINGS_PAGE) {
                     let _ = win_cfg.open_settings_at(SettingsTarget::Extension(scid), cx);
                 }

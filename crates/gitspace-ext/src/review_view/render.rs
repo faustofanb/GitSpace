@@ -443,6 +443,17 @@ impl Render for AiReviewView {
                                 self.compact_empty_dirs,
                                 &self.collapsed_dirs,
                             );
+                            let mut tree_list = div().w_full().flex().flex_col().gap(px(0.0));
+                            let guide_color = theme
+                                .colors
+                                .stroke
+                                .subtle
+                                .opacity(if theme.is_dark { 0.24 } else { 0.30 });
+                            let selected_guide_color = theme
+                                .colors
+                                .stroke
+                                .subtle
+                                .opacity(if theme.is_dark { 0.14 } else { 0.16 });
                             for (r_idx, trow) in tree_rows.into_iter().enumerate() {
                                 match trow {
                                     FileTreeRow::Dir {
@@ -461,8 +472,8 @@ impl Render for AiReviewView {
                                             .flex()
                                             .items_stretch()
                                             .flex_shrink_0()
-                                            .h(px(24.0));
-                                        for _ in 0..depth.min(6) {
+                                            .h_full();
+                                        for _ in 0..depth.min(7) {
                                             guides = guides.child(
                                                 div()
                                                     .w(px(12.0))
@@ -474,7 +485,7 @@ impl Render for AiReviewView {
                                                         div()
                                                             .w(px(1.0))
                                                             .h_full()
-                                                            .bg(theme.colors.stroke.subtle.opacity(0.65)),
+                                                            .bg(guide_color),
                                                     ),
                                             );
                                         }
@@ -491,15 +502,16 @@ impl Render for AiReviewView {
                                         };
                                         let dir_row = div()
                                             .id(SharedString::from(format!("tdir_{g_idx}_{r_idx}")))
+                                            .relative()
                                             .w_full()
-                                            .h(px(24.0))
-                                            .px(px(6.0))
-                                            .rounded(px(5.0))
+                                            .h(px(25.0))
+                                            .pl(px(8.0))
+                                            .pr(px(6.0))
+                                            .rounded(px(4.0))
                                             .hover_style(move |s| s.bg(theme.hover_overlay()))
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
                                             .gitcomet_tooltip(theme, full_rel_tip.into())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if !this.collapsed_dirs.remove(&ck_click) {
@@ -524,22 +536,39 @@ impl Render for AiReviewView {
                                                 }),
                                             )
                                             .child(guides)
-                                            .child(svg_icon(
-                                                dir_chev,
-                                                theme.colors.foreground.secondary,
-                                                px(10.0),
-                                            ))
-                                            .child(svg_icon(
-                                                folder_icon,
-                                                if dir_collapsed {
-                                                    theme.colors.foreground.secondary
-                                                } else {
-                                                    theme.colors.accent.foreground.opacity(0.85)
-                                                },
-                                                px(13.0),
-                                            ))
                                             .child(
                                                 div()
+                                                    .w(px(12.0))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(svg_icon(
+                                                        dir_chev,
+                                                        theme.colors.foreground.secondary,
+                                                        px(10.0),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .ml(px(3.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(svg_icon(
+                                                        folder_icon,
+                                                        if dir_collapsed {
+                                                            theme.colors.foreground.secondary
+                                                        } else {
+                                                            theme.colors.accent.foreground.opacity(0.85)
+                                                        },
+                                                        px(13.0),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .ml(px(5.0))
                                                     .flex_1()
                                                     .min_w_0()
                                                     .overflow_hidden()
@@ -556,6 +585,7 @@ impl Render for AiReviewView {
                                             )
                                             .child(
                                                 div()
+                                                    .ml(px(4.0))
                                                     .flex_shrink_0()
                                                     .text_size(theme.ui_text(10.0))
                                                     .text_color(if all_rev {
@@ -569,7 +599,7 @@ impl Render for AiReviewView {
                                                         format!("{file_count}")
                                                     }),
                                             );
-                                        left_scroll = left_scroll.child(dir_row);
+                                        tree_list = tree_list.child(dir_row);
                                     }
                                     FileTreeRow::File {
                                         depth,
@@ -598,13 +628,18 @@ impl Render for AiReviewView {
                                         } else {
                                             theme.colors.surface.canvas.opacity(0.0)
                                         };
+                                        let row_guide_color = if is_selected {
+                                            selected_guide_color
+                                        } else {
+                                            guide_color
+                                        };
 
                                         let mut guides = div()
                                             .flex()
                                             .items_stretch()
                                             .flex_shrink_0()
-                                            .h(px(26.0));
-                                        for _ in 0..depth.min(6) {
+                                            .h_full();
+                                        for _ in 0..depth.min(7) {
                                             guides = guides.child(
                                                 div()
                                                     .w(px(12.0))
@@ -616,17 +651,19 @@ impl Render for AiReviewView {
                                                         div()
                                                             .w(px(1.0))
                                                             .h_full()
-                                                            .bg(theme.colors.stroke.subtle.opacity(0.65)),
+                                                            .bg(row_guide_color),
                                                     ),
                                             );
                                         }
 
                                         let row = div()
                                             .id(SharedString::from(format!("tfile_{g_idx}_{r_idx}")))
+                                            .relative()
                                             .w_full()
-                                            .h(px(26.0))
-                                            .px(px(5.0))
-                                            .rounded(px(5.0))
+                                            .h(px(25.0))
+                                            .pl(px(8.0))
+                                            .pr(px(6.0))
+                                            .rounded(px(4.0))
                                             .bg(row_bg)
                                             .hover_style(move |s| {
                                                 if is_selected {
@@ -638,7 +675,6 @@ impl Render for AiReviewView {
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
                                             .gitcomet_tooltip(theme, tip)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.open_file(&file_open, cx);
@@ -655,22 +691,23 @@ impl Render for AiReviewView {
                                                     );
                                                 }),
                                             )
-                                            .child(
-                                                div()
-                                                    .w(px(2.5))
-                                                    .h(px(16.0))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(999.0))
-                                                    .bg(if is_selected {
-                                                        theme.colors.accent.solid
-                                                    } else {
-                                                        theme.colors.surface.canvas.opacity(0.0)
-                                                    }),
-                                            )
+                                            .when(is_selected, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(1.5))
+                                                        .top(px(4.5))
+                                                        .bottom(px(4.5))
+                                                        .w(px(2.5))
+                                                        .rounded(px(999.0))
+                                                        .bg(theme.colors.accent.solid),
+                                                )
+                                            })
                                             .child(guides)
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!("tfchk_{g_idx}_{r_idx}")))
+                                                    .ml(px(1.0))
                                                     .w(px(15.0))
                                                     .h(px(15.0))
                                                     .flex_shrink_0()
@@ -700,17 +737,25 @@ impl Render for AiReviewView {
                                                             .into_any_element()
                                                     }),
                                             )
-                                            .child(svg_icon(
-                                                f_icon,
-                                                if is_selected {
-                                                    theme.colors.foreground.emphasis
-                                                } else {
-                                                    theme.colors.foreground.secondary
-                                                },
-                                                px(13.5),
-                                            ))
                                             .child(
                                                 div()
+                                                    .ml(px(4.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(svg_icon(
+                                                        f_icon,
+                                                        if is_selected {
+                                                            theme.colors.foreground.emphasis
+                                                        } else {
+                                                            theme.colors.foreground.secondary
+                                                        },
+                                                        px(13.5),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .ml(px(5.0))
                                                     .flex_1()
                                                     .min_w_0()
                                                     .overflow_hidden()
@@ -729,6 +774,7 @@ impl Render for AiReviewView {
                                             )
                                             .child(
                                                 div()
+                                                    .ml(px(4.0))
                                                     .flex_shrink_0()
                                                     .flex()
                                                     .items_center()
@@ -764,10 +810,11 @@ impl Render for AiReviewView {
                                                     ),
                                             );
 
-                                        left_scroll = left_scroll.child(row);
+                                        tree_list = tree_list.child(row);
                                     }
                                 }
                             }
+                            left_scroll = left_scroll.child(tree_list);
                         } else {
                             for (f_idx, file) in files.into_iter().enumerate() {
                                 let is_selected = self.selected_key.as_ref()

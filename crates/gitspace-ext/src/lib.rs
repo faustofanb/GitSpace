@@ -19,10 +19,10 @@ pub mod workspace_view;
 
 use gitcomet_core::identity::{ProductBranding, ProductIdentity, ProductLinks, WindowKind};
 use gitcomet_extension_api::{
-    BottomPanelDescriptor, ChromeDescriptor, CommandContext, CommandDescriptor, Extension,
-    ExtensionId, MenuLocation, Registrar, RepositoryViewDescriptor, SettingsPageDescriptor,
-    SettingsTarget, ShellEvent, SidebarDecorator, SidebarProvider, SidebarTabDescriptor,
-    StatusItemDescriptor, ViewTarget, WindowExtension, WindowHost,
+    BarItemLocation, BottomPanelDescriptor, ChromeDescriptor, CommandContext, CommandDescriptor,
+    Extension, ExtensionId, MenuLocation, Registrar, RepositoryViewDescriptor,
+    SettingsPageDescriptor, SettingsTarget, ShellEvent, SidebarDecorator, SidebarProvider,
+    SidebarTabDescriptor, StatusItemDescriptor, ViewTarget, WindowExtension, WindowHost,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
@@ -37,7 +37,7 @@ use gitspace_workspace::{batch_fetch_workspace, run_safe_hygiene_cleanup, sync_l
 
 use crate::matrix_view::WorkspaceHubView;
 use crate::review_view::AiReviewView;
-use crate::settings_view::GitSpaceSettingsView;
+use crate::settings_view::{GitSpaceSettingsSection, GitSpaceSettingsView};
 use crate::sidebar::{sidebar_branch_overrides, sidebar_sections};
 use crate::sidebar_view::WorkspaceSidebarView;
 use crate::state::{
@@ -56,7 +56,13 @@ pub const WORKSPACE_HUB_VIEW: &str = "workspace-hub";
 pub const AI_WORKSPACE_VIEW: &str = "ai-workspace";
 pub const WORKSPACE_SIDEBAR_TAB: &str = "workspace-sidebar";
 pub const AI_TURNS_PANEL: &str = "ai-turns";
+pub const SETTINGS_APPEARANCE_PAGE: &str = "gitspace-appearance";
 pub const SETTINGS_PAGE: &str = "gitspace-settings";
+pub const SETTINGS_WORKFLOW_PAGE: &str = "gitspace-workflow";
+pub const SETTINGS_REVIEW_PAGE: &str = "gitspace-review";
+pub const SETTINGS_COMMANDS_PAGE: &str = "gitspace-commands";
+pub const SETTINGS_GOVERNANCE_PAGE: &str = "gitspace-governance";
+pub const SETTINGS_PLUGINS_MCP_PAGE: &str = "gitspace-plugins-mcp";
 
 pub const ICON_REVIEW_PATH: &str = "extensions/local.gitspace.workspace/icons/review.svg";
 pub const ICON_MATRIX_PATH: &str = "extensions/local.gitspace.workspace/icons/matrix.svg";
@@ -64,7 +70,7 @@ pub const ICON_WORKSPACE_PATH: &str = "extensions/local.gitspace.workspace/icons
 pub const ICON_TURN_PATH: &str = "extensions/local.gitspace.workspace/icons/turn.svg";
 pub const ICON_BRAND_PATH: &str = "extensions/local.gitspace.workspace/icons/gitspace.svg";
 
-const ICON_BRAND_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="4.4" y="4.4" width="7.2" height="7.2" rx="1.5" transform="rotate(45 8 8)" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1"/><path d="M5.2 10.8 V9.2 C5.2 7.5 6.6 6.8 8 6.2 M10.8 10.8 V9.2 C10.8 7.5 9.4 6.8 8 6.2" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/><circle cx="5.2" cy="11.3" r="1.55" fill="currentColor"/><circle cx="10.8" cy="11.3" r="1.55" fill="currentColor"/><polygon points="8,3.2 10.2,4.45 10.2,6.95 8,8.2 5.8,6.95 5.8,4.45" fill="currentColor"/></svg>"#;
+const ICON_BRAND_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4.8 4.2 V11.8" stroke="currentColor" fill="none" stroke-width="1.6" stroke-linecap="round"/><path d="M4.8 9.6 C4.8 6.8 8.2 5.0 11.2 5.0" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/><path d="M4.8 11.2 C7.2 11.2 8.8 10.4 11.2 10.4" stroke="currentColor" stroke-opacity="0.7" fill="none" stroke-width="1.35" stroke-linecap="round"/><circle cx="4.8" cy="4.0" r="1.7" fill="currentColor"/><circle cx="4.8" cy="12.0" r="1.7" fill="currentColor"/><circle cx="11.4" cy="10.4" r="1.45" fill="currentColor"/><rect x="9.6" y="3.2" width="3.6" height="3.6" rx="0.8" transform="rotate(45 11.4 5.0)" fill="currentColor"/></svg>"#;
 const ICON_REVIEW_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M2 8l4 4 8-8" stroke="currentColor" fill="none" stroke-width="2"/></svg>"#;
 const ICON_MATRIX_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="5" stroke="currentColor" fill="none" stroke-width="1.5"/><rect x="9" y="2" width="5" height="5" stroke="currentColor" fill="none" stroke-width="1.5"/><rect x="2" y="9" width="5" height="5" stroke="currentColor" fill="none" stroke-width="1.5"/><rect x="9" y="9" width="5" height="5" stroke="currentColor" fill="none" stroke-width="1.5"/></svg>"#;
 const ICON_WORKSPACE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><polygon points="8,1.8 13.5,4.9 13.5,11.1 8,14.2 2.5,11.1 2.5,4.9" stroke="currentColor" fill="none" stroke-width="1.4"/><circle cx="8" cy="8" r="2.2" fill="currentColor"/></svg>"#;
@@ -130,21 +136,61 @@ impl Render for StatusStrip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
         let repo_opt = self.window.active_repository(cx).ok().flatten();
-        let label = match repo_opt
-            .as_ref()
-            .and_then(|r| self.state.read(cx).workspace_for_path(r.workdir()))
-        {
-            Some(ws) => {
-                let open_anns = self.state.read(cx).total_open_annotations(&ws.config.id);
-                format!(
-                    "{} ({} 仓 · {} 任务 · {} 批注)",
-                    ws.config.id,
-                    ws.overview.repositories.len(),
-                    ws.overview.active_tasks.len(),
-                    open_anns
-                )
-            }
-            None => "GitSpace · 切换工作区".to_string(),
+        let (ws_summary, active_context) = {
+            let s = self.state.read(cx);
+            let ws_opt = repo_opt
+                .as_ref()
+                .and_then(|r| s.workspace_for_path(r.workdir()));
+            let summary = match ws_opt {
+                Some(ws) => {
+                    let open_anns = s.total_open_annotations(&ws.config.id);
+                    format!(
+                        "{} · {} 仓 · {} 任务 · {} 批注",
+                        ws.config.id,
+                        ws.overview.repositories.len(),
+                        ws.overview.active_tasks.len(),
+                        open_anns
+                    )
+                }
+                None => "GitSpace · 切换工作区".to_string(),
+            };
+            let ctx = repo_opt.as_ref().and_then(|repo| {
+                let wd = repo.workdir();
+                let canon = std::fs::canonicalize(wd).unwrap_or_else(|_| wd.to_path_buf());
+                if let Some(ws) = ws_opt {
+                    for r in &ws.overview.repositories {
+                        let r_canon = std::fs::canonicalize(&r.abs_path)
+                            .unwrap_or_else(|_| r.abs_path.clone());
+                        for wt in &r.worktrees {
+                            let wt_canon =
+                                std::fs::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+                            if wt_canon == canon {
+                                let branch = wt.branch.as_deref().unwrap_or("HEAD");
+                                let short_branch = branch
+                                    .strip_prefix("praxis/")
+                                    .unwrap_or(branch);
+                                let repo_tag = if wt_canon == r_canon {
+                                    r.name.as_str()
+                                } else {
+                                    r.repo_id.as_str()
+                                };
+                                return Some(format!("{repo_tag} · {short_branch}"));
+                            }
+                        }
+                        if r_canon == canon {
+                            let branch = r
+                                .worktrees
+                                .first()
+                                .and_then(|wt| wt.branch.as_deref())
+                                .unwrap_or("HEAD");
+                            return Some(format!("{} · {}", r.name, branch));
+                        }
+                    }
+                }
+                wd.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+            });
+            (summary, ctx)
         };
 
         let trigger = div()
@@ -161,21 +207,68 @@ impl Render for StatusStrip {
             .text_color(theme.colors.foreground.secondary)
             .gitcomet_tooltip(theme, "点击快速切换聚合工作区或打开工作台 / AI 轮次".into())
             .child(design::status_dot(theme.colors.status.success.foreground, 6.0))
-            .child(label)
+            .child(ws_summary)
             .child(svg_icon(
                 "icons/chevron_up.svg",
                 theme.colors.foreground.secondary,
                 px(10.0),
             ));
 
-        design::with_click_bounds(
+        let switcher = design::with_click_bounds(
             "gitspace_status_pill".into(),
             trigger,
             cx,
             |this, _, bounds, _, cx| {
                 this.open_switcher(bounds, cx);
             },
-        )
+        );
+
+        let mut strip = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .pl(px(4.0))
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h(px(12.0))
+                    .bg(theme.colors.stroke.subtle.opacity(0.7)),
+            )
+            .child(switcher);
+
+        if let Some(ctx_label) = active_context {
+            strip = strip
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h(px(11.0))
+                        .bg(theme.colors.stroke.subtle.opacity(0.55)),
+                )
+                .child(
+                    div()
+                        .max_w(px(340.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.5))
+                        .text_size(theme.ui_text(11.0))
+                        .text_color(theme.colors.foreground.secondary)
+                        .child(svg_icon(
+                            "icons/git_branch.svg",
+                            theme.colors.foreground.secondary,
+                            px(11.5),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(ctx_label),
+                        ),
+                );
+        }
+
+        strip
     }
 }
 
@@ -296,16 +389,15 @@ impl Render for TitleBrand {
 
         div()
             .pl_2()
-            .pr_1()
+            .pr(px(6.0))
             .py(px(2.0))
             .flex()
             .items_center()
             .gap(px(6.0))
             .text_size(theme.ui_text(12.0))
             .child(
-                img("brand/window-icon.png")
+                img("brand/mark.svg")
                     .size(px(18.0))
-                    .rounded(px(4.5))
                     .flex_shrink_0(),
             )
             .child(
@@ -318,7 +410,7 @@ impl Render for TitleBrand {
                 div()
                     .w(px(1.0))
                     .h(px(12.0))
-                    .bg(theme.colors.stroke.subtle),
+                    .bg(theme.colors.stroke.subtle.opacity(0.75)),
             )
             .child(switcher)
     }
@@ -382,9 +474,22 @@ impl GitSpaceWindow {
                     let _ = host.open_bottom_panel(&repo, &tcid, cx);
                 }
             }
-            if std::env::var("GITSPACE_OPEN_SETTINGS").ok().as_deref() == Some("1") {
-                if let Ok(scid) = extension_id().contribution(SETTINGS_PAGE) {
-                    let _ = host.open_settings_at(SettingsTarget::Extension(scid), cx);
+            if let Ok(target) = std::env::var("GITSPACE_OPEN_SETTINGS") {
+                let page_id: Option<&'static str> = match target.trim() {
+                    "" | "0" => None,
+                    "1" | "gitspace-appearance" => Some(SETTINGS_APPEARANCE_PAGE),
+                    "gitspace-settings" => Some(SETTINGS_PAGE),
+                    "gitspace-workflow" => Some(SETTINGS_WORKFLOW_PAGE),
+                    "gitspace-review" => Some(SETTINGS_REVIEW_PAGE),
+                    "gitspace-commands" => Some(SETTINGS_COMMANDS_PAGE),
+                    "gitspace-governance" => Some(SETTINGS_GOVERNANCE_PAGE),
+                    "gitspace-plugins-mcp" => Some(SETTINGS_PLUGINS_MCP_PAGE),
+                    _ => Some(SETTINGS_PAGE),
+                };
+                if let Some(page_id) = page_id {
+                    if let Ok(scid) = extension_id().contribution(page_id) {
+                        let _ = host.open_settings_at(SettingsTarget::Extension(scid), cx);
+                    }
                 }
             }
             let open_ws_sidebar = match std::env::var("GITSPACE_SIDEBAR_TAB").ok().as_deref() {
@@ -471,17 +576,151 @@ impl Extension for GitSpaceExtension {
                 }),
             )
             .settings_page(
+                SETTINGS_APPEARANCE_PAGE,
+                SettingsPageDescriptor::new(
+                    "背景与界面布局",
+                    "icons/palette.svg",
+                    |context, _, cx| {
+                        cx.new(|cx| {
+                            GitSpaceSettingsView::new_section(
+                                GitSpaceSettingsSection::BackdropLayout,
+                                context,
+                                cx,
+                            )
+                        })
+                        .into()
+                    },
+                )
+                .with_keywords(
+                    "背景 背景图片 壁纸 透明 磨砂 高斯模糊 布局 侧边栏 密度 宽度 backdrop wallpaper blur frost sidebar layout",
+                ),
+            )
+            .settings_page(
                 SETTINGS_PAGE,
-                SettingsPageDescriptor::new("GitSpace 配置", ICON_MATRIX_PATH, |context, _, cx| {
-                    cx.new(|cx| GitSpaceSettingsView::new(context, cx)).into()
-                })
-                .with_keywords("gitspace workspace praxis fork review cleanup pull 需求 聚合 规则 编辑器 本机软件 清理 背景图片 壁纸 透明 磨砂 backdrop wallpaper"),
+                SettingsPageDescriptor::new(
+                    "聚合工作区与软件",
+                    "icons/folder_check.svg",
+                    |context, _, cx| {
+                        cx.new(|cx| {
+                            GitSpaceSettingsView::new_section(
+                                GitSpaceSettingsSection::WorkspaceApps,
+                                context,
+                                cx,
+                            )
+                        })
+                        .into()
+                    },
+                )
+                .with_keywords(
+                    "gitspace workspace 聚合工作区 本机软件 默认编辑器 备选编辑器 外部终端 git路径 winc idea fork cmux",
+                ),
+            )
+            .settings_page(
+                SETTINGS_WORKFLOW_PAGE,
+                SettingsPageDescriptor::new(
+                    "需求流与工作树",
+                    "icons/git_worktree.svg",
+                    |context, _, cx| {
+                        cx.new(|cx| {
+                            GitSpaceSettingsView::new_section(
+                                GitSpaceSettingsSection::WorkflowAggregation,
+                                context,
+                                cx,
+                            )
+                        })
+                        .into()
+                    },
+                )
+                .with_keywords(
+                    "praxis 需求 聚合 规则 工作树 工作流 前缀 分隔符 worktree workflow aggregation req",
+                ),
+            )
+            .settings_page(
+                SETTINGS_REVIEW_PAGE,
+                SettingsPageDescriptor::new(
+                    "智能审阅与 AI",
+                    "icons/eye.svg",
+                    |context, _, cx| {
+                        cx.new(|cx| {
+                            GitSpaceSettingsView::new_section(
+                                GitSpaceSettingsSection::ReviewAi,
+                                context,
+                                cx,
+                            )
+                        })
+                        .into()
+                    },
+                )
+                .with_keywords(
+                    "审阅 代码阅读 树形目录 压缩空目录 语义对比 高危关键字 review ai diff tree difftastic",
+                ),
+            )
+            .settings_page(
+                SETTINGS_COMMANDS_PAGE,
+                SettingsPageDescriptor::new(
+                    "命令预设与联调",
+                    "icons/terminal.svg",
+                    |context, _, cx| {
+                        cx.new(|cx| {
+                            GitSpaceSettingsView::new_section(
+                                GitSpaceSettingsSection::CommandsCompound,
+                                context,
+                                cx,
+                            )
+                        })
+                        .into()
+                    },
+                )
+                .with_keywords(
+                    "命令 预设 终端 联调 编排 maven pnpm cmux command preset compound run",
+                ),
+            )
+            .settings_page(
+                SETTINGS_GOVERNANCE_PAGE,
+                SettingsPageDescriptor::new(
+                    "分支治理与清理",
+                    "icons/git_branch.svg",
+                    |context, _, cx| {
+                        cx.new(|cx| {
+                            GitSpaceSettingsView::new_section(
+                                GitSpaceSettingsSection::BranchGovernance,
+                                context,
+                                cx,
+                            )
+                        })
+                        .into()
+                    },
+                )
+                .with_keywords(
+                    "分支 治理 清理 拉取 远端 过滤 受保护分支 pull cleanup branch remote governance",
+                ),
+            )
+            .settings_page(
+                SETTINGS_PLUGINS_MCP_PAGE,
+                SettingsPageDescriptor::new(
+                    "扩展插件与 MCP",
+                    "icons/box.svg",
+                    |context, _, cx| {
+                        cx.new(|cx| {
+                            GitSpaceSettingsView::new_section(
+                                GitSpaceSettingsSection::PluginsMcp,
+                                context,
+                                cx,
+                            )
+                        })
+                        .into()
+                    },
+                )
+                .with_keywords(
+                    "插件 扩展 mcp 协议 账本 知识库 代码图谱 plugin extension ledger sqlite",
+                ),
             )
             .status_item(
                 "gitspace-status",
                 StatusItemDescriptor::new(|window, _, cx| {
                     cx.new(|cx| StatusStrip::new(window, cx)).into()
-                }),
+                })
+                .with_location(BarItemLocation::StatusBarStart),
             )
             .title_bar_brand(
                 "gitspace-brand",
@@ -879,7 +1118,7 @@ mod tests {
         assert_eq!(registry.repository_views().len(), 3);
         assert_eq!(registry.sidebar_tabs().len(), 1);
         assert_eq!(registry.bottom_panels().len(), 1);
-        assert_eq!(registry.settings_pages().len(), 1);
+        assert_eq!(registry.settings_pages().len(), 7);
         assert_eq!(registry.status_items().len(), 1);
         assert_eq!(registry.sidebar_providers().len(), 1);
         assert_eq!(registry.sidebar_decorators().len(), 1);

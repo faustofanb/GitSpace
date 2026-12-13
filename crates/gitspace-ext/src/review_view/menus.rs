@@ -134,12 +134,12 @@ impl AiReviewView {
         items.push(HostedMenuItem::Separator);
         let win_cfg = self.context.window.clone();
         items.push(
-            HostedMenuItem::action(HostedAction::new("配置 Praxis 需求聚合规则…", move |cx| {
-                if let Ok(cid) = extension_id().contribution(SETTINGS_PAGE) {
+            HostedMenuItem::action(HostedAction::new("配置需求流与工作树聚合规则…", move |cx| {
+                if let Ok(cid) = extension_id().contribution(SETTINGS_WORKFLOW_PAGE) {
                     let _ = win_cfg.open_settings_at(SettingsTarget::Extension(cid), cx);
                 }
             }))
-            .with_icon("icons/cog.svg"),
+            .with_icon("icons/git_worktree.svg"),
         );
         let _ = self.context.window.open_menu(design::anchor_below(bounds), items, cx);
     }

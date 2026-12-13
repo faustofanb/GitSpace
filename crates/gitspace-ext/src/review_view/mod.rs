@@ -60,7 +60,7 @@ use crate::state::{
     build_terminal_and_command_items_for_repo, gitspace_state, open_in_external_app,
     prompt_and_switch_workspace, refresh_workspace_for, switch_to_workspace,
 };
-use crate::{AI_REVIEW_VIEW, AI_TURNS_PANEL, SETTINGS_PAGE, extension_id};
+use crate::{AI_REVIEW_VIEW, AI_TURNS_PANEL, SETTINGS_WORKFLOW_PAGE, extension_id};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReviewSplitKey {

@@ -63,8 +63,28 @@ const PRESET_STACK_KINDS: &[(&str, &str)] = &[
     ("default", "通用默认 (default)"),
 ];
 
+/// Focused top-level settings page hosted inside GitComet's Settings window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitSpaceSettingsSection {
+    /// Aggregate workspace roots, Git path, default/backup editors, external Git & terminal apps.
+    WorkspaceApps,
+    /// Translucent background image, Gaussian blur, frost level & sidebar/splitter layout.
+    BackdropLayout,
+    /// GitSpace v2 workflow engine rules & Praxis requirement/worktree aggregation rules.
+    WorkflowAggregation,
+    /// AI Review diff defaults, file tree compaction, semantic diff & high-risk keywords.
+    ReviewAi,
+    /// Saved worktree command presets & multi-repo compound run groups.
+    CommandsCompound,
+    /// Pull policy, multi-customer remote filtering, protected branches & conditional cleanup.
+    BranchGovernance,
+    /// Modular built-in/external plugin toggles & local MCP protocol integration ledger.
+    PluginsMcp,
+}
+
 /// Interactive GitSpace settings view persisted to `~/Library/Application Support/GitSpace/config.json`.
 pub struct GitSpaceSettingsView {
+    section: GitSpaceSettingsSection,
     context: SettingsPageContext,
     state: Entity<GitSpaceState>,
     workspace_root_input: Entity<TextInput>,
@@ -93,6 +113,14 @@ pub struct GitSpaceSettingsView {
 
 impl GitSpaceSettingsView {
     pub fn new(context: SettingsPageContext, cx: &mut Context<Self>) -> Self {
+        Self::new_section(GitSpaceSettingsSection::WorkspaceApps, context, cx)
+    }
+
+    pub fn new_section(
+        section: GitSpaceSettingsSection,
+        context: SettingsPageContext,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let state = gitspace_state(cx);
         let (cfg, db_path) = {
             let s = state.read(cx);
@@ -196,6 +224,7 @@ impl GitSpaceSettingsView {
         );
 
         Self {
+            section,
             context,
             state,
             workspace_root_input,
@@ -713,13 +742,11 @@ impl Render for GitSpaceSettingsView {
         );
 
         let mut root = div()
-            .id("gitspace_settings_page")
-            .size_full()
-            .overflow_y_scroll()
-            .p_5()
+            .id(format!("gitspace_settings_page_{:?}", self.section))
+            .w_full()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap_3()
             .text_size(theme.ui_text(13.0))
             .text_color(theme.colors.foreground.primary);
 
@@ -736,11 +763,14 @@ impl Render for GitSpaceSettingsView {
             );
         }
 
+        let section = self.section;
+
         // 1. Workspace & Local Software Pickers (Editor + Git Tool + Per-Repo-Kind Overrides).
+        if section == GitSpaceSettingsSection::WorkspaceApps {
         let save_btn = design::compact_action(
             "gs_cfg_save",
             Some("icons/check.svg"),
-            "保存全部文本项",
+            "保存路径配置",
             true,
             false,
             false,
@@ -1080,8 +1110,10 @@ impl Render for GitSpaceSettingsView {
                 self.git_bin_input.clone(),
             ));
         root = root.child(ws_card);
+        }
 
         // 1.2. Translucent Background Image & Frosted Surface Appearance Card.
+        if section == GitSpaceSettingsSection::BackdropLayout {
         let bd = cfg.backdrop.clone();
         let bd_diag = backdrop_diagnostics(cx);
         let bd_opacity_pct = bd.opacity_percent();
@@ -1455,7 +1487,7 @@ impl Render for GitSpaceSettingsView {
                                     ))
                                     .child(design::compact_action(
                                         "gs_bd_use_builtin",
-                                        Some("icons/sparkle.svg"),
+                                        Some("icons/palette.svg"),
                                         "内置柔光壁纸",
                                         false,
                                         bd.use_builtin_artwork && bd.resolved_image_path().is_none(),
@@ -1519,11 +1551,36 @@ impl Render for GitSpaceSettingsView {
                             .child(self.backdrop_path_input.clone()),
                     ),
             )
-            .child(picker_row(
-                "图片透明度（背景可见度）",
-                Some("控制背景图在主题底色上的显现强度；建议 15%～35% 兼顾氛围与代码可读性"),
-                opacity_row.into_any_element(),
-            ))
+            .child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py(px(7.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .border_b_1()
+                    .border_color(theme.colors.stroke.subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(theme.ui_text(12.5))
+                                    .text_color(theme.colors.foreground.primary)
+                                    .child("图片透明度（背景可见度）"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.ui_text(11.0))
+                                    .text_color(theme.colors.foreground.secondary)
+                                    .child("控制背景图在主题底色上的显现强度；建议 15%～35% 兼顾氛围与代码可读性"),
+                            ),
+                    )
+                    .child(opacity_row),
+            )
             .child(picker_row(
                 "背景高斯模糊",
                 Some("后台预处理高斯模糊，不额外消耗渲染帧率，复杂照片建议开启 4px～10px"),
@@ -1540,8 +1597,10 @@ impl Render for GitSpaceSettingsView {
                 frost_row.into_any_element(),
             ));
         root = root.child(backdrop_card);
+        }
 
         // 1.5. Worktree & Repository Command Presets Card (Per-Repo + Per-Stack + Edit / Pin / Target).
+        if section == GitSpaceSettingsSection::CommandsCompound {
         let mut cmd_card = settings_card("gs_sec_cmd_presets", "工作树快捷命令预设", theme).child(
             div()
                 .px_2()
@@ -1831,11 +1890,136 @@ impl Render for GitSpaceSettingsView {
             );
         root = root.child(cmd_card);
 
-        // 1.8. GitSpace v2 Workflow Engine & Built-in Modular Plugins Card.
+        // 1.6. Saved Multi-Repo Compound Command Groups Card.
+        let mut compound_card = settings_card(
+            "gs_sec_compound_cmds",
+            "已保存的跨仓一键联调组",
+            theme,
+        )
+        .child(
+            div()
+                .px_2()
+                .pb_1()
+                .text_size(theme.ui_text(11.5))
+                .text_color(theme.colors.foreground.secondary)
+                .child("在「AI 工作区 → 需求与工作树 → 跨仓一键联调编排」中可按需求保存多仓联调组合，并支持左键并行拉起或右键切换 cmux。"),
+        );
+        let mut total_compound = 0usize;
+        for (ws_id, groups) in &cfg.compound_commands {
+            for (g_idx, grp) in groups.iter().enumerate() {
+                total_compound += 1;
+                let ws_del = ws_id.clone();
+                let gid_del = grp.id.clone();
+                let glbl_del = grp.label.clone();
+                let steps_desc = grp
+                    .steps
+                    .iter()
+                    .map(|st| format!("{}: {}", st.repo_id, st.command))
+                    .collect::<Vec<_>>()
+                    .join("  |  ");
+                compound_card = compound_card.child(
+                    div()
+                        .px_2()
+                        .py(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(theme.colors.stroke.subtle)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.colors.accent.subtle_background)
+                                                .text_size(theme.ui_text(10.0))
+                                                .text_color(theme.colors.accent.foreground)
+                                                .child(ws_id.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme.ui_text(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.colors.foreground.primary)
+                                                .child(grp.label.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(theme.ui_text(11.0))
+                                        .text_color(theme.colors.foreground.secondary)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(steps_desc),
+                                ),
+                        )
+                        .child(design::icon_toolbar_btn(
+                            format!("gs_del_compound_{ws_id}_{g_idx}"),
+                            "icons/trash.svg",
+                            "删除此跨仓联调组",
+                            false,
+                            theme,
+                            cx,
+                            move |this, _, _, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.settings.remove_compound_command(&ws_del, &gid_del);
+                                    let _ = s.save_settings();
+                                    cx.notify();
+                                });
+                                notify_gitspace_changed(cx);
+                                this.saved_notice =
+                                    Some(format!("已移除跨仓联调组：{glbl_del}").into());
+                                cx.notify();
+                            },
+                        )),
+                );
+            }
+        }
+        if total_compound == 0 {
+            compound_card = compound_card.child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_size(theme.ui_text(11.5))
+                    .text_color(theme.colors.foreground.secondary)
+                    .child("暂未保存自定义跨仓联调组；可在「AI 工作区」需求卡片下点击「保存联调组」添加。"),
+            );
+        }
+        root = root.child(compound_card);
+        }
+
+        // 1.8. GitSpace v2 Workflow Engine Card (Rules + Prefixes).
+        if section == GitSpaceSettingsSection::WorkflowAggregation {
+        let wf_save_btn = design::compact_action(
+            "gs_wf_cfg_save",
+            Some("icons/check.svg"),
+            "保存工作流与聚合规则",
+            true,
+            false,
+            false,
+            None,
+            theme,
+            cx,
+            |this, _, _, cx| this.save_text_fields(cx),
+        );
         let wf_rule = &cfg.workflow_rule;
-        let mut v2_card = settings_card(
+        let v2_card = settings_card_with_action(
             "gs_sec_v2_workflow",
-            "GitSpace v2 工作流引擎与内置插件（平滑替代 Praxis）",
+            "需求工作流与工作树创建规则",
+            wf_save_btn,
             theme,
         )
         .child(
@@ -1909,32 +2093,6 @@ impl Render for GitSpaceSettingsView {
             "新建工作树分支前缀（默认 praxis/）",
             self.wf_branch_prefix_input.clone(),
         ));
-
-        for desc in builtin_plugins() {
-            let enabled = cfg.is_plugin_enabled(desc.id, desc.default_enabled);
-            let pid = desc.id.to_string();
-            v2_card = v2_card.child(
-                settings_toggle_row(
-                    format!("cfg_plugin_{}", desc.id),
-                    format!("启用内置插件：{}", desc.name_zh),
-                    enabled,
-                    theme,
-                    scale,
-                )
-                .on_activate(
-                    false,
-                    ControlActivation::Action,
-                    cx.listener(move |this, _, _, cx| {
-                        this.state.update(cx, |s, cx| {
-                            s.settings.set_plugin_enabled(&pid, !enabled);
-                            let _ = s.save_settings();
-                            cx.notify();
-                        });
-                        notify_gitspace_changed(cx);
-                    }),
-                ),
-            );
-        }
         root = root.child(v2_card);
 
         // 2. Praxis Requirement & Worktree Aggregation Rules.
@@ -2043,9 +2201,28 @@ impl Render for GitSpaceSettingsView {
                 self.agg_req_prefix_input.clone(),
             ));
         root = root.child(agg_card);
+        }
 
         // 3. AI Review preferences.
-        let review_card = settings_card("gs_sec_review", "代码阅读与 AI 智能审阅", theme)
+        if section == GitSpaceSettingsSection::ReviewAi {
+        let rev_save_btn = design::compact_action(
+            "gs_rev_cfg_save",
+            Some("icons/check.svg"),
+            "保存审阅关键字",
+            true,
+            false,
+            false,
+            None,
+            theme,
+            cx,
+            |this, _, _, cx| this.save_text_fields(cx),
+        );
+        let review_card = settings_card_with_action(
+            "gs_sec_review",
+            "代码阅读与 AI 智能审阅",
+            rev_save_btn,
+            theme,
+        )
             .child(
                 settings_summary_row(
                     "cfg_layout",
@@ -2182,8 +2359,10 @@ impl Render for GitSpaceSettingsView {
                 self.risk_keywords_input.clone(),
             ));
         root = root.child(review_card);
+        }
 
-        // 3.5. Layout & Sidebar Personalization Card.
+        // 3.5. Layout & Sidebar Personalization Card (grouped under BackdropLayout).
+        if section == GitSpaceSettingsSection::BackdropLayout {
         let lay = &cfg.layout;
         let layout_card = settings_card("gs_sec_layout", "界面布局与侧边栏自定义", theme)
             .child(
@@ -2365,9 +2544,28 @@ impl Render for GitSpaceSettingsView {
                     )),
             );
         root = root.child(layout_card);
+        }
 
         // 4. Branch Governance & Cleanup.
-        let gov_card = settings_card("gs_sec_gov", "分支治理与条件清理", theme)
+        if section == GitSpaceSettingsSection::BranchGovernance {
+        let gov_save_btn = design::compact_action(
+            "gs_gov_cfg_save",
+            Some("icons/check.svg"),
+            "保存治理规则",
+            true,
+            false,
+            false,
+            None,
+            theme,
+            cx,
+            |this, _, _, cx| this.save_text_fields(cx),
+        );
+        let gov_card = settings_card_with_action(
+            "gs_sec_gov",
+            "分支治理与条件清理",
+            gov_save_btn,
+            theme,
+        )
             .child(
                 settings_summary_row(
                     "cfg_pull_mode",
@@ -2493,8 +2691,50 @@ impl Render for GitSpaceSettingsView {
                 self.protected_branches_input.clone(),
             ));
         root = root.child(gov_card);
+        }
 
-        // 5. Local MCP Integration Center.
+        // 5. Built-in Plugins & Local MCP Integration Center.
+        if section == GitSpaceSettingsSection::PluginsMcp {
+        let mut plugins_card = settings_card(
+            "gs_sec_plugins",
+            "内置模块化插件开关",
+            theme,
+        )
+        .child(
+            div()
+                .px_2()
+                .pb_1()
+                .text_size(theme.ui_text(11.5))
+                .text_color(theme.colors.foreground.secondary)
+                .child("按需启停内建扩展模块；外部第三方插件（mcp-stdio / hook）可在「AI 工作区 → 插件与扩展」中一键脚手架创建与探活。"),
+        );
+        for desc in builtin_plugins() {
+            let enabled = cfg.is_plugin_enabled(desc.id, desc.default_enabled);
+            let pid = desc.id.to_string();
+            plugins_card = plugins_card.child(
+                settings_toggle_row(
+                    format!("cfg_plugin_{}", desc.id),
+                    format!("启用内置插件：{}", desc.name_zh),
+                    enabled,
+                    theme,
+                    scale,
+                )
+                .on_activate(
+                    false,
+                    ControlActivation::Action,
+                    cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.settings.set_plugin_enabled(&pid, !enabled);
+                            let _ = s.save_settings();
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                    }),
+                ),
+            );
+        }
+        root = root.child(plugins_card);
+
         let copy_mcp_btn = design::compact_action(
             "copy_mcp_cfg_json",
             Some("icons/copy.svg"),
@@ -2545,6 +2785,7 @@ impl Render for GitSpaceSettingsView {
             theme,
         ));
         root = root.child(mcp_card);
+        }
 
         root
     }

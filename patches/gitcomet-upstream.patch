@@ -689,6 +689,27 @@ index 4624b86..76d16b5 100644
          visible_indices.push(ix);
      }
      HistoryVisibleIndices::Filtered(visible_indices.into())
+diff --git a/crates/gitcomet-ui-gpui/src/view/chrome.rs b/crates/gitcomet-ui-gpui/src/view/chrome.rs
+index d8e390c..8bae023 100644
+--- a/crates/gitcomet-ui-gpui/src/view/chrome.rs
++++ b/crates/gitcomet-ui-gpui/src/view/chrome.rs
+@@ -595,10 +595,12 @@ impl Render for TitleBarView {
+             })
+             .when(!is_macos && app_menu_enabled, |d| d.child(menu_toggle))
+             .children(self.brand.clone())
+-            // An empty customized workspace keeps its name and colour on Home.
+-            .when(repo_tab_actions_enabled || workspace_chip_visible, |d| {
+-                d.child(repo_picker_toggle)
+-            });
++            // When an extension supplies its own title-bar brand & workspace switcher,
++            // omit the redundant built-in repository picker pill to keep the title bar clean.
++            .when(
++                self.brand.is_none() && (repo_tab_actions_enabled || workspace_chip_visible),
++                |d| d.child(repo_picker_toggle),
++            );
+ 
+         // Browser-style: when repositories are open, the repo tabs live in the
+         // title bar's middle. Keep a fixed draggable strip beside them so the
 diff --git a/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs b/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs
 index 1ceb520..58c6aeb 100644
 --- a/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs
@@ -1381,7 +1402,7 @@ index 8b3270b..ba2f53d 100644
      }
  
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs b/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
-index 0a7ff1e..160e128 100644
+index 0a7ff1e..fe0b136 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
 @@ -227,15 +227,15 @@ fn upstream_badge_state<'a>(
@@ -1404,8 +1425,32 @@ index 0a7ff1e..160e128 100644
      }
  }
  
-@@ -458,7 +458,7 @@ impl ActionBarView {
-             .h_full();
+@@ -449,16 +449,30 @@ impl ActionBarView {
+     ) -> gpui::Stateful<gpui::Div> {
+         let theme = AppTheme::current(cx);
+         let ui_scale = crate::ui_scale::UiScale::current(cx);
++        let track_bg = with_alpha(
++            theme.colors.surface.panel,
++            if theme.is_dark { 0.72 } else { 0.68 },
++        );
++        let track_border = with_alpha(
++            theme.colors.stroke.subtle,
++            if theme.is_dark { 0.60 } else { 0.72 },
++        );
+         let mut group = div()
+             .id("repository_view_tabs")
+             .debug_selector(|| "repository_view_tabs".to_string())
+             .flex()
+             .flex_none()
+             .items_center()
+-            .h_full();
++            .h(ui_scale.px(29.0))
++            .px(px(2.5))
++            .gap(px(2.0))
++            .rounded(px(7.5))
++            .bg(track_bg)
++            .border_1()
++            .border_color(track_border);
          let history = (
              None,
 -            SharedString::from("History"),
@@ -1413,7 +1458,25 @@ index 0a7ff1e..160e128 100644
              Some(SharedString::from("icons/history.svg")),
          );
          let entries = std::iter::once(history).chain(
-@@ -871,7 +871,7 @@ impl BarItemOwner for ActionBarView {
+@@ -509,7 +523,7 @@ impl ActionBarView {
+                     tab = tab.label(view.title.clone());
+                 }
+             }
+-            None if labelled => tab = tab.label("More"),
++            None if labelled => tab = tab.label("更多"),
+             None => tab = tab.icon("icons/more_vertical.svg"),
+         }
+         // The menu opens below the tab, so keep where it was drawn.
+@@ -530,7 +544,7 @@ impl ActionBarView {
+                     });
+                 }),
+             )
+-            .gitcomet_tooltip(theme, "More views".into());
++            .gitcomet_tooltip(theme, "更多视图".into());
+         group.child(
+             div()
+                 .flex()
+@@ -871,7 +885,7 @@ impl BarItemOwner for ActionBarView {
                  })
                  .min_w(badge_min_width)
                  .debug_selector(|| "worktree_badge".to_string())
@@ -1422,7 +1485,7 @@ index 0a7ff1e..160e128 100644
          });
  
          let branch_badge = self.active_repo().and_then(|repo| {
-@@ -885,9 +885,9 @@ impl BarItemOwner for ActionBarView {
+@@ -885,9 +899,9 @@ impl BarItemOwner for ActionBarView {
              // commits made here propagate to the base via git-annex.
              let adjusted = gitcomet_core::annex::adjusted_branch(head);
              let label: SharedString = if detached {
@@ -1434,7 +1497,7 @@ index 0a7ff1e..160e128 100644
              } else {
                  truncate_badge_label_to(head, badge_label_max_chars)
              };
-@@ -898,11 +898,11 @@ impl BarItemOwner for ActionBarView {
+@@ -898,11 +912,11 @@ impl BarItemOwner for ActionBarView {
              let tooltip: SharedString = if repo.is_bare() {
                  format!("HEAD: {head}\n{}", gitcomet_core::domain::WORKING_TREE_REQUIRED_MESSAGE).into()
              } else if detached {
@@ -1449,7 +1512,7 @@ index 0a7ff1e..160e128 100644
              };
              Some(
                  components::Button::new("branch_badge", label)
-@@ -937,16 +937,16 @@ impl BarItemOwner for ActionBarView {
+@@ -937,16 +951,16 @@ impl BarItemOwner for ActionBarView {
              let label = upstream
                  .as_deref()
                  .map(|upstream| truncate_badge_label_to(upstream, badge_label_max_chars))
@@ -1469,7 +1532,7 @@ index 0a7ff1e..160e128 100644
                  },
              );
              let invoker: SharedString = "upstream_badge".into();
-@@ -1000,7 +1000,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1000,7 +1014,7 @@ impl BarItemOwner for ActionBarView {
          } else {
              icon_muted
          };
@@ -1478,7 +1541,7 @@ index 0a7ff1e..160e128 100644
              .busy(pull_loading)
              .start_slot(if pull_loading {
                  spinner(("pull_spinner", active_repo_key), pull_color)
-@@ -1080,7 +1080,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1080,7 +1094,7 @@ impl BarItemOwner for ActionBarView {
          } else {
              icon_muted
          };
@@ -1487,7 +1550,7 @@ index 0a7ff1e..160e128 100644
              .busy(push_loading)
              .start_slot(if push_loading {
                  spinner(("push_spinner", active_repo_key), push_color)
-@@ -1168,7 +1168,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1168,7 +1182,7 @@ impl BarItemOwner for ActionBarView {
              .as_ref()
              .is_some_and(|id| id.as_ref() == stash_prompt_invoker.as_ref());
          let stash = div().debug_selector(|| "stash".to_string()).child(
@@ -1496,7 +1559,7 @@ index 0a7ff1e..160e128 100644
                  .start_slot(icon(crate::view::icons::STASH_ICON_PATH, icon_primary))
                  .style(components::ButtonStyle::Subtle)
                  .open(stash_prompt_active)
-@@ -1187,9 +1187,9 @@ impl BarItemOwner for ActionBarView {
+@@ -1187,9 +1201,9 @@ impl BarItemOwner for ActionBarView {
                      if is_bare {
                          gitcomet_core::domain::WORKING_TREE_REQUIRED_MESSAGE.into()
                      } else if can_stash {
@@ -1508,7 +1571,7 @@ index 0a7ff1e..160e128 100644
                      },
                  ),
          );
-@@ -1200,7 +1200,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1200,7 +1214,7 @@ impl BarItemOwner for ActionBarView {
              .as_ref()
              .is_some_and(|id| id.as_ref() == create_branch_invoker.as_ref());
          let create_branch = div().debug_selector(|| "create_branch".to_string()).child(
@@ -1517,7 +1580,7 @@ index 0a7ff1e..160e128 100644
                  .start_slot(icon("icons/git_branch.svg", icon_primary))
                  .style(components::ButtonStyle::Subtle)
                  .open(create_branch_active)
-@@ -1231,7 +1231,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1231,13 +1245,14 @@ impl BarItemOwner for ActionBarView {
                          );
                      }
                  })
@@ -1526,7 +1589,31 @@ index 0a7ff1e..160e128 100644
          );
  
          // Keep the branch, its tracking target, and the operations that use
-@@ -1461,7 +1461,7 @@ impl BarItemOwner for ActionBarView {
+         // that target together. Pull/Push stay in this run even before the
+         // branch has an upstream, so the action bar does not jump around after
+         // the first push.
++        let has_branch_context = branch_badge.is_some() || upstream_badge.is_some();
+         let tracking_actions = div()
+             .id("tracking_actions")
+             .debug_selector(|| "tracking_actions".to_string())
+@@ -1248,6 +1263,16 @@ impl BarItemOwner for ActionBarView {
+             .children(branch_badge)
+             .children(upstream_arrow)
+             .children(upstream_badge)
++            .when(has_branch_context, |d| {
++                d.child(
++                    div()
++                        .flex_none()
++                        .mx(px(2.0))
++                        .w(px(1.0))
++                        .h(scaled_px(15.0))
++                        .bg(with_alpha(theme.colors.stroke.subtle, 0.72)),
++                )
++            })
+             .child(pull)
+             .child(push);
+ 
+@@ -1461,7 +1486,7 @@ impl BarItemOwner for ActionBarView {
                  .active_repo_id()
                  .is_some_and(|repo| self.open_terminal_repo_ids.contains(&repo));
          let terminal = div().debug_selector(|| "terminal".to_string()).child(
@@ -1535,7 +1622,7 @@ index 0a7ff1e..160e128 100644
                  .start_slot(icon("icons/terminal.svg", icon_primary))
                  .style(components::ButtonStyle::Subtle)
                  .selected(terminal_is_open)
-@@ -1475,11 +1475,11 @@ impl BarItemOwner for ActionBarView {
+@@ -1475,11 +1500,11 @@ impl BarItemOwner for ActionBarView {
                  .gitcomet_tooltip(
                      theme,
                      if terminal_opens_external {
@@ -1550,8 +1637,17 @@ index 0a7ff1e..160e128 100644
                      },
                  ),
          );
+@@ -1515,6 +1540,8 @@ impl Render for ActionBarView {
+             .justify_between()
+             .px(scale.px(if dense { 4.0 } else { 8.0 }))
+             .bg(theme.colors.surface.chrome)
++            .border_b_1()
++            .border_color(with_alpha(theme.colors.stroke.subtle, 0.75))
+             .child(
+                 div()
+                     .debug_selector(|| "left_action_group".to_string())
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/bottom_status_bar.rs b/crates/gitcomet-ui-gpui/src/view/panels/bottom_status_bar.rs
-index 0e2ef0b..0353236 100644
+index 0e2ef0b..3449431 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/bottom_status_bar.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/bottom_status_bar.rs
 @@ -303,7 +303,7 @@ impl BarItemOwner for BottomStatusBarView {
@@ -1617,6 +1713,47 @@ index 0e2ef0b..0353236 100644
                  .debug_selector(|| "bottom_keyboard_shortcuts".into()),
          );
          items.push(BuiltinBarItem::Zoom, zoom_button);
+@@ -684,23 +684,18 @@ impl BarItemOwner for BottomStatusBarView {
+                         .items_center()
+                         .gap(scaled_px(6.0))
+                         .pl(scaled_px(6.0))
++                        .child(
++                            div()
++                                .w(px(1.0))
++                                .h(scaled_px(12.0))
++                                .mr(scaled_px(2.0))
++                                .bg(with_alpha(theme.colors.stroke.subtle, 0.72)),
++                        )
+                         .children(discord_badge)
+                         .children(free_badge)
+                         .children(pro_link)
+                         .child(brand)
+-                        .child(version_link)
+-                        .when(cfg!(debug_assertions), |row| {
+-                            row.child(
+-                                div()
+-                                    .id("build_dev_badge")
+-                                    .h(status_bar_item_height(ui_scale_percent, theme))
+-                                    .flex()
+-                                    .items_center()
+-                                    .text_size(theme.ui_text(10.0))
+-                                    .line_height(scaled_px(theme.metrics.ui_text(12.0)))
+-                                    .child("DEV"),
+-                            )
+-                        }),
++                        .child(version_link),
+                 )
+             });
+         items.push(BuiltinBarItem::Branding, branding);
+@@ -728,6 +723,8 @@ impl Render for BottomStatusBarView {
+             .justify_between()
+             .px_2()
+             .bg(theme.colors.surface.chrome)
++            .border_t_1()
++            .border_color(with_alpha(theme.colors.stroke.subtle, 0.75))
+             .when_some(
+                 crate::kit::window_chrome::client_frame_corner_rounding(theme, window),
+                 |d, rounding| {
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/layout/commit_details.rs b/crates/gitcomet-ui-gpui/src/view/panels/layout/commit_details.rs
 index 168a7c0..5e22ed3 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/layout/commit_details.rs
@@ -2512,7 +2649,7 @@ index b1d44b9..8a3d905 100644
      }
  }
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/main/diff_view.rs b/crates/gitcomet-ui-gpui/src/view/panels/main/diff_view.rs
-index 4aa578c..4524a75 100644
+index 4aa578c..ddc0b8b 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/main/diff_view.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/main/diff_view.rs
 @@ -1155,14 +1155,14 @@ impl DiffRenderer {
@@ -2639,6 +2776,40 @@ index 4aa578c..4524a75 100644
                      )
                      .render(theme, scale, cx, |this, index, window, cx| {
                          let mode = if index == 0 {
+@@ -2008,7 +2008,7 @@ impl DiffRenderer {
+             controls = controls.child(
+                 components::Button::new(
+                     "markdown_preview_load_all_remote_images",
+-                    "Load all images",
++                    "加载全部图片",
+                 )
+                 .style(components::ButtonStyle::Outlined)
+                 .on_click(theme, cx, |this, _e, window, cx| {
+@@ -2021,7 +2021,7 @@ impl DiffRenderer {
+ 
+         if self.diff_search_available() {
+             let open = self.diff_search_active;
+-            let (tooltip, keys) = components::quick_search_toggle_tooltip("Search diff", open);
++            let (tooltip, keys) = components::quick_search_toggle_tooltip("搜索差异", open);
+             controls = controls.child(
+                 components::quick_search_toggle("diff_search_toggle", open, scaled_px(14.0), theme)
+                     .style(components::ButtonStyle::Transparent)
+@@ -2043,13 +2043,13 @@ impl DiffRenderer {
+                     (
+                         "mergetool_settings_menu",
+                         PopoverKind::MergetoolSettingsMenu,
+-                        "Merge tool settings",
++                        "合并工具选项",
+                     )
+                 } else {
+                     (
+                         "diff_action_menu",
+                         PopoverKind::DiffActionMenu,
+-                        "Diff actions",
++                        "对比选项",
+                     )
+                 };
+             let diff_action_invoker: SharedString = cog_id.into();
 @@ -2645,6 +2645,9 @@ impl DiffRenderer {
              .as_ref()
              .is_some_and(|id| id.as_ref() == "diff_editor_menu");
@@ -2728,11 +2899,710 @@ index f8402c6..66e4878 100644
  
  /// What activating a row in the branch picker does. Shared with the branch
  /// search input, whose subscription is generic over a single payload type and
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/change_tracking_settings.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/change_tracking_settings.rs
+index 96f6380..1e26b95 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/change_tracking_settings.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/change_tracking_settings.rs
+@@ -8,8 +8,8 @@ fn model_for_view(view: ChangeTrackingView) -> ContextMenuModel {
+     let check = |enabled: bool| enabled.then_some("icons/check.svg".into());
+ 
+     ContextMenuModel::new(vec![
+-        ContextMenuItem::Header("Change tracking".into()),
+-        ContextMenuItem::Description("Controls how Untracked files are grouped".into()),
++        ContextMenuItem::Header("变更追踪".into()),
++        ContextMenuItem::Description("控制未跟踪文件的分组方式".into()),
+         ContextMenuItem::Separator,
+         ContextMenuItem::Entry {
+             label: ChangeTrackingView::Combined.menu_label().into(),
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_actions.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_actions.rs
+index cbc2134..dbfce96 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_actions.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_actions.rs
+@@ -22,14 +22,14 @@ pub(super) fn model(host: &PopoverHost, cx: &gpui::App) -> ContextMenuModel {
+                 )
+             {
+                 *disabled = true;
+-                *label = "Whitespace comparison is syntax-based".into();
++                *label = "语义模式由语法树判定空白".into();
+             }
+         }
+     }
+     model.items.push(ContextMenuItem::Separator);
+     model
+         .items
+-        .push(ContextMenuItem::Header("Diff engine".into()));
++        .push(ContextMenuItem::Header("对比引擎".into()));
+     for engine in [
+         None,
+         Some(DiffEngine::LineByLine),
+@@ -37,7 +37,7 @@ pub(super) fn model(host: &PopoverHost, cx: &gpui::App) -> ContextMenuModel {
+     ] {
+         let label = engine
+             .map(|engine| engine.label().to_owned())
+-            .unwrap_or_else(|| format!("Use default ({})", pane.diff_engine_default.label()));
++            .unwrap_or_else(|| format!("跟随默认（{}）", pane.diff_engine_default.label()));
+         model.items.push(ContextMenuItem::Entry {
+             label: label.into(),
+             icon: (pane.diff_engine_override() == engine).then_some("icons/check.svg".into()),
+@@ -59,17 +59,17 @@ fn model_for_diff_actions(
+     let next_mode = mode.toggled();
+ 
+     ContextMenuModel::new(vec![
+-        ContextMenuItem::Header("Diff actions".into()),
++        ContextMenuItem::Header("对比选项".into()),
+         ContextMenuItem::Separator,
+         ContextMenuItem::Entry {
+-            label: "Show whitespace changes".into(),
++            label: "显示空白字符变更".into(),
+             icon: show_whitespace.then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+             action: Box::new(ContextMenuAction::SetDiffWhitespaceMode { mode: next_mode }),
+         },
+         ContextMenuItem::Entry {
+-            label: "Reveal whitespace characters".into(),
++            label: "显示空白与制表符".into(),
+             icon: reveal_whitespace_chars.then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -78,7 +78,7 @@ fn model_for_diff_actions(
+             }),
+         },
+         ContextMenuItem::Entry {
+-            label: "Word wrap".into(),
++            label: "自动换行".into(),
+             icon: word_wrap.then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -87,7 +87,7 @@ fn model_for_diff_actions(
+             }),
+         },
+         ContextMenuItem::Entry {
+-            label: "Show line numbers".into(),
++            label: "显示行号".into(),
+             icon: show_line_numbers.then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_hunk.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_hunk.rs
+index 44acb48..b12dda1 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_hunk.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/diff_hunk.rs
+@@ -9,18 +9,18 @@ fn diff_hunk_primary_metadata(
+         Some(DiffTarget::WorkingTree { area, .. }) => match area {
+             DiffArea::Unstaged => (
+                 false,
+-                "Stage hunk",
++                "暂存此变更块",
+                 "icons/plus.svg",
+                 Some(secondary_shortcut("S")),
+             ),
+             DiffArea::Staged => (
+                 false,
+-                "Unstage hunk",
++                "取消暂存此变更块",
+                 "icons/minus.svg",
+                 Some(secondary_shortcut("U")),
+             ),
+         },
+-        _ => (true, "Stage/Unstage hunk", "icons/plus.svg", None),
++        _ => (true, "暂存 / 取消暂存变更块", "icons/plus.svg", None),
+     }
+ }
+ 
+@@ -44,7 +44,7 @@ pub(super) fn model(
+     src_ix: usize,
+     cx: &gpui::App,
+ ) -> ContextMenuModel {
+-    let mut items = vec![ContextMenuItem::Header("Hunk".into())];
++    let mut items = vec![ContextMenuItem::Header("变更块".into())];
+     items.push(ContextMenuItem::Separator);
+ 
+     let pane = this.diff_renderer.read(cx);
+@@ -80,7 +80,7 @@ pub(super) fn model(
+     );
+     if !is_staged {
+         items.push(ContextMenuItem::Entry {
+-            label: "Discard hunk".into(),
++            label: "丢弃此变更块".into(),
+             icon: Some("icons/refresh.svg".into()),
+             shortcut: Some(secondary_shortcut("U").into()),
+             disabled: !is_unstaged || patch.is_none(),
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/explorer_operations.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/explorer_operations.rs
+index fd9b446..2b49fd0 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/explorer_operations.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/explorer_operations.rs
+@@ -52,14 +52,14 @@ impl<'a> ExplorerOps<'a> {
+ 
+     pub(super) fn push_create(&self, items: &mut Vec<ContextMenuItem>) {
+         items.push(ContextMenuItem::Entry {
+-            label: "New file".into(),
++            label: "新建文件".into(),
+             icon: Some("icons/file_plus.svg".into()),
+             shortcut: None,
+             disabled: false,
+             action: self.action(ExplorerAction::NewFile),
+         });
+         items.push(ContextMenuItem::Entry {
+-            label: "New folder".into(),
++            label: "新建文件夹".into(),
+             icon: Some("icons/folder_plus.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -71,14 +71,14 @@ impl<'a> ExplorerOps<'a> {
+     pub(super) fn push_clipboard(&self, items: &mut Vec<ContextMenuItem>) {
+         if !self.root {
+             items.push(ContextMenuItem::Entry {
+-                label: "Cut".into(),
++                label: "剪切".into(),
+                 icon: Some("icons/scissors.svg".into()),
+                 shortcut: Some(secondary_shortcut("X").into()),
+                 disabled: false,
+                 action: self.action(ExplorerAction::Cut),
+             });
+             items.push(ContextMenuItem::Entry {
+-                label: "Copy".into(),
++                label: "复制".into(),
+                 icon: Some("icons/copy.svg".into()),
+                 shortcut: Some(secondary_shortcut("C").into()),
+                 disabled: false,
+@@ -86,7 +86,7 @@ impl<'a> ExplorerOps<'a> {
+             });
+         }
+         items.push(ContextMenuItem::Entry {
+-            label: "Paste".into(),
++            label: "粘贴".into(),
+             icon: Some("icons/clipboard_paste.svg".into()),
+             shortcut: Some(secondary_shortcut("V").into()),
+             disabled: false,
+@@ -94,7 +94,7 @@ impl<'a> ExplorerOps<'a> {
+         });
+         if !self.root {
+             items.push(ContextMenuItem::Entry {
+-                label: "Duplicate".into(),
++                label: "创建副本".into(),
+                 icon: Some("icons/copy_plus.svg".into()),
+                 shortcut: Some(secondary_shortcut("D").into()),
+                 disabled: false,
+@@ -115,14 +115,14 @@ impl<'a> ExplorerOps<'a> {
+             .find(|r| r.id == self.repo_id)
+             .is_some_and(|r| r.file_browser.selection.paths.len() > 1);
+         items.push(ContextMenuItem::Entry {
+-            label: "Rename…".into(),
++            label: "重命名…".into(),
+             icon: Some("icons/pencil.svg".into()),
+             shortcut: Some("F2".into()),
+             disabled: multi_selection,
+             action: self.action(ExplorerAction::Rename),
+         });
+         items.push(ContextMenuItem::Entry {
+-            label: "Add to .gitignore".into(),
++            label: "添加到 .gitignore".into(),
+             icon: Some("icons/eye_off.svg".into()),
+             shortcut: None,
+             disabled: self
+@@ -141,14 +141,14 @@ impl<'a> ExplorerOps<'a> {
+             return;
+         }
+         items.push(ContextMenuItem::Entry {
+-            label: "Trash".into(),
++            label: "移到废纸篓".into(),
+             icon: Some("icons/trash.svg".into()),
+             shortcut: Some("Delete".into()),
+             disabled: false,
+             action: self.action(ExplorerAction::Trash),
+         });
+         items.push(ContextMenuItem::Entry {
+-            label: "Delete permanently…".into(),
++            label: "永久删除…".into(),
+             icon: Some("icons/trash.svg".into()),
+             shortcut: Some("Shift+Delete".into()),
+             disabled: false,
+@@ -159,7 +159,7 @@ impl<'a> ExplorerOps<'a> {
+     pub(super) fn push_undo_redo(&self, items: &mut Vec<ContextMenuItem>) {
+         let filesystem = &self.host.state.filesystem;
+         items.push(ContextMenuItem::Entry {
+-            label: "Undo".into(),
++            label: "撤销".into(),
+             icon: Some("icons/undo.svg".into()),
+             shortcut: Some(secondary_shortcut("Z").into()),
+             disabled: !filesystem.undo_available,
+@@ -172,7 +172,7 @@ impl<'a> ExplorerOps<'a> {
+             other: "Ctrl+Y",
+         };
+         items.push(ContextMenuItem::Entry {
+-            label: "Redo".into(),
++            label: "重做".into(),
+             icon: Some("icons/redo.svg".into()),
+             shortcut: redo.label().map(Into::into),
+             disabled: !filesystem.redo_available,
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_browser_file.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_browser_file.rs
+index 0e621b8..67f2905 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_browser_file.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_browser_file.rs
+@@ -68,7 +68,7 @@ pub(super) fn model(
+     let mut items = Vec::new();
+     push_group(&mut items, |items| {
+         items.push(ContextMenuItem::Entry {
+-            label: "Open".into(),
++            label: "打开".into(),
+             icon: Some("icons/file.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -80,7 +80,7 @@ pub(super) fn model(
+         });
+ 
+         items.push(ContextMenuItem::Entry {
+-            label: "Edit file".into(),
++            label: "编辑文件".into(),
+             icon: Some("icons/pencil.svg".into()),
+             shortcut: None,
+             // The editor always opens the workspace copy, so browsing a commit is
+@@ -104,7 +104,7 @@ pub(super) fn model(
+             .file_edits_are_unsaved_for(repo_id, path)
+         {
+             items.push(ContextMenuItem::Entry {
+-                label: "Discard unsaved edits".into(),
++                label: "丢弃未保存修改".into(),
+                 icon: Some("icons/undo.svg".into()),
+                 shortcut: None,
+                 disabled: false,
+@@ -125,7 +125,7 @@ pub(super) fn model(
+         // The working-tree file is on disk, so these OS actions only apply there.
+         if matches!(source, FileSource::WorkingDirectory) {
+             items.push(ContextMenuItem::Entry {
+-                label: "Open file".into(),
++                label: "用系统默认应用打开".into(),
+                 icon: Some("icons/open_external.svg".into()),
+                 shortcut: None,
+                 disabled: false,
+@@ -135,7 +135,7 @@ pub(super) fn model(
+                 }),
+             });
+             items.push(ContextMenuItem::Entry {
+-                label: "Open file location".into(),
++                label: "在访达中显示".into(),
+                 icon: Some("icons/folder.svg".into()),
+                 shortcut: None,
+                 disabled: false,
+@@ -147,7 +147,7 @@ pub(super) fn model(
+         }
+ 
+         items.push(ContextMenuItem::Entry {
+-            label: "File history".into(),
++            label: "文件提交历史".into(),
+             icon: Some("icons/refresh.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -160,7 +160,7 @@ pub(super) fn model(
+         push_copy_path_entries(items, this, repo_id, path, None);
+         if let Some(permalink) = file_permalink {
+             items.push(ContextMenuItem::Entry {
+-                label: "Copy file permalink".into(),
++                label: "复制文件永久链接".into(),
+                 icon: Some("icons/copy.svg".into()),
+                 shortcut: None,
+                 disabled: false,
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_browser_folder.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_browser_folder.rs
+index c7d3ec9..adcac48 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_browser_folder.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_browser_folder.rs
+@@ -43,7 +43,7 @@ pub(super) fn model(
+     if !root {
+         push_group(&mut items, |items| {
+             items.push(ContextMenuItem::Entry {
+-                label: if is_expanded { "Collapse" } else { "Expand" }.into(),
++                label: if is_expanded { "折叠" } else { "展开" }.into(),
+                 icon: Some(
+                     if is_expanded {
+                         "icons/chevron_down.svg"
+@@ -60,7 +60,7 @@ pub(super) fn model(
+                 }),
+             });
+             items.push(ContextMenuItem::Entry {
+-                label: "Expand all under here".into(),
++                label: "展开全部子目录".into(),
+                 icon: Some("icons/arrow_down_to_line.svg".into()),
+                 shortcut: None,
+                 disabled: filtered_by_search,
+@@ -71,7 +71,7 @@ pub(super) fn model(
+                 }),
+             });
+             items.push(ContextMenuItem::Entry {
+-                label: "Collapse all under here".into(),
++                label: "折叠全部子目录".into(),
+                 icon: Some("icons/arrow_up_to_line.svg".into()),
+                 shortcut: None,
+                 disabled: filtered_by_search,
+@@ -94,7 +94,7 @@ pub(super) fn model(
+         // menu draws.
+         if matches!(source, FileSource::WorkingDirectory) {
+             items.push(ContextMenuItem::Entry {
+-                label: "Open folder location".into(),
++                label: "在访达中打开".into(),
+                 icon: Some("icons/folder.svg".into()),
+                 shortcut: None,
+                 disabled: false,
+@@ -109,7 +109,7 @@ pub(super) fn model(
+             // entry can only ever produce a "not configured" error toast.
+             if this.external_editor_available() {
+                 items.push(ContextMenuItem::Entry {
+-                    label: "Open in code editor".into(),
++                    label: "在代码编辑器中打开".into(),
+                     icon: Some("icons/open_external.svg".into()),
+                     shortcut: None,
+                     disabled: false,
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_list_layout.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_list_layout.rs
+index 42b3351..3473fcf 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_list_layout.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/file_list_layout.rs
+@@ -20,7 +20,7 @@ fn model_for_layout(
+     current: crate::view::FileListLayout,
+ ) -> ContextMenuModel {
+     let mut items = vec![
+-        ContextMenuItem::Header("Layout".into()),
++        ContextMenuItem::Header("文件列表布局".into()),
+         ContextMenuItem::Separator,
+     ];
+     for layout in crate::view::FileListLayout::ALL {
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/history_branch_filter.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/history_branch_filter.rs
+index 5e22d1f..189fd15 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/history_branch_filter.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/history_branch_filter.rs
+@@ -18,7 +18,7 @@ fn model_for_scope(
+     focused_refs: Option<usize>,
+ ) -> ContextMenuModel {
+     let mut items = vec![
+-        ContextMenuItem::Header("History mode".into()),
++        ContextMenuItem::Header("提交历史范围".into()),
+         ContextMenuItem::Separator,
+     ];
+     items.extend(
+@@ -45,13 +45,13 @@ fn model_for_scope(
+         items.push(ContextMenuItem::Separator);
+         items.push(ContextMenuItem::Header(
+             format!(
+-                "Focus: {}",
++                "聚焦：{}",
+                 crate::view::history_focus::refs_label(focused_refs)
+             )
+             .into(),
+         ));
+         items.push(ContextMenuItem::Entry {
+-            label: "Stop focus".into(),
++            label: "取消聚焦".into(),
+             icon: Some("icons/eye_off.svg".into()),
+             shortcut: None,
+             disabled: false,
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/mergetool_settings.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/mergetool_settings.rs
+index 5b7f718..25fd17d 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/mergetool_settings.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/mergetool_settings.rs
+@@ -57,7 +57,7 @@ fn model_for_mergetool_settings(
+     items.push(ContextMenuItem::Separator);
+     items.extend([
+         ContextMenuItem::Entry {
+-            label: "Auto-advance to next unresolved after pick".into(),
++            label: "采纳后自动跳至下一处未解决冲突".into(),
+             icon: auto_advance.then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -66,14 +66,14 @@ fn model_for_mergetool_settings(
+             }),
+         },
+         ContextMenuItem::Entry {
+-            label: "Collapse unchanged context".into(),
++            label: "折叠未变更上下文".into(),
+             icon: collapse_context.then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+             action: Box::new(ContextMenuAction::ToggleMergetoolCollapseUnchanged),
+         },
+         ContextMenuItem::Entry {
+-            label: "Sync resolved output scroll with source".into(),
++            label: "输出区与源列同步滚动".into(),
+             icon: output_scroll_sync.then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -82,7 +82,7 @@ fn model_for_mergetool_settings(
+             }),
+         },
+         ContextMenuItem::Entry {
+-            label: "Show line numbers".into(),
++            label: "显示行号".into(),
+             icon: show_line_numbers.then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -94,7 +94,7 @@ fn model_for_mergetool_settings(
+         // cog offers the same two toggles rather than making the user leave the
+         // merge tool to reach them.
+         ContextMenuItem::Entry {
+-            label: "Show whitespace changes".into(),
++            label: "显示空白字符变更".into(),
+             icon: (whitespace_mode == DiffWhitespaceMode::Show).then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -103,7 +103,7 @@ fn model_for_mergetool_settings(
+             }),
+         },
+         ContextMenuItem::Entry {
+-            label: "Reveal whitespace characters".into(),
++            label: "显示空白与制表符".into(),
+             icon: reveal_whitespace_chars.then_some("icons/check.svg".into()),
+             shortcut: None,
+             disabled: false,
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/stash.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/stash.rs
+index 70d1ea6..47521fb 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/stash.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/stash.rs
+@@ -33,19 +33,19 @@ pub(super) fn model(
+     }
+ 
+     let mut items = vec![
+-        ContextMenuItem::Header("Stash".into()),
++        ContextMenuItem::Header("储藏".into()),
+         ContextMenuItem::Label(components::ContextMenuText::new(parsed.title()).max_lines(2)),
+         ContextMenuItem::Description(facts.join(" · ").into()),
+         ContextMenuItem::Separator,
+         ContextMenuItem::Entry {
+-            label: "Apply stash".into(),
++            label: "应用储藏".into(),
+             icon: Some("icons/refresh.svg".into()),
+             shortcut: Some("A".into()),
+             disabled: false,
+             action: Box::new(ContextMenuAction::ApplyStash { repo_id, index }),
+         },
+         ContextMenuItem::Entry {
+-            label: "Pop stash".into(),
++            label: "弹出储藏".into(),
+             icon: Some("icons/arrow_up.svg".into()),
+             shortcut: Some("P".into()),
+             disabled: false,
+@@ -54,7 +54,7 @@ pub(super) fn model(
+     ];
+     if let Some(entry) = entry {
+         items.push(ContextMenuItem::Entry {
+-            label: "Create branch from stash…".into(),
++            label: "基于储藏创建分支…".into(),
+             icon: Some("icons/git_branch.svg".into()),
+             shortcut: Some("B".into()),
+             disabled: false,
+@@ -68,7 +68,7 @@ pub(super) fn model(
+         });
+         items.push(ContextMenuItem::Separator);
+         items.push(ContextMenuItem::Entry {
+-            label: "Compare with working tree".into(),
++            label: "与工作区对比".into(),
+             icon: Some("icons/git_compare.svg".into()),
+             shortcut: None,
+             disabled: false,
+@@ -79,7 +79,7 @@ pub(super) fn model(
+             }),
+         });
+         items.push(ContextMenuItem::Entry {
+-            label: "Copy stash SHA".into(),
++            label: "复制储藏 SHA".into(),
+             icon: Some("icons/copy.svg".into()),
+             shortcut: None,
+             disabled: false,
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/ui_scale_picker.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/ui_scale_picker.rs
+index 4440a96..2a527b4 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/ui_scale_picker.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/ui_scale_picker.rs
+@@ -12,7 +12,7 @@ pub(super) fn model(cx: &gpui::Context<PopoverHost>) -> ContextMenuModel {
+ fn model_for(zoomed: Option<u32>, default_percent: u32) -> ContextMenuModel {
+     let current = zoomed.unwrap_or(default_percent);
+     let mut items = vec![
+-        ContextMenuItem::Header("Zoom".into()),
++        ContextMenuItem::Header("界面缩放".into()),
+         ContextMenuItem::Separator,
+     ];
+     items.extend(
+@@ -31,7 +31,7 @@ fn model_for(zoomed: Option<u32>, default_percent: u32) -> ContextMenuModel {
+     );
+     items.push(ContextMenuItem::Separator);
+     items.push(ContextMenuItem::Entry {
+-        label: format!("Use default ({})", crate::ui_scale::label(default_percent)).into(),
++        label: format!("跟随默认（{}）", crate::ui_scale::label(default_percent)).into(),
+         icon: None,
+         shortcut: None,
+         disabled: zoomed.is_none(),
+diff --git a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/worktree.rs b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/worktree.rs
+index 8e1de1e..d512b92 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/worktree.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panels/popover/context_menu/worktree.rs
+@@ -13,7 +13,7 @@ pub(super) fn model(
+     editor_available: bool,
+     location_available: bool,
+ ) -> ContextMenuModel {
+-    let mut items = vec![ContextMenuItem::Header("Worktree".into())];
++    let mut items = vec![ContextMenuItem::Header("工作树".into())];
+     items.push(ContextMenuItem::Label(
+         components::ContextMenuText::path_single_line(
+             crate::view::path_display::home_relative_display(path).to_string(),
+@@ -21,7 +21,7 @@ pub(super) fn model(
+     ));
+     items.push(ContextMenuItem::Separator);
+     items.push(ContextMenuItem::Entry {
+-        label: "Open in new tab".into(),
++        label: "在新标签页打开".into(),
+         icon: Some("icons/open_external.svg".into()),
+         shortcut: None,
+         disabled: false,
+@@ -30,7 +30,7 @@ pub(super) fn model(
+         }),
+     });
+     items.push(ContextMenuItem::Entry {
+-        label: "Open folder location".into(),
++        label: "在访达中打开".into(),
+         icon: Some("icons/folder.svg".into()),
+         shortcut: None,
+         disabled: !location_available,
+@@ -40,7 +40,7 @@ pub(super) fn model(
+     });
+     if editor_available {
+         items.push(ContextMenuItem::Entry {
+-            label: "Open in code editor".into(),
++            label: "在代码编辑器中打开".into(),
+             icon: Some("icons/open_external.svg".into()),
+             shortcut: Some(secondary_shortcut("Shift+E").into()),
+             disabled: false,
+@@ -52,7 +52,7 @@ pub(super) fn model(
+     }
+     items.push(ContextMenuItem::Separator);
+     items.push(ContextMenuItem::Entry {
+-        label: "Remove worktree".into(),
++        label: "移除工作树".into(),
+         icon: Some("icons/trash.svg".into()),
+         shortcut: None,
+         disabled: false,
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/repo_tabs_bar.rs b/crates/gitcomet-ui-gpui/src/view/panels/repo_tabs_bar.rs
-index 36dd33b..e48cc9e 100644
+index 36dd33b..166a0fb 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/repo_tabs_bar.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/repo_tabs_bar.rs
-@@ -993,7 +993,7 @@ impl Render for RepoTabsBarView {
+@@ -396,22 +396,51 @@ impl RepoTabsBarView {
+         })
+     }
+ 
++    fn compact_repo_tab_label(raw: &str) -> SharedString {
++        let parts: Vec<&str> = raw.split("__").filter(|s| !s.is_empty()).collect();
++        if parts.len() >= 2 {
++            let head = parts[0];
++            let short_head = head
++                .strip_prefix("REQ-")
++                .and_then(|rest| {
++                    let bytes = rest.as_bytes();
++                    if bytes.len() >= 9 && bytes[..8].iter().all(u8::is_ascii_digit) && bytes[8] == b'-' {
++                        Some(&rest[4..])
++                    } else {
++                        None
++                    }
++                })
++                .unwrap_or(head);
++            if parts.len() >= 3 {
++                let tail = parts[parts.len() - 1];
++                return format!("{short_head} · {tail}").into();
++            }
++            let title: String = parts[1].chars().take(12).collect();
++            let suffix = if parts[1].chars().count() > 12 { "…" } else { "" };
++            return format!("{short_head} · {title}{suffix}").into();
++        }
++        if raw.chars().count() > 26 {
++            let head: String = raw.chars().take(24).collect();
++            return format!("{head}…").into();
++        }
++        raw.to_string().into()
++    }
++
+     fn repo_tab_tooltip(repo: &RepoState) -> SharedString {
++        let raw_name = path_display::repo_path_name(&repo.spec.workdir);
+         if repo.feedback.missing_on_disk {
+             return format!(
+-                "Repository not found!\n{}",
++                "{raw_name}\n仓库目录不存在！\n{}",
+                 path_display::home_relative_display(&repo.spec.workdir)
+             )
+             .into();
+         }
+ 
+         let detail = match Self::repo_tab_tracking(repo) {
+-            None => "Incoming commits unknown.".to_string(),
+-            Some(HeadTracking::Detached) => {
+-                "Detached HEAD; incoming commits unavailable.".to_string()
+-            }
++            None => "暂未获取远端提交状态".to_string(),
++            Some(HeadTracking::Detached) => "分离头指针（Detached HEAD），无远端上游".to_string(),
+             Some(HeadTracking::Untracked { branch }) => {
+-                format!("{branch} has no remote upstream.")
++                format!("分支 {branch} 未设置远端跟踪分支")
+             }
+             Some(HeadTracking::Tracking {
+                 branch,
+@@ -419,45 +448,35 @@ impl RepoTabsBarView {
+                 divergence,
+             }) => match divergence {
+                 None => format!(
+-                    "{branch} tracks {}/{}; incoming commit counts are unavailable.",
++                    "分支 {branch} 跟踪 {}/{}（暂未同步计数）",
+                     upstream.remote, upstream.branch
+                 ),
+                 Some(divergence) => {
+                     let mut detail = if divergence.behind == 0 {
+                         format!(
+-                            "{branch} has no incoming commits from {}/{}.",
++                            "分支 {branch} 已与 {}/{} 保持同步",
+                             upstream.remote, upstream.branch
+                         )
+                     } else {
+-                        let noun = if divergence.behind == 1 {
+-                            "commit"
+-                        } else {
+-                            "commits"
+-                        };
+                         format!(
+-                            "{branch} is {} {noun} behind {}/{}.",
+-                            divergence.behind, upstream.remote, upstream.branch
++                            "分支 {branch} 落后 {}/{} {} 个提交",
++                            upstream.remote, upstream.branch, divergence.behind
+                         )
+                     };
+                     if divergence.ahead > 0 {
+-                        let noun = if divergence.ahead == 1 {
+-                            "commit"
+-                        } else {
+-                            "commits"
+-                        };
+-                        detail.push_str(&format!(" {} local {noun} ahead.", divergence.ahead));
++                        detail.push_str(&format!("，领先 {} 个本地提交", divergence.ahead));
+                     }
+                     detail
+                 }
+             },
+         };
+         let freshness = if Self::repo_tab_tracking(repo).is_some() && repo.incoming_is_stale() {
+-            "\nLast known tracking information; it may be out of date."
++            "\n（以上为上次缓存状态，可能已过期）"
+         } else {
+             ""
+         };
+         format!(
+-            "{}\n{detail}{freshness}",
++            "{raw_name}\n{}\n{detail}{freshness}",
+             path_display::home_relative_display(&repo.spec.workdir)
+         )
+         .into()
+@@ -905,7 +924,10 @@ impl Render for RepoTabsBarView {
+             .state
+             .repos
+             .iter()
+-            .map(|repo| path_display::repo_path_name(&repo.spec.workdir))
++            .map(|repo| {
++                let raw = path_display::repo_path_name(&repo.spec.workdir);
++                Self::compact_repo_tab_label(raw.as_ref())
++            })
+             .collect::<Vec<_>>();
+         let incoming_labels = self
+             .state
+@@ -993,7 +1015,7 @@ impl Render for RepoTabsBarView {
                  .map(|drag| drag.left);
  
              let tooltip = Self::repo_tab_tooltip(repo);
@@ -2741,7 +3611,7 @@ index 36dd33b..e48cc9e 100644
  
              let close_button = div()
                  .id(("repo_tab_close", repo_id.0))
-@@ -1342,7 +1342,7 @@ impl Render for RepoTabsBarView {
+@@ -1342,7 +1364,7 @@ impl Render for RepoTabsBarView {
                      })
                      .debug_selector(|| "add_repo_menu".to_string())
                      .block_mouse_except_scroll()
@@ -2797,6 +3667,51 @@ index 81790c8..a07a0a1 100644
                      DiffEngineFallback::MissingSources.label()
                  )
                  .into(),
+diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff/file_editor.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff/file_editor.rs
+index 4b8c872..8845d8c 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panes/diff/file_editor.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panes/diff/file_editor.rs
+@@ -2223,6 +2223,7 @@ impl DiffRenderer {
+ 
+         let wrap_row_starts = std::mem::take(&mut this.file_editor_wrap_row_starts);
+ 
++        let first_visual_ix = range.start;
+         let elements = range
+             .map(|visual_ix| {
+                 // Without wrap the two spaces are the same; with it, the first
+@@ -2238,21 +2239,23 @@ impl DiffRenderer {
+                     .as_ref()
+                     .filter(|_| !is_continuation)
+                     .and_then(|ctx| {
+-                        rows::build_row_blame_paint(
+-                            ctx,
+-                            false,
+-                            None,
+-                            blame_line,
+-                            // The previous *rendered* line, mapped the same way,
+-                            // so run starts are computed in the blamed
+-                            // revision's line space rather than the buffer's.
++                        let prev_blame_line = if visual_ix == first_visual_ix {
++                            None
++                        } else {
+                             ix.checked_sub(1).and_then(|prev| {
+                                 file_editor_blame_line_for_editor_line(
+                                     prev,
+                                     first_dirty_line,
+                                     blame_line_delta,
+                                 )
+-                            }),
++                            })
++                        };
++                        rows::build_row_blame_paint(
++                            ctx,
++                            false,
++                            None,
++                            blame_line,
++                            prev_blame_line,
+                             theme,
+                         )
+                     });
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/history.rs b/crates/gitcomet-ui-gpui/src/view/panes/history.rs
 index dbbd9e1..ab08ecd 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/history.rs
@@ -3300,10 +4215,18 @@ index 891e65d..3c4f7b5 100644
      let base = build_history_base_cache(
          base_request.clone(),
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/sidebar.rs b/crates/gitcomet-ui-gpui/src/view/panes/sidebar.rs
-index 4d9270c..2dd35a9 100644
+index 4d9270c..d07eb9d 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/sidebar.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panes/sidebar.rs
-@@ -232,22 +232,22 @@ impl CollapsedSidebarSection {
+@@ -80,6 +80,7 @@ enum FileBrowserVisibleRow {
+         depth: usize,
+         is_directory: bool,
+         is_expanded: bool,
++        compact_label: Option<SharedString>,
+     },
+ }
+ 
+@@ -232,22 +233,22 @@ impl CollapsedSidebarSection {
          let (icon, title, element_id) = match self {
              Self::Local => (
                  "icons/computer.svg",
@@ -3330,7 +4253,7 @@ index 4d9270c..2dd35a9 100644
                  "collapsed_sidebar_icon_submodules",
              ),
              Self::Annex => (
-@@ -257,11 +257,11 @@ impl CollapsedSidebarSection {
+@@ -257,11 +258,11 @@ impl CollapsedSidebarSection {
              ),
              Self::Stashes => (
                  super::super::icons::STASH_ICON_PATH,
@@ -3345,7 +4268,7 @@ index 4d9270c..2dd35a9 100644
              Self::Contributed(_) => return None,
          };
          Some(CollapsedSidebarItem {
-@@ -2203,7 +2203,7 @@ impl SidebarPaneView {
+@@ -2203,7 +2204,7 @@ impl SidebarPaneView {
                  .children(filter_bar)
                  .child(components::empty_state(
                      theme,
@@ -3354,6 +4277,341 @@ index 4d9270c..2dd35a9 100644
                      "No repository selected.",
                  ))
                  .into_any();
+diff --git a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/file_browser_view.rs b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/file_browser_view.rs
+index 8a23a06..e245aee 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/file_browser_view.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/file_browser_view.rs
+@@ -13,9 +13,19 @@ use super::{
+ use crate::kit::click::PointerClickExt;
+ use crate::kit::components::ControlInteractionExt;
+ use crate::kit::components::InteractiveRowExt;
++use crate::kit::tooltip::GitCometTooltipExt as _;
+ use gpui::prelude::*;
+ use palette::IntoColor;
+ 
++fn compact_chain_display_label(segments: &[&str]) -> SharedString {
++    if segments.len() <= 4 {
++        segments.join("/").into()
++    } else {
++        let len = segments.len();
++        format!("{}/…/{}/{}", segments[0], segments[len - 2], segments[len - 1]).into()
++    }
++}
++
+ impl SidebarPaneView {
+     pub(super) fn render_file_browser_search_bar(
+         &mut self,
+@@ -41,13 +51,13 @@ impl SidebarPaneView {
+         let body: AnyElement = if visible_rows.is_empty() {
+             let repo = self.active_repo();
+             let message = match repo {
+-                None => "No repository selected.",
++                None => "未选择仓库。",
+                 Some(r) => match &r.file_browser.entries {
+-                    Loadable::NotLoaded => "Loading files...",
+-                    Loadable::Loading => "Loading files...",
+-                    Loadable::Ready(entries) if entries.is_empty() => "Empty repository.",
+-                    Loadable::Ready(_) => "No files visible.",
+-                    Loadable::Error(_) => "Error loading files.",
++                    Loadable::NotLoaded => "正在加载文件…",
++                    Loadable::Loading => "正在加载文件…",
++                    Loadable::Ready(entries) if entries.is_empty() => "空仓库。",
++                    Loadable::Ready(_) => "暂无可见文件。",
++                    Loadable::Error(_) => "加载文件失败。",
+                 },
+             };
+             self.explorer_empty_state(theme, message)
+@@ -317,10 +327,12 @@ impl SidebarPaneView {
+         let matchers = self.cached_file_matchers();
+         let has_search = !matchers.is_empty();
+ 
+-        let mut tree_rows: Vec<FileBrowserVisibleRow> = if has_search {
++        // Pre-filter `.git`, hidden paths, and active search matches before compacting
++        // single-child directory chains (IntelliJ IDEA / VS Code Compact Folders style).
++        let mut allowed = vec![false; entries.len()];
++        if has_search {
+             let mut matching_entry_indices = FxHashSet::default();
+             let mut ancestor_paths = FxHashSet::default();
+-
+             for (i, entry) in entries.iter().enumerate() {
+                 let path_str = entry.path.to_string_lossy();
+                 if file_search_matches(&matchers, path_str.as_ref()) {
+@@ -334,62 +346,147 @@ impl SidebarPaneView {
+                     }
+                 }
+             }
+-
+-            entries
+-                .iter()
+-                .enumerate()
+-                .filter(|(i, entry)| {
+-                    matching_entry_indices.contains(i) || ancestor_paths.contains(&entry.path)
+-                })
+-                .map(|(i, entry)| {
+-                    let is_expanded = match entry.kind {
+-                        FileEntryKind::Directory => true,
+-                        FileEntryKind::File => false,
+-                    };
+-                    FileBrowserVisibleRow::Entry {
+-                        entry_index: i,
+-                        depth: entry.depth,
+-                        is_directory: entry.kind == FileEntryKind::Directory,
+-                        is_expanded,
+-                    }
+-                })
+-                .collect()
++            for (i, entry) in entries.iter().enumerate() {
++                if matching_entry_indices.contains(&i) || ancestor_paths.contains(&entry.path) {
++                    allowed[i] = true;
++                }
++            }
+         } else {
+-            let visible_mask = self.file_browser_visible_mask(entries);
++            allowed.fill(true);
++        }
++        for (i, entry) in entries.iter().enumerate() {
++            if !allowed[i] {
++                continue;
++            }
++            let path = &entry.path;
++            let visible_by_policy = !path
++                .components()
++                .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
++                && (repo.file_browser.show_hidden
++                    || repo
++                        .file_browser
++                        .revealed_paths
++                        .iter()
++                        .any(|revealed| revealed.starts_with(path.as_ref()))
++                    || !gitcomet_state::explorer::is_hidden_path(path));
++            if !visible_by_policy {
++                allowed[i] = false;
++            }
++        }
+ 
+-            entries
+-                .iter()
+-                .enumerate()
+-                .filter(|(i, _)| visible_mask.contains(i))
+-                .map(|(i, entry)| {
+-                    let is_expanded = entry.kind == FileEntryKind::Directory
+-                        && repo.file_browser.expanded_dirs.contains(&entry.path);
+-                    FileBrowserVisibleRow::Entry {
+-                        entry_index: i,
+-                        depth: entry.depth,
+-                        is_directory: entry.kind == FileEntryKind::Directory,
+-                        is_expanded,
++        // Compute pre-order DFS subtree end index for every entry in O(N) using a stack.
++        let mut subtree_end = vec![entries.len(); entries.len()];
++        let mut stack: Vec<(usize, usize)> = Vec::new();
++        for (i, entry) in entries.iter().enumerate() {
++            while let Some(&(top_idx, top_depth)) = stack.last() {
++                if entry.depth <= top_depth {
++                    subtree_end[top_idx] = i;
++                    stack.pop();
++                } else {
++                    break;
++                }
++            }
++            stack.push((i, entry.depth));
++        }
++
++        // Collect direct allowed children for each directory index in O(N).
++        let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
++        let mut roots: Vec<usize> = Vec::new();
++        let mut parent_stack: Vec<(usize, usize)> = Vec::new();
++        for (i, entry) in entries.iter().enumerate() {
++            while let Some(&(_, d)) = parent_stack.last() {
++                if entry.depth <= d {
++                    parent_stack.pop();
++                } else {
++                    break;
++                }
++            }
++            if allowed[i] {
++                if let Some(&(parent_idx, _)) = parent_stack.last() {
++                    children_of[parent_idx].push(i);
++                } else {
++                    roots.push(i);
++                }
++            }
++            if entry.kind == FileEntryKind::Directory {
++                parent_stack.push((i, entry.depth));
++            }
++        }
++        let _ = subtree_end;
++
++        let mut tree_rows: Vec<FileBrowserVisibleRow> = Vec::new();
++        fn emit_compacted<S: std::hash::BuildHasher>(
++            indices: &[usize],
++            visual_depth: usize,
++            entries: &[FileEntry],
++            children_of: &[Vec<usize>],
++            expanded_dirs: &std::collections::HashSet<Arc<PathBuf>, S>,
++            has_search: bool,
++            out: &mut Vec<FileBrowserVisibleRow>,
++        ) {
++            for &start_idx in indices {
++                let entry = &entries[start_idx];
++                if entry.kind != FileEntryKind::Directory {
++                    out.push(FileBrowserVisibleRow::Entry {
++                        entry_index: start_idx,
++                        depth: visual_depth,
++                        is_directory: false,
++                        is_expanded: false,
++                        compact_label: None,
++                    });
++                    continue;
++                }
++
++                // Compact single-child empty directory chains (e.g. `src/main/java/top/tangyh/...`).
++                let mut cur = start_idx;
++                let mut segments: Vec<&str> = vec![entries[cur].name.as_ref()];
++                while children_of[cur].len() == 1 {
++                    let only_child = children_of[cur][0];
++                    if entries[only_child].kind != FileEntryKind::Directory {
++                        break;
+                     }
+-                })
+-                .collect()
+-        };
++                    cur = only_child;
++                    segments.push(entries[cur].name.as_ref());
++                }
++
++                let compact_label = if segments.len() > 1 {
++                    Some(compact_chain_display_label(&segments))
++                } else {
++                    None
++                };
++                let is_expanded = has_search || expanded_dirs.contains(&entries[cur].path);
++                out.push(FileBrowserVisibleRow::Entry {
++                    entry_index: cur,
++                    depth: visual_depth,
++                    is_directory: true,
++                    is_expanded,
++                    compact_label,
++                });
++                if is_expanded {
++                    emit_compacted(
++                        &children_of[cur],
++                        visual_depth + 1,
++                        entries,
++                        children_of,
++                        expanded_dirs,
++                        has_search,
++                        out,
++                    );
++                }
++            }
++        }
++
++        emit_compacted(
++            &roots,
++            0,
++            entries,
++            &children_of,
++            &repo.file_browser.expanded_dirs,
++            has_search,
++            &mut tree_rows,
++        );
+ 
+         let mut rows = self.unsaved_file_edit_rows(unsaved);
+-        tree_rows.retain(|row| {
+-            row.entry_index().is_none_or(|ix| {
+-                let path = &entries[ix].path;
+-                !path
+-                    .components()
+-                    .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+-                    && (repo.file_browser.show_hidden
+-                        || repo
+-                            .file_browser
+-                            .revealed_paths
+-                            .iter()
+-                            .any(|revealed| revealed.starts_with(path.as_ref()))
+-                        || !gitcomet_state::explorer::is_hidden_path(path))
+-            })
+-        });
+         rows.append(&mut tree_rows);
+         rows
+     }
+@@ -433,6 +530,7 @@ impl SidebarPaneView {
+         rows
+     }
+ 
++    #[allow(dead_code)]
+     pub(super) fn file_browser_visible_mask(&self, entries: &[FileEntry]) -> FxHashSet<usize> {
+         let Some(repo) = self.active_repo() else {
+             return FxHashSet::default();
+@@ -604,7 +702,7 @@ impl SidebarPaneView {
+         range
+             .filter_map(|ix| {
+                 let row = visible_rows.get(ix)?;
+-                let (entry_index, depth, is_directory, is_expanded) = match row {
++                let (entry_index, depth, is_directory, is_expanded, compact_label) = match row {
+                     // The pinned section shares the list with the tree but not
+                     // its shape, so both rows are built here and return early.
+                     FileBrowserVisibleRow::NameEntry { depth } => {
+@@ -665,7 +763,7 @@ impl SidebarPaneView {
+                                         .min_w(px(0.0))
+                                         .text_size(theme.ui_text(12.0))
+                                         .text_color(theme.colors.foreground.secondary)
+-                                        .child(format!("Unsaved edits ({count})")),
++                                        .child(format!("未保存修改 ({count})")),
+                                 )
+                                 .into_any_element(),
+                         );
+@@ -694,7 +792,8 @@ impl SidebarPaneView {
+                         depth,
+                         is_directory,
+                         is_expanded,
+-                    } => (*entry_index, *depth, *is_directory, *is_expanded),
++                        compact_label,
++                    } => (*entry_index, *depth, *is_directory, *is_expanded, compact_label.clone()),
+                 };
+                 let entry = entries.get(entry_index)?;
+                 let element = {
+@@ -1002,11 +1101,15 @@ impl SidebarPaneView {
+                             )
+                         })
+                         .child({
++                            let display_text = compact_label
++                                .as_ref()
++                                .map(ToString::to_string)
++                                .unwrap_or_else(|| entry.name.to_string());
+                             let highlight_ranges =
+-                                file_search_highlight_ranges(&search_matchers, entry.name.as_ref());
++                                file_search_highlight_ranges(&search_matchers, &display_text);
+                             let mut label = components::TruncatedText::new(
+-                                entry.name.to_string(),
+-                                theme.ui_text(14.0),
++                                display_text,
++                                theme.ui_text(13.5),
+                             )
+                             .profile(components::TextTruncationProfile::End)
+                             .text_color(row_text_color);
+@@ -1020,11 +1123,19 @@ impl SidebarPaneView {
+                                     highlight_ranges.into_iter().map(|range| (range, style)),
+                                 );
+                             }
+-                            div()
++                            let mut box_div = div()
++                                .id(("explorer_label_tip", ix))
+                                 .debug_selector(move || format!("explorer_label_{ix}"))
+                                 .flex_1()
+                                 .min_w(px(0.0))
+-                                .child(label.render(cx))
++                                .child(label.render(cx));
++                            if compact_label.is_some() {
++                                box_div = box_div.gitcomet_tooltip(
++                                    theme,
++                                    entry.path.display().to_string().into(),
++                                );
++                            }
++                            box_div
+                         })
+                         .when_some(status, |row, status| {
+                             use gitcomet_core::domain::FileStatusKind;
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/header.rs b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/header.rs
 index a0447fb..a385ffd 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/header.rs
@@ -3475,11 +4733,37 @@ index 01e0cae..7e43896 100644
      }
  
      pub(in crate::view) fn review_local_changes(
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/blame.rs b/crates/gitcomet-ui-gpui/src/view/rows/blame.rs
+index ac1b991..59b661f 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/blame.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/blame.rs
+@@ -78,6 +78,7 @@ pub(in crate::view) fn blame_recency_t(ts: i64, range: (i64, i64)) -> f32 {
+ 
+ /// Up to two uppercase initials derived from an author string. Handles
+ /// `"Jane Doe"`, `"Jane Doe <jane@x>"`, and single-token authors.
++#[allow(dead_code)]
+ pub(in crate::view) fn author_initials(author: &str) -> String {
+     let name = author.split('<').next().unwrap_or(author).trim();
+     components::blame_word_initials(name)
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff/blame_presentation.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff/blame_presentation.rs
-index 471ac30..320e290 100644
+index 471ac30..8c2fec7 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/diff/blame_presentation.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/rows/diff/blame_presentation.rs
-@@ -140,9 +140,9 @@ fn local_change_color(theme: AppTheme, local: Option<LocalChange>) -> gpui::Rgba
+@@ -41,7 +41,12 @@ impl BlameRenderCtx {
+         if cache.initials.len() >= 4_096 {
+             cache.initials.clear();
+         }
+-        let label: SharedString = super::blame::author_initials(author).into();
++        let clean = author.split('<').next().unwrap_or(author).trim();
++        let label: SharedString = if clean.is_empty() {
++            "未知".into()
++        } else {
++            clean.to_string().into()
++        };
+         cache
+             .initials
+             .insert(std::sync::Arc::clone(author), label.clone());
+@@ -140,9 +145,9 @@ fn local_change_color(theme: AppTheme, local: Option<LocalChange>) -> gpui::Rgba
  /// Run-start label for a local-change group.
  fn local_change_label(local: Option<LocalChange>) -> &'static str {
      match local {
@@ -3492,6 +4776,370 @@ index 471ac30..320e290 100644
      }
  }
  
+@@ -244,7 +249,7 @@ fn build_row_blame_paint_inner(
+         let when = line
+             .author_time_unix
+             .map(|ts| ctx.relative_time_label(ts))
+-            .unwrap_or_else(|| "unknown".into());
++            .unwrap_or_else(|| "未知".into());
+         (
+             when,
+             ctx.initials_label(&line.author),
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs
+index e4105e8..23f5f36 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs
+@@ -137,8 +137,9 @@ pub(in crate::view) struct RowBlamePaint {
+ /// Fixed sub-column geometry for the annotation column, shared by painting and
+ /// hit-testing so they stay in sync.
+ pub(in crate::view) struct BlameColumnLayout {
++    pub(in crate::view) column: Bounds<Pixels>,
+     pub(in crate::view) border: Bounds<Pixels>,
+-    pub(in crate::view) when_x: Pixels,
++    pub(in crate::view) when: Bounds<Pixels>,
+     pub(in crate::view) initials: Bounds<Pixels>,
+     pub(in crate::view) message: Bounds<Pixels>,
+     pub(in crate::view) prior_icon: Bounds<Pixels>,
+@@ -2143,6 +2144,7 @@ fn paint_gutter_text_right_aligned(
+     );
+ }
+ 
++#[allow(dead_code)]
+ fn paint_gutter_text(
+     text: &SharedString,
+     x: Pixels,
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas/annotation.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas/annotation.rs
+index 668bd09..05c5721 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas/annotation.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas/annotation.rs
+@@ -11,7 +11,6 @@ use super::interaction::diff_canvas_click_target;
+ use super::interaction::install_blame_annotation_hover_handler;
+ use super::interaction::install_blame_annotation_mouse_handler;
+ use super::paint_centered_svg_icon;
+-use super::paint_gutter_text;
+ use gpui::App;
+ use gpui::Bounds;
+ use gpui::CursorStyle;
+@@ -32,10 +31,10 @@ use std::hash::Hasher;
+ /// Default width of the blame/annotate column shown to the left of the diff
+ /// content when annotate is enabled. The live width is stored on the view and
+ /// is user-resizable; this is only the initial value and clamp reference.
+-pub(in crate::view) const DIFF_ANNOTATION_COLUMN_WIDTH_PX: f32 = 300.0;
++pub(in crate::view) const DIFF_ANNOTATION_COLUMN_WIDTH_PX: f32 = 340.0;
+ 
+ /// Min/max bounds the annotation column can be dragged to.
+-pub(in crate::view) const DIFF_ANNOTATION_MIN_WIDTH_PX: f32 = 170.0;
++pub(in crate::view) const DIFF_ANNOTATION_MIN_WIDTH_PX: f32 = 210.0;
+ 
+ pub(in crate::view) const DIFF_ANNOTATION_MAX_WIDTH_PX: f32 = 640.0;
+ 
+@@ -45,15 +44,18 @@ pub(in crate::view) const DIFF_ANNOTATION_BORDER_WIDTH_PX: f32 = 3.0;
+ /// Gap between annotation sub-columns.
+ pub(in crate::view) const DIFF_ANNOTATION_GAP_PX: f32 = 6.0;
+ 
+-/// Fixed width of the "X ago" sub-column.
+-pub(in crate::view) const DIFF_ANNOTATION_WHEN_WIDTH_PX: f32 = 82.0;
++/// Fixed width of the relative-time ("2 个月前") sub-column.
++pub(in crate::view) const DIFF_ANNOTATION_WHEN_WIDTH_PX: f32 = 54.0;
+ 
+-/// Fixed width of the author-initials sub-column.
+-pub(in crate::view) const DIFF_ANNOTATION_INITIALS_WIDTH_PX: f32 = 22.0;
++/// Fixed width of the author sub-column (readable short author name).
++pub(in crate::view) const DIFF_ANNOTATION_INITIALS_WIDTH_PX: f32 = 58.0;
+ 
+ /// Cell width reserved for each trailing action icon.
+ pub(in crate::view) const DIFF_ANNOTATION_ICON_WIDTH_PX: f32 = 16.0;
+ 
++/// Gap between the two trailing action icons.
++const DIFF_ANNOTATION_ICON_GAP_PX: f32 = 3.0;
++
+ /// Rendered (square) size of each action icon within its cell.
+ pub(in crate::view) const DIFF_ANNOTATION_ICON_GLYPH_PX: f32 = 13.0;
+ 
+@@ -73,6 +75,7 @@ pub(in crate::view) fn blame_column_layout(
+ ) -> BlameColumnLayout {
+     let border_w = diff_scaled_px(DIFF_ANNOTATION_BORDER_WIDTH_PX, ui_scale_percent);
+     let gap = diff_scaled_px(DIFF_ANNOTATION_GAP_PX, ui_scale_percent);
++    let icon_gap = diff_scaled_px(DIFF_ANNOTATION_ICON_GAP_PX, ui_scale_percent);
+     let when_w = diff_scaled_px(DIFF_ANNOTATION_WHEN_WIDTH_PX, ui_scale_percent);
+     let initials_w = diff_scaled_px(DIFF_ANNOTATION_INITIALS_WIDTH_PX, ui_scale_percent);
+     let icon_w = diff_scaled_px(DIFF_ANNOTATION_ICON_WIDTH_PX, ui_scale_percent);
+@@ -81,15 +84,16 @@ pub(in crate::view) fn blame_column_layout(
+     let cell = |x: Pixels, w: Pixels| Bounds::new(point(x, row_top), size(w, row_height));
+ 
+     let browse_x = right - gap - icon_w;
+-    let prior_x = browse_x - gap - icon_w;
++    let prior_x = browse_x - icon_gap - icon_w;
+     let when_x = column_left + border_w + gap;
+     let initials_x = when_x + when_w + gap;
+     let message_x = initials_x + initials_w + gap;
+     let message_w = (prior_x - gap - message_x).max(px(0.0));
+ 
+     BlameColumnLayout {
++        column: cell(column_left, column_width),
+         border: cell(column_left, border_w),
+-        when_x,
++        when: cell(when_x, when_w),
+         initials: cell(initials_x, initials_w),
+         message: cell(message_x, message_w),
+         prior_icon: cell(prior_x, icon_w),
+@@ -208,40 +212,88 @@ fn paint_blame_annotation(
+     window: &mut Window,
+     cx: &mut App,
+ ) {
++    // Subtle commit-age background wash across the full annotation column so
++    // consecutive lines belonging to a commit visually group together instead of
++    // leaving a blank white void when a hunk spans many lines.
++    let wash_alpha = if theme.is_dark { 0.085 } else { 0.055 };
++    window.paint_quad(
++        PaintQuad::new(layout.column).background(crate::theme::with_alpha(blame.border, wash_alpha)),
++    );
++    if hovered.is_some() {
++        let hover_alpha = if theme.is_dark { 0.12 } else { 0.075 };
++        window.paint_quad(PaintQuad::new(layout.column).background(
++            crate::theme::with_alpha(theme.colors.accent.foreground, hover_alpha),
++        ));
++    }
++
++    // Left recency heat bar.
+     window.paint_quad(PaintQuad::new(layout.border).background(blame.border));
+ 
++    // Subtle right hairline separating the blame gutter from the line-number column.
++    let right_sep_bounds = Bounds::new(
++        point(layout.column.right() - px(1.0), layout.column.top()),
++        size(px(1.0), layout.column.size.height),
++    );
++    window.paint_quad(PaintQuad::new(right_sep_bounds).background(
++        crate::theme::with_alpha(
++            theme.colors.stroke.subtle,
++            if theme.is_dark { 0.48 } else { 0.68 },
++        ),
++    ));
++
+     if !blame.show_text {
+         return;
+     }
+ 
+-    paint_gutter_text(
+-        &blame.when,
+-        layout.when_x,
+-        y,
+-        text_color,
+-        when_metrics,
+-        style,
+-        window,
+-        cx,
+-    );
+-    if !blame.initials.is_empty() {
+-        let mut style = style.clone();
+-        style.color = text_color.into_color();
+-        let initials = components::fit_author_initials(
+-            &blame.initials,
+-            metrics.font_size,
+-            size(layout.initials.size.width, metrics.line_height),
+-            &style,
+-            window,
++    // Crisp top hairline at each commit-run boundary.
++    let top_sep_left = layout.column.left() + layout.border.size.width;
++    let top_sep_w = (layout.column.size.width - layout.border.size.width - px(1.0)).max(px(0.0));
++    if top_sep_w > px(0.0) {
++        window.paint_quad(
++            PaintQuad::new(Bounds::new(
++                point(top_sep_left, layout.column.top()),
++                size(top_sep_w, px(1.0)),
++            ))
++            .background(crate::theme::with_alpha(
++                theme.colors.stroke.subtle,
++                if theme.is_dark { 0.40 } else { 0.52 },
++            )),
+         );
+-        let _ = initials.paint(
+-            point(layout.initials.left(), y),
+-            metrics.line_height,
+-            gpui::TextAlign::Left,
+-            None,
++    }
++
++    let when_y = y + (metrics.line_height - when_metrics.line_height) * 0.5;
++    window.paint_layer(layout.when, |window| {
++        paint_truncated_text(
++            &blame.when,
++            layout.when.left(),
++            when_y,
++            layout.when.size.width,
++            crate::theme::with_alpha(text_color, 0.78),
++            when_metrics,
++            style,
+             window,
+             cx,
+         );
++    });
++    if !blame.initials.is_empty() {
++        let author_color = if hovered == Some(AnnotArea::Message) {
++            theme.colors.accent.foreground
++        } else {
++            theme.colors.foreground.primary
++        };
++        window.paint_layer(layout.initials, |window| {
++            paint_truncated_text(
++                &blame.initials,
++                layout.initials.left(),
++                y,
++                layout.initials.size.width,
++                author_color,
++                metrics,
++                style,
++                window,
++                cx,
++            );
++        });
+     }
+     window.paint_layer(layout.message, |window| {
+         let message_color = if hovered == Some(AnnotArea::Message) {
+@@ -279,7 +331,7 @@ fn paint_blame_annotation(
+         let icon_color = if hovered == Some(AnnotArea::PriorIcon) {
+             theme.colors.accent.foreground
+         } else {
+-            crate::theme::with_alpha(text_color, 0.6)
++            crate::theme::with_alpha(text_color, 0.45)
+         };
+         paint_blame_icon(
+             DIFF_ANNOTATION_PRIOR_ICON,
+@@ -296,7 +348,7 @@ fn paint_blame_annotation(
+         // the "view file at this commit" icon, which would be a no-op here.
+         paint_blame_dot(
+             layout.browse_icon,
+-            crate::theme::with_alpha(theme.colors.accent.foreground, 0.7),
++            crate::theme::with_alpha(theme.colors.accent.foreground, 0.75),
+             ui_scale_percent,
+             window,
+         );
+@@ -304,7 +356,7 @@ fn paint_blame_annotation(
+         let icon_color = if hovered == Some(AnnotArea::BrowseIcon) {
+             theme.colors.accent.foreground
+         } else {
+-            crate::theme::with_alpha(text_color, 0.6)
++            crate::theme::with_alpha(text_color, 0.45)
+         };
+         paint_blame_icon(
+             DIFF_ANNOTATION_BROWSE_ICON,
+@@ -463,6 +515,9 @@ pub(super) fn render_blame_column(
+             view,
+             visible_ix,
+             hb,
++            blame.commit_id.clone(),
++            blame.initials.clone(),
++            blame.when.clone(),
+             blame.summary.clone(),
+             blame.body.clone(),
+             message_enabled,
+@@ -489,8 +544,15 @@ pub(super) fn build_annot_hitboxes(
+         ui_scale_percent,
+     );
+     let clip = window.content_mask().bounds;
++    let commit_hit_bounds = Bounds::new(
++        point(layout.when.left(), layout.column.top()),
++        size(
++            (layout.message.right() - layout.when.left()).max(px(0.0)),
++            layout.column.size.height,
++        ),
++    );
+     Some(AnnotHitboxes {
+-        message: window.insert_hitbox(layout.message.intersect(&clip), HitboxBehavior::Normal),
++        message: window.insert_hitbox(commit_hit_bounds.intersect(&clip), HitboxBehavior::Normal),
+         prior_icon: window
+             .insert_hitbox(layout.prior_icon.intersect(&clip), HitboxBehavior::Normal),
+         browse_icon: window
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas/interaction.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas/interaction.rs
+index 992fa0f..ed0ec34 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas/interaction.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas/interaction.rs
+@@ -169,11 +169,15 @@ enum BlameClickAction {
+ /// resolves which sub-area (message / prior icon / browse icon) the cursor is
+ /// over and, only when that changes for this row, updates the view's hover state
+ /// (which drives the accent highlight on repaint) and the shared tooltip host.
++#[allow(clippy::too_many_arguments)]
+ pub(super) fn install_blame_annotation_hover_handler(
+     window: &mut Window,
+     view: &Entity<DiffRenderer>,
+     visible_ix: usize,
+     hitboxes: &AnnotHitboxes,
++    commit_id: gitcomet_core::domain::CommitId,
++    author: SharedString,
++    when: SharedString,
+     summary: SharedString,
+     body: Option<SharedString>,
+     message_enabled: bool,
+@@ -214,11 +218,36 @@ pub(super) fn install_blame_annotation_hover_handler(
+             }
+ 
+             let tooltip = match area {
+-                Some(AnnotArea::Message) => Some(body.clone().unwrap_or_else(|| summary.clone())),
++                Some(AnnotArea::Message) => {
++                    let short_sha: String = commit_id.as_ref().chars().take(8).collect();
++                    let mut lines = Vec::new();
++                    let mut meta = Vec::new();
++                    if !short_sha.is_empty() && !commit_id.is_uncommitted() {
++                        meta.push(short_sha);
++                    }
++                    if !author.is_empty() {
++                        meta.push(author.to_string());
++                    }
++                    if !when.is_empty() {
++                        meta.push(when.to_string());
++                    }
++                    if !meta.is_empty() {
++                        lines.push(meta.join(" · "));
++                    }
++                    if !summary.is_empty() {
++                        lines.push(summary.to_string());
++                    }
++                    if let Some(extra) = body.as_ref().map(|b| b.trim()).filter(|b| !b.is_empty()) {
++                        lines.push(extra.to_string());
++                    }
++                    Some(SharedString::from(lines.join("\n")))
++                }
+                 Some(AnnotArea::PriorIcon) => {
+-                    Some(SharedString::from("View file prior this change"))
++                    Some(SharedString::from("查看此次提交之前的文件版本"))
++                }
++                Some(AnnotArea::BrowseIcon) => {
++                    Some(SharedString::from("查看此提交时的文件版本"))
+                 }
+-                Some(AnnotArea::BrowseIcon) => Some(SharedString::from("View file at this commit")),
+                 None => None,
+             };
+ 
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/history/worktree_preview.rs b/crates/gitcomet-ui-gpui/src/view/rows/history/worktree_preview.rs
+index c4fabb4..eb469c5 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/history/worktree_preview.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/history/worktree_preview.rs
+@@ -131,6 +131,7 @@ impl DiffRenderer {
+         // text, syntax, blame, number — is looked up by `line_ix`; everything
+         // that addresses the *row* on screen keeps `visible_ix`.
+         let visible_len = this.worktree_preview_visible_len().unwrap_or(line_count);
++        let first_visible_ix = range.start;
+         range
+             .take_while(|ix| *ix < visible_len)
+             .map(|visible_ix| {
+@@ -148,9 +149,14 @@ impl DiffRenderer {
+                     line_number_string(u32::try_from(ix + 1).ok())
+                 };
+                 let blame = blame_ctx.as_ref().filter(|_| !is_continuation).and_then(|ctx| {
+-                    // The file-content view renders every line contiguously, so the
+-                    // previous rendered line is `ix` (1-based), absent for line 1.
+-                    let prev_new_line = u32::try_from(ix).ok().filter(|&p| p >= 1);
++                    // For the first row rendered in the viewport, force run-start
++                    // attribution so scrolling into the middle of a multi-line
++                    // commit block still reveals who authored the visible lines.
++                    let prev_new_line = if visible_ix == first_visible_ix {
++                        None
++                    } else {
++                        u32::try_from(ix).ok().filter(|&p| p >= 1)
++                    };
+                     // The full file-content view has no diff sidedness, so it
+                     // cannot tell staged from unstaged per line; pass
+                     // `is_context = false` so uncommitted lines fall back to the
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/mod.rs b/crates/gitcomet-ui-gpui/src/view/rows/mod.rs
 index 8da6afc..6d1bf2f 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/mod.rs
@@ -3643,7 +5291,7 @@ index 0c5b2f0..5dcc226 100644
                          .into(),
                      )
 diff --git a/crates/gitcomet-ui-gpui/src/view/settings_window/appearance.rs b/crates/gitcomet-ui-gpui/src/view/settings_window/appearance.rs
-index 75f4891..34c602b 100644
+index 75f4891..946db09 100644
 --- a/crates/gitcomet-ui-gpui/src/view/settings_window/appearance.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/settings_window/appearance.rs
 @@ -11,7 +11,7 @@ impl SettingsWindowView {
@@ -3751,7 +5399,47 @@ index 75f4891..34c602b 100644
                  ),
              );
          }
-@@ -213,7 +208,7 @@ impl SettingsWindowView {
+@@ -201,7 +196,38 @@ impl SettingsWindowView {
+             }
+             card = card.child(detail);
+         }
+-        card.child(repo_tab_close_button_row)
++        card = card.child(repo_tab_close_button_row);
++        if let Some(backdrop_idx) = self.extension_page_index_by_contribution("gitspace-appearance")
++        {
++            let diag = crate::kit::backdrop::backdrop_diagnostics(cx);
++            let detail: SharedString = if diag.active {
++                let pct = (diag.opacity * 100.0).round() as u32;
++                format!("已开启（可见度 {pct}%）· 点击前往「背景与界面布局」自定义图片、模糊与磨砂")
++                    .into()
++            } else {
++                "未开启 · 点击前往「背景与界面布局」配置透明背景图片、透明度与高斯模糊".into()
++            };
++            card = card.child(
++                self.detail_container("settings_window_backdrop_shortcut_container", theme)
++                    .child(
++                        self.link_row(
++                            "settings_window_backdrop_shortcut",
++                            "透明背景图片与磨砂外观",
++                            detail,
++                            theme,
++                        )
++                        .border_color(gpui::rgba(0x00000000))
++                        .on_activate(
++                            false,
++                            controls::ControlActivation::Action,
++                            cx.listener(move |this, _e: &ClickEvent, window, cx| {
++                                this.select_extension_page(backdrop_idx, window, cx);
++                            }),
++                        ),
++                    ),
++            );
++        }
++        card
+     }
+ 
+     fn appearance_typography_rows(
+@@ -213,7 +239,7 @@ impl SettingsWindowView {
          let ui_font_row = self
              .summary_row(
                  "settings_window_ui_font",
@@ -3760,7 +5448,7 @@ index 75f4891..34c602b 100644
                  crate::font_preferences::display_label(&self.ui_font_family).into(),
                  self.expanded_section == Some(SettingsSection::UiFont),
                  theme,
-@@ -229,7 +224,7 @@ impl SettingsWindowView {
+@@ -229,7 +255,7 @@ impl SettingsWindowView {
          let editor_font_row = self
              .summary_row(
                  "settings_window_editor_font",
@@ -3769,7 +5457,7 @@ index 75f4891..34c602b 100644
                  crate::font_preferences::display_label(&self.editor_font_family).into(),
                  self.expanded_section == Some(SettingsSection::EditorFont),
                  theme,
-@@ -244,13 +239,13 @@ impl SettingsWindowView {
+@@ -244,13 +270,13 @@ impl SettingsWindowView {
  
          card = card.child(self.subsection_heading(
              "settings_window_appearance_typography",
@@ -3785,7 +5473,7 @@ index 75f4891..34c602b 100644
              } else {
                  restrict_scroll_to_vertical_axis(
                      uniform_list(
-@@ -298,7 +293,7 @@ impl SettingsWindowView {
+@@ -298,7 +324,7 @@ impl SettingsWindowView {
          card = card.child(editor_font_row);
          if self.expanded_section == Some(SettingsSection::EditorFont) {
              let list = if self.font_pickers.editor_options.is_empty() {
@@ -3794,7 +5482,7 @@ index 75f4891..34c602b 100644
              } else {
                  restrict_scroll_to_vertical_axis(
                      uniform_list(
-@@ -356,7 +351,7 @@ impl SettingsWindowView {
+@@ -356,7 +382,7 @@ impl SettingsWindowView {
      ) -> Stateful<gpui::Div> {
          self.toggle_row(
              "settings_window_use_font_ligatures",
@@ -4864,6 +6552,106 @@ index 7f3072f..5f688ca 100644
              gitcomet_state::model::AUTO_FETCH_QUIET_MAX_MULTIPLIER
          ),
      ]
+diff --git a/crates/gitcomet-ui-gpui/src/view/settings_window/extension_pages.rs b/crates/gitcomet-ui-gpui/src/view/settings_window/extension_pages.rs
+index 03a41f5..d782772 100644
+--- a/crates/gitcomet-ui-gpui/src/view/settings_window/extension_pages.rs
++++ b/crates/gitcomet-ui-gpui/src/view/settings_window/extension_pages.rs
+@@ -54,49 +54,61 @@ impl SettingsWindowView {
+         cx.notify();
+     }
+ 
+-    /// The selected extension page's card, if one is selected.
+-    pub(super) fn extension_page_card(&self, theme: AppTheme) -> Option<Stateful<gpui::Div>> {
++    /// Look up a registered extension settings page by contribution suffix (e.g. `"gitspace-appearance"`).
++    pub(super) fn extension_page_index_by_contribution(&self, suffix: &str) -> Option<usize> {
++        let slash = format!("/{suffix}");
++        let colon = format!(":{suffix}");
++        self.extension_pages.iter().position(|(id, _)| {
++            let s = id.to_string();
++            s == suffix || s.ends_with(&slash) || s.ends_with(&colon)
++        })
++    }
++
++    /// The selected extension page's content container (mounted directly inside
++    /// `settings_window_scroll` without redundant outer card chrome).
++    pub(super) fn extension_page_card(&self, _theme: AppTheme) -> Option<Stateful<gpui::Div>> {
+         let (index, view) = self.extension_page.as_ref()?;
+-        let (id, page) = self.extension_pages.get(*index)?;
++        let (id, _page) = self.extension_pages.get(*index)?;
+         crate::view::perf::settings_page_rendered();
+         Some(
+-            components::settings_card(
+-                format!("settings_window_extension_{id}"),
+-                page.title.clone(),
+-                theme,
+-            )
+-            .child(view.clone()),
++            div()
++                .id(format!("settings_window_extension_{id}"))
++                .w_full()
++                .flex()
++                .flex_col()
++                .gap_3()
++                .child(view.clone()),
+         )
+     }
+ 
+-    pub(super) fn extension_nav_items(
++    pub(super) fn extension_nav_item_by_index(
+         &self,
++        index: usize,
+         query: &str,
+         theme: AppTheme,
+         cx: &mut gpui::Context<Self>,
+-    ) -> Vec<Stateful<gpui::Div>> {
+-        let selected = self.extension_page.as_ref().map(|(index, _)| *index);
+-        self.extension_pages
+-            .iter()
+-            .enumerate()
+-            .filter(|(_, (_, page))| page_matches_query(page, query))
+-            .map(|(index, (id, page))| {
+-                components::settings_nav_item(
+-                    format!("settings_window_nav_extension_{id}"),
+-                    page.icon.clone(),
+-                    page.title.clone(),
+-                    selected == Some(index),
+-                    theme,
+-                    self.row_scale(theme),
+-                )
+-                .on_activate(
+-                    false,
+-                    controls::ControlActivation::Action,
+-                    cx.listener(move |this, _e: &ClickEvent, window, cx| {
+-                        this.select_extension_page(index, window, cx);
+-                    }),
+-                )
+-            })
+-            .collect()
++    ) -> Option<Stateful<gpui::Div>> {
++        let (id, page) = self.extension_pages.get(index)?;
++        if !page_matches_query(page, query) {
++            return None;
++        }
++        let selected = self.extension_page.as_ref().map(|(i, _)| *i) == Some(index);
++        Some(
++            components::settings_nav_item(
++                format!("settings_window_nav_extension_{id}"),
++                page.icon.clone(),
++                page.title.clone(),
++                selected,
++                theme,
++                self.row_scale(theme),
++            )
++            .on_activate(
++                false,
++                controls::ControlActivation::Action,
++                cx.listener(move |this, _e: &ClickEvent, window, cx| {
++                    this.select_extension_page(index, window, cx);
++                }),
++            ),
++        )
+     }
+ }
 diff --git a/crates/gitcomet-ui-gpui/src/view/settings_window/fallback_fonts.rs b/crates/gitcomet-ui-gpui/src/view/settings_window/fallback_fonts.rs
 index 6c14090..682756a 100644
 --- a/crates/gitcomet-ui-gpui/src/view/settings_window/fallback_fonts.rs
@@ -4959,7 +6747,7 @@ index 6c14090..682756a 100644
              let rows = cx.processor(move |this, range: Range<usize>, _, cx| {
                  range
 diff --git a/crates/gitcomet-ui-gpui/src/view/settings_window/mod.rs b/crates/gitcomet-ui-gpui/src/view/settings_window/mod.rs
-index b51c3d3..3ad6d1b 100644
+index b51c3d3..29dd025 100644
 --- a/crates/gitcomet-ui-gpui/src/view/settings_window/mod.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/settings_window/mod.rs
 @@ -32,7 +32,7 @@ const SETTINGS_DROPDOWN_DENSE_DETAIL_ROW_HEIGHT_PX: f32 = 28.0;
@@ -5268,7 +7056,7 @@ index b51c3d3..3ad6d1b 100644
              }
              Self::Appearance => {
 -                "appearance theme themes color colour scheme dark light automatic custom \
-+                "appearance 外观 主题 字体 缩放 密度 浅色 深色 theme themes color colour scheme dark light automatic custom \
++                "appearance 外观 主题 字体 缩放 密度 浅色 深色 背景 壁纸 透明 磨砂 backdrop wallpaper theme themes color colour scheme dark light automatic custom \
                   interface default ui scale zoom density compact comfortable spacious window controls \
                   title bar minimize maximize tiling typography ui font editor font fallback fonts ligatures \
                   font size markdown preview repository tabs close button"
@@ -5343,7 +7131,16 @@ index b51c3d3..3ad6d1b 100644
                   upgrade waitlist"
              }
          }
-@@ -1038,22 +1038,22 @@ fn history_columns_settings_label(
+@@ -724,6 +724,8 @@ pub(crate) struct SettingsWindowView {
+     extension_pages: extension_pages::ExtensionPages,
+     /// The selected extension page and its view, replacing the category page.
+     extension_page: Option<(usize, gpui::AnyView)>,
++    /// Deferred extension page index selected by search filter before the next render has `&mut Window`.
++    pending_extension_page_select: Option<usize>,
+     search_query: String,
+     search_input: Entity<components::TextInput>,
+     nav_scroll: ScrollHandle,
+@@ -1038,22 +1040,22 @@ fn history_columns_settings_label(
  ) -> SharedString {
      let mut columns = Vec::new();
      if show_graph {
@@ -5372,7 +7169,7 @@ index b51c3d3..3ad6d1b 100644
      }
  }
  
-@@ -1063,10 +1063,9 @@ fn hidden_refs_summary(
+@@ -1063,10 +1065,9 @@ fn hidden_refs_summary(
      fixed: &gitcomet_core::services::HistoryRefFilter,
  ) -> SharedString {
      match settings.hidden_count(presets, fixed) {
@@ -5386,7 +7183,7 @@ index b51c3d3..3ad6d1b 100644
      }
  }
  
-@@ -1079,7 +1078,7 @@ fn applied_git_executable_path(runtime: &GitRuntimeState) -> Option<PathBuf> {
+@@ -1079,7 +1080,7 @@ fn applied_git_executable_path(runtime: &GitRuntimeState) -> Option<PathBuf> {
  
  fn git_executable_scope_note() -> String {
      format!(
@@ -5395,7 +7192,7 @@ index b51c3d3..3ad6d1b 100644
          crate::view::product_name()
      )
  }
-@@ -1234,7 +1233,7 @@ impl SettingsWindowView {
+@@ -1234,7 +1235,7 @@ impl SettingsWindowView {
          let terminal_external_args_input = cx.new(|cx| {
              let mut input = components::TextInput::new(
                  components::TextInputOptions {
@@ -5404,7 +7201,7 @@ index b51c3d3..3ad6d1b 100644
                      multiline: true,
                      ..Default::default()
                  },
-@@ -1249,7 +1248,7 @@ impl SettingsWindowView {
+@@ -1249,7 +1250,7 @@ impl SettingsWindowView {
          let git_executable_input = cx.new(|cx| {
              components::TextInput::new(
                  components::TextInputOptions {
@@ -5413,7 +7210,7 @@ index b51c3d3..3ad6d1b 100644
                      ..Default::default()
                  },
                  window,
-@@ -1275,7 +1274,7 @@ impl SettingsWindowView {
+@@ -1275,7 +1276,7 @@ impl SettingsWindowView {
          let workspace_name_input = cx.new(|cx| {
              components::TextInput::new(
                  components::TextInputOptions {
@@ -5422,7 +7219,7 @@ index b51c3d3..3ad6d1b 100644
                      ..Default::default()
                  },
                  window,
-@@ -1341,7 +1340,7 @@ impl SettingsWindowView {
+@@ -1341,7 +1342,7 @@ impl SettingsWindowView {
          let search_input = cx.new(|cx| {
              components::TextInput::new(
                  components::TextInputOptions {
@@ -5431,11 +7228,64 @@ index b51c3d3..3ad6d1b 100644
                      leading_icon: Some("icons/zoom.svg"),
                      ..Default::default()
                  },
+@@ -1364,18 +1365,27 @@ impl SettingsWindowView {
+                 this.extension_page = None;
+             }
+             // Keep the visible page in the filtered set: if the current
+-            // category no longer matches, jump to the first one that does.
++            // category no longer matches, jump to the first one that does (including extension pages).
+             if this.extension_page.is_none()
+                 && !this.selected_category.matches_query(&this.search_query)
+-                && let Some(first) = SettingsCategory::ALL
++            {
++                if let Some(first) = SettingsCategory::ALL
+                     .iter()
+                     .copied()
+                     .find(|category| category.matches_query(&this.search_query))
+-            {
+-                this.selected_category = first;
+-                this.expanded_section = None;
+-                if first == SettingsCategory::Environment {
+-                    crate::environment::request_refresh(cx);
++                {
++                    this.selected_category = first;
++                    this.pending_extension_page_select = None;
++                    this.expanded_section = None;
++                    if first == SettingsCategory::Environment {
++                        crate::environment::request_refresh(cx);
++                    }
++                } else if let Some(ext_idx) = this
++                    .extension_pages
++                    .iter()
++                    .position(|(_, page)| extension_pages::page_matches_query(page, &this.search_query))
++                {
++                    this.pending_extension_page_select = Some(ext_idx);
+                 }
+             }
+             cx.notify();
+@@ -1588,6 +1598,7 @@ impl SettingsWindowView {
+             selected_category: SettingsCategory::General,
+             extension_pages: extension_pages::extension_pages(cx),
+             extension_page: None,
++            pending_extension_page_select: None,
+             search_query: String::new(),
+             search_input,
+             nav_scroll: ScrollHandle::default(),
 diff --git a/crates/gitcomet-ui-gpui/src/view/settings_window/render.rs b/crates/gitcomet-ui-gpui/src/view/settings_window/render.rs
-index 454b34d..575ce6c 100644
+index 454b34d..124c672 100644
 --- a/crates/gitcomet-ui-gpui/src/view/settings_window/render.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/settings_window/render.rs
-@@ -170,7 +170,7 @@ impl Render for SettingsWindowView {
+@@ -44,6 +44,9 @@ impl Render for SettingsWindowView {
+         #[cfg(not(test))]
+         let show_overflow_probe = false;
+ 
++        if let Some(ext_idx) = self.pending_extension_page_select.take() {
++            self.select_extension_page(ext_idx, window, cx);
++        }
+         if let Some(extension) = &self.extension_window {
+             extension.set_theme(theme, cx);
+         }
+@@ -170,7 +173,7 @@ impl Render for SettingsWindowView {
                          .on_click(theme, cx, move |_, _, _, cx| action.invoke(cx))
                      }))
                      .child(
@@ -5444,7 +7294,7 @@ index 454b34d..575ce6c 100644
                              theme,
                              cx,
                              |view, _, _, cx| {
-@@ -268,7 +268,7 @@ impl Render for SettingsWindowView {
+@@ -268,7 +271,7 @@ impl Render for SettingsWindowView {
                  .child(title)
                  .child(view)
                  .child(
@@ -5453,7 +7303,7 @@ index 454b34d..575ce6c 100644
                          theme,
                          cx,
                          |view, _, window, cx| view.close_hosted_dialog(window, cx),
-@@ -645,7 +645,7 @@ impl SettingsWindowView {
+@@ -645,7 +648,7 @@ impl SettingsWindowView {
                      )
                      .text_size(theme.ui_text(14.0))
                      .text_color(theme.colors.accent.foreground)
@@ -5462,7 +7312,7 @@ index 454b34d..575ce6c 100644
                      .on_activate(
                          false,
                          controls::ControlActivation::Action,
-@@ -664,7 +664,7 @@ impl SettingsWindowView {
+@@ -664,7 +667,7 @@ impl SettingsWindowView {
                  div()
                      .text_size(theme.ui_text(14.0))
                      .font_weight(FontWeight::BOLD)
@@ -5471,7 +7321,7 @@ index 454b34d..575ce6c 100644
              );
  
          let list = if rows.is_empty() {
-@@ -673,7 +673,7 @@ impl SettingsWindowView {
+@@ -673,7 +676,7 @@ impl SettingsWindowView {
                  .py_1()
                  .text_size(theme.ui_text(14.0))
                  .text_color(theme.colors.foreground.secondary)
@@ -5480,7 +7330,7 @@ index 454b34d..575ce6c 100644
                  .into_any_element()
          } else {
              restrict_scroll_to_vertical_axis(
-@@ -729,7 +729,7 @@ impl SettingsWindowView {
+@@ -729,7 +732,7 @@ impl SettingsWindowView {
          let licenses_card = self
              .card(
                  "settings_window_open_source_licenses_card",
@@ -5489,7 +7339,7 @@ index 454b34d..575ce6c 100644
                  theme,
              )
              .flex_1()
-@@ -740,7 +740,7 @@ impl SettingsWindowView {
+@@ -740,7 +743,7 @@ impl SettingsWindowView {
                      .pb_1()
                      .text_size(theme.ui_text(12.0))
                      .text_color(theme.colors.foreground.secondary)
@@ -5498,7 +7348,7 @@ index 454b34d..575ce6c 100644
              )
              .child(
                  div()
-@@ -759,7 +759,7 @@ impl SettingsWindowView {
+@@ -759,7 +762,7 @@ impl SettingsWindowView {
                                  super::rows::SETTINGS_LICENSE_NAME_COLUMN_PX,
                                  self.ui_scale_percent,
                              ))
@@ -5507,7 +7357,7 @@ index 454b34d..575ce6c 100644
                      )
                      .child(
                          div()
-@@ -767,9 +767,9 @@ impl SettingsWindowView {
+@@ -767,9 +770,9 @@ impl SettingsWindowView {
                                  super::rows::SETTINGS_LICENSE_VERSION_COLUMN_PX,
                                  self.ui_scale_percent,
                              ))
@@ -5519,7 +7369,7 @@ index 454b34d..575ce6c 100644
              )
              .child(list_container);
  
-@@ -804,7 +804,7 @@ impl SettingsWindowView {
+@@ -804,7 +807,7 @@ impl SettingsWindowView {
                  div()
                      .flex_1()
                      .text_size(theme.ui_text(14.0))
@@ -5528,7 +7378,7 @@ index 454b34d..575ce6c 100644
              );
          for value in UiDensity::ALL {
              density = density.child(
-@@ -853,7 +853,7 @@ impl SettingsWindowView {
+@@ -853,7 +856,7 @@ impl SettingsWindowView {
                          }),
                  )
                  .child(
@@ -5537,7 +7387,7 @@ index 454b34d..575ce6c 100644
                          .on_click(theme, cx, move |this, _, _, cx| {
                              this.set_font_size(role, role.default_size(), cx)
                          }),
-@@ -873,7 +873,7 @@ impl SettingsWindowView {
+@@ -873,7 +876,7 @@ impl SettingsWindowView {
                      .child(control)
                      .when(!valid, |row| {
                          row.child(div().text_size(theme.ui_text(12.0)).child(format!(
@@ -5546,7 +7396,7 @@ index 454b34d..575ce6c 100644
                              role.range().start(),
                              role.range().end()
                          )))
-@@ -881,6 +881,6 @@ impl SettingsWindowView {
+@@ -881,6 +884,6 @@ impl SettingsWindowView {
              );
          }
          rows.child(div().text_size(theme.ui_text(12.0)).text_color(theme.colors.foreground.secondary)
@@ -5555,7 +7405,7 @@ index 454b34d..575ce6c 100644
      }
  }
 diff --git a/crates/gitcomet-ui-gpui/src/view/settings_window/rows.rs b/crates/gitcomet-ui-gpui/src/view/settings_window/rows.rs
-index bc2b444..583bd3d 100644
+index bc2b444..9587244 100644
 --- a/crates/gitcomet-ui-gpui/src/view/settings_window/rows.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/settings_window/rows.rs
 @@ -280,7 +280,7 @@ impl SettingsWindowView {
@@ -5637,7 +7487,152 @@ index bc2b444..583bd3d 100644
                      None,
                      this.diff_tab_size == size,
                      theme,
-@@ -1309,7 +1309,7 @@ impl SettingsWindowView {
+@@ -1286,21 +1286,132 @@ impl SettingsWindowView {
+ 
+         let mut any_match = false;
+         let extension_selected = self.extension_page.is_some();
+-        for category in SettingsCategory::ALL.iter().copied() {
+-            if !category.matches_query(&query) {
+-                continue;
++
++        let nav_group_header = |title: &'static str, first: bool| {
++            div()
++                .px_2()
++                .pt(px(if first { 2.0 } else { 10.0 }))
++                .pb(px(3.0))
++                .text_size(theme.ui_text(10.5))
++                .font_weight(FontWeight::SEMIBOLD)
++                .text_color(theme.colors.foreground.secondary)
++                .child(title)
++        };
++
++        let mut push_group = |mut acc: Stateful<gpui::Div>,
++                              title: &'static str,
++                              items: Vec<Stateful<gpui::Div>>|
++         -> Stateful<gpui::Div> {
++            if items.is_empty() {
++                return acc;
+             }
++            let first = !any_match;
+             any_match = true;
+-            list = list.child(self.settings_nav_item(
+-                category,
+-                !extension_selected && category == active,
+-                theme,
+-                cx,
+-            ));
++            acc = acc.child(nav_group_header(title, first)).children(items);
++            acc
++        };
++
++        // Group 1: Common & Appearance (interleaving Appearance + Backdrop/Layout + Workspace/Apps).
++        let mut placed_ext_indices = rustc_hash::FxHashSet::default();
++        let mut g_common: Vec<Stateful<gpui::Div>> = Vec::new();
++        for category in [SettingsCategory::General, SettingsCategory::Appearance] {
++            if category.matches_query(&query) {
++                g_common.push(self.settings_nav_item(
++                    category,
++                    !extension_selected && category == active,
++                    theme,
++                    cx,
++                ));
++            }
++        }
++        for ext_suffix in ["gitspace-appearance", "gitspace-settings"] {
++            if let Some(idx) = self.extension_page_index_by_contribution(ext_suffix) {
++                placed_ext_indices.insert(idx);
++                if let Some(item) = self.extension_nav_item_by_index(idx, &query, theme, cx) {
++                    g_common.push(item);
++                }
++            }
++        }
++        for category in [SettingsCategory::Workspaces, SettingsCategory::Terminal] {
++            if category.matches_query(&query) {
++                g_common.push(self.settings_nav_item(
++                    category,
++                    !extension_selected && category == active,
++                    theme,
++                    cx,
++                ));
++            }
++        }
++        list = push_group(list, "常用与外观", g_common);
++
++        // Group 2: AI Engineering & Multi-Repo Governance (remaining extension pages).
++        let mut g_ai: Vec<Stateful<gpui::Div>> = Vec::new();
++        for ext_suffix in [
++            "gitspace-workflow",
++            "gitspace-review",
++            "gitspace-commands",
++            "gitspace-governance",
++            "gitspace-plugins-mcp",
++        ] {
++            if let Some(idx) = self.extension_page_index_by_contribution(ext_suffix) {
++                placed_ext_indices.insert(idx);
++                if let Some(item) = self.extension_nav_item_by_index(idx, &query, theme, cx) {
++                    g_ai.push(item);
++                }
++            }
++        }
++        for idx in 0..self.extension_pages.len() {
++            if placed_ext_indices.contains(&idx) {
++                continue;
++            }
++            if let Some(item) = self.extension_nav_item_by_index(idx, &query, theme, cx) {
++                g_ai.push(item);
++            }
++        }
++        list = push_group(list, "AI 研发与多仓治理", g_ai);
++
++        // Group 3: Git Engine & Views.
++        let mut g_git: Vec<Stateful<gpui::Div>> = Vec::new();
++        for category in [
++            SettingsCategory::ChangeTracking,
++            SettingsCategory::Diff,
++            SettingsCategory::FileEditing,
++            SettingsCategory::GitLog,
++            SettingsCategory::Remotes,
++            SettingsCategory::LargeFiles,
++            SettingsCategory::Tags,
++            SettingsCategory::Maintenance,
++        ] {
++            if category.matches_query(&query) {
++                g_git.push(self.settings_nav_item(
++                    category,
++                    !extension_selected && category == active,
++                    theme,
++                    cx,
++                ));
++            }
++        }
++        list = push_group(list, "Git 引擎与视图", g_git);
++
++        // Group 4: Security & System.
++        let mut g_sys: Vec<Stateful<gpui::Div>> = Vec::new();
++        for category in [
++            SettingsCategory::SecurityPrivacy,
++            SettingsCategory::GitActivity,
++            SettingsCategory::GitExecutable,
++            SettingsCategory::Environment,
++            SettingsCategory::Links,
++        ] {
++            if category.matches_query(&query) {
++                g_sys.push(self.settings_nav_item(
++                    category,
++                    !extension_selected && category == active,
++                    theme,
++                    cx,
++                ));
++            }
+         }
+-        let extension_items = self.extension_nav_items(&query, theme, cx);
+-        any_match |= !extension_items.is_empty();
+-        list = list.children(extension_items);
++        list = push_group(list, "安全与系统", g_sys);
+ 
+         if !any_match {
+             list = list.child(
+@@ -1309,7 +1420,7 @@ impl SettingsWindowView {
                      .py_1()
                      .text_size(theme.ui_text(14.0))
                      .text_color(theme.colors.foreground.secondary)
@@ -6264,6 +8259,99 @@ index 80eff4e..37813ad 100644
          .border_1()
          .border_color(theme.colors.stroke.default)
          .rounded(px(theme.radii.popover))
+diff --git a/crates/gitcomet-ui-kit/src/components/navigation.rs b/crates/gitcomet-ui-kit/src/components/navigation.rs
+index 7967154..fed3a80 100644
+--- a/crates/gitcomet-ui-kit/src/components/navigation.rs
++++ b/crates/gitcomet-ui-kit/src/components/navigation.rs
+@@ -6,7 +6,9 @@ use super::{ControlInteractionExt, InteractionState, InteractionStyle};
+ use crate::theme::AppTheme;
+ use crate::ui_scale::UiScale;
+ use gpui::prelude::*;
+-use gpui::{AnyElement, Div, FontWeight, Rgba, SharedString, Stateful, StyleRefinement, div, px};
++use gpui::{
++    AnyElement, ColorExt, Div, FontWeight, Rgba, SharedString, Stateful, StyleRefinement, div, px,
++};
+ 
+ /// A labelled read-only value; pair it with a selectable text input
+ /// ([`crate::TextInputOptions::selectable`]) so the value can be copied.
+@@ -90,7 +92,7 @@ impl BarTab {
+     fn colors(&self, theme: AppTheme) -> (Rgba, Rgba) {
+         if self.selected {
+             (
+-                theme.colors.foreground.primary,
++                theme.colors.foreground.emphasis,
+                 theme.colors.accent.foreground,
+             )
+         } else {
+@@ -112,11 +114,21 @@ impl BarTab {
+             let selector = format!("{id}_{part}");
+             gpui::svg()
+                 .path(path)
+-                .size(scale.px(14.0))
++                .size(scale.px(13.5))
+                 .flex_none()
+                 .text_color(icon_color)
+                 .debug_selector(move || selector)
+         };
++        let selected_bg = if theme.is_dark {
++            theme.colors.accent.solid.opacity(0.22)
++        } else {
++            theme.colors.surface.canvas.opacity(0.94)
++        };
++        let selected_border = if theme.is_dark {
++            theme.colors.accent.foreground.opacity(0.36)
++        } else {
++            theme.colors.stroke.subtle.opacity(0.90)
++        };
+         let mut tab = div()
+             .id(self.id.clone())
+             .debug_selector(move || selector)
+@@ -124,12 +136,21 @@ impl BarTab {
+             .flex()
+             .flex_none()
+             .items_center()
+-            .h_full()
+-            .gap(scale.px(6.0))
+-            .px(scale.px(theme.metrics.ramp(9.0, 13.0)))
++            .h(scale.px(24.0))
++            .rounded(px(5.5))
++            .gap(scale.px(5.0))
++            .px(scale.px(theme.metrics.ramp(8.5, 11.5)))
++            .border_1()
++            .border_color(if self.selected {
++                selected_border
++            } else {
++                selected_border.opacity(0.0)
++            })
++            .when(self.selected, |tab| {
++                tab.bg(selected_bg).font_weight(FontWeight::MEDIUM)
++            })
+             .text_size(theme.ui_text(12.0))
+             .text_color(text)
+-            .when(self.selected, |tab| tab.font_weight(FontWeight::MEDIUM))
+             .control_interaction(
+                 InteractionStyle::new(theme)
+                     .selection_outline(false)
+@@ -152,19 +173,6 @@ impl BarTab {
+         if let Some(path) = self.end_icon {
+             tab = tab.child(icon(path, "end_icon"));
+         }
+-        if self.selected {
+-            let selector = format!("{id}_underline");
+-            tab = tab.child(
+-                div()
+-                    .debug_selector(move || selector)
+-                    .absolute()
+-                    .left_0()
+-                    .right_0()
+-                    .bottom_0()
+-                    .h(scale.px(2.0))
+-                    .bg(theme.colors.accent.foreground),
+-            );
+-        }
+         tab
+     }
+ }
 diff --git a/crates/gitcomet-ui-kit/src/components/toast.rs b/crates/gitcomet-ui-kit/src/components/toast.rs
 index 3953dd4..62dbf64 100644
 --- a/crates/gitcomet-ui-kit/src/components/toast.rs
@@ -6633,6 +8721,45 @@ index 3462c16..a1e8ea4 100644
  
      if !suppress_frame {
          let draw_outline = should_draw_window_frame_outline();
+diff --git a/crates/gitcomet-ui-media/src/rendered_preview.rs b/crates/gitcomet-ui-media/src/rendered_preview.rs
+index 90d3d95..3b70a61 100644
+--- a/crates/gitcomet-ui-media/src/rendered_preview.rs
++++ b/crates/gitcomet-ui-media/src/rendered_preview.rs
+@@ -19,15 +19,15 @@ pub enum RenderedPreviewKind {
+ impl RenderedPreviewKind {
+     pub fn rendered_label(self) -> &'static str {
+         match self {
+-            Self::Svg => "Image",
+-            Self::Markdown | Self::Diagram => "Preview",
++            Self::Svg => "图像",
++            Self::Markdown | Self::Diagram => "预览",
+         }
+     }
+ 
+     pub fn source_label(self) -> &'static str {
+         match self {
+-            Self::Svg | Self::Diagram => "Code",
+-            Self::Markdown => "Text",
++            Self::Svg | Self::Diagram => "源码",
++            Self::Markdown => "原文",
+         }
+     }
+ 
+@@ -134,12 +134,12 @@ pub fn mode_toggle<V: 'static>(
+             components::Segment::new(kind.rendered_button_id(), kind.rendered_label())
+                 .selected(mode == RenderedPreviewMode::Rendered)
+                 .disabled(preview_disabled)
+-                .tooltip("Show rendered preview", Vec::new()),
++                .tooltip("显示渲染预览", Vec::new()),
+         )
+         .segment(
+             components::Segment::new(kind.source_button_id(), kind.source_label())
+                 .selected(mode == RenderedPreviewMode::Source)
+-                .tooltip("Show source text", Vec::new()),
++                .tooltip("显示原始文本", Vec::new()),
+         )
+         .render(theme, scale, cx, move |this, index, window, cx| {
+             let mode = if index == 0 {
 diff --git a/crates/gitcomet-ui-terminal/src/backend.rs b/crates/gitcomet-ui-terminal/src/backend.rs
 index 3e37ac3..915218b 100644
 --- a/crates/gitcomet-ui-terminal/src/backend.rs

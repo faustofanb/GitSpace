@@ -48,7 +48,7 @@ use crate::state::{
     build_terminal_and_command_items_for_repo, gitspace_state, prompt_and_switch_workspace,
     rebuild_codegraph_for, refresh_workspace_for, switch_to_workspace,
 };
-use crate::{AI_REVIEW_VIEW, SETTINGS_PAGE, WORKSPACE_HUB_VIEW, extension_id};
+use crate::{AI_REVIEW_VIEW, SETTINGS_GOVERNANCE_PAGE, WORKSPACE_HUB_VIEW, extension_id};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HubMode {
@@ -1576,14 +1576,14 @@ impl WorkspaceHubView {
                 });
             }))
             .with_icon("icons/refresh.svg"),
-            HostedMenuItem::action(HostedAction::new("GitSpace 配置中心…", move |cx| {
+            HostedMenuItem::action(HostedAction::new("分支治理与清理设置…", move |cx| {
                 let _ = o5.update(cx, |this, cx| {
-                    if let Ok(cid) = extension_id().contribution(SETTINGS_PAGE) {
+                    if let Ok(cid) = extension_id().contribution(SETTINGS_GOVERNANCE_PAGE) {
                         let _ = this.context.window.open_settings_at(SettingsTarget::Extension(cid), cx);
                     }
                 });
             }))
-            .with_icon("icons/cog.svg"),
+            .with_icon("icons/git_branch.svg"),
         ];
         let _ = self.context.window.open_menu(design::anchor_below(bounds), items, cx);
     }
