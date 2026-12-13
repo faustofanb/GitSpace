@@ -19,7 +19,7 @@ pub mod sync;
 pub mod taxonomy;
 
 pub use apps::{
-    LocalApp, LocalAppCategory, discover_local_apps, discover_local_apps_in_dirs,
+    LocalApp, LocalAppCategory, app_display_name, discover_local_apps, discover_local_apps_in_dirs,
     open_path_with_app, resolve_editor_for_repo_kind,
 };
 pub use config::{
@@ -585,6 +585,7 @@ template_branches = ["auto/test"]
     fn discovers_and_prioritizes_local_apps_and_per_kind_editors() {
         let tmp = TempDir::new().unwrap();
         let apps_dir = tmp.path().join("Applications");
+        fs::create_dir_all(apps_dir.join("winc.app")).unwrap();
         fs::create_dir_all(apps_dir.join("IntelliJ IDEA.app")).unwrap();
         fs::create_dir_all(apps_dir.join("HBuilderX.app")).unwrap();
         fs::create_dir_all(apps_dir.join("Fork.app")).unwrap();
@@ -592,15 +593,20 @@ template_branches = ["auto/test"]
         fs::create_dir_all(apps_dir.join("RandomTool.app")).unwrap();
 
         let apps = discover_local_apps_in_dirs(&[apps_dir]);
-        assert_eq!(apps.len(), 5);
-        assert_eq!(apps[0].name, "IntelliJ IDEA");
+        assert_eq!(apps.len(), 6);
+        assert_eq!(apps[0].name, "winc");
         assert_eq!(apps[0].category, LocalAppCategory::Editor);
-        assert_eq!(apps[1].name, "HBuilderX");
+        assert_eq!(apps[1].name, "IntelliJ IDEA");
         assert_eq!(apps[1].category, LocalAppCategory::Editor);
-        assert_eq!(apps[2].name, "Fork");
-        assert_eq!(apps[2].category, LocalAppCategory::GitTool);
-        assert_eq!(apps[3].name, "cmux");
-        assert_eq!(apps[3].category, LocalAppCategory::Terminal);
+        assert_eq!(apps[2].name, "HBuilderX");
+        assert_eq!(apps[2].category, LocalAppCategory::Editor);
+        assert_eq!(apps[3].name, "Fork");
+        assert_eq!(apps[3].category, LocalAppCategory::GitTool);
+        assert_eq!(apps[4].name, "cmux");
+        assert_eq!(apps[4].category, LocalAppCategory::Terminal);
+        assert_eq!(app_display_name("/Applications/winc.app"), "winc");
+        assert_eq!(app_display_name("/Volumes/Soft/IntelliJ IDEA.app/"), "IntelliJ IDEA");
+        assert_eq!(app_display_name("/opt/homebrew/bin/nvim"), "nvim");
 
         let mut settings = GitSpaceSettings::default();
         settings.external_editor_app = "Cursor".to_string();

@@ -39,19 +39,20 @@ pub struct LocalApp {
 }
 
 const KNOWN_EDITORS: &[&str] = &[
+    "winc",
+    "Zed",
+    "Cursor",
+    "Visual Studio Code",
+    "Visual Studio Code - Insiders",
+    "Windsurf",
+    "Trae",
+    "Antigravity",
+    "Sublime Text",
     "IntelliJ IDEA",
     "IntelliJ IDEA CE",
     "IntelliJ IDEA Ultimate",
     "HBuilderX",
-    "Cursor",
-    "Visual Studio Code",
-    "Visual Studio Code - Insiders",
-    "Zed",
     "WebStorm",
-    "Antigravity",
-    "Windsurf",
-    "Trae",
-    "Sublime Text",
     "PyCharm",
     "RustRover",
     "GoLand",
@@ -170,7 +171,33 @@ pub fn discover_local_apps_in_dirs(dirs: &[PathBuf]) -> Vec<LocalApp> {
     found.into_iter().map(|(_, _, app)| app).collect()
 }
 
-/// Resolve the preferred editor/IDE app name for a repository `kind` (e.g. `java-maven`, `pnpm-uniapp`).
+/// Short human-friendly label for an app name or full `.app` / executable path.
+///
+/// Examples:
+/// - `"/Applications/winc.app"` -> `"winc"`
+/// - `"/Volumes/Soft/IntelliJ IDEA.app/"` -> `"IntelliJ IDEA"`
+/// - `"/opt/homebrew/bin/code"` -> `"code"`
+/// - `"Fork"` -> `"Fork"`
+pub fn app_display_name(app_name_or_path: &str) -> String {
+    let trimmed = app_name_or_path.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains('/') || trimmed.ends_with(".app") {
+        let path = Path::new(trimmed);
+        if path.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("app")) {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                return stem.to_string();
+            }
+        }
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            return name.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Resolve the preferred editor/IDE app name or path for a repository `kind` (e.g. `java-maven`, `pnpm-uniapp`).
 pub fn resolve_editor_for_repo_kind(settings: &GitSpaceSettings, repo_kind: &str) -> String {
     if !repo_kind.trim().is_empty() {
         if let Some(override_app) = settings.repo_kind_editors.get(repo_kind) {
@@ -182,14 +209,17 @@ pub fn resolve_editor_for_repo_kind(settings: &GitSpaceSettings, repo_kind: &str
     if !settings.external_editor_app.trim().is_empty() {
         return settings.external_editor_app.trim().to_string();
     }
+    if !settings.backup_editor_app.trim().is_empty() {
+        return settings.backup_editor_app.trim().to_string();
+    }
     "IntelliJ IDEA".to_string()
 }
 
-/// Open a directory or file using a chosen local macOS application (name or `.app` path).
+/// Open a directory or file using a chosen local macOS application (name, `.app` bundle path, or executable path).
 ///
 /// Passing an empty string or `"Finder"` / `"访达"` reveals/opens the path in Finder.
 pub fn open_path_with_app(app_name_or_path: &str, target: &Path) -> std::io::Result<()> {
-    let app = app_name_or_path.trim();
+    let app = app_name_or_path.trim().trim_end_matches('/');
     #[cfg(target_os = "macos")]
     {
         if app.is_empty() || app.eq_ignore_ascii_case("finder") || app == "访达" {
@@ -199,11 +229,22 @@ pub fn open_path_with_app(app_name_or_path: &str, target: &Path) -> std::io::Res
                 Command::new("open").arg(target).spawn()?;
             }
         } else {
-            Command::new("open")
-                .arg("-a")
-                .arg(app)
-                .arg(target)
-                .spawn()?;
+            let app_path = Path::new(app);
+            // Direct binary executable (not a `.app` package bundle).
+            if app_path.is_file()
+                && !app_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            {
+                Command::new(app_path).arg(target).spawn()?;
+            } else {
+                Command::new("open")
+                    .arg("-a")
+                    .arg(app)
+                    .arg(target)
+                    .spawn()?;
+            }
         }
         Ok(())
     }

@@ -285,8 +285,10 @@ pub struct GitSpaceSettings {
     pub git_binary: String,
     /// Preferred external Git GUI fallback app (macOS app name, e.g. `Fork`).
     pub external_git_app: String,
-    /// Preferred external IDE/editor app (macOS app name, e.g. `IntelliJ IDEA`, `Visual Studio Code`, `Cursor`).
+    /// Preferred external IDE/editor app (macOS app name or `.app`/binary path, e.g. `winc`, `/Applications/winc.app`).
     pub external_editor_app: String,
+    /// Optional backup/heavyweight IDE app (e.g. `IntelliJ IDEA`), shown as a secondary choice in context menus.
+    pub backup_editor_app: String,
     /// Optional per-repo-kind default editor overrides (e.g. `java-maven` -> `IntelliJ IDEA`, `pnpm-uniapp` -> `HBuilderX`).
     pub repo_kind_editors: BTreeMap<String, String>,
     /// Optional pinned local applications shown first in "用本机软件打开" menus.
@@ -329,11 +331,21 @@ pub struct GitSpaceSettings {
 
 impl Default for GitSpaceSettings {
     fn default() -> Self {
+        let has_winc = Path::new("/Applications/winc.app").exists();
         Self {
             workspace_roots: Vec::new(),
             git_binary: String::new(),
             external_git_app: "Fork".to_string(),
-            external_editor_app: "IntelliJ IDEA".to_string(),
+            external_editor_app: if has_winc {
+                "/Applications/winc.app".to_string()
+            } else {
+                "IntelliJ IDEA".to_string()
+            },
+            backup_editor_app: if has_winc {
+                "IntelliJ IDEA".to_string()
+            } else {
+                String::new()
+            },
             repo_kind_editors: BTreeMap::new(),
             favorite_open_apps: Vec::new(),
             aggregation_rule: TaskAggregationRule::default(),

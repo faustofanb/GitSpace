@@ -41,9 +41,10 @@ use gitspace_review::{
 use gitspace_turns::{TurnRepoInput, TurnSource, TurnStore};
 use gitspace_workspace::git_cmd::{run_git, run_git_locked, run_git_status_ok};
 use gitspace_workspace::{
-    DefaultDiffLayout, FileHistoryEntry, FileListGrouping, LineBlameInfo, blame_file_lines,
-    commit_staged, discard_file_changes, list_file_history, list_recent_commit_messages,
-    resolve_editor_for_repo_kind, run_custom_command, stage_all, unstage_all,
+    DefaultDiffLayout, FileHistoryEntry, FileListGrouping, LineBlameInfo, app_display_name,
+    blame_file_lines, commit_staged, discard_file_changes, list_file_history,
+    list_recent_commit_messages, resolve_editor_for_repo_kind, run_custom_command, stage_all,
+    unstage_all,
 };
 
 use crate::design;
@@ -1390,20 +1391,21 @@ impl AiReviewView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let (apps, pref_editor, ext_git) = {
+        let (pref_editor, backup_editor, ext_git) = {
             let s = self.state_entity.read(cx);
             (
-                s.installed_apps.clone(),
                 resolve_editor_for_repo_kind(&s.settings, &repo_kind),
+                s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
             )
         };
         let mut items = vec![HostedMenuItem::Header("用本机软件打开此工作树".into())];
         items.extend(build_open_with_app_items(
             worktree_path,
-            &apps,
             Some(&pref_editor),
+            Some(&backup_editor),
             Some(&ext_git),
+            Some(self.context.window.clone()),
         ));
         let _ = self
             .context
@@ -1732,11 +1734,11 @@ impl AiReviewView {
         let keys_rev = descendant_keys;
         let copy_path = full_rel_path.clone();
         let win_copy = self.context.window.clone();
-        let (installed_apps, default_editor, ext_git) = {
+        let (default_editor, backup_editor, ext_git) = {
             let s = self.state_entity.read(cx);
             (
-                s.installed_apps.clone(),
                 s.settings.external_editor_app.clone(),
+                s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
             )
         };
@@ -1784,9 +1786,10 @@ impl AiReviewView {
             items.push(HostedMenuItem::Header("用本机软件打开目录".into()));
             items.extend(build_open_with_app_items(
                 dir_abs,
-                &installed_apps,
                 Some(&default_editor),
+                Some(&backup_editor),
                 Some(&ext_git),
+                Some(self.context.window.clone()),
             ));
         }
 
@@ -1805,9 +1808,12 @@ impl AiReviewView {
         let abs_path = Path::new(&file.worktree_path).join(&file.rel_path);
         let wt_path = PathBuf::from(&file.worktree_path);
         let is_fully_staged = file.staged && !file.unstaged;
-        let (installed_apps, ext_git) = {
+        let (backup_editor, ext_git) = {
             let s = self.state_entity.read(cx);
-            (s.installed_apps.clone(), s.settings.external_git_app.clone())
+            (
+                s.settings.backup_editor_app.clone(),
+                s.settings.external_git_app.clone(),
+            )
         };
 
         let f_stage = file.clone();
@@ -1856,9 +1862,12 @@ impl AiReviewView {
                 });
             }))
             .with_icon("icons/history.svg"),
-            HostedMenuItem::action(HostedAction::new(format!("在 {editor_open} 中打开文件"), move |_| {
-                let _ = open_in_external_app(&editor_open, &abs_ide);
-            }))
+            HostedMenuItem::action(HostedAction::new(
+                format!("在 {} 中打开文件", app_display_name(&editor_open)),
+                move |_| {
+                    let _ = open_in_external_app(&editor_open, &abs_ide);
+                },
+            ))
             .with_icon("icons/open_external.svg"),
             HostedMenuItem::action(HostedAction::new("在访达中显示文件", move |cx| {
                 let _ = win_finder.open_path(&abs_finder, cx);
@@ -1870,14 +1879,15 @@ impl AiReviewView {
             }))
             .with_icon("icons/copy.svg"),
             HostedMenuItem::Separator,
-            HostedMenuItem::Header(format!("用本机软件打开工作树 ({})", file.repo_id).into()),
+            HostedMenuItem::Header(format!("打开工作树 ({})", file.repo_id).into()),
         ];
 
         items.extend(build_open_with_app_items(
             wt_path,
-            &installed_apps,
             Some(&editor_name),
+            Some(&backup_editor),
             Some(&ext_git),
+            Some(self.context.window.clone()),
         ));
         items.push(HostedMenuItem::Separator);
         items.push(

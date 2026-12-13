@@ -14,7 +14,7 @@ use gitcomet_extension_api::{
 };
 use gitcomet_ui_kit::gpui::{App, ClipboardItem};
 
-use gitspace_workspace::{LocalApp, resolve_editor_for_repo_kind};
+use gitspace_workspace::resolve_editor_for_repo_kind;
 
 use crate::state::{
     build_open_with_app_items, gitspace_state, notify_gitspace_changed, prompt_and_switch_workspace,
@@ -25,26 +25,19 @@ use crate::{AI_REVIEW_VIEW, ICON_MATRIX_PATH, ICON_REVIEW_PATH, WORKSPACE_HUB_VI
 /// Build GitSpace sidebar section placed at the top before built-in Worktrees.
 pub fn sidebar_sections(context: &RepositoryViewContext, cx: &App) -> Vec<SidebarSectionRows> {
     let workdir = context.repository.workdir();
-    let (cached, is_loading, settings, installed_apps, selected_req_id) = match try_gitspace_state(cx) {
+    let (cached, is_loading, settings, selected_req_id) = match try_gitspace_state(cx) {
         Some(g) => {
             let s = g.read(cx);
             let root = s.find_workspace_root(workdir);
             let loading = root.as_ref().is_some_and(|r| s.loading_roots.contains(r));
             let ws = s.workspace_for_path(workdir).cloned();
             let sel_req = ws.as_ref().and_then(|w| s.active_req_id(w));
-            (
-                ws,
-                loading,
-                s.settings.clone(),
-                s.installed_apps.clone(),
-                sel_req,
-            )
+            (ws, loading, s.settings.clone(), sel_req)
         }
         None => (
             None,
             false,
             gitspace_workspace::GitSpaceSettings::default(),
-            Vec::<LocalApp>::new(),
             None,
         ),
     };
@@ -231,22 +224,23 @@ pub fn sidebar_sections(context: &RepositoryViewContext, cx: &App) -> Vec<Sideba
         let task_dir = task.task_dir.clone();
         let req_copy = task.req_id.clone();
         let ext_git = settings.external_git_app.clone();
+        let backup_editor = settings.backup_editor_app.clone();
         let pref_editor = task
             .repos
             .first()
             .map(|r| resolve_editor_for_repo_kind(&settings, &r.repo_kind))
             .unwrap_or_else(|| settings.external_editor_app.clone());
-        let apps_menu = installed_apps.clone();
         let first_wt = task.repos.first().map(|r| r.worktree_path.clone());
         let win_menu = window.clone();
         row = row.with_menu(move |_| {
             let target_dir = first_wt.clone().unwrap_or_else(|| task_dir.clone());
-            let mut items = vec![HostedMenuItem::Header("用本机软件打开工作树".into())];
+            let mut items = vec![HostedMenuItem::Header("打开工作树".into())];
             items.extend(build_open_with_app_items(
                 target_dir,
-                &apps_menu,
                 Some(&pref_editor),
+                Some(&backup_editor),
                 Some(&ext_git),
+                Some(win_menu.clone()),
             ));
             let req_id_c = req_copy.clone();
             let win_c = win_menu.clone();
@@ -273,9 +267,10 @@ pub fn sidebar_sections(context: &RepositoryViewContext, cx: &App) -> Vec<Sideba
         let rp_open = repo_path.clone();
         let rp_menu = repo_path.clone();
         let pref_editor = resolve_editor_for_repo_kind(&settings, &repo.kind);
+        let backup_editor = settings.backup_editor_app.clone();
         let ext_git = settings.external_git_app.clone();
-        let apps_menu = installed_apps.clone();
         let win_open = window.clone();
+        let win_repo_menu = window.clone();
         let head_br = repo
             .worktrees
             .first()
@@ -293,12 +288,13 @@ pub fn sidebar_sections(context: &RepositoryViewContext, cx: &App) -> Vec<Sideba
             SidebarLine::new().with(SidebarSpan::text(head_br.to_string(), SidebarTone::Secondary)),
         )
         .with_menu(move |_| {
-            let mut items = vec![HostedMenuItem::Header("用本机软件打开仓库".into())];
+            let mut items = vec![HostedMenuItem::Header("打开仓库".into())];
             items.extend(build_open_with_app_items(
                 rp_menu.clone(),
-                &apps_menu,
                 Some(&pref_editor),
+                Some(&backup_editor),
                 Some(&ext_git),
+                Some(win_repo_menu.clone()),
             ));
             items
         });

@@ -16,14 +16,15 @@ use gitcomet_ui_kit::components::{
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, Entity, Pixels, SharedString, Window, div, px,
+    AnyElement, AsyncApp, Bounds, ClipboardItem, Context, Entity, PathPromptOptions, Pixels,
+    SharedString, WeakEntity, Window, div, px,
 };
 use gitcomet_ui_kit::ui_scale::UiScale;
 use gitspace_review::ReviewStore;
 use gitspace_turns::TurnStore;
 use gitspace_workspace::{
     DefaultDiffLayout, FileListGrouping, GitSpaceSettings, LocalAppCategory, TaskAggregationMode,
-    praxis_status_label_zh,
+    app_display_name, praxis_status_label_zh,
 };
 
 use crate::design;
@@ -105,7 +106,7 @@ impl GitSpaceSettingsView {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join(", "),
-            "/Volumes/移动硬盘/Workplace/project/ifc（多个路径用逗号分隔）",
+            "/path/to/your/workspaces（多个路径用逗号分隔）",
             cx,
         );
         let git_bin_input = mk_input(
@@ -246,11 +247,51 @@ impl GitSpaceSettingsView {
         cx.notify();
     }
 
+    fn prompt_pick_app_path(
+        &mut self,
+        prompt_title: &'static str,
+        on_pick: std::rc::Rc<dyn Fn(&mut GitSpaceState, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let apps_dir = PathBuf::from("/Applications");
+        let directory = apps_dir.is_dir().then_some(apps_dir);
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt_title.into()),
+            directory,
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(chosen_path) = paths.into_iter().next() else {
+                return;
+            };
+            let chosen_str = chosen_path.to_string_lossy().to_string();
+            let disp = app_display_name(&chosen_str);
+            let _ = this.update(cx, |this, cx| {
+                this.state.update(cx, |s, cx| {
+                    on_pick(s, chosen_str.clone());
+                    let _ = s.save_settings();
+                    cx.notify();
+                });
+                notify_gitspace_changed(cx);
+                this.saved_notice = Some(format!("已选择软件：{disp}（{chosen_str}）").into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_app_picker_menu(
         &mut self,
         title: &'static str,
         current_value: String,
         allow_follow_default: bool,
+        allow_clear: bool,
         prefer_git_tools: bool,
         bounds: Bounds<Pixels>,
         on_pick: impl Fn(&mut GitSpaceState, String) + 'static,
@@ -258,8 +299,23 @@ impl GitSpaceSettingsView {
     ) {
         let apps = self.state.read(cx).installed_apps.clone();
         let owner = cx.weak_entity();
-        let on_pick = std::rc::Rc::new(on_pick);
+        let on_pick: std::rc::Rc<dyn Fn(&mut GitSpaceState, String)> = std::rc::Rc::new(on_pick);
         let mut items = vec![HostedMenuItem::Header(title.into())];
+
+        // 1. Direct native macOS file / `.app` path chooser right at the top (supports any app on disk).
+        {
+            let o = owner.clone();
+            let cb = on_pick.clone();
+            items.push(
+                HostedMenuItem::action(HostedAction::new("浏览选择本机软件 / 路径…", move |cx| {
+                    let cb_inner = cb.clone();
+                    let _ = o.update(cx, |this, cx| {
+                        this.prompt_pick_app_path(title, cb_inner, cx);
+                    });
+                }))
+                .with_icon("icons/folder_plus.svg"),
+            );
+        }
 
         if allow_follow_default {
             let o = owner.clone();
@@ -280,43 +336,55 @@ impl GitSpaceSettingsView {
                 entry = entry.with_icon("icons/check.svg");
             }
             items.push(entry);
-            items.push(HostedMenuItem::Separator);
+        } else if allow_clear {
+            let o = owner.clone();
+            let cb = on_pick.clone();
+            let mut entry = HostedMenuItem::action(HostedAction::new("不设置（留空）", move |cx| {
+                let _ = o.update(cx, |this, cx| {
+                    this.state.update(cx, |s, cx| {
+                        cb(s, String::new());
+                        let _ = s.save_settings();
+                        cx.notify();
+                    });
+                    notify_gitspace_changed(cx);
+                    this.saved_notice = Some("已清空备选编辑器配置".into());
+                    cx.notify();
+                });
+            }));
+            if current_value.is_empty() {
+                entry = entry.with_icon("icons/check.svg");
+            }
+            items.push(entry);
         }
 
-        let categories = if prefer_git_tools {
-            [
-                LocalAppCategory::GitTool,
-                LocalAppCategory::Editor,
-                LocalAppCategory::Terminal,
-                LocalAppCategory::Other,
-            ]
+        // 2. Curated recognized editors / Git tools only (never dumps unrelated system utilities).
+        let primary_cat = if prefer_git_tools {
+            LocalAppCategory::GitTool
         } else {
-            [
-                LocalAppCategory::Editor,
-                LocalAppCategory::Terminal,
-                LocalAppCategory::GitTool,
-                LocalAppCategory::Other,
-            ]
+            LocalAppCategory::Editor
         };
+        let matching: Vec<_> = apps
+            .iter()
+            .filter(|a| a.category == primary_cat)
+            .take(12)
+            .collect();
 
-        let mut shown = 0usize;
-        for cat in categories {
-            let matching: Vec<_> = apps.iter().filter(|a| a.category == cat).collect();
-            if matching.is_empty() {
-                continue;
-            }
-            if cat == LocalAppCategory::Other && shown >= 14 {
-                break;
-            }
-            items.push(HostedMenuItem::Header(cat.label_zh().into()));
-            let limit = if cat == LocalAppCategory::Other { 10 } else { 20 };
-            for app in matching.into_iter().take(limit) {
-                let is_cur = current_value.eq_ignore_ascii_case(&app.name);
-                let name = app.name.clone();
+        let cur_disp = app_display_name(&current_value);
+        if !matching.is_empty() {
+            items.push(HostedMenuItem::Separator);
+            items.push(HostedMenuItem::Header(primary_cat.label_zh().into()));
+            for app in matching {
+                let path_str = app.bundle_path.to_string_lossy().to_string();
+                let is_cur = current_value.eq_ignore_ascii_case(&app.name)
+                    || current_value.eq_ignore_ascii_case(&path_str)
+                    || (!cur_disp.is_empty() && cur_disp.eq_ignore_ascii_case(&app.name));
+                let chosen_val = path_str;
+                let disp = app.name.clone();
                 let o = owner.clone();
                 let cb = on_pick.clone();
-                let mut entry = HostedMenuItem::action(HostedAction::new(name.clone(), move |cx| {
-                    let chosen = name.clone();
+                let mut entry = HostedMenuItem::action(HostedAction::new(disp.clone(), move |cx| {
+                    let chosen = chosen_val.clone();
+                    let label = disp.clone();
                     let _ = o.update(cx, |this, cx| {
                         this.state.update(cx, |s, cx| {
                             cb(s, chosen.clone());
@@ -324,7 +392,7 @@ impl GitSpaceSettingsView {
                             cx.notify();
                         });
                         notify_gitspace_changed(cx);
-                        this.saved_notice = Some(format!("已选择本机软件：{chosen}").into());
+                        this.saved_notice = Some(format!("已选择软件：{label}").into());
                         cx.notify();
                     });
                 }));
@@ -332,7 +400,6 @@ impl GitSpaceSettingsView {
                     entry = entry.with_icon("icons/check.svg");
                 }
                 items.push(entry);
-                shown += 1;
             }
         }
 
@@ -448,13 +515,9 @@ impl Render for GitSpaceSettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.context.theme;
         let scale = UiScale::current(cx);
-        let (cfg, db_path, app_count) = {
+        let (cfg, db_path) = {
             let s = self.state.read(cx);
-            (
-                s.settings.clone(),
-                s.db_path.clone(),
-                s.installed_apps.len(),
-            )
+            (s.settings.clone(), s.db_path.clone())
         };
 
         let field_row = |label: &'static str, input: Entity<TextInput>| {
@@ -509,9 +572,9 @@ impl Render for GitSpaceSettingsView {
             .workspace_roots
             .first()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "/Volumes/移动硬盘/Workplace/project/ifc".to_string());
+            .unwrap_or_else(|| "/path/to/your/workspaces".to_string());
         let mcp_json = format!(
-            "{{\n  \"mcpServers\": {{\n    \"gitspace\": {{\n      \"command\": \"/Volumes/移动硬盘/Workplace/GitSpace/scripts/run-mcp.sh\",\n      \"env\": {{\n        \"GITSPACE_WORKSPACE_ROOT\": \"{ws_root_hint}\",\n        \"GITSPACE_DB_PATH\": \"{}\"\n      }}\n    }}\n  }}\n}}",
+            "{{\n  \"mcpServers\": {{\n    \"gitspace\": {{\n      \"command\": \"/path/to/GitSpace/scripts/run-mcp.sh\",\n      \"env\": {{\n        \"GITSPACE_WORKSPACE_ROOT\": \"{ws_root_hint}\",\n        \"GITSPACE_DB_PATH\": \"{}\"\n      }}\n    }}\n  }}\n}}",
             db_path.display()
         );
 
@@ -553,60 +616,163 @@ impl Render for GitSpaceSettingsView {
             |this, _, _, cx| this.save_text_fields(cx),
         );
         let cur_editor = cfg.external_editor_app.clone();
+        let cur_editor_disp = app_display_name(&cur_editor);
         let cur_editor_for_menu = cur_editor.clone();
-        let editor_picker = design::dropdown_trigger(
-            "gs_pick_default_editor",
-            Some("icons/code.svg"),
-            if cur_editor.is_empty() {
-                "选择本机编辑器".to_string()
-            } else {
-                cur_editor
-            },
-            None,
-            false,
-            format!("已扫描本机 {app_count} 个软件，点击切换默认文本编辑器"),
-            theme,
-            cx,
-            move |this, _, bounds, _, cx| {
-                this.open_app_picker_menu(
-                    "选择默认文本编辑器",
-                    cur_editor_for_menu.clone(),
-                    false,
-                    false,
-                    bounds,
-                    |s, chosen| s.settings.external_editor_app = chosen,
-                    cx,
-                );
-            },
-        );
+        let editor_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(design::dropdown_trigger(
+                "gs_pick_default_editor",
+                Some("icons/code.svg"),
+                if cur_editor_disp.is_empty() {
+                    "选择默认编辑器".to_string()
+                } else {
+                    cur_editor_disp.clone()
+                },
+                None,
+                false,
+                if cur_editor.is_empty() {
+                    "选择默认轻量文本编辑器（如 winc）或弹窗指定路径".to_string()
+                } else {
+                    format!("当前：{cur_editor}（点击切换或浏览路径）")
+                },
+                theme,
+                cx,
+                move |this, _, bounds, _, cx| {
+                    this.open_app_picker_menu(
+                        "选择默认文本编辑器",
+                        cur_editor_for_menu.clone(),
+                        false,
+                        false,
+                        false,
+                        bounds,
+                        |s, chosen| s.settings.external_editor_app = chosen,
+                        cx,
+                    );
+                },
+            ))
+            .child(design::icon_toolbar_btn(
+                "gs_browse_default_editor",
+                "icons/folder_plus.svg",
+                "弹窗浏览选择本机软件 / 路径（支持 .app 或可执行文件）",
+                false,
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.prompt_pick_app_path(
+                        "选择默认文本编辑器",
+                        std::rc::Rc::new(|s, chosen| s.settings.external_editor_app = chosen),
+                        cx,
+                    );
+                },
+            ));
+
+        let cur_backup = cfg.backup_editor_app.clone();
+        let cur_backup_disp = app_display_name(&cur_backup);
+        let cur_backup_for_menu = cur_backup.clone();
+        let backup_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(design::dropdown_trigger(
+                "gs_pick_backup_editor",
+                Some("icons/code.svg"),
+                if cur_backup_disp.is_empty() {
+                    "未设置（可选）".to_string()
+                } else {
+                    cur_backup_disp
+                },
+                None,
+                false,
+                if cur_backup.is_empty() {
+                    "可选配置重型 IDE 作为备选（如 IntelliJ IDEA）".to_string()
+                } else {
+                    format!("当前备选：{cur_backup}（点击切换或浏览路径）")
+                },
+                theme,
+                cx,
+                move |this, _, bounds, _, cx| {
+                    this.open_app_picker_menu(
+                        "选择备选编辑器 / IDE",
+                        cur_backup_for_menu.clone(),
+                        false,
+                        true,
+                        false,
+                        bounds,
+                        |s, chosen| s.settings.backup_editor_app = chosen,
+                        cx,
+                    );
+                },
+            ))
+            .child(design::icon_toolbar_btn(
+                "gs_browse_backup_editor",
+                "icons/folder_plus.svg",
+                "弹窗浏览选择备选编辑器路径",
+                false,
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.prompt_pick_app_path(
+                        "选择备选编辑器 / IDE",
+                        std::rc::Rc::new(|s, chosen| s.settings.backup_editor_app = chosen),
+                        cx,
+                    );
+                },
+            ));
 
         let cur_git_app = cfg.external_git_app.clone();
+        let cur_git_disp = app_display_name(&cur_git_app);
         let cur_git_app_for_menu = cur_git_app.clone();
-        let git_app_picker = design::dropdown_trigger(
-            "gs_pick_git_app",
-            Some("icons/git_branch.svg"),
-            if cur_git_app.is_empty() {
-                "Fork".to_string()
-            } else {
-                cur_git_app
-            },
-            None,
-            false,
-            "选择用于交互式变基或外部查看的本机 Git 客户端",
-            theme,
-            cx,
-            move |this, _, bounds, _, cx| {
-                this.open_app_picker_menu(
-                    "选择外部 Git 客户端",
-                    cur_git_app_for_menu.clone(),
-                    false,
-                    true,
-                    bounds,
-                    |s, chosen| s.settings.external_git_app = chosen,
-                    cx,
-                );
-            },
-        );
+        let git_app_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(design::dropdown_trigger(
+                "gs_pick_git_app",
+                Some("icons/git_branch.svg"),
+                if cur_git_disp.is_empty() {
+                    "Fork".to_string()
+                } else {
+                    cur_git_disp
+                },
+                None,
+                false,
+                if cur_git_app.is_empty() {
+                    "选择外部 Git 客户端或弹窗指定路径".to_string()
+                } else {
+                    format!("当前：{cur_git_app}")
+                },
+                theme,
+                cx,
+                move |this, _, bounds, _, cx| {
+                    this.open_app_picker_menu(
+                        "选择外部 Git 客户端",
+                        cur_git_app_for_menu.clone(),
+                        false,
+                        false,
+                        true,
+                        bounds,
+                        |s, chosen| s.settings.external_git_app = chosen,
+                        cx,
+                    );
+                },
+            ))
+            .child(design::icon_toolbar_btn(
+                "gs_browse_git_app",
+                "icons/folder_plus.svg",
+                "弹窗浏览选择外部 Git 软件路径",
+                false,
+                theme,
+                cx,
+                |this, _, _, cx| {
+                    this.prompt_pick_app_path(
+                        "选择外部 Git 客户端",
+                        std::rc::Rc::new(|s, chosen| s.settings.external_git_app = chosen),
+                        cx,
+                    );
+                },
+            ));
 
         let mut ws_card = settings_card_with_action(
             "gs_sec_workspace",
@@ -616,13 +782,18 @@ impl Render for GitSpaceSettingsView {
         )
         .child(picker_row(
             "默认文本编辑器 / IDE",
-            Some("点击文件外部打开图标或右键打开工作树时优先使用"),
-            editor_picker.into_any_element(),
+            Some("点击文件外部打开或右键打开工作树时优先使用（推荐轻量编辑器如 winc）"),
+            editor_controls.into_any_element(),
+        ))
+        .child(picker_row(
+            "备选编辑器 / IDE（可选）",
+            Some("右键菜单次选入口，适合放置较重的 IDE（如 IntelliJ IDEA）按需唤起"),
+            backup_controls.into_any_element(),
         ))
         .child(picker_row(
             "外部 Git 兜底软件",
             Some("用于复杂交互式变基或快速在外部客户端检视仓库"),
-            git_app_picker.into_any_element(),
+            git_app_controls.into_any_element(),
         ));
 
         for (k_idx, &(kind_key, kind_label)) in REPO_KIND_OVERRIDES.iter().enumerate() {
@@ -632,43 +803,78 @@ impl Render for GitSpaceSettingsView {
                 .cloned()
                 .unwrap_or_default();
             let display_val = if current_override.is_empty() {
-                format!("跟随默认（{}）", cfg.external_editor_app)
+                format!(
+                    "跟随默认（{}）",
+                    if cur_editor_disp.is_empty() {
+                        "未设置"
+                    } else {
+                        cur_editor_disp.as_str()
+                    }
+                )
             } else {
-                current_override.clone()
+                app_display_name(&current_override)
             };
             let kind_owned = kind_key.to_string();
-            let override_picker = design::dropdown_trigger(
-                format!("gs_pick_kind_{k_idx}"),
-                Some("icons/open_external.svg"),
-                display_val,
-                None,
-                false,
-                "可为不同技术栈子仓指定专用本机软件（如 UniApp 指定 HBuilderX）",
-                theme,
-                cx,
-                move |this, _, bounds, _, cx| {
-                    let k = kind_owned.clone();
-                    this.open_app_picker_menu(
-                        "按仓库类型指定打开软件",
-                        current_override.clone(),
-                        true,
-                        false,
-                        bounds,
-                        move |s, chosen| {
-                            if chosen.is_empty() {
-                                s.settings.repo_kind_editors.remove(&k);
-                            } else {
-                                s.settings.repo_kind_editors.insert(k.clone(), chosen);
-                            }
-                        },
-                        cx,
-                    );
-                },
-            );
+            let kind_browse = kind_key.to_string();
+            let override_controls = div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(design::dropdown_trigger(
+                    format!("gs_pick_kind_{k_idx}"),
+                    Some("icons/open_external.svg"),
+                    display_val,
+                    None,
+                    false,
+                    "可为不同技术栈子仓指定专用本机软件（如 UniApp 指定 HBuilderX）",
+                    theme,
+                    cx,
+                    move |this, _, bounds, _, cx| {
+                        let k = kind_owned.clone();
+                        this.open_app_picker_menu(
+                            "按仓库类型指定打开软件",
+                            current_override.clone(),
+                            true,
+                            false,
+                            false,
+                            bounds,
+                            move |s, chosen| {
+                                if chosen.is_empty() {
+                                    s.settings.repo_kind_editors.remove(&k);
+                                } else {
+                                    s.settings.repo_kind_editors.insert(k.clone(), chosen);
+                                }
+                            },
+                            cx,
+                        );
+                    },
+                ))
+                .child(design::icon_toolbar_btn(
+                    format!("gs_browse_kind_{k_idx}"),
+                    "icons/folder_plus.svg",
+                    "弹窗浏览选择专用软件路径",
+                    false,
+                    theme,
+                    cx,
+                    move |this, _, _, cx| {
+                        let k = kind_browse.clone();
+                        this.prompt_pick_app_path(
+                            "按仓库类型选择本机软件",
+                            std::rc::Rc::new(move |s, chosen| {
+                                if chosen.is_empty() {
+                                    s.settings.repo_kind_editors.remove(&k);
+                                } else {
+                                    s.settings.repo_kind_editors.insert(k.clone(), chosen);
+                                }
+                            }),
+                            cx,
+                        );
+                    },
+                ));
             ws_card = ws_card.child(picker_row(
                 kind_label,
                 None,
-                override_picker.into_any_element(),
+                override_controls.into_any_element(),
             ));
         }
 

@@ -1588,13 +1588,13 @@ impl WorkspaceHubView {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let (pull_mode, pref_editor, external_git_app, installed_apps) = {
+        let (pull_mode, pref_editor, backup_editor, external_git_app) = {
             let s = self.state_entity.read(cx);
             (
                 s.settings.pull_mode,
                 resolve_editor_for_repo_kind(&s.settings, &repo_kind),
+                s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
-                s.installed_apps.clone(),
             )
         };
         let owner = cx.weak_entity();
@@ -1709,12 +1709,13 @@ impl WorkspaceHubView {
         );
 
         items.push(HostedMenuItem::Separator);
-        items.push(HostedMenuItem::Header("用本机软件打开仓库目录".into()));
+        items.push(HostedMenuItem::Header("打开仓库目录".into()));
         items.extend(build_open_with_app_items(
             repo_path,
-            &installed_apps,
             Some(&pref_editor),
+            Some(&backup_editor),
             Some(&external_git_app),
+            Some(self.context.window.clone()),
         ));
 
         let _ = self.context.window.open_menu(anchor, items, cx);
@@ -1729,20 +1730,21 @@ impl WorkspaceHubView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let (apps, pref_editor, ext_git) = {
+        let (pref_editor, backup_editor, ext_git) = {
             let s = self.state_entity.read(cx);
             (
-                s.installed_apps.clone(),
                 resolve_editor_for_repo_kind(&s.settings, &repo_kind),
+                s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
             )
         };
         let mut items = vec![HostedMenuItem::Header(title.into())];
         items.extend(build_open_with_app_items(
             target_dir,
-            &apps,
             Some(&pref_editor),
+            Some(&backup_editor),
             Some(&ext_git),
+            Some(self.context.window.clone()),
         ));
         let _ = self
             .context
@@ -1766,11 +1768,11 @@ impl WorkspaceHubView {
         cx: &mut Context<Self>,
     ) {
         let repo_key = BranchVisibilityRule::repo_key(&ws_id, &repo_id);
-        let (apps, pref_editor, ext_git, is_pinned, is_hidden) = {
+        let (pref_editor, backup_editor, ext_git, is_pinned, is_hidden) = {
             let s = self.state_entity.read(cx);
             (
-                s.installed_apps.clone(),
                 resolve_editor_for_repo_kind(&s.settings, &repo_kind),
+                s.settings.backup_editor_app.clone(),
                 s.settings.external_git_app.clone(),
                 s.settings.branch_visibility.is_pinned(&repo_key, &branch_name),
                 s.settings.branch_visibility.is_hidden_exact(&repo_key, &branch_name),
@@ -1929,15 +1931,16 @@ impl WorkspaceHubView {
 
         items.push(HostedMenuItem::Separator);
         items.push(HostedMenuItem::Header(if linked_wt.is_some() {
-            "用本机软件打开此分支工作树".into()
+            "打开此分支工作树".into()
         } else {
-            "用本机软件打开主仓库".into()
+            "打开主仓库".into()
         }));
         items.extend(build_open_with_app_items(
             linked_wt.unwrap_or(repo_dir),
-            &apps,
             Some(&pref_editor),
+            Some(&backup_editor),
             Some(&ext_git),
+            Some(self.context.window.clone()),
         ));
         items.push(HostedMenuItem::Separator);
         items.push(

@@ -13,8 +13,8 @@ use gitspace_codegraph::{CodeGraphStore, IndexStats, default_codegraph_db_path};
 use gitspace_mcp::default_db_path;
 use gitspace_review::{AnnotationStatus, ReviewStore};
 use gitspace_workspace::{
-    GitSpaceSettings, HygieneReport, LocalApp, LocalAppCategory, WorkspaceConfig,
-    WorkspaceOverview, audit_workspace_hygiene_from_overview, discover_local_apps,
+    GitSpaceSettings, HygieneReport, LocalApp, WorkspaceConfig, WorkspaceOverview,
+    app_display_name, audit_workspace_hygiene_from_overview, discover_local_apps,
     discover_workspaces, open_path_with_app, scan_workspace_with_rules,
 };
 
@@ -494,34 +494,94 @@ pub fn open_in_external_app(app_name: &str, path: &Path) -> std::io::Result<()> 
     open_path_with_app(app_name, path)
 }
 
-/// Build standardized "用本机软件打开" menu items for any worktree, repository, or file path.
+/// Open a native macOS app/executable picker dialog and launch the chosen software on `target`.
+pub fn prompt_and_open_with_app(
+    target: PathBuf,
+    window: Option<WindowHost>,
+    cx: &mut App,
+) {
+    let apps_dir = PathBuf::from("/Applications");
+    let directory = apps_dir.is_dir().then_some(apps_dir);
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: true,
+        multiple: false,
+        prompt: Some("选择用于打开的本机软件或可执行文件".into()),
+        directory,
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let Ok(Ok(Some(paths))) = rx.await else {
+            return;
+        };
+        let Some(chosen) = paths.into_iter().next() else {
+            return;
+        };
+        let chosen_str = chosen.to_string_lossy().to_string();
+        let display = app_display_name(&chosen_str);
+        let res = open_in_external_app(&chosen_str, &target);
+        let _ = cx.update(|cx| {
+            if let Some(ref win) = window {
+                match res {
+                    Ok(()) => {
+                        let _ = win.notify(format!("已使用 {display} 打开"), cx);
+                    }
+                    Err(e) => {
+                        let _ = win.notify(format!("使用 {display} 打开失败：{e}"), cx);
+                    }
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+/// Build clean, uncluttered "用本机软件打开" menu items:
+/// ONLY configured default/backup editor + configured Git client + native app-path chooser + Finder
+/// (never dumps unconfigured auto-scanned local apps into context menus).
 pub fn build_open_with_app_items(
     target: PathBuf,
-    apps: &[LocalApp],
     preferred_editor: Option<&str>,
+    backup_editor: Option<&str>,
     external_git_app: Option<&str>,
+    window: Option<WindowHost>,
 ) -> Vec<HostedMenuItem> {
     let mut items = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     if let Some(ed) = preferred_editor.map(str::trim).filter(|s| !s.is_empty()) {
-        seen.insert(ed.to_lowercase());
+        let disp = app_display_name(ed);
+        seen.insert(disp.to_lowercase());
         let app_c = ed.to_string();
         let path_c = target.clone();
         items.push(
-            HostedMenuItem::action(HostedAction::new(format!("默认编辑器 · {ed}"), move |_| {
+            HostedMenuItem::action(HostedAction::new(format!("默认编辑器 · {disp}"), move |_| {
                 let _ = open_in_external_app(&app_c, &path_c);
             }))
             .with_icon("icons/open_external.svg"),
         );
     }
 
+    if let Some(bk) = backup_editor.map(str::trim).filter(|s| !s.is_empty()) {
+        let disp = app_display_name(bk);
+        if seen.insert(disp.to_lowercase()) {
+            let app_c = bk.to_string();
+            let path_c = target.clone();
+            items.push(
+                HostedMenuItem::action(HostedAction::new(format!("备选编辑器 · {disp}"), move |_| {
+                    let _ = open_in_external_app(&app_c, &path_c);
+                }))
+                .with_icon("icons/code.svg"),
+            );
+        }
+    }
+
     if let Some(git_app) = external_git_app.map(str::trim).filter(|s| !s.is_empty()) {
-        if seen.insert(git_app.to_lowercase()) {
+        let disp = app_display_name(git_app);
+        if seen.insert(disp.to_lowercase()) {
             let app_c = git_app.to_string();
             let path_c = target.clone();
             items.push(
-                HostedMenuItem::action(HostedAction::new(format!("在 {git_app} 中打开"), move |_| {
+                HostedMenuItem::action(HostedAction::new(format!("在 {disp} 中打开"), move |_| {
                     let _ = open_in_external_app(&app_c, &path_c);
                 }))
                 .with_icon("icons/git_branch.svg"),
@@ -529,37 +589,14 @@ pub fn build_open_with_app_items(
         }
     }
 
-    // Add curated detected Editors, GitTools, and Terminals (up to 8 entries so menu stays clean).
-    let mut added = 0usize;
-    for app in apps {
-        if added >= 8 {
-            break;
-        }
-        if !matches!(
-            app.category,
-            LocalAppCategory::Editor | LocalAppCategory::GitTool | LocalAppCategory::Terminal
-        ) {
-            continue;
-        }
-        if !seen.insert(app.name.to_lowercase()) {
-            continue;
-        }
-        let icon = match app.category {
-            LocalAppCategory::Editor => "icons/code.svg",
-            LocalAppCategory::GitTool => "icons/git_branch.svg",
-            LocalAppCategory::Terminal => "icons/terminal.svg",
-            LocalAppCategory::Other => "icons/open_external.svg",
-        };
-        let app_name = app.name.clone();
-        let path_c = target.clone();
-        items.push(
-            HostedMenuItem::action(HostedAction::new(format!("用 {app_name} 打开"), move |_| {
-                let _ = open_in_external_app(&app_name, &path_c);
-            }))
-            .with_icon(icon),
-        );
-        added += 1;
-    }
+    let path_pick = target.clone();
+    let win_pick = window;
+    items.push(
+        HostedMenuItem::action(HostedAction::new("选择其他软件打开…", move |cx| {
+            prompt_and_open_with_app(path_pick.clone(), win_pick.clone(), cx);
+        }))
+        .with_icon("icons/folder_plus.svg"),
+    );
 
     let path_finder = target;
     items.push(
