@@ -954,25 +954,25 @@ impl OpenTargetWindowMode {
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceDefaultView {
     #[default]
+    AiWorkspace,
     AiReview,
     WorkspaceHub,
-    AiWorkspace,
 }
 
 impl WorkspaceDefaultView {
     pub fn label_zh(self) -> &'static str {
         match self {
+            Self::AiWorkspace => "AI 工作区",
             Self::AiReview => "智能审阅",
             Self::WorkspaceHub => "聚合工作台",
-            Self::AiWorkspace => "AI 工作区",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
+            Self::AiWorkspace => Self::AiReview,
             Self::AiReview => Self::WorkspaceHub,
             Self::WorkspaceHub => Self::AiWorkspace,
-            Self::AiWorkspace => Self::AiReview,
         }
     }
 }
@@ -1273,7 +1273,7 @@ impl Default for GitSpaceSettings {
             repo_open_window_mode: OpenTargetWindowMode::CurrentWindowTab,
             workspace_open_window_mode: OpenTargetWindowMode::CurrentWindowTab,
             workspace_tab_use_root_label: true,
-            workspace_default_view: WorkspaceDefaultView::AiReview,
+            workspace_default_view: WorkspaceDefaultView::AiWorkspace,
             requirement_docs: RequirementDocConfig::default(),
         }
     }

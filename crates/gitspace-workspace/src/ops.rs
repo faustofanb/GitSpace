@@ -1047,9 +1047,12 @@ pub fn search_workspace_commits(
 
 /// Execute a configured shell verification command (e.g. `typecheck_commands` from `praxis.toml`).
 pub fn run_custom_command(repo_id: &str, worktree_dir: &Path, command: &str) -> RepoOpOutcome {
-    let output = std::process::Command::new("bash")
-        .arg("-lc")
+    let shell = crate::git_cmd::user_login_shell();
+    let output = std::process::Command::new(&shell)
+        .arg("-l")
+        .arg("-c")
         .arg(command)
+        .env("PATH", crate::git_cmd::login_shell_path())
         .current_dir(worktree_dir)
         .output();
     match output {

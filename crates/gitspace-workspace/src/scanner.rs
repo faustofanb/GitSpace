@@ -81,6 +81,9 @@ pub struct TaskRepoWorktree {
     pub bound_via_praxis: bool,
     pub dirty_files: usize,
     pub staged_files: usize,
+    /// Commits on this worktree's HEAD ahead of its template/base branch.
+    #[serde(default)]
+    pub ahead_commits: usize,
     pub detached: bool,
 }
 
@@ -138,6 +141,9 @@ pub struct TaskGroup {
     pub task_dir: PathBuf,
     pub repos: Vec<TaskRepoWorktree>,
     pub total_dirty_files: usize,
+    /// Total commits across linked worktrees ahead of their template/base branches.
+    #[serde(default)]
+    pub total_ahead_commits: usize,
     pub has_detached: bool,
     /// Live Praxis requirement metadata when matched against `.praxis/workspace.db`.
     #[serde(default)]
@@ -249,6 +255,7 @@ pub fn scan_workspace_with_rules(
                 task_dir: m.task_dir.clone(),
                 repos: Vec::new(),
                 total_dirty_files: 0,
+                total_ahead_commits: 0,
                 has_detached: false,
                 praxis: m.praxis.clone(),
                 aggregation_source: m.source.clone(),
@@ -257,7 +264,17 @@ pub fn scan_workspace_with_rules(
                 entry.praxis = m.praxis;
                 entry.aggregation_source = m.source;
             }
+            let upstream_tpl = m
+                .base_branch
+                .or_else(|| repo.template_branches.first().cloned());
+            let ahead_commits = count_commits_ahead_of_base(
+                &wt.path,
+                repo.default_branch.as_deref(),
+                upstream_tpl.as_deref(),
+                m.base_revision.as_deref(),
+            );
             entry.total_dirty_files += wt.dirty_files;
+            entry.total_ahead_commits += ahead_commits;
             entry.has_detached |= wt.detached;
 
             let mut local_files = repo.local_files.clone();
@@ -275,15 +292,14 @@ pub fn scan_workspace_with_rules(
                 worktree_path: wt.path.clone(),
                 branch: wt.branch.clone(),
                 local_template_branch: repo.default_branch.clone(),
-                upstream_template_branch: m
-                    .base_branch
-                    .or_else(|| repo.template_branches.first().cloned()),
+                upstream_template_branch: upstream_tpl,
                 base_revision: m.base_revision,
                 local_files,
                 forbidden_paths: m.forbidden_paths,
                 bound_via_praxis: m.bound_via_praxis,
                 dirty_files: wt.dirty_files,
                 staged_files: wt.staged_files,
+                ahead_commits,
                 detached: wt.detached,
             });
         }
@@ -711,6 +727,54 @@ fn count_ahead_behind(dir: &Path) -> (usize, usize) {
     let ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     (ahead, behind)
+}
+
+/// Count commits on `worktree_path`'s `HEAD` that are ahead of its base/template branch.
+///
+/// Checks `local_template`, `origin/<upstream_template>`, `<upstream_template>`, and
+/// `base_revision` in priority order and returns the first valid `rev-list --count <base>..HEAD`.
+pub fn count_commits_ahead_of_base(
+    worktree_path: &Path,
+    local_template: Option<&str>,
+    upstream_template: Option<&str>,
+    base_revision: Option<&str>,
+) -> usize {
+    if !worktree_path.is_dir() {
+        return 0;
+    }
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    let mut push_unique = |cand: String| {
+        let t = cand.trim();
+        if !t.is_empty() && !candidates.iter().any(|c| c == t) {
+            candidates.push(t.to_string());
+        }
+    };
+
+    if let Some(lt) = local_template {
+        push_unique(lt.to_string());
+    }
+    if let Some(ut) = upstream_template {
+        let trimmed = ut.trim();
+        if !trimmed.is_empty() {
+            if !trimmed.starts_with("origin/") {
+                push_unique(format!("origin/{trimmed}"));
+            }
+            push_unique(trimmed.to_string());
+        }
+    }
+    if let Some(rev) = base_revision {
+        push_unique(rev.to_string());
+    }
+
+    for base in candidates {
+        let range = format!("{base}..HEAD");
+        if let Ok(out) = run_git(worktree_path, &["rev-list", "--count", &range]) {
+            if let Ok(n) = out.trim().parse::<usize>() {
+                return n;
+            }
+        }
+    }
+    0
 }
 
 /// Extract `(task_key, req_id, title, task_dir)` from a task worktree path under `.worktrees/`.

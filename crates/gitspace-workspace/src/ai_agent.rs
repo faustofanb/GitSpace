@@ -174,13 +174,19 @@ pub fn run_agent_prompt_cli(
 
     let mut cmd = Command::new(&resolved);
     cmd.current_dir(cwd).args(&raw_args);
-    // Ensure common Homebrew/user bins are visible in child PATH.
-    let path_joined = search_dirs_for_cli()
-        .into_iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join(":");
-    cmd.env("PATH", path_joined);
+    // Ensure full user login-shell PATH + common Homebrew/user bins are visible in child PATH.
+    let mut path_parts: Vec<String> = crate::git_cmd::login_shell_path()
+        .split(':')
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    for dir in search_dirs_for_cli() {
+        let s = dir.to_string_lossy().to_string();
+        if !path_parts.iter().any(|p| p == &s) {
+            path_parts.push(s);
+        }
+    }
+    cmd.env("PATH", path_parts.join(":"));
 
     let output = cmd
         .output()

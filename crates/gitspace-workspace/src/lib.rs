@@ -53,7 +53,8 @@ pub use praxis::{
 };
 pub use scanner::{
     PraxisTaskMeta, RepoStatus, TaskGroup, TaskRepoWorktree, WorkspaceOverview, WorktreeEntry,
-    WorktreeKind, scan_repo, scan_workspace, scan_workspace_with_rules,
+    WorktreeKind, count_commits_ahead_of_base, extract_task_identity,
+    extract_task_identity_with_rule, scan_repo, scan_workspace, scan_workspace_with_rules,
 };
 pub use sync::{RepoSyncOutcome, SyncStatus, sync_local_templates};
 pub use ops::{

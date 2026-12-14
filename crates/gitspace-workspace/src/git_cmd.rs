@@ -145,6 +145,95 @@ fn run_git_raw(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Resolve the user's preferred interactive login shell (e.g. `/bin/zsh` on macOS).
+pub fn user_login_shell() -> String {
+    if let Ok(sh) = std::env::var("SHELL") {
+        let trimmed = sh.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/bin/zsh").is_file() {
+            return "/bin/zsh".to_string();
+        }
+    }
+    if Path::new("/bin/bash").is_file() {
+        "/bin/bash".to_string()
+    } else {
+        "sh".to_string()
+    }
+}
+
+/// Resolve and cache the user's login-shell `PATH` so GUI-launched `.app` bundles
+/// see Homebrew, Java/Maven, Node/pnpm, Cargo, and `~/.local/bin` commands.
+pub fn login_shell_path() -> &'static str {
+    static CACHED_PATH: OnceLock<String> = OnceLock::new();
+    CACHED_PATH
+        .get_or_init(|| {
+            let mut dirs: Vec<String> = Vec::new();
+            let mut push_unique = |entry: &str| {
+                let t = entry.trim();
+                if !t.is_empty() && !dirs.iter().any(|d| d == t) {
+                    dirs.push(t.to_string());
+                }
+            };
+
+            let shell = user_login_shell();
+            if let Ok(out) = Command::new(&shell)
+                .args(["-l", "-c", "printf '__GITSPACE_PATH__%s__END__' \"$PATH\""])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(start) = stdout.find("__GITSPACE_PATH__") {
+                        let rest = &stdout[start + "__GITSPACE_PATH__".len()..];
+                        if let Some(end) = rest.find("__END__") {
+                            for seg in rest[..end].split(':') {
+                                push_unique(seg);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok(cur) = std::env::var("PATH") {
+                for seg in cur.split(':') {
+                    push_unique(seg);
+                }
+            }
+
+            for fallback in [
+                "/opt/homebrew/bin",
+                "/opt/homebrew/sbin",
+                "/usr/local/bin",
+                "/usr/local/sbin",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ] {
+                if Path::new(fallback).is_dir() {
+                    push_unique(fallback);
+                }
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                for rel in [".local/bin", ".cargo/bin", ".bun/bin"] {
+                    let p = PathBuf::from(&home).join(rel);
+                    if p.is_dir() {
+                        push_unique(&p.to_string_lossy());
+                    }
+                }
+            }
+
+            dirs.join(":")
+        })
+        .as_str()
+}
+
 /// Check whether `git -C dir <args>` exits with code 0 without treating non-zero as an error.
 pub fn run_git_status_ok(dir: &Path, args: &[&str]) -> bool {
     Command::new(git_executable())

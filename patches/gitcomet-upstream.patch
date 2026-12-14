@@ -51,6 +51,29 @@ index 76bb6c5..f8922ac 100644
          }
      }
  }
+diff --git a/crates/gitcomet-core/src/process.rs b/crates/gitcomet-core/src/process.rs
+index 2fdba92..d55c196 100644
+--- a/crates/gitcomet-core/src/process.rs
++++ b/crates/gitcomet-core/src/process.rs
+@@ -45,7 +45,17 @@ impl GitExecutablePreference {
+ 
+     fn command_program(&self) -> OsString {
+         match self {
+-            Self::SystemPath => OsString::from("git"),
++            Self::SystemPath => {
++                #[cfg(target_os = "macos")]
++                {
++                    for candidate in ["/opt/homebrew/bin/git", "/usr/local/bin/git"] {
++                        if Path::new(candidate).is_file() {
++                            return OsString::from(candidate);
++                        }
++                    }
++                }
++                OsString::from("git")
++            }
+             Self::Custom(path) => path.as_os_str().to_os_string(),
+         }
+     }
 diff --git a/crates/gitcomet-extension-api/src/panes.rs b/crates/gitcomet-extension-api/src/panes.rs
 index 4851df0..f3a2829 100644
 --- a/crates/gitcomet-extension-api/src/panes.rs
@@ -722,6 +745,42 @@ index b61a028..233c5a9 100644
 +pub(crate) const CHECK_FOR_UPDATES: &str = "检查更新";
 +pub(crate) const OPEN_IN_FILE_EXPLORER: &str = "在访达中显示";
 +pub(crate) const OPEN_REMOTE_IN_BROWSER: &str = "在浏览器中打开远程仓库";
+diff --git a/crates/gitcomet-ui-gpui/src/view/branch_sidebar.rs b/crates/gitcomet-ui-gpui/src/view/branch_sidebar.rs
+index 3308b4c..e61853f 100644
+--- a/crates/gitcomet-ui-gpui/src/view/branch_sidebar.rs
++++ b/crates/gitcomet-ui-gpui/src/view/branch_sidebar.rs
+@@ -1415,7 +1415,7 @@ fn branch_sidebar_divergence_count(count: usize) -> Option<NonZeroU32> {
+ fn defaults_to_collapsed(collapse_key: &str) -> bool {
+     matches!(
+         collapse_key,
+-        WORKTREES_SECTION_KEY | SUBMODULES_SECTION_KEY | STASH_SECTION_KEY | TAGS_SECTION_KEY
++        SUBMODULES_SECTION_KEY | STASH_SECTION_KEY | TAGS_SECTION_KEY
+     )
+ }
+ 
+@@ -1535,8 +1535,22 @@ pub(super) fn branch_sidebar_rows(
+     rows
+ }
+ 
++/// Base tree with top-level sections respecting user collapse state when
++/// `always_expanded` is `false` (normal sidebar) or forced open when `true`
++/// (single-section rail flyout).
++pub(super) fn expanded_sidebar_rows_with_mode(
++    repo: &RepoState,
++    collapsed_items: &BTreeSet<String>,
++    branch_filter: &str,
++    always_expanded: bool,
++    tag_rows: &mut SortedTagRows,
++) -> Vec<BranchSidebarRow> {
++    sidebar_rows(repo, collapsed_items, branch_filter, always_expanded, tag_rows)
++}
++
+ /// Base tree with open top-level sections. The shared presentation adds pins,
+ /// search results and an optional section scope for a minimized flyout.
++#[allow(dead_code)]
+ pub(super) fn expanded_sidebar_rows(
+     repo: &RepoState,
+     collapsed_items: &BTreeSet<String>,
 diff --git a/crates/gitcomet-ui-gpui/src/view/caches.rs b/crates/gitcomet-ui-gpui/src/view/caches.rs
 index 4624b86..76d16b5 100644
 --- a/crates/gitcomet-ui-gpui/src/view/caches.rs
@@ -1610,7 +1669,7 @@ index 8b3270b..ba2f53d 100644
      }
  
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs b/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
-index 0a7ff1e..7421541 100644
+index 0a7ff1e..c10969e 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
 @@ -227,15 +227,15 @@ fn upstream_badge_state<'a>(
@@ -1633,7 +1692,7 @@ index 0a7ff1e..7421541 100644
      }
  }
  
-@@ -449,16 +449,25 @@ impl ActionBarView {
+@@ -449,24 +449,33 @@ impl ActionBarView {
      ) -> gpui::Stateful<gpui::Div> {
          let theme = AppTheme::current(cx);
          let ui_scale = crate::ui_scale::UiScale::current(cx);
@@ -1660,7 +1719,21 @@ index 0a7ff1e..7421541 100644
 +            SharedString::from("提交历史"),
              Some(SharedString::from("icons/history.svg")),
          );
-         let entries = std::iter::once(history).chain(
+-        let entries = std::iter::once(history).chain(
+-            tabs.views
+-                .iter()
+-                .filter(|view| !view.under_more)
+-                .map(|view| (Some(view.index), view.title.clone(), view.icon.clone())),
+-        );
++        let entries = tabs
++            .views
++            .iter()
++            .filter(|view| !view.under_more)
++            .map(|view| (Some(view.index), view.title.clone(), view.icon.clone()))
++            .chain(std::iter::once(history));
+         for (index, title, icon) in entries {
+             let id = index.map_or_else(
+                 || "repository_view_history".to_string(),
 @@ -509,7 +518,7 @@ impl ActionBarView {
                      tab = tab.label(view.title.clone());
                  }
@@ -5419,6 +5492,32 @@ index a0447fb..a385ffd 100644
                          },
                      )
                      .debug_selector(|| "sidebar_locate_open_file".to_string())
+diff --git a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/sticky.rs b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/sticky.rs
+index 5a00346..12702c1 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/sticky.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/sticky.rs
+@@ -895,8 +895,9 @@ impl StickyRows {
+                     .as_ref()
+                     .and_then(|context| context.selected_row.as_ref())
+                     .is_some_and(|(row, _)| *row == ix);
++                let theme = AppTheme::current(cx);
+                 let background = crate::view::rows::sidebar::sidebar_row_background(
+-                    AppTheme::current(cx),
++                    theme,
+                     if ix < presentation.pins.len() {
+                         SidebarRowSurface::Pins
+                     } else {
+@@ -922,6 +923,10 @@ impl StickyRows {
+                     .w(bounds.size.width)
+                     .h(row_height)
+                     .bg(background)
++                    .when(is_header && stuck, |d| {
++                        d.border_t_1()
++                            .border_color(with_alpha(theme.colors.stroke.subtle, 0.65))
++                    })
+                     .block_mouse_except_scroll()
+                     .child(element);
+                 if compact
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/workspace_root_browser.rs b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/workspace_root_browser.rs
 new file mode 100644
 index 0000000..38047a9
@@ -6922,8 +7021,53 @@ index 8da6afc..5306c0f 100644
  }
  
  /// Leading glyph for a file row: the file-type icon in its brand tint. A
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/annex.rs b/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/annex.rs
+index 5d3b562..552edf6 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/annex.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/annex.rs
+@@ -20,7 +20,6 @@ impl SidebarPaneView {
+         } = slot;
+         let theme = ctx.theme;
+         let repo_id = ctx.repo_id;
+-        let is_collapsed_popover = ctx.is_collapsed_popover;
+         let context_menu_invoker: SharedString = format!("annex_section_menu_{}", repo_id.0).into();
+         let context_menu_active =
+             this.active_context_menu_invoker.as_ref() == Some(&context_menu_invoker);
+@@ -38,9 +37,7 @@ impl SidebarPaneView {
+             .items_center()
+             .gap(ctx.gap())
+             .interactive_row(row_style, row_state)
+-            .when(is_collapsed_popover, |row| {
+-                row.child(ctx.tree_toggle_slot(Some(collapsed)))
+-            })
++            .child(ctx.tree_toggle_slot(Some(collapsed)))
+             .child(ctx.tree_icon_slot("icons/disk.svg", ctx.icon_primary, BRANCH_TREE_ICON_PX))
+             .child(
+                 div()
+@@ -64,7 +61,7 @@ impl SidebarPaneView {
+             })
+             .gitcomet_tooltip(
+                 theme,
+-                "git-annex repositories and special remotes (right-click for sync, remotes and more)".into(),
++                "git-annex repositories and special remotes (click to expand/collapse, right-click for actions)".into(),
+             )
+             .on_activate(
+                 false,
+@@ -73,11 +70,7 @@ impl SidebarPaneView {
+                     if !e.standard_click() || e.click_count() != 1 {
+                         return;
+                     }
+-                    if is_collapsed_popover {
+-                        this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+-                    } else {
+-                        this.navigate_sidebar_row(ix, cx);
+-                    }
++                    this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+                 }),
+             )
+             .on_pointer_click(
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/headers.rs b/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/headers.rs
-index 0c5b2f0..5dcc226 100644
+index 0c5b2f0..659bb4b 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/headers.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/headers.rs
 @@ -5,7 +5,7 @@ use super::*;
@@ -6935,18 +7079,81 @@ index 0c5b2f0..5dcc226 100644
  
  impl SidebarPaneView {
      /// Local / Remote Branches header.
-@@ -28,8 +28,8 @@ impl SidebarPaneView {
+@@ -26,12 +26,11 @@ impl SidebarPaneView {
+         } = slot;
+         let theme = ctx.theme;
          let repo_id = ctx.repo_id;
-         let is_collapsed_popover = ctx.is_collapsed_popover;
+-        let is_collapsed_popover = ctx.is_collapsed_popover;
          let (icon_path, label): (&'static str, SharedString) = match section {
 -            BranchSection::Local => ("icons/computer.svg", "Local Branches".into()),
 -            BranchSection::Remote => ("icons/cloud.svg", "Remote Branches".into()),
 +            BranchSection::Local => ("icons/computer.svg", "本地分支".into()),
 +            BranchSection::Remote => ("icons/cloud.svg", "远端分支".into()),
          };
-         let tooltip = label.clone();
+-        let tooltip = label.clone();
++        let tooltip = format!("{}（点击展开/收起，右键查看更多）", label);
          let section_key = match section {
-@@ -160,7 +160,7 @@ impl SidebarPaneView {
+             BranchSection::Local => "local",
+             BranchSection::Remote => "remote",
+@@ -54,12 +53,10 @@ impl SidebarPaneView {
+             .items_center()
+             .gap(ctx.gap())
+             .interactive_row(row_style, row_state)
+-            .when(is_collapsed_popover, |row| {
+-                row.child(
+-                    ctx.tree_toggle_slot(Some(collapsed))
+-                        .debug_selector(move || format!("sidebar_header_toggle_{ix}")),
+-                )
+-            })
++            .child(
++                ctx.tree_toggle_slot(Some(collapsed))
++                    .debug_selector(move || format!("sidebar_header_toggle_{ix}")),
++            )
+             .child(
+                 ctx.tree_icon_slot(icon_path, ctx.icon_primary, BRANCH_TREE_ICON_PX)
+                     .debug_selector(move || format!("sidebar_header_icon_{ix}")),
+@@ -75,7 +72,7 @@ impl SidebarPaneView {
+                     .text_color(theme.colors.foreground.primary)
+                     .child(label),
+             )
+-            .gitcomet_tooltip(theme, tooltip.clone())
++            .gitcomet_tooltip(theme, tooltip.into())
+             .on_activate(
+                 false,
+                 ctx.header_activation,
+@@ -83,11 +80,7 @@ impl SidebarPaneView {
+                     if !e.standard_click() || e.click_count() != 1 {
+                         return;
+                     }
+-                    if is_collapsed_popover {
+-                        this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+-                    } else {
+-                        this.navigate_sidebar_row(ix, cx);
+-                    }
++                    this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+                 }),
+             )
+             .on_pointer_click(
+@@ -124,7 +117,6 @@ impl SidebarPaneView {
+         } = slot;
+         let theme = ctx.theme;
+         let repo_id = ctx.repo_id;
+-        let is_collapsed_popover = ctx.is_collapsed_popover;
+         let show_stash_spinner = this.active_repo().is_some_and(|r| {
+             matches!(r.stashes, Loadable::Loading)
+                 || (!collapsed && matches!(r.stashes, Loadable::NotLoaded))
+@@ -147,9 +139,7 @@ impl SidebarPaneView {
+             .items_center()
+             .gap(ctx.gap())
+             .interactive_row(row_style, row_state)
+-            .when(is_collapsed_popover, |row| {
+-                row.child(ctx.tree_toggle_slot(Some(collapsed)))
+-            })
++            .child(ctx.tree_toggle_slot(Some(collapsed)))
+             .child(ctx.tree_icon_slot(STASH_ICON_PATH, ctx.icon_primary, BRANCH_TREE_ICON_PX))
+             .child(
+                 div()
+@@ -160,7 +150,7 @@ impl SidebarPaneView {
                      .whitespace_nowrap()
                      .font_weight(FontWeight::MEDIUM)
                      .text_color(theme.colors.foreground.primary)
@@ -6955,16 +7162,48 @@ index 0c5b2f0..5dcc226 100644
              )
              .when(show_stash_spinner, |d| {
                  d.child(
-@@ -169,7 +169,7 @@ impl SidebarPaneView {
+@@ -169,7 +159,7 @@ impl SidebarPaneView {
                          .child(ctx.svg_spinner(("stash_spinner", repo_id.0), ctx.icon_muted, 12.0)),
                  )
              })
 -            .gitcomet_tooltip(theme, "Stashes (Right-click for actions)".into())
-+            .gitcomet_tooltip(theme, "储藏（右键查看更多操作）".into())
++            .gitcomet_tooltip(theme, "储藏（点击展开/收起，右键查看更多）".into())
              .on_activate(
                  false,
                  ctx.header_activation,
-@@ -253,7 +253,7 @@ impl SidebarPaneView {
+@@ -177,11 +167,7 @@ impl SidebarPaneView {
+                     if !e.standard_click() || e.click_count() != 1 {
+                         return;
+                     }
+-                    if is_collapsed_popover {
+-                        this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+-                    } else {
+-                        this.navigate_sidebar_row(ix, cx);
+-                    }
++                    this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+                 }),
+             )
+             .on_pointer_click(
+@@ -218,7 +204,6 @@ impl SidebarPaneView {
+         } = slot;
+         let theme = ctx.theme;
+         let repo_id = ctx.repo_id;
+-        let is_collapsed_popover = ctx.is_collapsed_popover;
+         let show_tags_spinner = this.active_repo().is_some_and(|r| {
+             matches!(r.tags, Loadable::Loading)
+                 || (!collapsed && matches!(r.tags, Loadable::NotLoaded))
+@@ -240,9 +225,7 @@ impl SidebarPaneView {
+             .items_center()
+             .gap(ctx.gap())
+             .interactive_row(row_style, row_state)
+-            .when(is_collapsed_popover, |row| {
+-                row.child(ctx.tree_toggle_slot(Some(collapsed)))
+-            })
++            .child(ctx.tree_toggle_slot(Some(collapsed)))
+             .child(ctx.tree_icon_slot("icons/tag.svg", ctx.icon_primary, BRANCH_TREE_ICON_PX))
+             .child(
+                 div()
+@@ -253,7 +236,7 @@ impl SidebarPaneView {
                      .whitespace_nowrap()
                      .font_weight(FontWeight::MEDIUM)
                      .text_color(theme.colors.foreground.primary)
@@ -6973,16 +7212,48 @@ index 0c5b2f0..5dcc226 100644
              )
              .when(show_tags_spinner, |d| {
                  d.child(
-@@ -262,7 +262,7 @@ impl SidebarPaneView {
+@@ -262,7 +245,7 @@ impl SidebarPaneView {
                          .child(ctx.svg_spinner(("tags_spinner", repo_id.0), ctx.icon_muted, 12.0)),
                  )
              })
 -            .gitcomet_tooltip(theme, "Tags (Right-click for actions)".into())
-+            .gitcomet_tooltip(theme, "标签（右键查看更多操作）".into())
++            .gitcomet_tooltip(theme, "标签（点击展开/收起，右键查看更多）".into())
              .on_activate(
                  false,
                  ctx.header_activation,
-@@ -418,7 +418,7 @@ impl SidebarPaneView {
+@@ -270,11 +253,7 @@ impl SidebarPaneView {
+                     if !e.standard_click() || e.click_count() != 1 {
+                         return;
+                     }
+-                    if is_collapsed_popover {
+-                        this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+-                    } else {
+-                        this.navigate_sidebar_row(ix, cx);
+-                    }
++                    this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+                 }),
+             )
+             .on_pointer_click(
+@@ -380,7 +359,6 @@ impl SidebarPaneView {
+         } = slot;
+         let theme = ctx.theme;
+         let repo_id = ctx.repo_id;
+-        let is_collapsed_popover = ctx.is_collapsed_popover;
+         let show_worktrees_spinner = this.active_repo().is_some_and(|r| {
+             r.worktrees_in_flight > 0
+                 || matches!(r.worktrees, Loadable::Loading)
+@@ -405,9 +383,7 @@ impl SidebarPaneView {
+             .items_center()
+             .gap(ctx.gap())
+             .interactive_row(row_style, row_state)
+-            .when(is_collapsed_popover, |row| {
+-                row.child(ctx.tree_toggle_slot(Some(collapsed)))
+-            })
++            .child(ctx.tree_toggle_slot(Some(collapsed)))
+             .child(ctx.tree_icon_slot(WORKTREE_ICON_PATH, ctx.icon_primary, BRANCH_TREE_ICON_PX))
+             .child(
+                 div()
+@@ -418,7 +394,7 @@ impl SidebarPaneView {
                      .whitespace_nowrap()
                      .font_weight(FontWeight::MEDIUM)
                      .text_color(theme.colors.foreground.primary)
@@ -6991,16 +7262,48 @@ index 0c5b2f0..5dcc226 100644
              )
              .when(show_worktrees_spinner, |d| {
                  d.child(
-@@ -431,7 +431,7 @@ impl SidebarPaneView {
+@@ -431,7 +407,7 @@ impl SidebarPaneView {
                          )),
                  )
              })
 -            .gitcomet_tooltip(theme, "Worktrees (Add / Refresh / Open / Remove)".into())
-+            .gitcomet_tooltip(theme, "工作树（新建 / 刷新 / 打开 / 移除）".into())
++            .gitcomet_tooltip(theme, "工作树（点击展开/收起，右键新建/刷新/移除）".into())
              .on_activate(
                  false,
                  ctx.header_activation,
-@@ -516,7 +516,7 @@ impl SidebarPaneView {
+@@ -439,11 +415,7 @@ impl SidebarPaneView {
+                     if !e.standard_click() || e.click_count() != 1 {
+                         return;
+                     }
+-                    if is_collapsed_popover {
+-                        this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+-                    } else {
+-                        this.navigate_sidebar_row(ix, cx);
+-                    }
++                    this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+                 }),
+             )
+             .on_pointer_click(
+@@ -480,7 +452,6 @@ impl SidebarPaneView {
+         } = slot;
+         let theme = ctx.theme;
+         let repo_id = ctx.repo_id;
+-        let is_collapsed_popover = ctx.is_collapsed_popover;
+         let show_submodules_spinner = this
+             .active_repo()
+             .is_some_and(|r| matches!(r.submodules, Loadable::Loading));
+@@ -503,9 +474,7 @@ impl SidebarPaneView {
+             .items_center()
+             .gap(ctx.gap())
+             .interactive_row(row_style, row_state)
+-            .when(is_collapsed_popover, |row| {
+-                row.child(ctx.tree_toggle_slot(Some(collapsed)))
+-            })
++            .child(ctx.tree_toggle_slot(Some(collapsed)))
+             .child(ctx.tree_icon_slot("icons/box.svg", ctx.icon_primary, BRANCH_TREE_ICON_PX))
+             .child(
+                 div()
+@@ -516,7 +485,7 @@ impl SidebarPaneView {
                      .whitespace_nowrap()
                      .font_weight(FontWeight::MEDIUM)
                      .text_color(theme.colors.foreground.primary)
@@ -7009,16 +7312,29 @@ index 0c5b2f0..5dcc226 100644
              )
              .when(show_submodules_spinner, |d| {
                  d.child(
-@@ -529,7 +529,7 @@ impl SidebarPaneView {
+@@ -529,7 +498,7 @@ impl SidebarPaneView {
                          )),
                  )
              })
 -            .gitcomet_tooltip(theme, "Submodules (Add / Update / Open / Remove)".into())
-+            .gitcomet_tooltip(theme, "子模块（添加 / 更新 / 打开 / 移除）".into())
++            .gitcomet_tooltip(theme, "子模块（点击展开/收起，右键添加/更新/移除）".into())
              .on_activate(
                  false,
                  ctx.header_activation,
-@@ -623,9 +623,9 @@ impl SidebarPaneView {
+@@ -537,11 +506,7 @@ impl SidebarPaneView {
+                     if !e.standard_click() || e.click_count() != 1 {
+                         return;
+                     }
+-                    if is_collapsed_popover {
+-                        this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+-                    } else {
+-                        this.navigate_sidebar_row(ix, cx);
+-                    }
++                    this.toggle_active_repo_collapse_key(collapse_key.clone(), cx);
+                 }),
+             )
+             .on_pointer_click(
+@@ -623,9 +588,9 @@ impl SidebarPaneView {
                      .gitcomet_tooltip(
                          theme,
                          if remote_in_history_focus {
@@ -7030,6 +7346,59 @@ index 0c5b2f0..5dcc226 100644
                          }
                          .into(),
                      )
+@@ -669,11 +634,7 @@ impl SidebarPaneView {
+                         false,
+                         controls::ControlActivation::Nested,
+                         cx.listener(move |this, _, _, cx| {
+-                            if stuck {
+-                                this.navigate_sidebar_row(ix, cx);
+-                            } else {
+-                                this.toggle_active_repo_collapse_key(key.clone(), cx);
+-                            }
++                            this.toggle_active_repo_collapse_key(key.clone(), cx);
+                         }),
+                     )
+                     .into_any_element()
+@@ -911,11 +872,7 @@ impl SidebarPaneView {
+                         false,
+                         controls::ControlActivation::Nested,
+                         cx.listener(move |this, _, _, cx| {
+-                            if stuck {
+-                                this.navigate_sidebar_row(ix, cx);
+-                            } else {
+-                                this.toggle_active_repo_collapse_key(key.clone(), cx);
+-                            }
++                            this.toggle_active_repo_collapse_key(key.clone(), cx);
+                         }),
+                     )
+                     .into_any_element()
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/sidebar/mod.rs b/crates/gitcomet-ui-gpui/src/view/rows/sidebar/mod.rs
+index 180ca6a..809933b 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/sidebar/mod.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/sidebar/mod.rs
+@@ -26,7 +26,7 @@ pub(in crate::view) fn sidebar_row_background(
+     row: &BranchSidebarRow,
+     stuck: bool,
+ ) -> gpui::Rgba {
+-    match surface {
++    let base = match surface {
+         SidebarRowSurface::Rail => theme.colors.surface.raised,
+         SidebarRowSurface::Pins => theme.colors.surface.panel,
+         _ if !stuck
+@@ -39,7 +39,13 @@ pub(in crate::view) fn sidebar_row_background(
+         }
+         _ if crate::view::sidebar_sticky::header_key(row).is_some() => theme.colors.surface.panel,
+         _ => theme.colors.surface.chrome,
++    };
++    if theme.has_translucent_backdrop()
++        && (stuck || matches!(surface, SidebarRowSurface::Sticky { .. } | SidebarRowSurface::Pins))
++    {
++        return with_alpha(base, if theme.is_dark { 0.96 } else { 0.97 });
+     }
++    base
+ }
+ 
+ /// Row height of every continuous list in the sidebar. The tabs swap lists in
 diff --git a/crates/gitcomet-ui-gpui/src/view/settings_window/appearance.rs b/crates/gitcomet-ui-gpui/src/view/settings_window/appearance.rs
 index 75f4891..946db09 100644
 --- a/crates/gitcomet-ui-gpui/src/view/settings_window/appearance.rs
@@ -9715,6 +10084,69 @@ index 6d19d3b..5dade1f 100644
                  .style(components::ButtonStyle::Danger)
                  .start_slot(trash())
                  .on_click(theme, cx, move |this, _e, _window, cx| {
+diff --git a/crates/gitcomet-ui-gpui/src/view/sidebar_presentation.rs b/crates/gitcomet-ui-gpui/src/view/sidebar_presentation.rs
+index 5c3947c..f76c8b8 100644
+--- a/crates/gitcomet-ui-gpui/src/view/sidebar_presentation.rs
++++ b/crates/gitcomet-ui-gpui/src/view/sidebar_presentation.rs
+@@ -72,6 +72,7 @@ pub(in crate::view) struct SidebarPresentation {
+ #[derive(Default)]
+ pub(in crate::view) struct SidebarPresentationCache {
+     branch_rows: Option<BranchSidebarCache>,
++    branch_rows_always_expanded: bool,
+     tag_rows: branch_sidebar::SortedTagRows,
+     worktree_badges: Option<WorktreeBadgeCache>,
+     search: Option<Rc<SidebarSearch>>,
+@@ -368,17 +369,24 @@ pub(in crate::view) fn build_sidebar_presentation_scoped(
+         .get(&repo.spec.workdir)
+         .unwrap_or(&empty);
+ 
+-    // Search temporarily reveals ancestors without changing saved collapse state.
++    // Search or rail-flyout scope temporarily reveals collapsed sections without
++    // mutating saved collapse state.
++    let always_expanded = scope.is_some() || !search.matcher.is_empty();
+     let collapsed_items = if search.matcher.is_empty() {
+         collapsed_items
+     } else {
+         &empty
+     };
++    if cache.branch_rows_always_expanded != always_expanded {
++        cache.branch_rows = None;
++        cache.branch_rows_always_expanded = always_expanded;
++    }
+     let tree = branch_sidebar_rows_cached(
+         &mut cache.branch_rows,
+         &mut cache.tag_rows,
+         repo,
+         collapsed_items,
++        always_expanded,
+     );
+     let contributed = contributed.filter(|contributed| !contributed.is_empty());
+     // The base tree already tracks content, including identical repo refreshes.
+@@ -852,6 +860,7 @@ fn branch_sidebar_rows_cached(
+     tag_rows: &mut branch_sidebar::SortedTagRows,
+     repo: &RepoState,
+     collapsed_items: &BTreeSet<String>,
++    always_expanded: bool,
+ ) -> Rc<[BranchSidebarRow]> {
+     let fingerprint = BranchSidebarFingerprint::from_repo(repo);
+     if let Some(rows) = branch_sidebar_cache_lookup(cache, repo.id, fingerprint) {
+@@ -880,8 +889,14 @@ fn branch_sidebar_rows_cached(
+         return rows;
+     }
+ 
+-    let rows: Rc<[BranchSidebarRow]> =
+-        branch_sidebar::expanded_sidebar_rows(repo, collapsed_items, "", tag_rows).into();
++    let rows: Rc<[BranchSidebarRow]> = branch_sidebar::expanded_sidebar_rows_with_mode(
++        repo,
++        collapsed_items,
++        "",
++        always_expanded,
++        tag_rows,
++    )
++    .into();
+ 
+     branch_sidebar_cache_store(
+         cache,
 diff --git a/crates/gitcomet-ui-gpui/src/view/splash.rs b/crates/gitcomet-ui-gpui/src/view/splash.rs
 index a3372d7..387b0c8 100644
 --- a/crates/gitcomet-ui-gpui/src/view/splash.rs
@@ -10709,22 +11141,88 @@ index 90d3d95..3b70a61 100644
          .render(theme, scale, cx, move |this, index, window, cx| {
              let mode = if index == 0 {
 diff --git a/crates/gitcomet-ui-terminal/src/backend.rs b/crates/gitcomet-ui-terminal/src/backend.rs
-index 3e37ac3..915218b 100644
+index 3e37ac3..4701cba 100644
 --- a/crates/gitcomet-ui-terminal/src/backend.rs
 +++ b/crates/gitcomet-ui-terminal/src/backend.rs
-@@ -249,7 +249,7 @@ pub fn spawn_alacritty_terminal(
+@@ -242,14 +242,69 @@ impl PtySender {
+     }
+ }
+ 
++fn login_shell_args(shell_program: &std::path::Path) -> Vec<String> {
++    #[cfg(unix)]
++    {
++        let name = shell_program
++            .file_name()
++            .and_then(|s| s.to_str())
++            .unwrap_or("")
++            .to_ascii_lowercase();
++        if matches!(
++            name.as_str(),
++            "zsh" | "bash" | "fish" | "sh" | "ksh" | "dash" | "tcsh" | "csh"
++        ) {
++            return vec!["-l".to_string()];
++        }
++        Vec::new()
++    }
++    #[cfg(not(unix))]
++    {
++        let _ = shell_program;
++        Vec::new()
++    }
++}
++
++#[cfg(unix)]
++fn enriched_terminal_path() -> Option<String> {
++    let mut dirs: Vec<String> = std::env::var("PATH")
++        .unwrap_or_default()
++        .split(':')
++        .filter(|s| !s.trim().is_empty())
++        .map(ToOwned::to_owned)
++        .collect();
++    let mut extra: Vec<std::path::PathBuf> = vec![
++        std::path::PathBuf::from("/opt/homebrew/bin"),
++        std::path::PathBuf::from("/opt/homebrew/sbin"),
++        std::path::PathBuf::from("/usr/local/bin"),
++        std::path::PathBuf::from("/usr/local/sbin"),
++    ];
++    if let Ok(home) = std::env::var("HOME") {
++        let home_path = std::path::PathBuf::from(home);
++        extra.push(home_path.join(".local/bin"));
++        extra.push(home_path.join(".cargo/bin"));
++        extra.push(home_path.join(".bun/bin"));
++    }
++    for dir in extra {
++        if dir.is_dir() {
++            let s = dir.to_string_lossy().to_string();
++            if !dirs.iter().any(|existing| existing == &s) {
++                dirs.push(s);
++            }
++        }
++    }
++    (!dirs.is_empty()).then(|| dirs.join(":"))
++}
++
+ pub fn spawn_alacritty_terminal(
+     shell_program: &std::path::Path,
+     workdir: &std::path::Path,
+     window_id: u64,
  ) -> Result<SpawnedAlacTerminal, String> {
      let shell_program_str = shell_program.to_string_lossy().to_string();
++    let shell_args = login_shell_args(shell_program);
  
 -    let env: Vec<(String, String)> = vec![
 +    let mut env: Vec<(String, String)> = vec![
          ("TERM".to_string(), "xterm-256color".to_string()),
          ("COLORTERM".to_string(), "truecolor".to_string()),
          (
-@@ -263,6 +263,19 @@ pub fn spawn_alacritty_terminal(
+@@ -263,11 +318,28 @@ pub fn spawn_alacritty_terminal(
              gitcomet_base::identity::current().version().to_string(),
          ),
      ];
++    #[cfg(unix)]
++    if let Some(path_val) = enriched_terminal_path() {
++        env.push(("PATH".to_string(), path_val));
++    }
 +    // Guarantee UTF-8 locale when launched from macOS Finder / .app bundles where LANG is unset.
 +    let lang_missing = std::env::var("LANG")
 +        .map(|v| v.trim().is_empty() || matches!(v.trim(), "C" | "POSIX"))
@@ -10741,7 +11239,13 @@ index 3e37ac3..915218b 100644
  
      let (events_tx, events_rx) = smol::channel::unbounded();
  
-@@ -820,6 +833,11 @@ pub(super) fn build_alacritty_row(
+     let pty_options = tty::Options {
+-        shell: Some(tty::Shell::new(shell_program_str, Vec::<String>::new())),
++        shell: Some(tty::Shell::new(shell_program_str, shell_args)),
+         working_directory: Some(workdir.to_path_buf()),
+         drain_on_exit: true,
+         #[cfg(target_os = "windows")]
+@@ -820,6 +892,11 @@ pub(super) fn build_alacritty_row(
          prev_had_extras = matches!(cell.cell.zerowidth(), Some(chars) if !chars.is_empty());
  
          let style = alacritty_cell_style(&cell.cell, &palette);
@@ -10753,7 +11257,7 @@ index 3e37ac3..915218b 100644
  
          if let Some(ref bg_color) = style.bg {
              if let Some(last) = background_rects.last_mut()
-@@ -827,12 +845,12 @@ pub(super) fn build_alacritty_row(
+@@ -827,12 +904,12 @@ pub(super) fn build_alacritty_row(
                  && last.col + last.num_cells as i32 == col as i32
                  && last.color == *bg_color
              {

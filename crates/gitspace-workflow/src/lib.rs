@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use chrono::Local;
 use gitspace_workspace::{
-    CreateWorktreeRequest, WorkflowConfigRule, WorkspaceConfig, create_worktree_from_branch,
+    CreateWorktreeRequest, TaskAggregationRule, WorkflowConfigRule, WorkspaceConfig,
+    count_commits_ahead_of_base, create_worktree_from_branch, extract_task_identity_with_rule,
     git_cmd::run_git, praxis_acceptance_label_zh, praxis_status_label_zh, read_praxis_snapshot,
     run_worktree_setup_commands, sync_local_templates,
 };
@@ -130,6 +131,12 @@ pub struct WorkflowRequirement {
     pub worktrees: Vec<WorktreeBindingRecord>,
     #[serde(default)]
     pub artifacts: Vec<WorkflowArtifact>,
+    /// Count of matched live worktrees currently present on disk.
+    #[serde(default)]
+    pub live_worktree_count: usize,
+    /// Total commits across matched live worktrees ahead of their template/base branches.
+    #[serde(default)]
+    pub ahead_commits: usize,
 }
 
 /// Input payload for creating a new requirement.
@@ -561,6 +568,8 @@ impl WorkflowStore {
                         updated_at: r.get(14)?,
                         worktrees: Vec::new(),
                         artifacts: Vec::new(),
+                        live_worktree_count: 0,
+                        ahead_commits: 0,
                     })
                 },
             )
@@ -570,6 +579,11 @@ impl WorkflowStore {
             return Ok(None);
         };
         req.worktrees = self.list_worktrees_for_req(&req.req_id)?;
+        req.live_worktree_count = req
+            .worktrees
+            .iter()
+            .filter(|w| w.worktree_path.is_dir())
+            .count();
         req.artifacts = self.list_artifacts_for_req(&req.req_id)?;
         Ok(Some(req))
     }
@@ -733,6 +747,15 @@ impl WorkflowStore {
         })
     }
 
+    fn update_status_silently(&self, req_id: &str, new_status: &str) -> Result<()> {
+        let now = Local::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE requirements SET status = ?1, updated_at = ?2 WHERE req_id = ?3",
+            params![new_status, now, req_id],
+        )?;
+        Ok(())
+    }
+
     fn record_event(&self, req_id: &str, event_type: &str, detail: &str) -> Result<()> {
         let now = Local::now().to_rfc3339();
         self.conn.execute(
@@ -748,7 +771,133 @@ impl WorkflowStore {
     }
 }
 
-/// Merge native `workflow.db` requirements with optional read-only legacy `.praxis/workspace.db` records.
+#[derive(Debug, Clone)]
+struct LiveDiscoveredWorktree {
+    req_id: String,
+    title: String,
+    repo_id: String,
+    worktree_path: PathBuf,
+    branch: String,
+    base_branch: String,
+}
+
+fn discover_live_worktrees_by_req(
+    ws: &WorkspaceConfig,
+    rule: &WorkflowConfigRule,
+) -> HashMap<String, Vec<LiveDiscoveredWorktree>> {
+    let mut agg_rule = TaskAggregationRule::default();
+    if !rule.branch_prefix.is_empty() {
+        agg_rule.branch_prefix = rule.branch_prefix.clone();
+    }
+    if !rule.slug_delimiter.is_empty() {
+        agg_rule.id_delimiter = rule.slug_delimiter.clone();
+    }
+    if !rule.req_id_prefix.is_empty() {
+        agg_rule.req_id_prefix = rule.req_id_prefix.clone();
+    }
+
+    let mut by_req: HashMap<String, Vec<LiveDiscoveredWorktree>> = HashMap::new();
+    let wt_root = if rule.worktree_root.trim().is_empty() {
+        ws.worktree_root.clone()
+    } else {
+        ws.root_dir.join(rule.worktree_root.trim())
+    };
+    let canon_wt_root = fs::canonicalize(&wt_root).unwrap_or_else(|_| wt_root.clone());
+
+    for repo in &ws.repositories {
+        if !repo.abs_path.is_dir() {
+            continue;
+        }
+        let Ok(raw) = run_git(&repo.abs_path, &["worktree", "list", "--porcelain"]) else {
+            continue;
+        };
+        let main_canon = fs::canonicalize(&repo.abs_path).unwrap_or_else(|_| repo.abs_path.clone());
+        let tpl_prefix = canon_wt_root.join(".templates");
+
+        let mut cur_path: Option<PathBuf> = None;
+        let mut cur_branch: Option<String> = None;
+        let mut flush = |path: &mut Option<PathBuf>, branch: &mut Option<String>| {
+            let Some(p) = path.take() else {
+                *branch = None;
+                return;
+            };
+            let b = branch.take();
+            if !p.is_dir() {
+                return;
+            }
+            let p_canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if p_canon == main_canon || p_canon.starts_with(&tpl_prefix) {
+                return;
+            }
+            let id_opt = extract_task_identity_with_rule(&wt_root, &p, b.as_deref(), &agg_rule)
+                .or_else(|| {
+                    extract_task_identity_with_rule(&canon_wt_root, &p_canon, b.as_deref(), &agg_rule)
+                })
+                .or_else(|| {
+                    let br = b.as_deref()?;
+                    let stripped = if !agg_rule.branch_prefix.is_empty() {
+                        br.strip_prefix(&agg_rule.branch_prefix)?
+                    } else {
+                        br
+                    };
+                    let (req_id, title) = if !agg_rule.id_delimiter.is_empty() {
+                        stripped
+                            .split_once(&agg_rule.id_delimiter)
+                            .map(|(a, b)| (a.to_string(), b.to_string()))
+                            .unwrap_or_else(|| (stripped.to_string(), stripped.to_string()))
+                    } else {
+                        (stripped.to_string(), stripped.to_string())
+                    };
+                    if !agg_rule.req_id_prefix.is_empty()
+                        && !req_id.starts_with(&agg_rule.req_id_prefix)
+                    {
+                        return None;
+                    }
+                    Some((stripped.to_string(), req_id, title, p.clone()))
+                });
+
+            if let Some((_key, req_id, title, _task_dir)) = id_opt {
+                let base_branch = repo
+                    .default_branch
+                    .clone()
+                    .or_else(|| repo.template_branches.first().cloned())
+                    .unwrap_or_default();
+                by_req
+                    .entry(req_id.clone())
+                    .or_default()
+                    .push(LiveDiscoveredWorktree {
+                        req_id,
+                        title,
+                        repo_id: repo.id.clone(),
+                        worktree_path: p,
+                        branch: b.unwrap_or_default(),
+                        base_branch,
+                    });
+            }
+        };
+
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                flush(&mut cur_path, &mut cur_branch);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("worktree ") {
+                cur_path = Some(PathBuf::from(rest.trim()));
+            } else if let Some(rest) = line.strip_prefix("branch ") {
+                let short = rest.trim().strip_prefix("refs/heads/").unwrap_or(rest.trim());
+                cur_branch = Some(short.to_string());
+            }
+        }
+        flush(&mut cur_path, &mut cur_branch);
+    }
+
+    by_req
+}
+
+/// Merge native `workflow.db` requirements with optional read-only legacy `.praxis/workspace.db` records,
+/// reconcile live on-disk worktrees & commit counts, and apply automatic status rules:
+/// - No matched live worktree -> `completed` ("已完成", unless `cancelled`)
+/// - Has matched live worktree(s) with commits ahead of base -> `verifying` ("验收中")
 pub fn list_merged_requirements(
     store: &WorkflowStore,
     ws: &WorkspaceConfig,
@@ -813,8 +962,129 @@ pub fn list_merged_requirements(
                         updated_at: preq.updated_at,
                         worktrees,
                         artifacts: Vec::new(),
+                        live_worktree_count: 0,
+                        ahead_commits: 0,
                     },
                 );
+            }
+        }
+    }
+
+    // Cross-check live on-disk git worktrees across all repositories in this workspace.
+    let mut live_discovered = discover_live_worktrees_by_req(ws, rule);
+    let now_rfc = Local::now().to_rfc3339();
+
+    for (req_id, discovered_list) in live_discovered.iter() {
+        if !by_id.contains_key(req_id) {
+            if let Some(first) = discovered_list.first() {
+                by_id.insert(
+                    req_id.clone(),
+                    WorkflowRequirement {
+                        req_id: req_id.clone(),
+                        workspace_id: ws.id.clone(),
+                        short_name: first.title.clone(),
+                        title: first.title.clone(),
+                        status: "in_progress".to_string(),
+                        status_label_zh: praxis_status_label_zh("in_progress").to_string(),
+                        description: String::new(),
+                        systems: vec![ws.id.clone()],
+                        domains: Vec::new(),
+                        constraints: Vec::new(),
+                        plan_steps: Vec::new(),
+                        acceptance_status: "awaiting_manual_acceptance".to_string(),
+                        acceptance_label_zh: praxis_acceptance_label_zh(
+                            "awaiting_manual_acceptance",
+                        )
+                        .to_string(),
+                        acceptance_note: String::new(),
+                        source: "worktree_scan".to_string(),
+                        created_at: now_rfc.clone(),
+                        updated_at: now_rfc.clone(),
+                        worktrees: Vec::new(),
+                        artifacts: Vec::new(),
+                        live_worktree_count: 0,
+                        ahead_commits: 0,
+                    },
+                );
+            }
+        }
+    }
+
+    // Reconcile live worktrees, commit ahead count, and derived lifecycle status.
+    for req in by_id.values_mut() {
+        let mut live_wts: Vec<WorktreeBindingRecord> = Vec::new();
+        let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+        for wt in req.worktrees.drain(..) {
+            if wt.worktree_path.is_dir() {
+                let canon =
+                    fs::canonicalize(&wt.worktree_path).unwrap_or_else(|_| wt.worktree_path.clone());
+                if seen_paths.insert(canon) {
+                    live_wts.push(wt);
+                }
+            }
+        }
+
+        if let Some(extra_list) = live_discovered.remove(&req.req_id) {
+            for live in extra_list {
+                let canon = fs::canonicalize(&live.worktree_path)
+                    .unwrap_or_else(|_| live.worktree_path.clone());
+                if seen_paths.insert(canon) {
+                    live_wts.push(WorktreeBindingRecord {
+                        id: format!("scan-{}-{}", live.req_id, live.repo_id),
+                        req_id: live.req_id,
+                        repo_id: live.repo_id,
+                        worktree_path: live.worktree_path,
+                        branch: live.branch,
+                        base_branch: live.base_branch,
+                        base_revision: None,
+                        local_files: Vec::new(),
+                        setup_status: "live_scan".to_string(),
+                        created_at: now_rfc.clone(),
+                    });
+                }
+            }
+        }
+
+        let mut total_ahead = 0usize;
+        for wt in &live_wts {
+            let repo_cfg = ws.find_repo(&wt.repo_id);
+            let local_tpl = repo_cfg.and_then(|r| r.default_branch.as_deref());
+            let upstream_tpl = repo_cfg
+                .and_then(|r| r.template_branches.first().map(String::as_str))
+                .or_else(|| (!wt.base_branch.is_empty()).then_some(wt.base_branch.as_str()));
+            total_ahead += count_commits_ahead_of_base(
+                &wt.worktree_path,
+                local_tpl,
+                upstream_tpl,
+                wt.base_revision.as_deref(),
+            );
+        }
+
+        req.live_worktree_count = live_wts.len();
+        req.ahead_commits = total_ahead;
+        req.worktrees = live_wts;
+
+        if req.status != "cancelled" {
+            let is_native_record = !matches!(req.source.as_str(), "praxis_legacy" | "worktree_scan");
+            if req.live_worktree_count == 0 {
+                if req.status != "completed" {
+                    req.status = "completed".to_string();
+                    req.status_label_zh = praxis_status_label_zh("completed").to_string();
+                    if is_native_record {
+                        let _ = store.update_status_silently(&req.req_id, "completed");
+                    }
+                }
+            } else if req.ahead_commits > 0 {
+                if !matches!(req.status.as_str(), "completed" | "cancelled" | "verifying") {
+                    req.status = "verifying".to_string();
+                    req.status_label_zh = praxis_status_label_zh("verifying").to_string();
+                    if is_native_record {
+                        let _ = store.update_status_silently(&req.req_id, "verifying");
+                    }
+                }
+            } else {
+                req.status_label_zh = praxis_status_label_zh(&req.status).to_string();
             }
         }
     }
@@ -828,12 +1098,30 @@ pub fn list_merged_requirements(
         .into_values()
         .filter(|r| {
             if let Some(st) = st_filter {
-                if st == "active" {
-                    if matches!(r.status.as_str(), "completed" | "cancelled") {
-                        return false;
+                match st {
+                    "with_worktrees" => {
+                        if r.live_worktree_count == 0 {
+                            return false;
+                        }
                     }
-                } else if r.status != st {
-                    return false;
+                    "active" => {
+                        if matches!(r.status.as_str(), "completed" | "cancelled") {
+                            return false;
+                        }
+                    }
+                    "in_progress" => {
+                        if !matches!(
+                            r.status.as_str(),
+                            "in_progress" | "captured" | "investigating" | "planned" | "implemented"
+                        ) {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        if r.status != st {
+                            return false;
+                        }
+                    }
                 }
             }
             if !q_lower.is_empty() {
@@ -855,8 +1143,9 @@ pub fn list_merged_requirements(
         .collect();
 
     list.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
+        (b.live_worktree_count > 0)
+            .cmp(&(a.live_worktree_count > 0))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
             .then_with(|| b.req_id.cmp(&a.req_id))
     });
     if limit > 0 && list.len() > limit {
@@ -1293,5 +1582,150 @@ local_files = [".env.development"]
             .unwrap();
         let with_art = store.get_native_requirement(&req.req_id).unwrap().unwrap();
         assert_eq!(with_art.artifacts.len(), 1);
+    }
+
+    #[test]
+    fn reconciles_worktree_filter_and_auto_statuses() {
+        let tmp = TempDir::new().unwrap();
+        let ws_root = tmp.path().join("demo");
+        let backend = ws_root.join("svc-backend");
+        init_repo(&backend, "local");
+
+        fs::write(
+            ws_root.join("praxis.toml"),
+            r#"
+schema_version = 3
+
+[workspace]
+id = "demo"
+name = "Demo Workspace"
+worktree_root = ".worktrees"
+
+[[systems]]
+id = "demo"
+name = "Demo"
+
+[[systems.repositories]]
+id = "backend"
+name = "后端"
+kind = "java-maven"
+path = "svc-backend"
+default_branch = "local"
+template_branches = ["develop"]
+"#,
+        )
+        .unwrap();
+
+        let ws = WorkspaceConfig::load_from_dir(&ws_root).unwrap();
+        let store = WorkflowStore::open(&tmp.path().join("workflow.db")).unwrap();
+        let rule = WorkflowConfigRule::default();
+
+        // 1. Requirement with NO worktree -> auto-reconciled to completed ("已完成"), excluded from with_worktrees.
+        let req_no_wt = store
+            .create_requirement(
+                &ws.id,
+                &rule,
+                &BTreeSet::new(),
+                CreateRequirementInput {
+                    req_id: Some("REQ-20261214-001".to_string()),
+                    short_name: "无工作树需求".to_string(),
+                    status: Some("in_progress".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 2. Requirement with live worktree & 0 commits -> stays in_progress ("开发中"), shown in with_worktrees.
+        let req_clean_wt = store
+            .create_requirement(
+                &ws.id,
+                &rule,
+                &BTreeSet::new(),
+                CreateRequirementInput {
+                    req_id: Some("REQ-20261214-002".to_string()),
+                    short_name: "未提交需求".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let out_clean = create_worktrees_for_requirement(
+            &store,
+            &ws,
+            &req_clean_wt.req_id,
+            &["backend".to_string()],
+            &rule,
+            ".praxis/workspace.db",
+            Some(false),
+            Some(false),
+        )
+        .unwrap();
+        assert!(out_clean[0].ok);
+
+        // 3. Requirement with live worktree & 1 commit ahead -> auto-reconciled to verifying ("验收中").
+        let req_committed = store
+            .create_requirement(
+                &ws.id,
+                &rule,
+                &BTreeSet::new(),
+                CreateRequirementInput {
+                    req_id: Some("REQ-20261214-003".to_string()),
+                    short_name: "已提交待验需求".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let out_commit = create_worktrees_for_requirement(
+            &store,
+            &ws,
+            &req_committed.req_id,
+            &["backend".to_string()],
+            &rule,
+            ".praxis/workspace.db",
+            Some(false),
+            Some(false),
+        )
+        .unwrap();
+        assert!(out_commit[0].ok);
+        fs::write(out_commit[0].worktree_path.join("feature.txt"), "done\n").unwrap();
+        run_git(&out_commit[0].worktree_path, &["add", "."]).unwrap();
+        run_git(&out_commit[0].worktree_path, &["commit", "-m", "feat: add work"]).unwrap();
+
+        let with_wt = list_merged_requirements(
+            &store,
+            &ws,
+            &rule,
+            ".praxis/workspace.db",
+            Some("with_worktrees"),
+            None,
+            50,
+        )
+        .unwrap();
+        assert_eq!(with_wt.len(), 2);
+        assert!(with_wt.iter().all(|r| r.live_worktree_count > 0));
+        assert!(!with_wt.iter().any(|r| r.req_id == req_no_wt.req_id));
+
+        let clean_entry = with_wt.iter().find(|r| r.req_id == req_clean_wt.req_id).unwrap();
+        assert_eq!(clean_entry.status, "in_progress");
+        assert_eq!(clean_entry.ahead_commits, 0);
+
+        let committed_entry = with_wt.iter().find(|r| r.req_id == req_committed.req_id).unwrap();
+        assert_eq!(committed_entry.status, "verifying");
+        assert_eq!(committed_entry.status_label_zh, "验收中");
+        assert_eq!(committed_entry.ahead_commits, 1);
+
+        let all = list_merged_requirements(
+            &store,
+            &ws,
+            &rule,
+            ".praxis/workspace.db",
+            Some("all"),
+            None,
+            50,
+        )
+        .unwrap();
+        let no_wt_entry = all.iter().find(|r| r.req_id == req_no_wt.req_id).unwrap();
+        assert_eq!(no_wt_entry.live_worktree_count, 0);
+        assert_eq!(no_wt_entry.status, "completed");
+        assert_eq!(no_wt_entry.status_label_zh, "已完成");
     }
 }

@@ -17,6 +17,17 @@ mkdir -p "$APP_OUT/Contents/MacOS" "$APP_OUT/Contents/Resources"
 cp "$BIN" "$APP_OUT/Contents/MacOS/gitspace"
 cp "$ICNS" "$APP_OUT/Contents/Resources/GitSpace.icns"
 
+MCP_BIN=""
+if [ -x "$ROOT/target/release/gitspace-mcp" ]; then
+  MCP_BIN="$ROOT/target/release/gitspace-mcp"
+elif [ -x "$ROOT/target/debug/gitspace-mcp" ]; then
+  MCP_BIN="$ROOT/target/debug/gitspace-mcp"
+fi
+if [ -n "$MCP_BIN" ]; then
+  cp "$MCP_BIN" "$APP_OUT/Contents/MacOS/gitspace-mcp"
+  cp "$MCP_BIN" "$ROOT/dist/gitspace-mcp"
+fi
+
 cat > "$APP_OUT/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">

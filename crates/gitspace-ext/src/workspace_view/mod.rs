@@ -62,7 +62,10 @@ use crate::state::{
     gitspace_state, notify_gitspace_changed, open_in_external_app, open_terminal_or_run_command,
     rebuild_codegraph_for, refresh_workspace_for,
 };
-use crate::{AI_REVIEW_VIEW, SETTINGS_WORKFLOW_PAGE, extension_id};
+use crate::{
+    AI_REVIEW_VIEW, ICON_MATRIX_PATH, ICON_WORKSPACE_PATH, SETTINGS_WORKFLOW_PAGE,
+    WORKSPACE_HUB_VIEW, extension_id,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTab {
@@ -245,7 +248,7 @@ impl AiWorkspaceView {
             is_busy: false,
             notice: None,
             pane_drag: None,
-            wf_status_filter: "active".to_string(),
+            wf_status_filter: "with_worktrees".to_string(),
             wf_search_input,
             wf_requirements: Vec::new(),
             wf_selected_req_id: None,
@@ -316,8 +319,12 @@ impl AiWorkspaceView {
                 "plugins" => WorkspaceTab::Plugins,
                 _ => WorkspaceTab::Workflow,
             };
-            if let Some(req_id) = synced_req {
+        }
+        if let Some(req_id) = synced_req {
+            if self.wf_selected_req_id.as_deref() != Some(req_id.as_str()) {
                 self.wf_selected_req_id = Some(req_id);
+                self.wf_preview = None;
+                self.wf_cmd_target_repo = None;
             }
         }
         if open_new {
@@ -612,6 +619,7 @@ impl AiWorkspaceView {
                         this.wf_new_domains_input.update(cx, |i, cx| i.set_text("", cx));
                         this.wf_new_desc_input.update(cx, |i, cx| i.set_text("", cx));
                         this.wf_selected_req_id = Some(created.req_id.clone());
+                        this.wf_status_filter = "all".to_string();
                         this.wf_preview = None;
                         this.notice = Some((
                             true,

@@ -795,6 +795,12 @@ impl Extension for GitSpaceExtension {
     fn register(&self, registrar: &mut Registrar) {
         registrar
             .repository_view(
+                AI_WORKSPACE_VIEW,
+                RepositoryViewDescriptor::new("AI 工作区", ICON_WORKSPACE_PATH, |context, _, cx| {
+                    cx.new(|cx| AiWorkspaceView::new(context, cx)).into()
+                }),
+            )
+            .repository_view(
                 AI_REVIEW_VIEW,
                 RepositoryViewDescriptor::new("智能审阅", ICON_REVIEW_PATH, |context, _, cx| {
                     cx.new(|cx| AiReviewView::new(context, cx)).into()
@@ -804,12 +810,6 @@ impl Extension for GitSpaceExtension {
                 WORKSPACE_HUB_VIEW,
                 RepositoryViewDescriptor::new("聚合工作台", ICON_MATRIX_PATH, |context, _, cx| {
                     cx.new(|cx| WorkspaceHubView::new(context, cx)).into()
-                }),
-            )
-            .repository_view(
-                AI_WORKSPACE_VIEW,
-                RepositoryViewDescriptor::new("AI 工作区", ICON_WORKSPACE_PATH, |context, _, cx| {
-                    cx.new(|cx| AiWorkspaceView::new(context, cx)).into()
                 }),
             )
             .sidebar_tab(

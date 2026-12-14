@@ -15,9 +15,10 @@ impl AiWorkspaceView {
         // Left pane: requirement list
         let mut filter_bar = div().flex().items_center().gap(px(4.0)).flex_wrap();
         for &(code, label) in &[
-            ("active", "活跃"),
+            ("with_worktrees", "有工作树"),
             ("in_progress", "开发中"),
-            ("implemented", "已实现"),
+            ("verifying", "验收中"),
+            ("completed", "已完成"),
             ("all", "全部"),
         ] {
             let active = self.wf_status_filter == code;
@@ -55,23 +56,40 @@ impl AiWorkspaceView {
                     .p_4()
                     .text_size(theme.ui_text(12.0))
                     .text_color(theme.colors.foreground.secondary)
-                    .child("暂无匹配需求，点击上方「+ 新建需求」开始创建跨仓任务。"),
+                    .child(if self.wf_status_filter == "with_worktrees" {
+                        "当前没有匹配工作树的活跃需求（可切换到「全部」查看历史已完成需求，或点击「+ 新建需求」）。"
+                    } else {
+                        "暂无匹配需求，点击上方「+ 新建需求」开始创建跨仓任务。"
+                    }),
             );
         } else {
+            let ws_id_list = ws.config.id.clone();
             for req in &self.wf_requirements {
                 let selected = self.wf_selected_req_id.as_deref() == Some(req.req_id.as_str());
                 let rid = req.req_id.clone();
+                let ws_id_click = ws_id_list.clone();
                 let status_colors = match req.status.as_str() {
                     "in_progress" => theme.colors.status.warning,
-                    "implemented" | "verifying" => theme.colors.status.info,
+                    "verifying" => theme.colors.status.info,
+                    "implemented" => theme.colors.status.info,
                     "completed" => theme.colors.status.success,
                     "cancelled" => theme.colors.status.danger,
                     _ => theme.colors.status.info,
                 };
-                let src_label = if req.source == "praxis_legacy" {
-                    "外部账本"
+                let src_label = match req.source.as_str() {
+                    "praxis_legacy" => "外部账本",
+                    "worktree_scan" => "工作树",
+                    _ => "本地",
+                };
+                let wt_summary = if req.live_worktree_count == 0 {
+                    format!("无工作树 · {src_label}")
+                } else if req.ahead_commits > 0 {
+                    format!(
+                        "{} 个工作树 · ↑{} 提交 · {src_label}",
+                        req.live_worktree_count, req.ahead_commits
+                    )
                 } else {
-                    "本地"
+                    format!("{} 个工作树 · {src_label}", req.live_worktree_count)
                 };
 
                 req_list = req_list.child(
@@ -103,6 +121,10 @@ impl AiWorkspaceView {
                             this.wf_cmd_target_repo = None;
                             this.wf_selected_doc = None;
                             this.wf_selected_doc_preview = None;
+                            this.state_entity.update(cx, |s, cx| {
+                                s.selected_req.insert(ws_id_click.clone(), rid.clone());
+                                cx.notify();
+                            });
                             this.reload_selected_req_docs_async(cx);
                             cx.notify();
                         }))
@@ -141,7 +163,7 @@ impl AiWorkspaceView {
                                 .justify_between()
                                 .text_size(theme.ui_text(10.5))
                                 .text_color(theme.colors.foreground.secondary)
-                                .child(format!("{} 个工作树 · {src_label}", req.worktrees.len()))
+                                .child(wt_summary)
                                 .child(
                                     req.updated_at
                                         .get(..10)
@@ -342,19 +364,116 @@ impl AiWorkspaceView {
             let cur_acc = req.acceptance_status.clone();
             let req_id_review = req.req_id.clone();
             let ws_id_review = ws.config.id.clone();
+            let matched_task = ws
+                .overview
+                .active_tasks
+                .iter()
+                .find(|t| t.req_id == req.req_id);
+            let live_dirty = matched_task.map(|t| t.total_dirty_files).unwrap_or(0);
+            let review_cta_label = if live_dirty > 0 {
+                format!("智能审阅 ({live_dirty}改)")
+            } else {
+                "进入智能审阅".to_string()
+            };
+            let agent_target_dir = req
+                .worktrees
+                .first()
+                .map(|w| w.worktree_path.clone())
+                .unwrap_or_else(|| ws.config.root_dir.clone());
+            let default_agent_name = settings
+                .default_ai_agent()
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "AI 协同".to_string());
 
             let mut header_actions = div()
                 .flex()
                 .items_center()
                 .gap(px(6.0))
                 .flex_wrap()
+                .child(design::compact_action(
+                    "wf_go_review",
+                    Some("icons/eye.svg"),
+                    review_cta_label,
+                    true,
+                    false,
+                    false,
+                    Some("围绕当前需求直接打开跨仓 AI Diff 审阅视图".into()),
+                    theme,
+                    cx,
+                    move |this, _, _, cx| {
+                        this.state_entity.update(cx, |s, cx| {
+                            s.selected_req.insert(ws_id_review.clone(), req_id_review.clone());
+                            cx.notify();
+                        });
+                        notify_gitspace_changed(cx);
+                        if let Ok(cid) = extension_id().contribution(AI_REVIEW_VIEW) {
+                            let _ = this.context.window.navigate(
+                                &this.context.repository,
+                                ViewTarget::Extension(cid),
+                                cx,
+                            );
+                        }
+                    },
+                ))
+                .child(design::compact_action(
+                    "wf_launch_agent_hub",
+                    Some(ICON_WORKSPACE_PATH),
+                    format!("唤起 {default_agent_name}"),
+                    false,
+                    false,
+                    false,
+                    Some("在当前需求工作树中直接启动已配置的 AI Agent".into()),
+                    theme,
+                    cx,
+                    move |this, _, _, cx| {
+                        this.launch_agent_for_dir(agent_target_dir.clone(), cx);
+                    },
+                ))
+                .child(design::compact_action(
+                    "wf_go_hub",
+                    Some(ICON_MATRIX_PATH),
+                    "聚合工作台",
+                    false,
+                    false,
+                    false,
+                    Some("切换到聚合工作台查看多仓分支、发布矩阵与储藏".into()),
+                    theme,
+                    cx,
+                    |this, _, _, cx| {
+                        if let Ok(cid) = extension_id().contribution(WORKSPACE_HUB_VIEW) {
+                            let _ = this.context.window.navigate(
+                                &this.context.repository,
+                                ViewTarget::Extension(cid),
+                                cx,
+                            );
+                        }
+                    },
+                ))
+                .child(design::compact_action(
+                    "wf_go_history",
+                    Some("icons/history.svg"),
+                    "提交历史",
+                    false,
+                    false,
+                    false,
+                    Some("切换到当前仓的提交历史分支图".into()),
+                    theme,
+                    cx,
+                    |this, _, _, cx| {
+                        let _ = this.context.window.navigate(
+                            &this.context.repository,
+                            ViewTarget::History,
+                            cx,
+                        );
+                    },
+                ))
                 .child(design::dropdown_trigger(
                     "wf_status_drop",
                     Some("icons/git_commit.svg"),
                     req.status_label_zh.clone(),
                     None,
                     false,
-                    "点击更新需求生命周期状态",
+                    "点击更新需求生命周期状态（无工作树自动置已完成；有提交自动置验收中）",
                     theme,
                     cx,
                     move |this, _, bounds, _, cx| {
@@ -382,31 +501,6 @@ impl AiWorkspaceView {
                             bounds,
                             cx,
                         );
-                    },
-                ))
-                .child(design::compact_action(
-                    "wf_go_review",
-                    Some("icons/eye.svg"),
-                    "进入智能审阅",
-                    true,
-                    false,
-                    false,
-                    Some("打开该需求的跨仓 AI Diff 审阅视图".into()),
-                    theme,
-                    cx,
-                    move |this, _, _, cx| {
-                        this.state_entity.update(cx, |s, cx| {
-                            s.selected_req.insert(ws_id_review.clone(), req_id_review.clone());
-                            cx.notify();
-                        });
-                        notify_gitspace_changed(cx);
-                        if let Ok(cid) = extension_id().contribution(AI_REVIEW_VIEW) {
-                            let _ = this.context.window.navigate(
-                                &this.context.repository,
-                                ViewTarget::Extension(cid),
-                                cx,
-                            );
-                        }
                     },
                 ));
 

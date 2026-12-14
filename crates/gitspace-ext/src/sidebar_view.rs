@@ -220,16 +220,39 @@ impl WorkspaceSidebarView {
         &'a self,
         task: &'a TaskGroup,
     ) -> (String, Option<String>, Option<String>, bool) {
+        let derive_status = |raw: Option<String>, label: Option<String>| {
+            if task.repos.is_empty() {
+                if raw.as_deref() != Some("cancelled") {
+                    return (
+                        Some("completed".to_string()),
+                        Some(praxis_status_label_zh("completed").to_string()),
+                    );
+                }
+            } else if task.total_ahead_commits > 0
+                && !matches!(raw.as_deref(), Some("completed" | "cancelled"))
+            {
+                return (
+                    Some("verifying".to_string()),
+                    Some(praxis_status_label_zh("verifying").to_string()),
+                );
+            }
+            (raw, label)
+        };
+
         if let Some(ov) = self.native_overlay.get(&task.req_id) {
             let title = if ov.title.trim().is_empty() {
                 task.title.clone()
             } else {
                 ov.title.clone()
             };
-            let st_label = praxis_status_label_zh(&ov.status).to_string();
+            let (st_raw, st_label) = derive_status(
+                Some(ov.status.clone()),
+                Some(praxis_status_label_zh(&ov.status).to_string()),
+            );
             let pending_acc = ov.acceptance_status == "pending"
-                || ov.acceptance_status == "pending_acceptance";
-            return (title, Some(ov.status.clone()), Some(st_label), pending_acc);
+                || ov.acceptance_status == "pending_acceptance"
+                || st_raw.as_deref() == Some("verifying");
+            return (title, st_raw, st_label, pending_acc);
         }
         let title = if task.title.trim().is_empty() {
             task.req_id.clone()
@@ -237,18 +260,23 @@ impl WorkspaceSidebarView {
             task.title.clone()
         };
         if let Some(ref p) = task.praxis {
+            let (st_raw, st_label) = derive_status(
+                Some(p.status.clone()),
+                Some(p.status_label_zh.clone()),
+            );
             let pending_acc = p
                 .acceptance_label_zh
                 .as_deref()
-                .is_some_and(|a| a.contains("待"));
-            (
-                title,
-                Some(p.status.clone()),
-                Some(p.status_label_zh.clone()),
-                pending_acc,
-            )
+                .is_some_and(|a| a.contains("待"))
+                || st_raw.as_deref() == Some("verifying");
+            (title, st_raw, st_label, pending_acc)
         } else {
-            (title, None, None, false)
+            let (st_raw, st_label) = derive_status(
+                Some("in_progress".to_string()),
+                Some(praxis_status_label_zh("in_progress").to_string()),
+            );
+            let pending_acc = st_raw.as_deref() == Some("verifying");
+            (title, st_raw, st_label, pending_acc)
         }
     }
 
@@ -729,6 +757,25 @@ impl WorkspaceSidebarView {
 
         let mut items = vec![HostedMenuItem::Header(format!("需求 · {}", task.req_id).into())];
 
+        let st_ai = state_e.clone();
+        let ws_ai = ws_id.clone();
+        let win_ai = win.clone();
+        let repo_ai = repo.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("在 AI 工作区中打开（中心视图）", move |cx| {
+                st_ai.update(cx, |s, cx| {
+                    s.selected_req.insert(ws_ai.clone(), req_id_ai.clone());
+                    s.pending_workspace_tab = Some("workflow");
+                    cx.notify();
+                });
+                notify_gitspace_changed(cx);
+                if let Ok(cid) = extension_id().contribution(AI_WORKSPACE_VIEW) {
+                    let _ = win_ai.navigate(&repo_ai, ViewTarget::Extension(cid), cx);
+                }
+            }))
+            .with_icon(ICON_WORKSPACE_PATH),
+        );
+
         let st_rev = state_e.clone();
         let ws_rev = ws_id.clone();
         let win_rev = win.clone();
@@ -745,25 +792,6 @@ impl WorkspaceSidebarView {
                 }
             }))
             .with_icon(ICON_REVIEW_PATH),
-        );
-
-        let st_ai = state_e.clone();
-        let ws_ai = ws_id.clone();
-        let win_ai = win.clone();
-        let repo_ai = repo.clone();
-        items.push(
-            HostedMenuItem::action(HostedAction::new("在 AI 工作区查看详情与命令", move |cx| {
-                st_ai.update(cx, |s, cx| {
-                    s.selected_req.insert(ws_ai.clone(), req_id_ai.clone());
-                    s.pending_workspace_tab = Some("workflow");
-                    cx.notify();
-                });
-                notify_gitspace_changed(cx);
-                if let Ok(cid) = extension_id().contribution(AI_WORKSPACE_VIEW) {
-                    let _ = win_ai.navigate(&repo_ai, ViewTarget::Extension(cid), cx);
-                }
-            }))
-            .with_icon(ICON_WORKSPACE_PATH),
         );
 
         let vw_edit = view_weak;
@@ -1052,17 +1080,17 @@ impl Render for WorkspaceSidebarView {
                     .items_center()
                     .gap(px(4.0))
                     .child(nav_btn(
-                        "gs_sb_nav_review",
-                        ICON_REVIEW_PATH,
-                        "审阅",
-                        AI_REVIEW_VIEW,
-                        cx,
-                    ))
-                    .child(nav_btn(
                         "gs_sb_nav_aiws",
                         ICON_WORKSPACE_PATH,
                         "AI工作区",
                         AI_WORKSPACE_VIEW,
+                        cx,
+                    ))
+                    .child(nav_btn(
+                        "gs_sb_nav_review",
+                        ICON_REVIEW_PATH,
+                        "审阅",
+                        AI_REVIEW_VIEW,
                         cx,
                     ))
                     .child(nav_btn(
@@ -1446,6 +1474,13 @@ impl Render for WorkspaceSidebarView {
                                     .text_ellipsis()
                                     .child(primary_text),
                             )
+                            .when(task.total_ahead_commits > 0, |d| {
+                                d.child(design::semantic_pill(
+                                    format!("↑{}", task.total_ahead_commits),
+                                    theme.colors.status.info,
+                                    theme,
+                                ))
+                            })
                             .when(task.total_dirty_files > 0, |d| {
                                 d.child(design::semantic_pill(
                                     format!("{}改", task.total_dirty_files),
@@ -1627,7 +1662,7 @@ impl Render for WorkspaceSidebarView {
                                 )
                                 .child(
                                     div()
-                                        .id(format!("gs_sb_req_to_ws_{idx}"))
+                                        .id(format!("gs_sb_req_to_rev_{idx}"))
                                         .px(px(6.0))
                                         .h(px(20.0))
                                         .rounded(px(4.0))
@@ -1642,16 +1677,16 @@ impl Render for WorkspaceSidebarView {
                                         .text_size(theme.ui_text(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.colors.accent.foreground)
-                                        .child("工作区 ↗")
+                                        .child("审阅 ↗")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.state.update(cx, |s, cx| {
                                                 s.selected_req
                                                     .insert(ws_ai.clone(), req_ai.clone());
-                                                s.pending_workspace_tab = Some("workflow");
                                                 cx.notify();
                                             });
+                                            notify_gitspace_changed(cx);
                                             if let Ok(cid) =
-                                                extension_id().contribution(AI_WORKSPACE_VIEW)
+                                                extension_id().contribution(AI_REVIEW_VIEW)
                                             {
                                                 let _ = this.context.window.navigate(
                                                     &this.context.repository,
@@ -1792,7 +1827,7 @@ impl Render for WorkspaceSidebarView {
                             .flex()
                             .gitcomet_tooltip(
                                 theme,
-                                format!("{} · {}\n单击进入智能审阅 · 右键运行命令或编辑", task.req_id, disp_title).into(),
+                                format!("{} · {}\n单击在 AI 工作区展开 · 点「审阅 ↗」直接审阅 · 右键运行命令", task.req_id, disp_title).into(),
                             )
                             .when(is_selected, |d| {
                                 d.child(
@@ -1810,10 +1845,11 @@ impl Render for WorkspaceSidebarView {
                                 this.state.update(cx, |s, cx| {
                                     s.selected_req
                                         .insert(ws_id_click.clone(), req_id_click.clone());
+                                    s.pending_workspace_tab = Some("workflow");
                                     cx.notify();
                                 });
                                 notify_gitspace_changed(cx);
-                                if let Ok(cid) = extension_id().contribution(AI_REVIEW_VIEW) {
+                                if let Ok(cid) = extension_id().contribution(AI_WORKSPACE_VIEW) {
                                     let _ = this.context.window.navigate(
                                         &this.context.repository,
                                         ViewTarget::Extension(cid),
