@@ -1,15 +1,17 @@
 //! Authorized Upstream Template -> Local Template synchronization.
 //!
 //! Fail-closed guarantees:
-//! 1. Only operates on repositories and branches explicitly listed in `praxis.toml`.
-//! 2. Refuses to sync if the local template worktree has any uncommitted changes.
+//! 1. Only operates on repositories and branches explicitly listed in the workspace manifest (`gitspace.toml` / `praxis.toml`).
+//! 2. Refuses to sync if the local template worktree has any uncommitted changes (reporting dirty paths and whether all of them are deterministic rebuildable lockfiles).
 //! 3. Aborts cleanly (`git merge --abort`) on merge conflicts so manual local configs stay intact.
+
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ResolvedRepoConfig, WorkspaceConfig};
 use crate::error::{Result, WorkspaceError};
-use crate::git_cmd::{run_git, run_git_locked};
+use crate::git_cmd::{run_git, run_git_locked, run_git_status_ok};
 
 /// Outcome of syncing one repository local template worktree.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +21,13 @@ pub struct RepoSyncOutcome {
     pub upstream_branch: String,
     pub status: SyncStatus,
     pub message: String,
+    /// Uncommitted paths detected in the template worktree when `status == SkippedDirty`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_files: Vec<String>,
+    /// True when `status == SkippedDirty` and every dirty file is a rebuildable lockfile
+    /// (e.g. `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock`, `Cargo.lock`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_rebuildable_lockfiles: bool,
 }
 
 /// Status codes for local template synchronization.
@@ -57,6 +66,40 @@ pub fn sync_local_templates(
     Ok(outcomes)
 }
 
+fn is_rebuildable_lockfile(path: &str) -> bool {
+    let base = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path);
+    matches!(
+        base,
+        "pnpm-lock.yaml" | "package-lock.json" | "yarn.lock" | "bun.lock" | "bun.lockb" | "Cargo.lock"
+    )
+}
+
+fn parse_porcelain_paths(raw: &str) -> Vec<String> {
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed_end = line.trim_end();
+            if trimmed_end.len() < 4 {
+                return None;
+            }
+            let path = trimmed_end[3..].trim();
+            // Handle rename lines `old -> new`
+            let path = path
+                .rsplit_once(" -> ")
+                .map(|(_, new)| new)
+                .unwrap_or(path)
+                .trim_matches('"');
+            if path.is_empty() {
+                None
+            } else {
+                Some(path.to_string())
+            }
+        })
+        .collect()
+}
+
 fn sync_single_repo(repo: &ResolvedRepoConfig, fetch_remote: bool) -> RepoSyncOutcome {
     let Some(local_branch) = repo.default_branch.clone() else {
         return RepoSyncOutcome {
@@ -64,7 +107,9 @@ fn sync_single_repo(repo: &ResolvedRepoConfig, fetch_remote: bool) -> RepoSyncOu
             local_template_branch: String::new(),
             upstream_branch: String::new(),
             status: SyncStatus::SkippedMissingTemplate,
-            message: "no default_branch configured in praxis.toml".to_string(),
+            message: "manifest 未配置 default_branch".to_string(),
+            dirty_files: Vec::new(),
+            only_rebuildable_lockfiles: false,
         };
     };
     let Some(upstream_branch) = repo.template_branches.first().cloned() else {
@@ -73,7 +118,9 @@ fn sync_single_repo(repo: &ResolvedRepoConfig, fetch_remote: bool) -> RepoSyncOu
             local_template_branch: local_branch,
             upstream_branch: String::new(),
             status: SyncStatus::SkippedMissingTemplate,
-            message: "no template_branches configured in praxis.toml".to_string(),
+            message: "manifest 未配置 template_branches".to_string(),
+            dirty_files: Vec::new(),
+            only_rebuildable_lockfiles: false,
         };
     };
 
@@ -84,6 +131,8 @@ fn sync_single_repo(repo: &ResolvedRepoConfig, fetch_remote: bool) -> RepoSyncOu
             upstream_branch,
             status: SyncStatus::AlreadyUpToDate,
             message: "local template equals upstream template; no merge needed".to_string(),
+            dirty_files: Vec::new(),
+            only_rebuildable_lockfiles: false,
         };
     }
 
@@ -97,6 +146,8 @@ fn sync_single_repo(repo: &ResolvedRepoConfig, fetch_remote: bool) -> RepoSyncOu
                 "template worktree not found at {}",
                 repo.template_worktree_path.display()
             ),
+            dirty_files: Vec::new(),
+            only_rebuildable_lockfiles: false,
         };
     }
 
@@ -116,35 +167,70 @@ fn sync_single_repo(repo: &ResolvedRepoConfig, fetch_remote: bool) -> RepoSyncOu
             message: format!(
                 "template worktree checked out on '{current_branch}' instead of expected '{local_branch}'"
             ),
+            dirty_files: Vec::new(),
+            only_rebuildable_lockfiles: false,
         };
     }
 
-    let dirty = run_git(&repo.template_worktree_path, &["status", "--porcelain"])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(true);
-    if dirty {
-        return RepoSyncOutcome {
-            repo_id: repo.id.clone(),
-            local_template_branch: local_branch,
-            upstream_branch,
-            status: SyncStatus::SkippedDirty,
-            message: "template worktree has uncommitted changes; preserved without syncing".to_string(),
-        };
+    let status_raw = run_git(&repo.template_worktree_path, &["status", "--porcelain"]);
+    match status_raw {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let dirty_files = parse_porcelain_paths(&raw);
+            let only_lockfiles = !dirty_files.is_empty()
+                && dirty_files.iter().all(|p| is_rebuildable_lockfile(p));
+            let preview: Vec<&str> = dirty_files.iter().take(5).map(String::as_str).collect();
+            let message = if only_lockfiles {
+                format!(
+                    "模板工作树存在未提交的锁文件改动（{}），已阻断同步；若确认仅为包管理器产物，可恢复至模板 HEAD 后重试",
+                    preview.join(", ")
+                )
+            } else {
+                format!(
+                    "模板工作树存在未提交改动（{}），已保留并阻断同步",
+                    preview.join(", ")
+                )
+            };
+            return RepoSyncOutcome {
+                repo_id: repo.id.clone(),
+                local_template_branch: local_branch,
+                upstream_branch,
+                status: SyncStatus::SkippedDirty,
+                message,
+                dirty_files,
+                only_rebuildable_lockfiles: only_lockfiles,
+            };
+        }
+        Err(e) => {
+            return RepoSyncOutcome {
+                repo_id: repo.id.clone(),
+                local_template_branch: local_branch,
+                upstream_branch,
+                status: SyncStatus::Failed,
+                message: format!("failed to inspect template worktree status: {e}"),
+                dirty_files: Vec::new(),
+                only_rebuildable_lockfiles: false,
+            };
+        }
+        _ => {}
     }
 
-    let merge_ref = if fetch_remote {
+    let has_origin = run_git_status_ok(&repo.abs_path, &["remote", "get-url", "origin"]);
+    let merge_ref = if fetch_remote && has_origin {
         if let Err(e) = run_git_locked(
             &repo.abs_path,
             &["fetch", "origin", &upstream_branch],
             &[],
             None,
         ) {
+            let message = format!("fetch origin/{upstream_branch} failed: {e}");
             return RepoSyncOutcome {
                 repo_id: repo.id.clone(),
                 local_template_branch: local_branch,
                 upstream_branch,
                 status: SyncStatus::Failed,
-                message: format!("fetch failed: {e}"),
+                message,
+                dirty_files: Vec::new(),
+                only_rebuildable_lockfiles: false,
             };
         }
         format!("origin/{upstream_branch}")
@@ -170,6 +256,8 @@ fn sync_single_repo(repo: &ResolvedRepoConfig, fetch_remote: bool) -> RepoSyncOu
                 upstream_branch,
                 status,
                 message: stdout.lines().next().unwrap_or("merged").to_string(),
+                dirty_files: Vec::new(),
+                only_rebuildable_lockfiles: false,
             }
         }
         Err(e) => {
@@ -181,6 +269,8 @@ fn sync_single_repo(repo: &ResolvedRepoConfig, fetch_remote: bool) -> RepoSyncOu
                 upstream_branch,
                 status: SyncStatus::ConflictAborted,
                 message: format!("merge conflict aborted cleanly: {e}"),
+                dirty_files: Vec::new(),
+                only_rebuildable_lockfiles: false,
             }
         }
     }

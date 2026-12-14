@@ -332,8 +332,23 @@ pub struct RegisterRepoRequest {
     pub release_branches: Vec<String>,
 }
 
-/// Safely register a sub-repository into `<ws_root>/praxis.toml` without disturbing
-/// existing comments or unrelated sections. Creates a minimal `praxis.toml` if absent.
+/// Resolve which manifest path to write for a workspace:
+/// prefers existing `gitspace.toml`, falls back to existing `praxis.toml`,
+/// and defaults to native `gitspace.toml` when neither exists yet.
+pub fn resolve_manifest_write_path(ws_root: &Path) -> PathBuf {
+    let native = ws_root.join("gitspace.toml");
+    if native.is_file() {
+        return native;
+    }
+    let legacy = ws_root.join("praxis.toml");
+    if legacy.is_file() {
+        return legacy;
+    }
+    native
+}
+
+/// Safely register a sub-repository into the workspace manifest (`gitspace.toml` or `praxis.toml`)
+/// without disturbing existing comments or unrelated sections. Creates a minimal `gitspace.toml` if absent.
 pub fn register_repo_in_manifest(ws_root: &Path, req: &RegisterRepoRequest) -> Result<()> {
     let id = req.id.trim();
     let rel_path = req.rel_path.trim();
@@ -342,7 +357,11 @@ pub fn register_repo_in_manifest(ws_root: &Path, req: &RegisterRepoRequest) -> R
             "仓库 ID 与相对路径均不能为空".to_string(),
         ));
     }
-    let manifest_path = ws_root.join("praxis.toml");
+    let manifest_path = resolve_manifest_write_path(ws_root);
+    let manifest_name = manifest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("gitspace.toml");
     let mut existing = if manifest_path.is_file() {
         let cfg = WorkspaceConfig::load_from_dir(ws_root)?;
         if cfg
@@ -351,7 +370,7 @@ pub fn register_repo_in_manifest(ws_root: &Path, req: &RegisterRepoRequest) -> R
             .any(|r| r.id == id || r.rel_path == rel_path)
         {
             return Err(WorkspaceError::SafetyBlocked(format!(
-                "仓库 '{id}' 或路径 '{rel_path}' 已存在于 praxis.toml"
+                "仓库 '{id}' 或路径 '{rel_path}' 已存在于 {manifest_name}"
             )));
         }
         fs::read_to_string(&manifest_path)?
@@ -409,7 +428,7 @@ pub fn register_repo_in_manifest(ws_root: &Path, req: &RegisterRepoRequest) -> R
     // Validate TOML before overwriting
     let _: PraxisManifest = toml::from_str(&existing).map_err(|e| WorkspaceError::Config {
         path: manifest_path.clone(),
-        message: format!("生成后的 praxis.toml 校验失败：{e}"),
+        message: format!("生成后的 {manifest_name} 校验失败：{e}"),
     })?;
     let tmp = manifest_path.with_extension("toml.tmp");
     fs::write(&tmp, existing)?;
@@ -417,12 +436,16 @@ pub fn register_repo_in_manifest(ws_root: &Path, req: &RegisterRepoRequest) -> R
     Ok(())
 }
 
-/// Remove a `[[systems.repositories]]` registration from `praxis.toml` (never deletes files on disk).
+/// Remove a `[[systems.repositories]]` registration from the workspace manifest
+/// (`gitspace.toml` or `praxis.toml`). Never deletes files on disk.
 pub fn unregister_repo_from_manifest(ws_root: &Path, repo_id: &str) -> Result<bool> {
-    let manifest_path = ws_root.join("praxis.toml");
-    if !manifest_path.is_file() {
+    let Some(manifest_path) = WorkspaceConfig::find_manifest_in_dir(ws_root) else {
         return Ok(false);
-    }
+    };
+    let manifest_name = manifest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("gitspace.toml");
     let raw = fs::read_to_string(&manifest_path)?;
     let lines: Vec<&str> = raw.lines().collect();
     let mut header_indices: Vec<usize> = Vec::new();
@@ -474,12 +497,404 @@ pub fn unregister_repo_from_manifest(ws_root: &Path, repo_id: &str) -> Result<bo
     }
     let _: PraxisManifest = toml::from_str(&next_raw).map_err(|e| WorkspaceError::Config {
         path: manifest_path.clone(),
-        message: format!("移除后 praxis.toml 校验失败：{e}"),
+        message: format!("移除后 {manifest_name} 校验失败：{e}"),
     })?;
     let tmp = manifest_path.with_extension("toml.tmp");
     fs::write(&tmp, next_raw)?;
     fs::rename(&tmp, &manifest_path)?;
     Ok(true)
+}
+
+/// Input parameters for initializing a native `gitspace.toml` aggregate workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InitWorkspaceRequest {
+    pub workspace_id: Option<String>,
+    pub workspace_name: Option<String>,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    /// Overwrite an existing `gitspace.toml` when true (never overwrites `praxis.toml`).
+    #[serde(default)]
+    pub force: bool,
+    /// When true, also create `knowledge/` and `.worktrees/` directories.
+    #[serde(default = "default_true_init")]
+    pub create_dirs: bool,
+}
+
+fn default_true_init() -> bool {
+    true
+}
+
+/// Outcome returned by `init_workspace_manifest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InitWorkspaceOutcome {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub manifest_path: PathBuf,
+    pub discovered_repos: Vec<String>,
+    pub created_dirs: Vec<String>,
+    pub message: String,
+}
+
+/// Initialize a native `gitspace.toml` manifest for a multi-repo directory by scanning its direct
+/// child Git repositories and auto-detecting tech stack kinds and template branches.
+pub fn init_workspace_manifest(
+    ws_root: &Path,
+    req: &InitWorkspaceRequest,
+) -> Result<InitWorkspaceOutcome> {
+    let root = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
+    if !root.is_dir() {
+        return Err(WorkspaceError::NotFound(format!(
+            "工作空间目录不存在：{}",
+            root.display()
+        )));
+    }
+    let manifest_path = root.join("gitspace.toml");
+    if manifest_path.is_file() && !req.force {
+        return Err(WorkspaceError::SafetyBlocked(format!(
+            "已存在 {}（如需覆盖请显式传入 force=true）",
+            manifest_path.display()
+        )));
+    }
+
+    let ws_id = req
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            root.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace")
+                .to_string()
+        });
+    let ws_name = req
+        .workspace_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{ws_id} 开发工作空间"));
+
+    let mut child_dirs: Vec<PathBuf> = fs::read_dir(&root)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_dir()
+                && !p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| n.starts_with('.'))
+                    .unwrap_or(true)
+                && (p.join(".git").exists())
+        })
+        .collect();
+    child_dirs.sort();
+
+    let mut out = String::new();
+    out.push_str("schema_version = 3\n\n");
+    out.push_str("[workspace]\n");
+    out.push_str(&format!("id = {}\n", toml_quote(&ws_id)));
+    out.push_str(&format!("name = {}\n", toml_quote(&ws_name)));
+    out.push_str("language = \"zh-CN\"\n");
+    out.push_str("knowledge_root = \"knowledge\"\n");
+    out.push_str("worktree_root = \".worktrees\"\n\n");
+    out.push_str("[[systems]]\n");
+    out.push_str(&format!("id = {}\n", toml_quote(&ws_id)));
+    out.push_str(&format!("name = {}\n", toml_quote(&ws_name)));
+    if !req.domains.is_empty() {
+        let doms: Vec<String> = req.domains.iter().map(|d| toml_quote(d.trim())).collect();
+        out.push_str(&format!("domains = [{}]\n", doms.join(", ")));
+    }
+
+    let mut discovered_repos = Vec::new();
+    for repo_dir in &child_dirs {
+        let rel = repo_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        let kind = detect_repo_kind_for_init(repo_dir, &rel);
+        let head_branch = crate::git_cmd::run_git(repo_dir, &["symbolic-ref", "--short", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "main".to_string());
+        let has_local_branch = crate::git_cmd::run_git_status_ok(
+            repo_dir,
+            &["show-ref", "--verify", "--quiet", "refs/heads/local"],
+        );
+        let default_branch = if has_local_branch {
+            "local".to_string()
+        } else {
+            head_branch.clone()
+        };
+
+        out.push_str("\n[[systems.repositories]]\n");
+        out.push_str(&format!("id = {}\n", toml_quote(&rel)));
+        out.push_str(&format!("name = {}\n", toml_quote(&rel)));
+        out.push_str(&format!("kind = {}\n", toml_quote(kind)));
+        out.push_str(&format!("path = {}\n", toml_quote(&rel)));
+        out.push_str(&format!("default_branch = {}\n", toml_quote(&default_branch)));
+        out.push_str(&format!(
+            "template_branches = [{}]\n",
+            toml_quote(&head_branch)
+        ));
+        if kind == "pnpm-web" || kind == "pnpm-uniapp" {
+            out.push_str("worktree_setup_commands = [\"pnpm install --offline --frozen-lockfile\"]\n");
+        }
+        discovered_repos.push(rel);
+    }
+
+    let _: PraxisManifest = toml::from_str(&out).map_err(|e| WorkspaceError::Config {
+        path: manifest_path.clone(),
+        message: format!("生成后的 gitspace.toml 校验失败：{e}"),
+    })?;
+    let tmp = manifest_path.with_extension("toml.tmp");
+    fs::write(&tmp, &out)?;
+    fs::rename(&tmp, &manifest_path)?;
+
+    let mut created_dirs = Vec::new();
+    if req.create_dirs {
+        for sub in ["knowledge", ".worktrees"] {
+            let p = root.join(sub);
+            if !p.exists() {
+                fs::create_dir_all(&p)?;
+                created_dirs.push(sub.to_string());
+            }
+        }
+    }
+
+    Ok(InitWorkspaceOutcome {
+        workspace_id: ws_id,
+        workspace_name: ws_name,
+        manifest_path,
+        discovered_repos: discovered_repos.clone(),
+        created_dirs,
+        message: format!(
+            "已初始化原生 gitspace.toml，共自动纳管 {} 个子仓库",
+            discovered_repos.len()
+        ),
+    })
+}
+
+fn detect_repo_kind_for_init(repo_dir: &Path, name: &str) -> &'static str {
+    if name.eq_ignore_ascii_case("docs") {
+        return "docs";
+    }
+    if repo_dir.join("pom.xml").is_file() {
+        return "java-maven";
+    }
+    if repo_dir.join("Cargo.toml").is_file() {
+        return "rust";
+    }
+    if repo_dir.join("src/pages.json").is_file() || repo_dir.join("pages.json").is_file() {
+        return "pnpm-uniapp";
+    }
+    if repo_dir.join("pnpm-lock.yaml").is_file() {
+        return "pnpm-web";
+    }
+    if repo_dir.join("package.json").is_file() {
+        return "npm-web";
+    }
+    "git"
+}
+
+/// Operation mode for `manage_main_repo_guard_hooks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardHookAction {
+    Status,
+    Install,
+    Remove,
+}
+
+/// Per-repository result for main-repo pre-commit guard hook management.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardHookOutcome {
+    pub repo_id: String,
+    pub hook_path: PathBuf,
+    pub installed: bool,
+    pub skipped_custom_hooks_path: bool,
+    pub message: String,
+}
+
+const GUARD_MARKER_START: &str = "# --- gitspace:main-repo-guard:start ---";
+const GUARD_MARKER_END: &str = "# --- gitspace:main-repo-guard:end ---";
+
+/// Inspect, install, or remove a non-destructive pre-commit guard in each repository's
+/// `.git/hooks/pre-commit` that blocks accidental direct commits on the main repo's protected
+/// template/release branches (while never blocking linked worktrees or `.worktrees/.templates/*`
+/// and never clobbering `.husky`/custom `core.hooksPath`).
+pub fn manage_main_repo_guard_hooks(
+    ws: &WorkspaceConfig,
+    action: GuardHookAction,
+    repo_filter: Option<&str>,
+) -> Result<Vec<GuardHookOutcome>> {
+    let mut outcomes = Vec::new();
+    for repo in &ws.repositories {
+        if let Some(filter) = repo_filter {
+            if repo.id != filter {
+                continue;
+            }
+        }
+        if !repo.abs_path.is_dir() {
+            continue;
+        }
+        let custom_hooks_path = crate::git_cmd::run_git(&repo.abs_path, &["config", "core.hooksPath"])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let hooks_dir = repo.abs_path.join(".git").join("hooks");
+        let hook_path = hooks_dir.join("pre-commit");
+        if let Some(custom) = custom_hooks_path {
+            outcomes.push(GuardHookOutcome {
+                repo_id: repo.id.clone(),
+                hook_path,
+                installed: false,
+                skipped_custom_hooks_path: true,
+                message: format!(
+                    "仓库已配置自定义 core.hooksPath={custom}，为避免覆盖现有钩子已跳过"
+                ),
+            });
+            continue;
+        }
+
+        let existing = fs::read_to_string(&hook_path).unwrap_or_default();
+        let has_guard =
+            existing.contains(GUARD_MARKER_START) && existing.contains(GUARD_MARKER_END);
+
+        match action {
+            GuardHookAction::Status => {
+                outcomes.push(GuardHookOutcome {
+                    repo_id: repo.id.clone(),
+                    hook_path,
+                    installed: has_guard,
+                    skipped_custom_hooks_path: false,
+                    message: if has_guard {
+                        "已启用主仓保护钩子".to_string()
+                    } else {
+                        "未安装主仓保护钩子".to_string()
+                    },
+                });
+            }
+            GuardHookAction::Install => {
+                let mut protected: Vec<String> = Vec::new();
+                for br in repo
+                    .template_branches
+                    .iter()
+                    .chain(repo.release_branches.iter())
+                {
+                    if !protected.contains(br) {
+                        protected.push(br.clone());
+                    }
+                }
+                let guarded_list: String = protected
+                    .iter()
+                    .map(|br| format!("'{}'", br.replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let guard_block = format!(
+                    "{GUARD_MARKER_START}\n\
+if [ \"${{GITSPACE_ALLOW_MAIN_COMMIT:-0}}\" != \"1\" ] && [ -d .git ]; then\n\
+  _gs_br=$(git symbolic-ref --short HEAD 2>/dev/null || true)\n\
+  case \"$_gs_br\" in\n\
+    {patterns})\n\
+      echo \"[GitSpace Guard] 禁止在主仓库受保护分支 ($_gs_br) 直接提交业务代码；请在隔离工作树开发，或显式设置 GITSPACE_ALLOW_MAIN_COMMIT=1。\" >&2\n\
+      exit 1\n\
+      ;;\n\
+  esac\n\
+fi\n\
+{GUARD_MARKER_END}\n",
+                    patterns = if guarded_list.is_empty() {
+                        "__gitspace_none__".to_string()
+                    } else {
+                        guarded_list
+                    }
+                );
+
+                let cleaned = strip_guard_block(&existing);
+                let next_content = if cleaned.trim().is_empty() {
+                    format!("#!/bin/sh\n{guard_block}")
+                } else if let Some(first_nl) = cleaned.find('\n') {
+                    if cleaned.starts_with("#!") {
+                        format!(
+                            "{}\n{guard_block}{}",
+                            &cleaned[..first_nl],
+                            &cleaned[first_nl + 1..]
+                        )
+                    } else {
+                        format!("#!/bin/sh\n{guard_block}{cleaned}")
+                    }
+                } else if cleaned.starts_with("#!") {
+                    format!("{cleaned}\n{guard_block}")
+                } else {
+                    format!("#!/bin/sh\n{guard_block}{cleaned}\n")
+                };
+
+                fs::create_dir_all(&hooks_dir)?;
+                fs::write(&hook_path, next_content)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut perms = fs::metadata(&hook_path)?.permissions();
+                    perms.set_mode(0o755);
+                    fs::set_permissions(&hook_path, perms)?;
+                }
+                outcomes.push(GuardHookOutcome {
+                    repo_id: repo.id.clone(),
+                    hook_path,
+                    installed: true,
+                    skipped_custom_hooks_path: false,
+                    message: "已安装主仓受保护分支防误提交钩子（支持 GITSPACE_ALLOW_MAIN_COMMIT=1 放行）".to_string(),
+                });
+            }
+            GuardHookAction::Remove => {
+                if has_guard {
+                    let cleaned = strip_guard_block(&existing);
+                    let only_shebang = cleaned
+                        .lines()
+                        .all(|l| l.trim().is_empty() || l.trim().starts_with("#!"));
+                    if only_shebang {
+                        let _ = fs::remove_file(&hook_path);
+                    } else {
+                        fs::write(&hook_path, cleaned)?;
+                    }
+                }
+                outcomes.push(GuardHookOutcome {
+                    repo_id: repo.id.clone(),
+                    hook_path,
+                    installed: false,
+                    skipped_custom_hooks_path: false,
+                    message: if has_guard {
+                        "已卸载 GitSpace 主仓保护钩子".to_string()
+                    } else {
+                        "未安装，无需卸载".to_string()
+                    },
+                });
+            }
+        }
+    }
+    Ok(outcomes)
+}
+
+fn strip_guard_block(content: &str) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in content.lines() {
+        if line.trim() == GUARD_MARKER_START {
+            skipping = true;
+            continue;
+        }
+        if line.trim() == GUARD_MARKER_END {
+            skipping = false;
+            continue;
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn toml_quote(s: &str) -> String {

@@ -29,8 +29,10 @@ pub use apps::{
     open_path_with_app, resolve_editor_for_repo_kind, run_command_in_external_terminal,
 };
 pub use config::{
+    GuardHookAction, GuardHookOutcome, InitWorkspaceOutcome, InitWorkspaceRequest,
     RegisterRepoRequest, ResolvedRepoConfig, WorkspaceConfig, discover_workspaces,
-    register_repo_in_manifest, unregister_repo_from_manifest,
+    init_workspace_manifest, manage_main_repo_guard_hooks, register_repo_in_manifest,
+    resolve_manifest_write_path, unregister_repo_from_manifest,
 };
 pub use git_mgmt::{
     BranchRichInfo, CommitChangedFile, CommitFilterQuery, FilteredCommitEntry, RemoteInfo,
@@ -46,7 +48,10 @@ pub use hygiene::{
     HygieneCleanupResult, HygieneReport, audit_workspace_hygiene,
     audit_workspace_hygiene_from_overview, run_safe_hygiene_cleanup,
 };
-pub use matrix::{BranchDeliveryCell, DeliveryState, ReleaseMatrix, RepoReleaseMatrix, compute_release_matrix};
+pub use matrix::{
+    BranchDeliveryCell, DeliveryState, ReleaseMatrix, RepoReleaseMatrix, compute_release_matrix,
+    compute_release_matrix_with_prefix,
+};
 pub use praxis::{
     PraxisRequirement, PraxisWorkspaceSnapshot, PraxisWorktreeBinding, praxis_acceptance_label_zh,
     praxis_status_label_zh, read_praxis_snapshot,
@@ -83,7 +88,8 @@ pub use settings::{
     WorkspaceDefaultView,
 };
 pub use taxonomy::{
-    BranchRole, BranchTaxonomy, ClassifiedBranch, classify_repo_branches,
+    BranchRole, BranchTaxonomy, ClassifiedBranch, DEFAULT_TASK_BRANCH_PREFIXES,
+    classify_repo_branches, classify_repo_branches_with_prefixes,
     classify_repo_branches_with_whitelist, derive_remote_filter_tokens,
 };
 

@@ -58,15 +58,24 @@ pub struct ReleaseMatrix {
 }
 
 /// Compute the release delivery matrix for a requirement across all repositories in `ws`
-/// that contain a matching `praxis/*<req_query>*` branch.
+/// that contain a matching task branch (`<prefix><req_query>*`, `praxis/*`, `req/*`, `task/*`, etc.).
 pub fn compute_release_matrix(ws: &WorkspaceConfig, req_query: &str) -> Result<ReleaseMatrix> {
+    compute_release_matrix_with_prefix(ws, req_query, None)
+}
+
+/// Compute the release delivery matrix with an optional preferred task branch prefix.
+pub fn compute_release_matrix_with_prefix(
+    ws: &WorkspaceConfig,
+    req_query: &str,
+    preferred_prefix: Option<&str>,
+) -> Result<ReleaseMatrix> {
     let mut repos = Vec::new();
 
     for repo in &ws.repositories {
         if !repo.abs_path.is_dir() {
             continue;
         }
-        let Some(task_branch) = find_matching_task_branch(repo, req_query) else {
+        let Some(task_branch) = find_matching_task_branch(repo, req_query, preferred_prefix) else {
             continue;
         };
 
@@ -135,17 +144,30 @@ pub fn compute_release_matrix(ws: &WorkspaceConfig, req_query: &str) -> Result<R
     })
 }
 
-fn find_matching_task_branch(repo: &ResolvedRepoConfig, req_query: &str) -> Option<String> {
+fn find_matching_task_branch(
+    repo: &ResolvedRepoConfig,
+    req_query: &str,
+    preferred_prefix: Option<&str>,
+) -> Option<String> {
     let out = run_git(
         &repo.abs_path,
         &["branch", "--sort=-committerdate", "--format=%(refname:short)"],
     )
     .ok()?;
-    let exact_praxis = format!("praxis/{req_query}");
+    let mut exact_candidates: Vec<String> = Vec::new();
+    if let Some(pref) = preferred_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        exact_candidates.push(format!("{pref}{req_query}"));
+    }
+    for pref in crate::taxonomy::DEFAULT_TASK_BRANCH_PREFIXES {
+        let candidate = format!("{pref}{req_query}");
+        if !exact_candidates.contains(&candidate) {
+            exact_candidates.push(candidate);
+        }
+    }
     let mut substring_hit = None;
     for line in out.lines() {
         let name = line.trim();
-        if name == req_query || name == exact_praxis {
+        if name == req_query || exact_candidates.iter().any(|c| c == name) {
             return Some(name.to_string());
         }
         if substring_hit.is_none() && name.contains(req_query) {

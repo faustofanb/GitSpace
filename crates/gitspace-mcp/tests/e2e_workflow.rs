@@ -222,3 +222,166 @@ typecheck_commands = ["echo typecheck-ok"]
     let head_after = run_git(&task_wt, &["rev-parse", "HEAD"]).unwrap();
     assert_eq!(head_before, head_after);
 }
+
+#[test]
+fn praxis_replacement_init_guard_hooks_portrait_endpoints_tables_and_fail_closed_template_sync() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("demo");
+    let backend = ws_root.join("backend");
+    fs::create_dir_all(backend.join("src/main/java/com/demo")).unwrap();
+    fs::create_dir_all(backend.join("src/main/resources/db/migration")).unwrap();
+    fs::write(backend.join("pom.xml"), "<project/>").unwrap();
+    fs::write(
+        backend.join("src/main/java/com/demo/OrderController.java"),
+        r#"package com.demo;
+@RequestMapping("/mes/order")
+public class OrderController {
+    @PostMapping("/submit")
+    public void submitOrder() {}
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        backend.join("src/main/resources/db/migration/V1__order.sql"),
+        "CREATE TABLE IF NOT EXISTS mes_order_record (id BIGINT PRIMARY KEY, tenant_id BIGINT);\n",
+    )
+    .unwrap();
+    fs::write(backend.join("pnpm-lock.yaml"), "lockfileVersion: 9\n").unwrap();
+
+    run_git(&backend, &["init", "-b", "develop"]).unwrap();
+    run_git(&backend, &["config", "user.name", "Test"]).unwrap();
+    run_git(&backend, &["config", "user.email", "test@example.com"]).unwrap();
+    run_git(&backend, &["add", "."]).unwrap();
+    run_git(&backend, &["commit", "-m", "init"]).unwrap();
+    run_git(&backend, &["branch", "local"]).unwrap();
+
+    let server = McpServer::new(McpConfig {
+        workspace_root: tmp.path().to_path_buf(),
+        db_path: tmp.path().join("gitspace.db"),
+    });
+
+    // 1. workspace_init creates native gitspace.toml + knowledge/ + .worktrees/
+    let init_res = server
+        .call_tool(
+            "workspace_init",
+            &json!({
+                "workspace_dir": ws_root.to_string_lossy(),
+                "workspace_id": "demo",
+                "workspace_name": "Demo工作空间",
+                "domains": ["mes"]
+            }),
+        )
+        .unwrap();
+    assert!(ws_root.join("gitspace.toml").is_file());
+    assert_eq!(init_res["discovered_repos"], json!(["backend"]));
+
+    // 2. codegraph_endpoints & codegraph_tables
+    let eps = server
+        .call_tool(
+            "codegraph_endpoints",
+            &json!({ "workspace_dir": ws_root.to_string_lossy(), "query": "order" }),
+        )
+        .unwrap();
+    assert!(eps["count"].as_u64().unwrap() >= 1);
+
+    let tbls = server
+        .call_tool(
+            "codegraph_tables",
+            &json!({ "workspace_dir": ws_root.to_string_lossy(), "query": "mes_order" }),
+        )
+        .unwrap();
+    assert!(tbls["count"].as_u64().unwrap() >= 1);
+
+    // 3. knowledge_generate_portrait writes knowledge/系统画像/demo/系统总览.md and indexes it
+    let portrait = server
+        .call_tool(
+            "knowledge_generate_portrait",
+            &json!({ "workspace_dir": ws_root.to_string_lossy() }),
+        )
+        .unwrap();
+    assert_eq!(
+        portrait["doc"]["rel_path"].as_str().unwrap(),
+        "knowledge/系统画像/demo/系统总览.md"
+    );
+    assert!(ws_root.join("knowledge/系统画像/demo/系统总览.md").is_file());
+    let ksearch = server
+        .call_tool(
+            "knowledge_search",
+            &json!({ "workspace_dir": ws_root.to_string_lossy(), "query": "mes_order_record" }),
+        )
+        .unwrap();
+    assert!(ksearch["count"].as_u64().unwrap() >= 1);
+
+    // 4. workspace_guard_hooks installs, blocks direct commit on protected develop branch, and removes cleanly
+    let installed = server
+        .call_tool(
+            "workspace_guard_hooks",
+            &json!({ "workspace_dir": ws_root.to_string_lossy(), "action": "install" }),
+        )
+        .unwrap();
+    assert_eq!(installed["outcomes"][0]["installed"], true);
+    fs::write(backend.join("accidental.txt"), "oops\n").unwrap();
+    run_git(&backend, &["add", "accidental.txt"]).unwrap();
+    assert!(run_git(&backend, &["commit", "-m", "should fail"]).is_err());
+
+    let removed = server
+        .call_tool(
+            "workspace_guard_hooks",
+            &json!({ "workspace_dir": ws_root.to_string_lossy(), "action": "remove" }),
+        )
+        .unwrap();
+    assert_eq!(removed["outcomes"][0]["installed"], false);
+    run_git(&backend, &["reset", "HEAD", "accidental.txt"]).unwrap();
+    let _ = fs::remove_file(backend.join("accidental.txt"));
+
+    // 5. Fail-closed template sync blocks workflow_create_worktrees when template worktree is dirty
+    let tpl_wt = ws_root.join(".worktrees/.templates/backend");
+    fs::create_dir_all(tpl_wt.parent().unwrap()).unwrap();
+    run_git(
+        &backend,
+        &["worktree", "add", tpl_wt.to_str().unwrap(), "local"],
+    )
+    .unwrap();
+    fs::write(tpl_wt.join("pnpm-lock.yaml"), "lockfileVersion: 9\n# dirty\n").unwrap();
+
+    let sync_out = server
+        .call_tool(
+            "template_sync",
+            &json!({ "workspace_dir": ws_root.to_string_lossy(), "repo_id": "backend" }),
+        )
+        .unwrap();
+    assert_eq!(sync_out["outcomes"][0]["status"], "skipped_dirty");
+    assert_eq!(sync_out["outcomes"][0]["only_rebuildable_lockfiles"], true);
+
+    let created_req = server
+        .call_tool(
+            "workflow_create_requirement",
+            &json!({
+                "workspace_dir": ws_root.to_string_lossy(),
+                "req_id": "REQ-20261214-001",
+                "short_name": "护栏校验"
+            }),
+        )
+        .unwrap();
+    assert_eq!(created_req["requirement"]["req_id"], "REQ-20261214-001");
+
+    let blocked = server
+        .call_tool(
+            "workflow_create_worktrees",
+            &json!({
+                "workspace_dir": ws_root.to_string_lossy(),
+                "req_id": "REQ-20261214-001",
+                "repo_ids": ["backend"],
+                "sync_template": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(blocked["outcomes"][0]["ok"], false);
+    assert!(
+        blocked["outcomes"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("模板同步阻断")
+    );
+}

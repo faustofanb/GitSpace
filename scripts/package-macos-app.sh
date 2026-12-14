@@ -25,7 +25,10 @@ elif [ -x "$ROOT/target/debug/gitspace-mcp" ]; then
 fi
 if [ -n "$MCP_BIN" ]; then
   cp "$MCP_BIN" "$APP_OUT/Contents/MacOS/gitspace-mcp"
+  # Remove first so macOS Apple Silicon never reuses a cached vnode CS signature on an overwritten inode (SIGKILL 137).
+  rm -f "$ROOT/dist/gitspace-mcp"
   cp "$MCP_BIN" "$ROOT/dist/gitspace-mcp"
+  codesign --force --sign - "$ROOT/dist/gitspace-mcp"
 fi
 
 cat > "$APP_OUT/Contents/Info.plist" <<'PLIST'

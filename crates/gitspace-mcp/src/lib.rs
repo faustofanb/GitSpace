@@ -2,11 +2,11 @@
 
 //! Local MCP (Model Context Protocol, JSON-RPC 2.0 over stdio) server for GitSpace.
 //!
-//! Supports Tools (30 safe tools including multi-repo CodeGraph indexing & exploration),
-//! Prompts (`prompts/list`, `prompts/get`), and Resources (`resources/list`, `resources/read`)
-//! so DSH / Codex / Claude Code / Praxis can explore multi-repo codebases, inspect project
-//! overviews & API/SQL bridges, run tight AI-Human review loops, inspect Praxis requirements,
-//! run pre-signoff readiness audits, safe `praxis.toml` typechecks, and atomic rework checkpoints.
+//! Supports Tools (49 safe tools including multi-repo CodeGraph indexing & exploration,
+//! lightweight requirement/worktree workflow, knowledge FTS5 & portrait generation,
+//! workspace init & main-repo guard hooks), Prompts (`prompts/list`, `prompts/get`),
+//! and Resources (`resources/list`, `resources/read`) so Antigravity / Codex / Claude Code
+//! can run the complete multi-repo engineering lifecycle without Praxis.
 //! Destructive Git mutations (`commit`, `push`, `reset --hard`, discard) are intentionally never exposed.
 
 use std::io::{BufRead, Write};
@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use gitspace_codegraph::{
     CodeGraphStore, analyze_symbol_impact, build_project_overview, default_codegraph_db_path,
-    explore_codebase, render_impact_mermaid_markdown, search_symbols,
+    explore_codebase, list_rest_endpoints, list_sql_tables, render_impact_mermaid_markdown,
+    render_overview_mermaid_markdown, search_symbols,
 };
 use gitspace_knowledge::{KnowledgeStore, default_knowledge_db_path};
 use gitspace_plugin_api::{
@@ -35,10 +36,11 @@ use gitspace_workflow::{
     list_merged_requirements, preview_worktrees,
 };
 use gitspace_workspace::{
-    GitSpaceSettings, TaskAggregationMode, TaskAggregationRule, WorkspaceConfig,
-    audit_workspace_hygiene, compute_release_matrix, discover_workspaces, list_file_history,
-    read_praxis_snapshot, run_custom_command, scan_workspace, scan_workspace_with_rules,
-    search_workspace_commits, sync_local_templates,
+    GitSpaceSettings, GuardHookAction, InitWorkspaceRequest, TaskAggregationMode,
+    TaskAggregationRule, WorkspaceConfig, audit_workspace_hygiene,
+    compute_release_matrix_with_prefix, discover_workspaces, init_workspace_manifest,
+    list_file_history, manage_main_repo_guard_hooks, read_praxis_snapshot, run_custom_command,
+    scan_workspace, scan_workspace_with_rules, search_workspace_commits, sync_local_templates,
 };
 use serde_json::{Value, json};
 
@@ -785,10 +787,56 @@ impl McpServer {
                 Ok(json!({ "diffs": diffs }))
             }
             "branch_release_matrix" => {
+                let settings = self.load_settings();
                 let ws = self.resolve_workspace(args)?;
                 let req_id = require_str(args, "req_id")?;
-                let matrix = compute_release_matrix(&ws, req_id)?;
+                let matrix = compute_release_matrix_with_prefix(
+                    &ws,
+                    req_id,
+                    Some(&settings.workflow_rule.branch_prefix),
+                )?;
                 Ok(serde_json::to_value(matrix)?)
+            }
+            "workspace_init" => {
+                let target_dir = args
+                    .get("workspace_dir")
+                    .or_else(|| args.get("workspace_root"))
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.config.workspace_root.clone());
+                let req = InitWorkspaceRequest {
+                    workspace_id: args
+                        .get("workspace_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    workspace_name: args
+                        .get("workspace_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    domains: json_str_vec(args.get("domains")),
+                    force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
+                    create_dirs: args
+                        .get("create_dirs")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                };
+                let outcome = init_workspace_manifest(&target_dir, &req)?;
+                Ok(serde_json::to_value(outcome)?)
+            }
+            "workspace_guard_hooks" => {
+                let ws = self.resolve_workspace(args)?;
+                let action = match args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                {
+                    "install" => GuardHookAction::Install,
+                    "remove" | "uninstall" => GuardHookAction::Remove,
+                    _ => GuardHookAction::Status,
+                };
+                let repo_filter = args.get("repo_id").and_then(Value::as_str);
+                let outcomes = manage_main_repo_guard_hooks(&ws, action, repo_filter)?;
+                Ok(json!({ "workspace_id": ws.id, "action": action, "outcomes": outcomes }))
             }
             "template_sync" => {
                 let ws = self.resolve_workspace(args)?;
@@ -872,6 +920,50 @@ impl McpServer {
                 let mut store = CodeGraphStore::open(&self.codegraph_db_path(&ws))?;
                 let stats = store.index_workspace(&ws, repo_id, full_rebuild)?;
                 Ok(serde_json::to_value(stats)?)
+            }
+            "codegraph_endpoints" => {
+                let ws = self.resolve_workspace(args)?;
+                let query = args.get("query").and_then(Value::as_str);
+                let repo_id = args.get("repo_id").and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(60) as usize;
+                let mut store = CodeGraphStore::open(&self.codegraph_db_path(&ws))?;
+                if store.stats(&ws.id, Some(&ws)).total_files == 0 {
+                    let _ = store.index_workspace(&ws, repo_id, false);
+                }
+                let mut endpoints = list_rest_endpoints(&store, query, limit.saturating_mul(2).max(60));
+                if let Some(rid) = repo_id {
+                    endpoints.retain(|e| e.repo_id == rid);
+                }
+                endpoints.truncate(limit);
+                Ok(json!({
+                    "workspace_id": ws.id,
+                    "query": query,
+                    "repo_id": repo_id,
+                    "count": endpoints.len(),
+                    "endpoints": endpoints
+                }))
+            }
+            "codegraph_tables" => {
+                let ws = self.resolve_workspace(args)?;
+                let query = args.get("query").and_then(Value::as_str);
+                let repo_id = args.get("repo_id").and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(80) as usize;
+                let mut store = CodeGraphStore::open(&self.codegraph_db_path(&ws))?;
+                if store.stats(&ws.id, Some(&ws)).total_files == 0 {
+                    let _ = store.index_workspace(&ws, repo_id, false);
+                }
+                let mut tables = list_sql_tables(&store, query, limit.saturating_mul(2).max(80));
+                if let Some(rid) = repo_id {
+                    tables.retain(|t| t.repo_id == rid);
+                }
+                tables.truncate(limit);
+                Ok(json!({
+                    "workspace_id": ws.id,
+                    "query": query,
+                    "repo_id": repo_id,
+                    "count": tables.len(),
+                    "tables": tables
+                }))
             }
             // === GitSpace v2 Plugin: Workflow (Praxis Replacement) ===
             "workflow_list_requirements" => {
@@ -1200,6 +1292,110 @@ impl McpServer {
                 let stats = store.index_workspace(&ws, full_rebuild)?;
                 Ok(serde_json::to_value(stats)?)
             }
+            "knowledge_generate_portrait" => {
+                let settings = self.load_settings();
+                if !settings.is_plugin_enabled(PLUGIN_KNOWLEDGE, true) {
+                    return Err(anyhow!("plugin `{PLUGIN_KNOWLEDGE}` is disabled in settings"));
+                }
+                let ws = self.resolve_workspace(args)?;
+                let repo_filter = args.get("repo_id").and_then(Value::as_str);
+                let rel_path = args
+                    .get("rel_path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if let Some(rid) = repo_filter {
+                            format!("knowledge/系统画像/{}/{rid}.md", ws.id)
+                        } else {
+                            format!("knowledge/系统画像/{}/系统总览.md", ws.id)
+                        }
+                    });
+                let mut cg_store = CodeGraphStore::open(&self.codegraph_db_path(&ws))?;
+                let overview = build_project_overview(&mut cg_store, &ws, true)?;
+                let mermaid = render_overview_mermaid_markdown(&overview);
+
+                let mut md = String::new();
+                if let Some(rid) = repo_filter {
+                    let repo_sum = overview
+                        .repositories
+                        .iter()
+                        .find(|r| r.repo_id == rid)
+                        .ok_or_else(|| anyhow!("repository `{rid}` not found in {}", ws.id))?;
+                    let endpoints = list_rest_endpoints(&cg_store, None, 120)
+                        .into_iter()
+                        .filter(|e| e.repo_id == rid)
+                        .take(50)
+                        .collect::<Vec<_>>();
+                    let tables = list_sql_tables(&cg_store, None, 120)
+                        .into_iter()
+                        .filter(|t| t.repo_id == rid)
+                        .take(50)
+                        .collect::<Vec<_>>();
+                    md.push_str(&format!(
+                        "# {} — {} (`{}`) 系统画像\n\n",
+                        ws.name, repo_sum.name, repo_sum.repo_id
+                    ));
+                    md.push_str(&format!(
+                        "- 路径：`{}` | 类型：`{}` | 文件数：{} | 符号数：{} | 接口数：{}\n",
+                        repo_sum.path,
+                        repo_sum.kind,
+                        repo_sum.file_count,
+                        repo_sum.symbol_count,
+                        repo_sum.endpoint_count
+                    ));
+                    if let Some(ref db) = repo_sum.default_branch {
+                        md.push_str(&format!("- 本地模板分支：`{db}`\n"));
+                    }
+                    if !repo_sum.template_branches.is_empty() {
+                        md.push_str(&format!(
+                            "- 上游模板分支：{}\n",
+                            repo_sum.template_branches.join(", ")
+                        ));
+                    }
+                    if !repo_sum.top_modules.is_empty() {
+                        md.push_str("\n## 核心模块分布\n\n");
+                        for (m, cnt) in &repo_sum.top_modules {
+                            md.push_str(&format!("- `{m}`：{cnt} 个源文件\n"));
+                        }
+                    }
+                    if !endpoints.is_empty() {
+                        md.push_str("\n## REST 接口摘要\n\n");
+                        for ep in &endpoints {
+                            let route = ep.route_path.as_deref().unwrap_or("");
+                            md.push_str(&format!(
+                                "- `{route}` → `{}` (`{}:{}`)\n",
+                                ep.qualified_name, ep.rel_path, ep.start_line
+                            ));
+                        }
+                    }
+                    if !tables.is_empty() {
+                        md.push_str("\n## 关联数据表摘要\n\n");
+                        for tb in &tables {
+                            md.push_str(&format!(
+                                "- `{}`（引用 {} 次，`{}`）\n",
+                                tb.table_name, tb.ref_count, tb.rel_path
+                            ));
+                        }
+                    }
+                } else {
+                    md.push_str(&overview.markdown_summary);
+                    if !mermaid.trim().is_empty() {
+                        md.push_str("\n\n## 架构拓扑图\n\n");
+                        md.push_str(&mermaid);
+                        md.push('\n');
+                    }
+                }
+
+                let mut kn_store = KnowledgeStore::open(&self.knowledge_db_path(&ws))?;
+                let meta = kn_store.upsert_doc(&ws, &rel_path, &md)?;
+                Ok(json!({
+                    "workspace_id": ws.id,
+                    "repo_id": repo_filter,
+                    "doc": meta,
+                    "stats": overview.stats,
+                    "bytes": md.len()
+                }))
+            }
             // === GitSpace v2 Plugin Host ===
             "plugins_list" => {
                 let settings = self.load_settings();
@@ -1505,10 +1701,12 @@ pub fn resource_definitions() -> Value {
     ])
 }
 
-/// Static JSON Schema catalog of all 30 allowlisted MCP tools.
+/// Static JSON Schema catalog of all 49 allowlisted MCP tools.
 pub fn tool_definitions() -> Value {
     json!([
         { "name": "workspace_list", "description": "Discover multi-repo workspaces and repositories.", "inputSchema": { "type": "object", "properties": { "root_dir": { "type": "string" } } } },
+        { "name": "workspace_init", "description": "Initialize a native gitspace.toml aggregate workspace manifest by scanning direct child Git repositories and creating knowledge/ & .worktrees/.", "inputSchema": { "type": "object", "properties": { "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "workspace_id": { "type": "string" }, "workspace_name": { "type": "string" }, "domains": { "type": "array", "items": { "type": "string" } }, "force": { "type": "boolean" }, "create_dirs": { "type": "boolean" } } } },
+        { "name": "workspace_guard_hooks", "description": "Inspect, install, or remove non-destructive main-repo pre-commit guard hooks blocking accidental edits on protected template/release branches (skips custom core.hooksPath/.husky).", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "action": { "type": "string", "enum": ["status", "install", "remove"] }, "repo_id": { "type": "string" } } } },
         { "name": "workspace_overview", "description": "Aggregate all repositories, active cross-repo REQ worktrees (honoring Praxis bindings & aggregation rules), dirty counts, and 3-tier branch taxonomy.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "aggregation_mode": { "type": "string", "enum": ["praxis_first", "praxis_only", "worktree_dir", "branch_pattern"] } } } },
         { "name": "workspace_hygiene_audit", "description": "Read-only audit of empty .worktrees shell dirs, orphan worktrees, and merged praxis/* branches.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" } } } },
         { "name": "praxis_list_requirements", "description": "List Praxis requirement items from .praxis/workspace.db (read-only immutable) with status, acceptance state, domains, and bound worktree counts.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "status": { "type": "string" }, "only_with_worktrees": { "type": "boolean" }, "limit": { "type": "integer" } } } },
@@ -1538,6 +1736,8 @@ pub fn tool_definitions() -> Value {
         { "name": "codegraph_symbol_search", "description": "Fast SQLite symbol search across all repositories in a workspace (filterable by repo_id and symbol kind such as class, method, endpoint, sql_table, component).", "inputSchema": { "type": "object", "required": ["query"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "query": { "type": "string" }, "repo_id": { "type": "string" }, "kind": { "type": "string" }, "limit": { "type": "integer" } } } },
         { "name": "codegraph_impact", "description": "Analyze blast radius and dependency impact for a symbol, REST endpoint, or SQL table across all workspace repositories (incoming callers, outgoing callees, API bridges, touched SQL tables).", "inputSchema": { "type": "object", "required": ["target"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "target": { "type": "string" }, "repo_id": { "type": "string" } } } },
         { "name": "codegraph_rebuild_index", "description": "Incrementally update (or full_rebuild=true) the local SQLite CodeGraph index stored outside the Git repos (~/.gitspace/codegraph/) and return index statistics.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "repo_id": { "type": "string" }, "full_rebuild": { "type": "boolean" } } } },
+        { "name": "codegraph_endpoints", "description": "List indexed REST API endpoints across workspace repositories with optional query and repo_id filters (auto-indexes on first call).", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "query": { "type": "string" }, "repo_id": { "type": "string" }, "limit": { "type": "integer" } } } },
+        { "name": "codegraph_tables", "description": "List indexed SQL tables (from DDL, Flyway migrations, and MyBatis/Mapper edges) with reference counts.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "workspace_root": { "type": "string" }, "query": { "type": "string" }, "repo_id": { "type": "string" }, "limit": { "type": "integer" } } } },
         { "name": "workflow_list_requirements", "description": "List workspace requirements with live worktree reconciliation and auto-status derivation (no worktree -> completed; committed worktree -> verifying). Defaults to status='with_worktrees' unless status or query is given.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "status": { "type": "string", "description": "with_worktrees (default) | in_progress | verifying | completed | active | all" }, "query": { "type": "string" }, "limit": { "type": "integer" } } } },
         { "name": "workflow_get_requirement", "description": "Fetch full details of a requirement including description, constraints, plan steps, bound worktrees, and registered artifacts.", "inputSchema": { "type": "object", "required": ["req_id"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" } } } },
         { "name": "workflow_create_requirement", "description": "Create a new structured requirement (auto-assigns collision-free REQ-YYYYMMDD-NNN) in GitSpace lightweight workflow store (Praxis replacement).", "inputSchema": { "type": "object", "required": ["short_name"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" }, "short_name": { "type": "string" }, "title": { "type": "string" }, "description": { "type": "string" }, "status": { "type": "string" }, "domains": { "type": "array", "items": { "type": "string" } }, "constraints": { "type": "array", "items": { "type": "string" } }, "plan_steps": { "type": "array", "items": { "type": "string" } } } } },
@@ -1551,6 +1751,7 @@ pub fn tool_definitions() -> Value {
         { "name": "knowledge_read_doc", "description": "Read a workspace knowledge/ or docs/ file verbatim with optional line-range slicing and Markdown preview formatting.", "inputSchema": { "type": "object", "required": ["rel_path"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "rel_path": { "type": "string" }, "start_line": { "type": "integer" }, "max_lines": { "type": "integer" } } } },
         { "name": "knowledge_upsert_doc", "description": "Safely create or update a document under workspace knowledge/ or docs/ and immediately update the FTS5 index.", "inputSchema": { "type": "object", "required": ["rel_path", "content"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "rel_path": { "type": "string" }, "content": { "type": "string" } } } },
         { "name": "knowledge_rebuild_index", "description": "Incrementally update (or full_rebuild=true) the workspace knowledge FTS5 index.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "full_rebuild": { "type": "boolean" } } } },
+        { "name": "knowledge_generate_portrait", "description": "Generate or refresh a Chinese system portrait Markdown document under knowledge/系统画像/<workspace>/ using live CodeGraph topology, REST endpoints, and SQL tables, then index it immediately.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "repo_id": { "type": "string" }, "rel_path": { "type": "string" } } } },
         { "name": "plugins_list", "description": "List all GitSpace v2 first-party modular plugins and discovered third-party external plugins with enabled status.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" } } } }
     ])
 }
@@ -1579,7 +1780,7 @@ mod tests {
             .handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 44);
+        assert_eq!(tools.len(), 49);
         for t in tools {
             let n = t["name"].as_str().unwrap();
             assert!(!n.contains("commit") && !n.contains("push") && !n.contains("reset") && !n.contains("discard"), "forbidden tool: {n}");

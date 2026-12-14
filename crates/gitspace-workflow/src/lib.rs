@@ -1293,14 +1293,55 @@ pub fn create_worktrees_for_requirement(
 
         let mut synced = false;
         if do_sync {
-            if let Ok(sync_res) = sync_local_templates(ws, Some(&item.repo_id), false) {
-                synced = sync_res.iter().any(|o| {
-                    matches!(
-                        o.status,
-                        gitspace_workspace::SyncStatus::Updated
-                            | gitspace_workspace::SyncStatus::AlreadyUpToDate
-                    )
-                });
+            match sync_local_templates(ws, Some(&item.repo_id), true) {
+                Ok(sync_res) => {
+                    if let Some(o) = sync_res.first() {
+                        match o.status {
+                            gitspace_workspace::SyncStatus::Updated
+                            | gitspace_workspace::SyncStatus::AlreadyUpToDate => {
+                                synced = true;
+                            }
+                            gitspace_workspace::SyncStatus::SkippedMissingTemplate => {
+                                // Plain workspace / repo without `.worktrees/.templates/<repo>` proceeds cleanly.
+                                synced = false;
+                            }
+                            gitspace_workspace::SyncStatus::SkippedDirty
+                            | gitspace_workspace::SyncStatus::ConflictAborted
+                            | gitspace_workspace::SyncStatus::Failed => {
+                                // Fail-closed: refuse to branch off a dirty, conflicted, or stale local template.
+                                outcomes.push(WorktreeCreateOutcome {
+                                    repo_id: item.repo_id.clone(),
+                                    worktree_path: item.worktree_path.clone(),
+                                    branch: item.branch.clone(),
+                                    base_branch: item.base_branch.clone(),
+                                    ok: false,
+                                    synced_template: false,
+                                    setup_ran: false,
+                                    message: format!(
+                                        "模板同步阻断（{:?}）：{}；请先处理后重试，或显式传 sync_template=false 跳过同步",
+                                        o.status, o.message
+                                    ),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    outcomes.push(WorktreeCreateOutcome {
+                        repo_id: item.repo_id.clone(),
+                        worktree_path: item.worktree_path.clone(),
+                        branch: item.branch.clone(),
+                        base_branch: item.base_branch.clone(),
+                        ok: false,
+                        synced_template: false,
+                        setup_ran: false,
+                        message: format!(
+                            "模板同步失败：{e}；请检查配置或显式传 sync_template=false 跳过同步"
+                        ),
+                    });
+                    continue;
+                }
             }
         }
 

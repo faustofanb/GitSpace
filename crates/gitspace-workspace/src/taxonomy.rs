@@ -89,13 +89,16 @@ pub fn derive_remote_filter_tokens(repo: &ResolvedRepoConfig, workspace_id: &str
     list
 }
 
+/// Standard task branch prefixes recognized across GitSpace and legacy Praxis workspaces.
+pub const DEFAULT_TASK_BRANCH_PREFIXES: &[&str] = &["praxis/", "req/", "task/", "gitspace/"];
+
 /// Classify all local and remote branches in `repo` into the three-tier governance taxonomy.
 pub fn classify_repo_branches(
     repo: &ResolvedRepoConfig,
     workspace_id: &str,
     checked_out_branches: &HashSet<String>,
 ) -> Result<BranchTaxonomy> {
-    classify_repo_branches_with_whitelist(repo, workspace_id, checked_out_branches, &[])
+    classify_repo_branches_with_prefixes(repo, workspace_id, checked_out_branches, &[], &[])
 }
 
 /// Classify branches with optional extra remote whitelist keywords from user settings.
@@ -105,9 +108,35 @@ pub fn classify_repo_branches_with_whitelist(
     checked_out_branches: &HashSet<String>,
     extra_remote_keywords: &[String],
 ) -> Result<BranchTaxonomy> {
+    classify_repo_branches_with_prefixes(
+        repo,
+        workspace_id,
+        checked_out_branches,
+        extra_remote_keywords,
+        &[],
+    )
+}
+
+/// Classify branches with optional extra remote whitelist keywords and custom task branch prefixes.
+pub fn classify_repo_branches_with_prefixes(
+    repo: &ResolvedRepoConfig,
+    workspace_id: &str,
+    checked_out_branches: &HashSet<String>,
+    extra_remote_keywords: &[String],
+    extra_task_prefixes: &[String],
+) -> Result<BranchTaxonomy> {
     let release_set: HashSet<&str> = repo.release_branches.iter().map(String::as_str).collect();
     let template_set: HashSet<&str> = repo.template_branches.iter().map(String::as_str).collect();
     let local_tpl = repo.default_branch.as_deref();
+    let is_task_branch = |name: &str| -> bool {
+        DEFAULT_TASK_BRANCH_PREFIXES
+            .iter()
+            .any(|p| name.starts_with(p))
+            || extra_task_prefixes
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .any(|p| name.starts_with(p.trim()))
+    };
 
     // Collect branches already merged into the primary upstream template branch (if present).
     let mut merged_into_upstream: HashSet<String> = HashSet::new();
@@ -161,7 +190,7 @@ pub fn classify_repo_branches_with_whitelist(
             BranchRole::UpstreamTemplate
         } else if local_tpl == Some(name) {
             BranchRole::LocalTemplate
-        } else if name.starts_with("praxis/") {
+        } else if is_task_branch(name) {
             if !checked_out && merged_into_upstream.contains(name) {
                 BranchRole::ArchivableTask
             } else {
