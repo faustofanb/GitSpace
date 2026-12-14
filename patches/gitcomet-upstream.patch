@@ -828,10 +828,73 @@ index 4624b86..76d16b5 100644
      }
      HistoryVisibleIndices::Filtered(visible_indices.into())
 diff --git a/crates/gitcomet-ui-gpui/src/view/chrome.rs b/crates/gitcomet-ui-gpui/src/view/chrome.rs
-index d8e390c..8bae023 100644
+index d8e390c..8c7f02c 100644
 --- a/crates/gitcomet-ui-gpui/src/view/chrome.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/chrome.rs
-@@ -595,10 +595,12 @@ impl Render for TitleBarView {
+@@ -58,6 +58,11 @@ pub(super) struct TitleBarView {
+     /// Painted bounds of the repository switcher chevron, so opening the picker
+     /// from the keyboard can anchor to the same control the mouse uses.
+     repo_picker_toggle_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
++    view_tabs: Option<crate::view::repository_views::ViewTabs>,
++    active_context_menu_invoker: Option<SharedString>,
++    terminal_is_open: bool,
++    views_dropdown_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
++    tools_dropdown_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+ }
+ 
+ fn main_window_control(
+@@ -223,9 +228,50 @@ impl TitleBarView {
+             repo_picker_open: false,
+             repo_tab_actions_enabled,
+             repo_picker_toggle_bounds: Rc::new(Cell::new(None)),
++            view_tabs: None,
++            active_context_menu_invoker: None,
++            terminal_is_open: false,
++            views_dropdown_bounds: Rc::new(Cell::new(None)),
++            tools_dropdown_bounds: Rc::new(Cell::new(None)),
+         }
+     }
+ 
++    pub(in crate::view) fn set_view_tabs(
++        &mut self,
++        tabs: Option<crate::view::repository_views::ViewTabs>,
++        cx: &mut gpui::Context<Self>,
++    ) {
++        if self.view_tabs == tabs {
++            return;
++        }
++        self.view_tabs = tabs;
++        cx.notify();
++    }
++
++    pub(in crate::view) fn set_active_context_menu_invoker(
++        &mut self,
++        next: Option<SharedString>,
++        cx: &mut gpui::Context<Self>,
++    ) {
++        if self.active_context_menu_invoker == next {
++            return;
++        }
++        self.active_context_menu_invoker = next;
++        cx.notify();
++    }
++
++    pub(in crate::view) fn set_terminal_open(
++        &mut self,
++        open: bool,
++        cx: &mut gpui::Context<Self>,
++    ) {
++        if self.terminal_is_open == open {
++            return;
++        }
++        self.terminal_is_open = open;
++        cx.notify();
++    }
++
+     pub(in crate::view) fn set_brand(
+         &mut self,
+         brand: Option<gpui::AnyView>,
+@@ -595,10 +641,12 @@ impl Render for TitleBarView {
              })
              .when(!is_macos && app_menu_enabled, |d| d.child(menu_toggle))
              .children(self.brand.clone())
@@ -848,6 +911,232 @@ index d8e390c..8bae023 100644
  
          // Browser-style: when repositories are open, the repo tabs live in the
          // title bar's middle. Keep a fixed draggable strip beside them so the
+@@ -637,6 +685,217 @@ impl Render for TitleBarView {
+             div().flex_1().h_full().into_any_element()
+         };
+ 
++        let trailing_dropdowns: Option<AnyElement> = if repo_tabs_enabled {
++            let views_open =
++                self.active_context_menu_invoker.as_deref() == Some("titlebar_views_dropdown");
++            let tools_open =
++                self.active_context_menu_invoker.as_deref() == Some("titlebar_tools_dropdown");
++            let pill_border = with_alpha(
++                theme.colors.stroke.subtle,
++                if theme.is_dark { 0.85 } else { 0.72 },
++            );
++            let pill_bg = if theme.is_dark {
++                gpui::rgba(0xffffff0f)
++            } else {
++                gpui::rgba(0x0f172a0a)
++            };
++
++            let (active_view_label, active_view_icon): (SharedString, SharedString) = self
++                .view_tabs
++                .as_ref()
++                .and_then(|tabs| {
++                    tabs.selected.and_then(|sel| {
++                        tabs.views.iter().find(|v| v.index == sel).map(|v| {
++                            (
++                                v.title.clone(),
++                                v.icon
++                                    .clone()
++                                    .unwrap_or_else(|| SharedString::from("icons/history.svg")),
++                            )
++                        })
++                    })
++                })
++                .unwrap_or_else(|| ("提交历史".into(), "icons/history.svg".into()));
++
++            let has_view_switcher = self.view_tabs.is_some();
++            let views_bounds_pre = Rc::clone(&self.views_dropdown_bounds);
++            let views_bounds_click = Rc::clone(&self.views_dropdown_bounds);
++            let views_dropdown = has_view_switcher.then(|| {
++                div()
++                    .h_full()
++                    .flex()
++                    .items_center()
++                    .on_children_prepainted(move |children_bounds, _window, _cx| {
++                        views_bounds_pre.set(children_bounds.first().copied());
++                    })
++                    .child(
++                        div()
++                            .id("titlebar_views_dropdown")
++                            .debug_selector(|| "titlebar_views_dropdown".to_string())
++                            .h(TITLE_BAR_BUTTON_HEIGHT)
++                            .px(px(8.0))
++                            .flex()
++                            .items_center()
++                            .gap(px(5.0))
++                            .rounded(px(theme.radii.control))
++                            .bg(pill_bg)
++                            .border_1()
++                            .border_color(pill_border)
++                            .tab_index(0)
++                            .control_interaction(
++                                InteractionStyle::new(theme)
++                                    .persistent_background(app_menu_open_bg)
++                                    .hover(
++                                        StyleRefinement::default()
++                                            .bg(app_menu_hover_bg)
++                                            .border_color(titlebar_hover_border),
++                                    )
++                                    .pressed(StyleRefinement::default().bg(app_menu_active_bg)),
++                                InteractionState::default().open(views_open),
++                            )
++                            .child(svg_icon(
++                                active_view_icon,
++                                theme.colors.accent.foreground,
++                                px(13.0),
++                            ))
++                            .child(
++                                div()
++                                    .whitespace_nowrap()
++                                    .text_size(px(12.0))
++                                    .font_weight(FontWeight::MEDIUM)
++                                    .text_color(theme.colors.foreground.primary)
++                                    .child(active_view_label),
++                            )
++                            .child(svg_icon(
++                                "icons/chevron_down.svg",
++                                theme.colors.foreground.secondary,
++                                px(11.0),
++                            ))
++                            .block_mouse_except_scroll()
++                            .on_activate(
++                                false,
++                                components::ControlActivation::Action,
++                                cx.listener(move |this, e: &ClickEvent, window, cx| {
++                                    let anchor = views_bounds_click.get().unwrap_or_else(|| {
++                                        Bounds::new(e.position(), gpui::size(px(0.0), px(0.0)))
++                                    });
++                                    let root = this.root_view.clone();
++                                    window.defer(cx, move |window, cx| {
++                                        let _ = root.update(cx, |root, cx| {
++                                            root.open_all_views_menu(anchor, window, cx)
++                                        });
++                                    });
++                                }),
++                            )
++                            .gitcomet_tooltip(theme, "切换视图（AI 工作区 / 智能审阅 / 聚合工作台 / 提交历史）".into()),
++                    )
++            });
++
++            let terminal_is_open = self.terminal_is_open;
++            let tools_bounds_pre = Rc::clone(&self.tools_dropdown_bounds);
++            let tools_bounds_click = Rc::clone(&self.tools_dropdown_bounds);
++            let tools_dropdown = div()
++                .h_full()
++                .flex()
++                .items_center()
++                .on_children_prepainted(move |children_bounds, _window, _cx| {
++                    tools_bounds_pre.set(children_bounds.first().copied());
++                })
++                .child(
++                    div()
++                        .id("titlebar_tools_dropdown")
++                        .debug_selector(|| "titlebar_tools_dropdown".to_string())
++                        .h(TITLE_BAR_BUTTON_HEIGHT)
++                        .px(px(8.0))
++                        .flex()
++                        .items_center()
++                        .gap(px(5.0))
++                        .rounded(px(theme.radii.control))
++                        .bg(pill_bg)
++                        .border_1()
++                        .border_color(if terminal_is_open {
++                            with_alpha(theme.colors.accent.foreground, 0.45)
++                        } else {
++                            pill_border
++                        })
++                        .tab_index(0)
++                        .control_interaction(
++                            InteractionStyle::new(theme)
++                                .persistent_background(app_menu_open_bg)
++                                .hover(
++                                    StyleRefinement::default()
++                                        .bg(app_menu_hover_bg)
++                                        .border_color(titlebar_hover_border),
++                                )
++                                .pressed(StyleRefinement::default().bg(app_menu_active_bg)),
++                            InteractionState::default().open(tools_open),
++                        )
++                        .child(svg_icon(
++                            "icons/terminal.svg",
++                            if terminal_is_open {
++                                theme.colors.accent.foreground
++                            } else {
++                                theme.colors.foreground.primary
++                            },
++                            px(13.0),
++                        ))
++                        .child(
++                            div()
++                                .whitespace_nowrap()
++                                .text_size(px(12.0))
++                                .font_weight(FontWeight::MEDIUM)
++                                .text_color(theme.colors.foreground.primary)
++                                .child("工具"),
++                        )
++                        .when(terminal_is_open, |d| {
++                            d.child(
++                                div()
++                                    .size(px(6.0))
++                                    .flex_none()
++                                    .rounded_full()
++                                    .bg(theme.colors.status.success.foreground),
++                            )
++                        })
++                        .child(svg_icon(
++                            "icons/chevron_down.svg",
++                            theme.colors.foreground.secondary,
++                            px(11.0),
++                        ))
++                        .block_mouse_except_scroll()
++                        .on_activate(
++                            false,
++                            components::ControlActivation::Action,
++                            cx.listener(move |this, e: &ClickEvent, window, cx| {
++                                let anchor = tools_bounds_click.get().unwrap_or_else(|| {
++                                    Bounds::new(e.position(), gpui::size(px(0.0), px(0.0)))
++                                });
++                                let root = this.root_view.clone();
++                                window.defer(cx, move |window, cx| {
++                                    let _ = root.update(cx, |root, cx| {
++                                        root.open_titlebar_tools_menu(anchor, window, cx)
++                                    });
++                                });
++                            }),
++                        )
++                        .gitcomet_tooltip(theme, "快捷工具（内置终端 / 新建分支 / 创建储藏）".into()),
++                );
++
++            Some(
++                div()
++                    .flex()
++                    .flex_none()
++                    .items_center()
++                    .h_full()
++                    .gap(px(6.0))
++                    .pr(px(if is_macos { 10.0 } else { 6.0 }))
++                    .children(views_dropdown)
++                    .child(tools_dropdown)
++                    .into_any_element(),
++            )
++        } else {
++            None
++        };
++
+         let frame_rounding = client_frame_corner_rounding(theme, window);
+         div()
+             .id("title_bar")
+@@ -668,6 +927,7 @@ impl Render for TitleBarView {
+             .child(drag_surface)
+             .child(leading)
+             .child(middle)
++            .children(trailing_dropdowns)
+             .child(window_controls_cluster(right_controls))
+             .into_any_element()
+     }
 diff --git a/crates/gitcomet-ui-gpui/src/view/extension_host.rs b/crates/gitcomet-ui-gpui/src/view/extension_host.rs
 index 45ed9da..582e189 100644
 --- a/crates/gitcomet-ui-gpui/src/view/extension_host.rs
@@ -908,10 +1197,28 @@ index 45ed9da..582e189 100644
                  self.bottom_status_bar.update(cx, |_, cx| cx.notify());
                  if registry(cx).is_some_and(|registry| {
 diff --git a/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs b/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs
-index 1ceb520..58c6aeb 100644
+index 1ceb520..a0072bf 100644
 --- a/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/gitcomet_view.rs
-@@ -649,8 +649,15 @@ impl GitCometView {
+@@ -524,6 +524,7 @@ impl GitCometView {
+         let main_pane = self.main_pane.clone();
+         let details_pane = self.details_pane.clone();
+         let repo_tabs_bar = self.repo_tabs_bar.clone();
++        let title_bar = self.title_bar.clone();
+         let action_bar = self.action_bar.clone();
+         let bottom_status_bar = self.bottom_status_bar.clone();
+ 
+@@ -543,6 +544,9 @@ impl GitCometView {
+             repo_tabs_bar.update(cx, |bar, cx| {
+                 bar.set_active_context_menu_invoker(next.clone(), cx);
+             });
++            title_bar.update(cx, |bar, cx| {
++                bar.set_active_context_menu_invoker(next.clone(), cx);
++            });
+             action_bar.update(cx, |bar, cx| {
+                 bar.set_active_context_menu_invoker(next.clone(), cx);
+             });
+@@ -649,8 +653,15 @@ impl GitCometView {
          let restored_details_width = ui_preferences.window.details_width;
          let restored_sidebar_collapsed = ui_preferences.window.sidebar_collapsed;
          let _ = crate::theme::ensure_user_themes_dir_exists();
@@ -929,7 +1236,7 @@ index 1ceb520..58c6aeb 100644
          let window_appearance = window.appearance();
          let initial_theme = workspace_theme_mode
              .as_ref()
-@@ -1372,6 +1379,7 @@ impl GitCometView {
+@@ -1372,6 +1383,7 @@ impl GitCometView {
              active_context_menu_invoker: None,
          };
  
@@ -937,7 +1244,7 @@ index 1ceb520..58c6aeb 100644
          view.set_theme(initial_theme, cx);
          view.sync_terminal_button_target(cx);
          view.consume_initial_store_feedback(cx);
-@@ -1406,15 +1414,17 @@ impl GitCometView {
+@@ -1406,15 +1418,17 @@ impl GitCometView {
      }
  
      pub(super) fn set_theme(&mut self, theme: AppTheme, cx: &mut gpui::Context<Self>) {
@@ -961,7 +1268,7 @@ index 1ceb520..58c6aeb 100644
          cx.notify();
      }
  
-@@ -1425,7 +1435,9 @@ impl GitCometView {
+@@ -1425,7 +1439,9 @@ impl GitCometView {
  
      pub(super) fn notify_font_preferences_changed(&mut self, cx: &mut gpui::Context<Self>) {
          let metrics = crate::appearance::current(cx);
@@ -1669,9 +1976,18 @@ index 8b3270b..ba2f53d 100644
      }
  
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs b/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
-index 0a7ff1e..c10969e 100644
+index 0a7ff1e..cf28362 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/action_bar.rs
+@@ -2,7 +2,7 @@ use super::bar_items::{self, BarItemOwner, BarItems, ExtensionBarItem, Relocated
+ use super::*;
+ use crate::kit::interaction::{self as controls, ControlInteractionExt as _};
+ use crate::view::gitcomet_view_requests::{RootRequest, RootRequests as _};
+-use crate::view::repository_views::{MORE_VIEWS_INVOKER, RoutedArea, ViewTabs};
++use crate::view::repository_views::{RoutedArea, ViewTabs};
+ use gitcomet_extension_api::{BarItemLocation, BuiltinBarItem};
+ use rustc_hash::FxHasher;
+ use std::cell::RefCell;
 @@ -227,15 +227,15 @@ fn upstream_badge_state<'a>(
  
  fn pull_tooltip_text(pull_count: usize, tracking_branch_name: Option<&str>) -> SharedString {
@@ -1692,7 +2008,23 @@ index 0a7ff1e..c10969e 100644
      }
  }
  
-@@ -449,24 +449,33 @@ impl ActionBarView {
+@@ -428,6 +428,7 @@ impl ActionBarView {
+ 
+     /// Shows History (`None`) or view `index`. Deferred: the root updates
+     /// this bar as the selection changes.
++    #[allow(dead_code)]
+     fn select_view(&self, index: Option<usize>, window: &mut Window, cx: &mut gpui::Context<Self>) {
+         let root = self.root_view.clone();
+         window.defer(cx, move |window, cx| {
+@@ -440,6 +441,7 @@ impl ActionBarView {
+     /// The repository's views as tabs: History and each registered view,
+     /// then one tab for those listed under More, which names the selected
+     /// one. Labels give way to icons where the bar is compact.
++    #[allow(dead_code)]
+     fn view_tabs(
+         &self,
+         tabs: &ViewTabs,
+@@ -449,24 +451,33 @@ impl ActionBarView {
      ) -> gpui::Stateful<gpui::Div> {
          let theme = AppTheme::current(cx);
          let ui_scale = crate::ui_scale::UiScale::current(cx);
@@ -1734,7 +2066,16 @@ index 0a7ff1e..c10969e 100644
          for (index, title, icon) in entries {
              let id = index.map_or_else(
                  || "repository_view_history".to_string(),
-@@ -509,7 +518,7 @@ impl ActionBarView {
+@@ -496,7 +507,7 @@ impl ActionBarView {
+             return group;
+         }
+         let shown = more.find(|view| Some(view.index) == tabs.selected);
+-        let mut tab = components::BarTab::new(MORE_VIEWS_INVOKER)
++        let mut tab = components::BarTab::new(crate::view::repository_views::MORE_VIEWS_INVOKER)
+             .selected(shown.is_some())
+             .open(open)
+             .end_icon("icons/chevron_down.svg");
+@@ -509,7 +520,7 @@ impl ActionBarView {
                      tab = tab.label(view.title.clone());
                  }
              }
@@ -1743,7 +2084,7 @@ index 0a7ff1e..c10969e 100644
              None => tab = tab.icon("icons/more_vertical.svg"),
          }
          // The menu opens below the tab, so keep where it was drawn.
-@@ -530,7 +539,7 @@ impl ActionBarView {
+@@ -530,7 +541,7 @@ impl ActionBarView {
                      });
                  }),
              )
@@ -1752,7 +2093,7 @@ index 0a7ff1e..c10969e 100644
          group.child(
              div()
                  .flex()
-@@ -871,7 +880,7 @@ impl BarItemOwner for ActionBarView {
+@@ -871,7 +882,7 @@ impl BarItemOwner for ActionBarView {
                  })
                  .min_w(badge_min_width)
                  .debug_selector(|| "worktree_badge".to_string())
@@ -1761,7 +2102,7 @@ index 0a7ff1e..c10969e 100644
          });
  
          let branch_badge = self.active_repo().and_then(|repo| {
-@@ -885,9 +894,9 @@ impl BarItemOwner for ActionBarView {
+@@ -885,9 +896,9 @@ impl BarItemOwner for ActionBarView {
              // commits made here propagate to the base via git-annex.
              let adjusted = gitcomet_core::annex::adjusted_branch(head);
              let label: SharedString = if detached {
@@ -1773,7 +2114,7 @@ index 0a7ff1e..c10969e 100644
              } else {
                  truncate_badge_label_to(head, badge_label_max_chars)
              };
-@@ -898,11 +907,11 @@ impl BarItemOwner for ActionBarView {
+@@ -898,11 +909,11 @@ impl BarItemOwner for ActionBarView {
              let tooltip: SharedString = if repo.is_bare() {
                  format!("HEAD: {head}\n{}", gitcomet_core::domain::WORKING_TREE_REQUIRED_MESSAGE).into()
              } else if detached {
@@ -1788,7 +2129,7 @@ index 0a7ff1e..c10969e 100644
              };
              Some(
                  components::Button::new("branch_badge", label)
-@@ -937,16 +946,16 @@ impl BarItemOwner for ActionBarView {
+@@ -937,16 +948,16 @@ impl BarItemOwner for ActionBarView {
              let label = upstream
                  .as_deref()
                  .map(|upstream| truncate_badge_label_to(upstream, badge_label_max_chars))
@@ -1808,7 +2149,7 @@ index 0a7ff1e..c10969e 100644
                  },
              );
              let invoker: SharedString = "upstream_badge".into();
-@@ -1000,7 +1009,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1000,7 +1011,7 @@ impl BarItemOwner for ActionBarView {
          } else {
              icon_muted
          };
@@ -1817,7 +2158,7 @@ index 0a7ff1e..c10969e 100644
              .busy(pull_loading)
              .start_slot(if pull_loading {
                  spinner(("pull_spinner", active_repo_key), pull_color)
-@@ -1080,7 +1089,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1080,7 +1091,7 @@ impl BarItemOwner for ActionBarView {
          } else {
              icon_muted
          };
@@ -1826,7 +2167,7 @@ index 0a7ff1e..c10969e 100644
              .busy(push_loading)
              .start_slot(if push_loading {
                  spinner(("push_spinner", active_repo_key), push_color)
-@@ -1168,7 +1177,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1168,7 +1179,7 @@ impl BarItemOwner for ActionBarView {
              .as_ref()
              .is_some_and(|id| id.as_ref() == stash_prompt_invoker.as_ref());
          let stash = div().debug_selector(|| "stash".to_string()).child(
@@ -1835,7 +2176,7 @@ index 0a7ff1e..c10969e 100644
                  .start_slot(icon(crate::view::icons::STASH_ICON_PATH, icon_primary))
                  .style(components::ButtonStyle::Subtle)
                  .open(stash_prompt_active)
-@@ -1187,9 +1196,9 @@ impl BarItemOwner for ActionBarView {
+@@ -1187,9 +1198,9 @@ impl BarItemOwner for ActionBarView {
                      if is_bare {
                          gitcomet_core::domain::WORKING_TREE_REQUIRED_MESSAGE.into()
                      } else if can_stash {
@@ -1847,7 +2188,7 @@ index 0a7ff1e..c10969e 100644
                      },
                  ),
          );
-@@ -1200,7 +1209,7 @@ impl BarItemOwner for ActionBarView {
+@@ -1200,7 +1211,7 @@ impl BarItemOwner for ActionBarView {
              .as_ref()
              .is_some_and(|id| id.as_ref() == create_branch_invoker.as_ref());
          let create_branch = div().debug_selector(|| "create_branch".to_string()).child(
@@ -1856,7 +2197,7 @@ index 0a7ff1e..c10969e 100644
                  .start_slot(icon("icons/git_branch.svg", icon_primary))
                  .style(components::ButtonStyle::Subtle)
                  .open(create_branch_active)
-@@ -1231,13 +1240,14 @@ impl BarItemOwner for ActionBarView {
+@@ -1231,13 +1242,14 @@ impl BarItemOwner for ActionBarView {
                          );
                      }
                  })
@@ -1872,7 +2213,7 @@ index 0a7ff1e..c10969e 100644
          let tracking_actions = div()
              .id("tracking_actions")
              .debug_selector(|| "tracking_actions".to_string())
-@@ -1248,6 +1258,16 @@ impl BarItemOwner for ActionBarView {
+@@ -1248,6 +1260,16 @@ impl BarItemOwner for ActionBarView {
              .children(branch_badge)
              .children(upstream_arrow)
              .children(upstream_badge)
@@ -1889,43 +2230,76 @@ index 0a7ff1e..c10969e 100644
              .child(pull)
              .child(push);
  
-@@ -1447,8 +1467,9 @@ impl BarItemOwner for ActionBarView {
-                     div()
-                         .flex_none()
-                         .w(px(1.0))
+@@ -1432,60 +1454,15 @@ impl BarItemOwner for ActionBarView {
+             }
+         }
+ 
+-        // The repository's views lead the right group, a divider apart from
+-        // the actions that act on the repository.
+-        let more_open = active_invoker.as_deref() == Some(MORE_VIEWS_INVOKER);
+-        let view_tabs = self.view_tabs.clone().map(|tabs| {
+-            div()
+-                .flex()
+-                .flex_none()
+-                .items_center()
+-                .h_full()
+-                .gap(action_group_gap)
+-                .child(self.view_tabs(&tabs, density != ActionBarDensity::Compact, more_open, cx))
+-                .child(
+-                    div()
+-                        .flex_none()
+-                        .w(px(1.0))
 -                        .h(scaled_px(17.0))
 -                        .bg(theme.colors.stroke.subtle),
-+                        .h(scaled_px(15.0))
-+                        .mx(px(2.0))
-+                        .bg(with_alpha(theme.colors.stroke.subtle, 0.55)),
-                 )
-         });
- 
-@@ -1461,7 +1482,7 @@ impl BarItemOwner for ActionBarView {
-                 .active_repo_id()
-                 .is_some_and(|repo| self.open_terminal_repo_ids.contains(&repo));
-         let terminal = div().debug_selector(|| "terminal".to_string()).child(
+-                )
+-        });
+-
+-        if let Some(tabs) = view_tabs {
+-            items.push(BuiltinBarItem::RepositoryViews, tabs);
+-        }
+-        let terminal_opens_external = self.terminal_button_target == TerminalButtonTarget::External;
+-        let terminal_is_open = !terminal_opens_external
+-            && self
+-                .active_repo_id()
+-                .is_some_and(|repo| self.open_terminal_repo_ids.contains(&repo));
+-        let terminal = div().debug_selector(|| "terminal".to_string()).child(
 -            components::Button::new("terminal", action_label("Terminal"))
-+            components::Button::new("terminal", action_label("终端"))
-                 .start_slot(icon("icons/terminal.svg", icon_primary))
-                 .style(components::ButtonStyle::Subtle)
-                 .selected(terminal_is_open)
-@@ -1475,11 +1496,11 @@ impl BarItemOwner for ActionBarView {
-                 .gitcomet_tooltip(
-                     theme,
-                     if terminal_opens_external {
+-                .start_slot(icon("icons/terminal.svg", icon_primary))
+-                .style(components::ButtonStyle::Subtle)
+-                .selected(terminal_is_open)
+-                .selected_bg(menu_selected_bg)
+-                .disabled(self.active_repo_id().is_none())
+-                .on_click(theme, cx, |this, _, window, cx| {
+-                    let _ = this.root_view.update(cx, |root, cx| {
+-                        root.activate_terminal_button_for_active_repo(window, cx);
+-                    });
+-                })
+-                .gitcomet_tooltip(
+-                    theme,
+-                    if terminal_opens_external {
 -                        "Open external terminal".into()
-+                        "打开外部终端".into()
-                     } else if terminal_is_open {
+-                    } else if terminal_is_open {
 -                        "Hide terminal".into()
-+                        "隐藏内置终端".into()
-                     } else {
+-                    } else {
 -                        "Show terminal".into()
-+                        "打开内置终端".into()
-                     },
-                 ),
+-                    },
+-                ),
++        // Repository views, Terminal, Create Branch, and Stash now live in the
++        // top-right title-bar dropdowns (`chrome.rs`), keeping the action bar
++        // uncluttered for branch/upstream/pull/push controls.
++        let _ = (&action_label, &can_stash, &create_branch, &stash);
++        let _ = (
++            self.view_tabs.as_ref(),
++            self.terminal_button_target,
++            &self.open_terminal_repo_ids,
          );
-@@ -1515,6 +1536,8 @@ impl Render for ActionBarView {
+-        items.push(BuiltinBarItem::Terminal, terminal);
+-        items.push(BuiltinBarItem::CreateBranch, create_branch);
+-        items.push(BuiltinBarItem::Stash, stash);
+         items.extensions(&self.extension_items, &self.active_view);
+         items
+     }
+@@ -1515,6 +1492,8 @@ impl Render for ActionBarView {
              .justify_between()
              .px(scale.px(if dense { 4.0 } else { 8.0 }))
              .bg(theme.colors.surface.chrome)
@@ -6395,10 +6769,245 @@ index ae897d6..3ad5bf1 100644
      }
  }
 diff --git a/crates/gitcomet-ui-gpui/src/view/repository_views.rs b/crates/gitcomet-ui-gpui/src/view/repository_views.rs
-index 01e0cae..7e43896 100644
+index 01e0cae..665bc00 100644
 --- a/crates/gitcomet-ui-gpui/src/view/repository_views.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/repository_views.rs
-@@ -633,6 +633,9 @@ impl GitCometView {
+@@ -205,7 +205,7 @@ impl<D: RoutedContribution + Clone> ViewRouter<D> {
+     }
+ 
+     /// The selected view's action-bar context, if it has one.
+-    fn active_action_bar(&self, repo: &RepoState) -> Option<gpui::AnyView> {
++    pub(in crate::view) fn active_action_bar(&self, repo: &RepoState) -> Option<gpui::AnyView> {
+         let index = *self.selected.get(&repo.spec.workdir)?;
+         self.action_bars.get(&(repo_key(repo), index)).cloned()
+     }
+@@ -322,12 +322,21 @@ impl GitCometView {
+             self.repository_views.as_ref()?.active_action_bar(repo)
+         });
+         let tabs = self.repository_view_tabs();
++        let title_tabs = tabs.clone();
++        let terminal_open = self
++            .state
++            .active_repo
++            .is_some_and(|id| self.terminal_sessions.contains_key(&id));
+         self.action_bar.update(cx, |bar, cx| {
+             bar.set_active_view(active_view, cx);
+             bar.set_extension_navigation(navigation, slot, cx);
+             bar.set_view_tabs(tabs, cx);
+             bar.set_canvas_covered(covered, cx);
+         });
++        self.title_bar.update(cx, |bar, cx| {
++            bar.set_view_tabs(title_tabs, cx);
++            bar.set_terminal_open(terminal_open, cx);
++        });
+         crate::app::set_diff_fallback_enabled(self.window_handle.window_id(), enabled, cx);
+     }
+ 
+@@ -430,6 +439,203 @@ impl GitCometView {
+         );
+     }
+ 
++    /// All repository views (AI Workspace, Smart Review, Workspace Hub, Commit History)
++    /// as a dropdown menu anchored to the top-right title-bar switcher.
++    pub(in crate::view) fn open_all_views_menu(
++        &mut self,
++        anchor: Bounds<Pixels>,
++        window: &mut Window,
++        cx: &mut gpui::Context<Self>,
++    ) {
++        use gitcomet_extension_api::{HostedAction, HostedMenuItem};
++        if self.window_gated {
++            return;
++        }
++        let Some(tabs) = self.repository_view_tabs() else {
++            return;
++        };
++        let root = cx.weak_entity();
++        let window_handle = window.window_handle();
++        let mut items: Vec<HostedMenuItem> = vec![HostedMenuItem::Header("视图切换".into())];
++        for view in tabs.views {
++            let root = root.clone();
++            let index = view.index;
++            let selected = tabs.selected == Some(index);
++            let label: SharedString = if selected {
++                format!("{}  ✓", view.title).into()
++            } else {
++                view.title
++            };
++            let item = HostedMenuItem::action(HostedAction::new(label, move |cx| {
++                let root = root.clone();
++                let _ = window_handle.update(cx, |_, window, cx| {
++                    let _ = root.update(cx, |root, cx| {
++                        root.select_routed_view(RoutedArea::Main, Some(index), window, cx)
++                    });
++                });
++            }));
++            items.push(match view.icon {
++                Some(icon) => item.with_icon(icon),
++                None => item,
++            });
++        }
++        let history_selected = tabs.selected.is_none();
++        let history_label: SharedString = if history_selected {
++            "提交历史  ✓".into()
++        } else {
++            "提交历史".into()
++        };
++        items.push(
++            HostedMenuItem::action(HostedAction::new(history_label, move |cx| {
++                let root = root.clone();
++                let _ = window_handle.update(cx, |_, window, cx| {
++                    let _ = root.update(cx, |root, cx| {
++                        root.select_routed_view(RoutedArea::Main, None, window, cx)
++                    });
++                });
++            }))
++            .with_icon("icons/history.svg"),
++        );
++
++        let id = super::extension_host::next_dialog_id();
++        self.popover_host
++            .update(cx, |host, _| host.set_hosted_menu(id, items));
++        self.open_popover_for_bounds(
++            PopoverKind::Hosted { id, menu: true }.invoked_by("titlebar_views_dropdown".into()),
++            anchor,
++            window,
++            cx,
++        );
++    }
++
++    /// Top-right title-bar tools dropdown: Terminal, Create Branch, and Stash.
++    pub(in crate::view) fn open_titlebar_tools_menu(
++        &mut self,
++        anchor: Bounds<Pixels>,
++        window: &mut Window,
++        cx: &mut gpui::Context<Self>,
++    ) {
++        use gitcomet_extension_api::{HostedAction, HostedMenuItem};
++        if self.window_gated {
++            return;
++        }
++        let active_repo_id = self.state.active_repo;
++        let active_repo = self.active_repo();
++        let is_bare = active_repo.is_some_and(RepoState::is_bare);
++        let can_stash = active_repo.is_some_and(|repo| {
++            !repo.is_bare()
++                && (repo
++                    .worktree_status_entries()
++                    .is_some_and(|entries| !entries.is_empty())
++                    || repo
++                        .staged_status_entries()
++                        .is_some_and(|entries| !entries.is_empty()))
++        });
++        let head_target = active_repo
++            .and_then(|repo| {
++                if let Loadable::Ready(head) = &repo.head_branch {
++                    Some(head.clone())
++                } else {
++                    None
++                }
++            })
++            .unwrap_or_else(|| "HEAD".to_string());
++        let terminal_external =
++            self.terminal_preferences.terminal_button_target == TerminalButtonTarget::External;
++        let terminal_open = !terminal_external
++            && active_repo_id.is_some_and(|id| self.terminal_sessions.contains_key(&id));
++        let terminal_label: SharedString = if terminal_external {
++            "打开外部终端".into()
++        } else if terminal_open {
++            "隐藏内置终端".into()
++        } else {
++            "打开内置终端".into()
++        };
++
++        let root_term = cx.weak_entity();
++        let wh_term = window.window_handle();
++        let root_br = cx.weak_entity();
++        let wh_br = window.window_handle();
++        let root_st = cx.weak_entity();
++        let wh_st = window.window_handle();
++
++        let mut items: Vec<HostedMenuItem> = vec![
++            HostedMenuItem::Header("快捷工具".into()),
++            HostedMenuItem::action(HostedAction::new(terminal_label, move |cx| {
++                let root = root_term.clone();
++                let _ = wh_term.update(cx, |_, window, cx| {
++                    let _ = root.update(cx, |root, cx| {
++                        root.activate_terminal_button_for_active_repo(window, cx);
++                    });
++                });
++            }))
++            .with_icon("icons/terminal.svg")
++            .disabled(active_repo_id.is_none()),
++            HostedMenuItem::Separator,
++            HostedMenuItem::action(HostedAction::new("新建分支…", move |cx| {
++                let Some(repo_id) = active_repo_id else {
++                    return;
++                };
++                let target = head_target.clone();
++                let root = root_br.clone();
++                let _ = wh_br.update(cx, |_, window, cx| {
++                    let _ = root.update(cx, |root, cx| {
++                        root.open_popover_for_bounds(
++                            PopoverKind::CreateBranchFromRefPrompt {
++                                repo_id,
++                                target,
++                                source_selectable: true,
++                                name_prefix: String::new(),
++                            }
++                            .invoked_by("titlebar_tools_dropdown".into()),
++                            anchor,
++                            window,
++                            cx,
++                        );
++                    });
++                });
++            }))
++            .with_icon("icons/git_branch.svg")
++            .disabled(active_repo_id.is_none()),
++        ];
++
++        let stash_tooltip: SharedString = if is_bare {
++            gitcomet_core::domain::WORKING_TREE_REQUIRED_MESSAGE.into()
++        } else if can_stash {
++            "将当前未提交改动保存到储藏区".into()
++        } else {
++            "暂无可储藏的改动".into()
++        };
++        items.push(
++            HostedMenuItem::action(HostedAction::new("创建储藏…", move |cx| {
++                let root = root_st.clone();
++                let _ = wh_st.update(cx, |_, window, cx| {
++                    let _ = root.update(cx, |root, cx| {
++                        root.open_popover_for_bounds(
++                            PopoverKind::StashPrompt.invoked_by("titlebar_tools_dropdown".into()),
++                            anchor,
++                            window,
++                            cx,
++                        );
++                    });
++                });
++            }))
++            .with_icon(crate::view::icons::STASH_ICON_PATH)
++            .disabled(!can_stash)
++            .with_tooltip(stash_tooltip),
++        );
++
++        let id = super::extension_host::next_dialog_id();
++        self.popover_host
++            .update(cx, |host, _| host.set_hosted_menu(id, items));
++        self.open_popover_for_bounds(
++            PopoverKind::Hosted { id, menu: true }.invoked_by("titlebar_tools_dropdown".into()),
++            anchor,
++            window,
++            cx,
++        );
++    }
++
+     pub(in crate::view) fn repository_view_router(cx: &App) -> Option<RepositoryViewRouter> {
+         ViewRouter::new(super::extension_host::registry(cx)?.repository_views())
+     }
+@@ -633,6 +839,9 @@ impl GitCometView {
              return;
          };
          self.select_routed_for_repo(repo, area, index, window, cx);
@@ -6408,7 +7017,7 @@ index 01e0cae..7e43896 100644
      }
  
      pub(in crate::view) fn repository_view_index(&self, id: &ContributionId) -> Option<usize> {
-@@ -654,6 +657,7 @@ impl GitCometView {
+@@ -654,6 +863,7 @@ impl GitCometView {
              return;
          };
          self.select_routed_for_repo(repo, RoutedArea::Main, index, window, cx);
@@ -10148,10 +10757,44 @@ index 5c3947c..f76c8b8 100644
      branch_sidebar_cache_store(
          cache,
 diff --git a/crates/gitcomet-ui-gpui/src/view/splash.rs b/crates/gitcomet-ui-gpui/src/view/splash.rs
-index a3372d7..387b0c8 100644
+index a3372d7..e8bbbe4 100644
 --- a/crates/gitcomet-ui-gpui/src/view/splash.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/splash.rs
-@@ -810,7 +810,9 @@ impl GitCometView {
+@@ -769,16 +769,29 @@ impl GitCometView {
+                 .then(|| self.terminal_panel_resize_handle(theme, cx));
+             let main_content = self.repository_main_content();
+             let details_tabs = self.details_tab_content(cx);
++            let show_action_bar = match self.main_slot() {
++                crate::view::repository_views::MainSlot::View(_) => {
++                    self.active_repo()
++                        .and_then(|repo| self.repository_views.as_ref()?.active_action_bar(repo))
++                        .is_some()
++                        || self
++                            .extension_navigation_context()
++                            .is_some_and(|(_, nav)| nav.is_some())
++                }
++                _ => true,
++            };
+             let content = div()
+                 .flex()
+                 .flex_col()
+                 .flex_1()
+                 .min_h(px(0.0))
+                 .child(self.open_repo_panel(cx))
+-                .child(stable_cached_fixed_height_view(
+-                    self.action_bar.clone(),
+-                    action_bar_height(cx),
+-                ))
++                .when(show_action_bar, |d| {
++                    d.child(stable_cached_fixed_height_view(
++                        self.action_bar.clone(),
++                        action_bar_height(cx),
++                    ))
++                })
+                 .child({
+                     // While collapsed, the pane renders one section as a floating
+                     // popover panel; otherwise it renders the full sidebar in place.
+@@ -810,7 +823,9 @@ impl GitCometView {
                          .flex_row()
                          .flex_1()
                          .min_h(px(0.0))
@@ -10162,7 +10805,7 @@ index a3372d7..387b0c8 100644
                          .child(
                              div()
                                  .id("sidebar_pane")
-@@ -918,10 +920,12 @@ impl GitCometView {
+@@ -918,10 +933,12 @@ impl GitCometView {
                                              cx,
                                          )),
                                  )
@@ -10228,7 +10871,7 @@ index 7583c0b..033487b 100644
              self.native_window_title.clone_from(&title);
              let window_handle = self.window_handle;
 diff --git a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
-index 9ad0c02..7efb85e 100644
+index 9ad0c02..64ae71d 100644
 --- a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
 @@ -119,8 +119,15 @@ impl GitCometView {
@@ -10249,7 +10892,29 @@ index 9ad0c02..7efb85e 100644
  
          if self.terminal_sessions.contains_key(&repo_id) {
              if !self.request_close_terminal_for_repo(repo_id, cx) {
-@@ -1231,6 +1238,7 @@ impl GitCometView {
+@@ -162,13 +169,21 @@ impl GitCometView {
+             .keys()
+             .copied()
+             .collect::<FxHashSet<RepoId>>();
++        let active_terminal_open = self
++            .state
++            .active_repo
++            .is_some_and(|id| repo_ids.contains(&id));
+         let repo_tabs_bar = self.repo_tabs_bar.clone();
++        let title_bar = self.title_bar.clone();
+         let action_bar = self.action_bar.clone();
+         let popover_host = self.popover_host.clone();
+         cx.defer(move |cx| {
+             repo_tabs_bar.update(cx, |bar, cx| {
+                 bar.set_open_terminal_repo_ids(repo_ids.clone(), cx)
+             });
++            title_bar.update(cx, |bar, cx| {
++                bar.set_terminal_open(active_terminal_open, cx)
++            });
+             action_bar.update(cx, |bar, cx| bar.set_open_terminal_repo_ids(repo_ids, cx));
+             popover_host.update(cx, |host, cx| host.dismiss_stale_terminal_menu(cx));
+         });
+@@ -1231,6 +1246,7 @@ impl GitCometView {
          for (i, title) in tabs.iter().enumerate() {
              let is_active = i == active_index;
              let text_color = components::panel_tab_text_color(theme, is_active);
@@ -10257,7 +10922,7 @@ index 9ad0c02..7efb85e 100644
  
              let close = components::on_nested_control_click(
                  components::panel_tab_close(("terminal_tab_close", i), theme, ui_scale, text_color),
-@@ -1245,9 +1253,10 @@ impl GitCometView {
+@@ -1245,9 +1261,10 @@ impl GitCometView {
                  theme,
                  ui_scale,
                  "icons/terminal.svg",
@@ -10269,7 +10934,7 @@ index 9ad0c02..7efb85e 100644
              .child(close)
              .gitcomet_tooltip(theme, title.clone())
              .on_activate(
-@@ -1275,7 +1284,7 @@ impl GitCometView {
+@@ -1275,7 +1292,7 @@ impl GitCometView {
                  theme.colors.foreground.primary,
                  ui_scale.px(12.0),
              ))
@@ -10278,7 +10943,7 @@ index 9ad0c02..7efb85e 100644
              .on_activate(
                  false,
                  controls::ControlActivation::Action,
-@@ -1322,13 +1331,11 @@ impl GitCometView {
+@@ -1322,13 +1339,11 @@ impl GitCometView {
                              div()
                                  .text_size(theme.ui_text(11.0))
                                  .text_color(theme.colors.foreground.primary)
@@ -10294,7 +10959,7 @@ index 9ad0c02..7efb85e 100644
                          ),
                  )
              })
-@@ -1343,7 +1350,7 @@ impl GitCometView {
+@@ -1343,7 +1358,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_open_external",
                              "icons/open_external.svg",
@@ -10303,7 +10968,7 @@ index 9ad0c02..7efb85e 100644
                              false,
                          )
                          .on_activate(
-@@ -1358,7 +1365,7 @@ impl GitCometView {
+@@ -1358,7 +1373,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_clear",
                              "icons/broom.svg",
@@ -10312,7 +10977,7 @@ index 9ad0c02..7efb85e 100644
                              clear_session.is_none(),
                          )
                          .debug_selector(|| "terminal_clear".to_string())
-@@ -1387,7 +1394,7 @@ impl GitCometView {
+@@ -1387,7 +1402,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_close",
                              "icons/generic_close.svg",
@@ -10321,7 +10986,7 @@ index 9ad0c02..7efb85e 100644
                              false,
                          )
                          .on_activate(
-@@ -1419,7 +1426,11 @@ impl GitCometView {
+@@ -1419,7 +1434,11 @@ impl GitCometView {
                      .repos
                      .iter()
                      .find(|r| r.id == repo_id)
@@ -10334,7 +10999,7 @@ index 9ad0c02..7efb85e 100644
              });
          if let Some(wd) = workdir {
              self.open_external_terminal_at(repo_id, wd, cx);
-@@ -1761,6 +1772,38 @@ fn terminate_terminal_process_group(child_pid: Option<u32>) {
+@@ -1761,6 +1780,38 @@ fn terminate_terminal_process_group(child_pid: Option<u32>) {
  #[cfg(not(unix))]
  fn terminate_terminal_process_group(_child_pid: Option<u32>) {}
  
