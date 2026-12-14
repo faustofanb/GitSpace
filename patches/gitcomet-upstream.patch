@@ -790,7 +790,7 @@ index d8e390c..8bae023 100644
          // Browser-style: when repositories are open, the repo tabs live in the
          // title bar's middle. Keep a fixed draggable strip beside them so the
 diff --git a/crates/gitcomet-ui-gpui/src/view/extension_host.rs b/crates/gitcomet-ui-gpui/src/view/extension_host.rs
-index 45ed9da..76a9ce4 100644
+index 45ed9da..582e189 100644
 --- a/crates/gitcomet-ui-gpui/src/view/extension_host.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/extension_host.rs
 @@ -986,6 +986,27 @@ impl WindowHostImpl for HostWindow {
@@ -821,7 +821,22 @@ index 45ed9da..76a9ce4 100644
          crate::app::open_extension_workspace(paths, cx)
      }
      fn set_branch_search(
-@@ -1842,7 +1863,10 @@ impl GitCometView {
+@@ -1666,6 +1687,14 @@ impl ExtensionWindow {
+ 
+     pub(in crate::view) fn set_theme(&self, theme: AppTheme, cx: &mut App) {
+         self.theme.set(theme);
++        let live_panes: Vec<_> = {
++            let mut panes = self.diff_panes.borrow_mut();
++            panes.retain(|pane| pane.upgrade().is_some());
++            panes.iter().filter_map(|pane| pane.upgrade()).collect()
++        };
++        for pane in live_panes {
++            pane.update(cx, |pane, cx| pane.set_theme(theme, cx));
++        }
+         self.emit(ShellEvent::ThemeChanged, cx);
+     }
+ 
+@@ -1842,7 +1871,10 @@ impl GitCometView {
                  cx.notify();
              }
              Slot::ActionBar | Slot::Navigation => self.action_bar.update(cx, |_, cx| cx.notify()),
@@ -1448,6 +1463,60 @@ index 6fde62d..6344430 100644
 +    }
 +    result
 +}
+diff --git a/crates/gitcomet-ui-gpui/src/view/hosted/diff_pane.rs b/crates/gitcomet-ui-gpui/src/view/hosted/diff_pane.rs
+index bf91449..1f5fdb6 100644
+--- a/crates/gitcomet-ui-gpui/src/view/hosted/diff_pane.rs
++++ b/crates/gitcomet-ui-gpui/src/view/hosted/diff_pane.rs
+@@ -262,7 +262,8 @@ impl DiffPaneView {
+             let mut preferences = self.environment.preferences.read(cx);
+             preferences.diff.content_mode = DiffContentMode::Full;
+             let preferred = preferences.diff.view_mode;
+-            let theme = self.host.theme(cx);
++            let theme = crate::theme::AppTheme::for_window(cx, window.window_handle().window_id())
++                .unwrap_or_else(|| self.host.theme(cx));
+             let renderer = cx.new(|cx| {
+                 let mut pane = DiffRenderer::new(
+                     input,
+@@ -903,6 +904,17 @@ impl DiffPaneView {
+             .and_then(|renderer| renderer.read(cx).hosted_decor.as_ref())
+             .map_or(0, |decor| decor.marker_builds)
+     }
++    pub(in crate::view) fn set_theme(&mut self, theme: AppTheme, cx: &mut gpui::Context<Self>) {
++        if let Some(renderer) = &self.renderer {
++            renderer.update(cx, |pane, cx| {
++                if pane.theme != theme {
++                    pane.set_theme(theme, cx);
++                }
++            });
++        }
++        cx.notify();
++    }
++
+     #[cfg(test)]
+     pub(crate) fn rendered_statuses(&self) -> &[Option<SharedString>] {
+         &self.rendered_statuses
+@@ -912,13 +924,19 @@ impl DiffPaneView {
+ impl Render for DiffPaneView {
+     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+         self.prepare_renderer(window, cx);
++        let theme = crate::theme::AppTheme::for_window(cx, window.window_handle().window_id())
++            .unwrap_or_else(|| self.host.theme(cx));
+         if let Some(renderer) = self.renderer.clone() {
+-            renderer.update(cx, |pane, cx| pane.sync_hosted_row_height(window, cx));
++            renderer.update(cx, |pane, cx| {
++                if pane.theme != theme {
++                    pane.set_theme(theme, cx);
++                }
++                pane.sync_hosted_row_height(window, cx);
++            });
+             // Before the renderer counts its rows, which follow the views'
+             // heights in this frame.
+             crate::view::panes::diff::measure_hosted_views(&renderer, window, cx);
+         }
+-        let theme = self.host.theme(cx);
+         let ui_scale = ui_scale::UiScale::current(cx);
+         let pane_id = self.view_id.0;
+         // The renderer shows its own loading, empty and file error states.
 diff --git a/crates/gitcomet-ui-gpui/src/view/mod_helpers/mod.rs b/crates/gitcomet-ui-gpui/src/view/mod_helpers/mod.rs
 index e1238fb..60f42f1 100644
 --- a/crates/gitcomet-ui-gpui/src/view/mod_helpers/mod.rs
@@ -2808,7 +2877,7 @@ index b1d44b9..8a3d905 100644
      }
  }
 diff --git a/crates/gitcomet-ui-gpui/src/view/panels/main/diff_view.rs b/crates/gitcomet-ui-gpui/src/view/panels/main/diff_view.rs
-index 4aa578c..ddc0b8b 100644
+index 4aa578c..7426580 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panels/main/diff_view.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panels/main/diff_view.rs
 @@ -1155,14 +1155,14 @@ impl DiffRenderer {
@@ -2829,16 +2898,28 @@ index 4aa578c..ddc0b8b 100644
              }
          };
          let selected_bg = if errored {
-@@ -1173,7 +1173,7 @@ impl DiffRenderer {
+@@ -1173,10 +1173,18 @@ impl DiffRenderer {
          } else {
              selected_bg
          };
 -        components::Button::new("diff_annotate", "Blame")
++        let allow_annotate = self.store.policy.allow_annotate;
++        let tooltip = if !allow_annotate {
++            shortcuts.clear();
++            "在智能审阅中点击任意代码行即可在底部查看提交追溯".into()
++        } else {
++            tooltip
++        };
 +        components::Button::new("diff_annotate", "追溯")
              .borderless()
              .style(components::ButtonStyle::Subtle)
-             .selected(self.annotate_enabled)
-@@ -1218,17 +1218,17 @@ impl DiffRenderer {
+-            .selected(self.annotate_enabled)
++            .disabled(!allow_annotate)
++            .selected(allow_annotate && self.annotate_enabled)
+             .selected_bg(selected_bg)
+             .on_click(theme, cx, |this, _e, window, cx| {
+                 let next = !this.annotate_enabled;
+@@ -1218,17 +1226,17 @@ impl DiffRenderer {
          let tooltip: SharedString = if is_bare {
              gitcomet_core::domain::WORKING_TREE_REQUIRED_MESSAGE.into()
          } else if blocked_by_kind {
@@ -2860,7 +2941,7 @@ index 4aa578c..ddc0b8b 100644
          };
          let shortcuts: Vec<SharedString> = if disabled || dirty {
              Vec::new()
-@@ -1236,7 +1236,7 @@ impl DiffRenderer {
+@@ -1236,7 +1244,7 @@ impl DiffRenderer {
              vec![crate::kit::components::alt_shortcut("E").into()]
          };
  
@@ -2869,7 +2950,7 @@ index 4aa578c..ddc0b8b 100644
              .borderless()
              .style(components::ButtonStyle::Subtle)
              .disabled(disabled)
-@@ -1775,7 +1775,7 @@ impl DiffRenderer {
+@@ -1775,7 +1783,7 @@ impl DiffRenderer {
              ) {
                  if self.effective_diff_content_mode() == DiffContentMode::Collapsed {
                      notice = notice.child(
@@ -2878,7 +2959,7 @@ index 4aa578c..ddc0b8b 100644
                              theme,
                              cx,
                              |this, _, _, cx| this.set_diff_content_mode(DiffContentMode::Full, cx),
-@@ -1783,7 +1783,7 @@ impl DiffRenderer {
+@@ -1783,7 +1791,7 @@ impl DiffRenderer {
                      );
                  }
                  notice = notice.child(
@@ -2887,7 +2968,7 @@ index 4aa578c..ddc0b8b 100644
                          .on_click(theme, cx, |this, _, _, cx| this.show_line_changes(cx)),
                  );
              }
-@@ -1846,7 +1846,7 @@ impl DiffRenderer {
+@@ -1846,7 +1854,7 @@ impl DiffRenderer {
                              theme.colors.foreground.secondary,
                              scaled_px(12.0),
                          ))
@@ -2896,7 +2977,7 @@ index 4aa578c..ddc0b8b 100644
                          .on_activate(
                              false,
                              controls::ControlActivation::Action,
-@@ -1884,7 +1884,7 @@ impl DiffRenderer {
+@@ -1884,7 +1892,7 @@ impl DiffRenderer {
                  })
                  .gitcomet_tooltip_keyed(
                      theme,
@@ -2905,7 +2986,7 @@ index 4aa578c..ddc0b8b 100644
                      crate::view::shortcut_labels::previous_change_shortcuts(),
                  );
  
-@@ -1901,7 +1901,7 @@ impl DiffRenderer {
+@@ -1901,7 +1909,7 @@ impl DiffRenderer {
                  })
                  .gitcomet_tooltip_keyed(
                      theme,
@@ -2914,7 +2995,7 @@ index 4aa578c..ddc0b8b 100644
                      crate::view::shortcut_labels::next_change_shortcuts(),
                  );
  
-@@ -1919,16 +1919,16 @@ impl DiffRenderer {
+@@ -1919,16 +1927,16 @@ impl DiffRenderer {
                  let alt = crate::kit::components::alt_shortcut;
                  let view_toggle = components::SegmentedControl::new("diff_view_toggle")
                      .segment(
@@ -2935,7 +3016,7 @@ index 4aa578c..ddc0b8b 100644
                      )
                      .render(theme, scale, cx, |this, index, window, cx| {
                          let mode = if index == 0 {
-@@ -2008,7 +2008,7 @@ impl DiffRenderer {
+@@ -2008,7 +2016,7 @@ impl DiffRenderer {
              controls = controls.child(
                  components::Button::new(
                      "markdown_preview_load_all_remote_images",
@@ -2944,7 +3025,7 @@ index 4aa578c..ddc0b8b 100644
                  )
                  .style(components::ButtonStyle::Outlined)
                  .on_click(theme, cx, |this, _e, window, cx| {
-@@ -2021,7 +2021,7 @@ impl DiffRenderer {
+@@ -2021,7 +2029,7 @@ impl DiffRenderer {
  
          if self.diff_search_available() {
              let open = self.diff_search_active;
@@ -2953,7 +3034,7 @@ index 4aa578c..ddc0b8b 100644
              controls = controls.child(
                  components::quick_search_toggle("diff_search_toggle", open, scaled_px(14.0), theme)
                      .style(components::ButtonStyle::Transparent)
-@@ -2043,13 +2043,13 @@ impl DiffRenderer {
+@@ -2043,13 +2051,13 @@ impl DiffRenderer {
                      (
                          "mergetool_settings_menu",
                          PopoverKind::MergetoolSettingsMenu,
@@ -2969,7 +3050,7 @@ index 4aa578c..ddc0b8b 100644
                      )
                  };
              let diff_action_invoker: SharedString = cog_id.into();
-@@ -2645,6 +2645,9 @@ impl DiffRenderer {
+@@ -2645,6 +2653,9 @@ impl DiffRenderer {
              .as_ref()
              .is_some_and(|id| id.as_ref() == "diff_editor_menu");
          let diff_search_overlay = self.render_diff_search_overlay(theme, ui_scale_percent, cx);
@@ -3973,6 +4054,23 @@ index 58c4170..6dc4989 100644
                      multiline: true,
                      soft_wrap: true,
                      // The commit box draws the card around the input.
+diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff.rs
+index 1746600..55f7ad8 100644
+--- a/crates/gitcomet-ui-gpui/src/view/panes/diff.rs
++++ b/crates/gitcomet-ui-gpui/src/view/panes/diff.rs
+@@ -100,6 +100,12 @@ pub(in crate::view) fn pane_content_width_for_layout(
+ 
+ impl Render for DiffRenderer {
+     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
++        if let Some(effective) =
++            crate::theme::AppTheme::for_window(cx, window.window_handle().window_id())
++            && effective != self.theme
++        {
++            self.set_theme(effective, cx);
++        }
+         self.diff_surface_frame = self.diff_surface_frame.wrapping_add(1);
+         self.last_window_size = window.viewport_size();
+         self.sync_layout_snapshot(cx);
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/engine.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/engine.rs
 index 81790c8..a07a0a1 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/engine.rs
@@ -4008,10 +4106,21 @@ index 81790c8..a07a0a1 100644
                  )
                  .into(),
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/mod.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/mod.rs
-index eb78c65..6844a8e 100644
+index eb78c65..03499d1 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/mod.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panes/diff/core_impl/mod.rs
-@@ -1023,6 +1023,13 @@ impl DiffRenderer {
+@@ -407,6 +407,10 @@ impl DiffRenderer {
+         self.conflict_three_way_segments_cache.clear();
+         self.conflict_three_way_query_segments_cache.clear();
+         self.rebind_file_editor_highlight_provider(cx);
++        self.file_editor_input.update(cx, |_, cx| cx.notify());
++        self.conflict_resolver_input.update(cx, |_, cx| cx.notify());
++        self.diff_search_input.update(cx, |_, cx| cx.notify());
++        self.diff_raw_input.update(cx, |_, cx| cx.notify());
+         if self.conflict_resolved_output_is_streamed() {
+             self.conflict_resolved_preview_syntax_language = self
+                 .conflict_resolved_preview_path
+@@ -1023,6 +1027,13 @@ impl DiffRenderer {
          });
      }
  
@@ -4682,7 +4791,7 @@ index 891e65d..3c4f7b5 100644
      let base = build_history_base_cache(
          base_request.clone(),
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/sidebar.rs b/crates/gitcomet-ui-gpui/src/view/panes/sidebar.rs
-index 4d9270c..d07eb9d 100644
+index 4d9270c..27d87cf 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/sidebar.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panes/sidebar.rs
 @@ -80,6 +80,7 @@ enum FileBrowserVisibleRow {
@@ -4735,7 +4844,23 @@ index 4d9270c..d07eb9d 100644
              Self::Contributed(_) => return None,
          };
          Some(CollapsedSidebarItem {
-@@ -2203,7 +2204,7 @@ impl SidebarPaneView {
+@@ -486,6 +487,7 @@ pub(in super::super) struct SidebarPaneView {
+     file_search_options: TextSearchOptions,
+     file_browser_rows_cache: FileBrowserRowsCache,
+     file_browser_status_cache: std::cell::RefCell<FileBrowserStatusCache>,
++    workspace_root_browser: workspace_root_browser::WorkspaceRootBrowserState,
+     /// When set (and the sidebar is collapsed), this pane renders only the given
+     /// section as popover content instead of the full sidebar. The root view
+     /// syncs this to its `sidebar_collapsed_popover` before embedding the pane.
+@@ -806,6 +808,7 @@ impl SidebarPaneView {
+             file_search_options: TextSearchOptions::default(),
+             file_browser_rows_cache: std::cell::RefCell::new(None),
+             file_browser_status_cache: Default::default(),
++            workspace_root_browser: Default::default(),
+             collapsed_popover_section: None,
+             pending_file_browser_reveal: None,
+             pending_file_browser_reveal_at: None,
+@@ -2203,7 +2206,7 @@ impl SidebarPaneView {
                  .children(filter_bar)
                  .child(components::empty_state(
                      theme,
@@ -4744,8 +4869,36 @@ index 4d9270c..d07eb9d 100644
                      "No repository selected.",
                  ))
                  .into_any();
+@@ -2464,6 +2467,20 @@ impl SidebarPaneView {
+ 
+ impl Render for SidebarPaneView {
+     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
++        if let Some(root_req) =
++            crate::kit::workspace_chrome::take_pending_workspace_root_files_request()
++        {
++            if let Some(repo_id) = self.active_repo_id() {
++                self.workspace_root_browser.set_root_mode(repo_id, true);
++                self.workspace_root_browser.ensure_root(&root_req);
++            }
++            self.file_history_selected = false;
++            self.store.dispatch(Msg::SetSidebarMode {
++                mode: SidebarMode::Files,
++            });
++            self.select_routed_tab(None, window, cx);
++            cx.emit(SidebarHeaderChanged);
++        }
+         if self
+             .explorer_name_edit
+             .as_ref()
+@@ -2762,5 +2779,6 @@ mod explorer_drag_tests;
+ mod explorer_settings_tests;
+ 
+ mod file_browser_view;
++mod workspace_root_browser;
+ #[cfg(test)]
+ mod repository_preferences_tests;
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/file_browser_view.rs b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/file_browser_view.rs
-index 8a23a06..e245aee 100644
+index 8a23a06..a208c17 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/file_browser_view.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/file_browser_view.rs
 @@ -13,9 +13,19 @@ use super::{
@@ -4768,27 +4921,143 @@ index 8a23a06..e245aee 100644
  impl SidebarPaneView {
      pub(super) fn render_file_browser_search_bar(
          &mut self,
-@@ -41,13 +51,13 @@ impl SidebarPaneView {
-         let body: AnyElement = if visible_rows.is_empty() {
-             let repo = self.active_repo();
-             let message = match repo {
+@@ -36,59 +46,78 @@ impl SidebarPaneView {
+             .file_search_open
+             .then(|| self.render_file_browser_search_bar(theme, cx));
+ 
+-        let visible_rows = self.file_browser_visible_rows(cx);
++        let ws_meta = self.active_workspace_meta();
++        let root_mode_active = self.is_workspace_root_browser_active();
++        let scope_bar = ws_meta.as_ref().and_then(|ws| {
++            let browsing_commit = self
++                .active_repo()
++                .is_some_and(|r| r.browsing_commit().is_some());
++            (!browsing_commit).then(|| {
++                self.render_workspace_root_scope_bar(ws, root_mode_active, theme, cx)
++            })
++        });
+ 
+-        let body: AnyElement = if visible_rows.is_empty() {
+-            let repo = self.active_repo();
+-            let message = match repo {
 -                None => "No repository selected.",
-+                None => "未选择仓库。",
-                 Some(r) => match &r.file_browser.entries {
+-                Some(r) => match &r.file_browser.entries {
 -                    Loadable::NotLoaded => "Loading files...",
 -                    Loadable::Loading => "Loading files...",
 -                    Loadable::Ready(entries) if entries.is_empty() => "Empty repository.",
 -                    Loadable::Ready(_) => "No files visible.",
 -                    Loadable::Error(_) => "Error loading files.",
-+                    Loadable::NotLoaded => "正在加载文件…",
-+                    Loadable::Loading => "正在加载文件…",
-+                    Loadable::Ready(entries) if entries.is_empty() => "空仓库。",
-+                    Loadable::Ready(_) => "暂无可见文件。",
-+                    Loadable::Error(_) => "加载文件失败。",
-                 },
-             };
-             self.explorer_empty_state(theme, message)
-@@ -317,10 +327,12 @@ impl SidebarPaneView {
+-                },
+-            };
+-            self.explorer_empty_state(theme, message)
++        let body: AnyElement = if root_mode_active {
++            if let Some(ws) = ws_meta.as_ref() {
++                self.render_workspace_root_browser_body(ws, theme, cx)
++            } else {
++                self.explorer_empty_state(theme, "未选择工作区。")
++            }
+         } else {
+-            let row_count = visible_rows.len();
+-            let list = uniform_list(
+-                "file_browser",
+-                row_count,
+-                cx.processor(Self::render_file_browser_rows),
+-            )
+-            .h_full()
+-            .min_h(px(0.0))
+-            .track_scroll(&self.file_browser_scroll);
+-            let list = restrict_scroll_to_vertical_axis(list);
+-            // Same overlay-scrollbar treatment as the branches list above.
+-            let list = div()
+-                .flex_1()
+-                .min_h(px(0.0))
+-                .pt(scaled_px(2.0))
+-                .pl(scaled_px(components::ROW_HIGHLIGHT_INSET_PX))
+-                .pr(scaled_px(components::ROW_HIGHLIGHT_INSET_PX))
+-                .child(list);
+-            div()
+-                .id("file_browser_scroll_container")
+-                .debug_selector(|| "file_browser_scroll_container".to_string())
+-                .relative()
+-                .flex()
+-                .flex_col()
+-                .flex_1()
++            let visible_rows = self.file_browser_visible_rows(cx);
++
++            if visible_rows.is_empty() {
++                let repo = self.active_repo();
++                let message = match repo {
++                    None => "未选择仓库。",
++                    Some(r) => match &r.file_browser.entries {
++                        Loadable::NotLoaded => "正在加载文件…",
++                        Loadable::Loading => "正在加载文件…",
++                        Loadable::Ready(entries) if entries.is_empty() => "空仓库。",
++                        Loadable::Ready(_) => "暂无可见文件。",
++                        Loadable::Error(_) => "加载文件失败。",
++                    },
++                };
++                self.explorer_empty_state(theme, message)
++            } else {
++                let row_count = visible_rows.len();
++                let list = uniform_list(
++                    "file_browser",
++                    row_count,
++                    cx.processor(Self::render_file_browser_rows),
++                )
+                 .h_full()
+-                .child(list.into_any_element())
+-                .child(
+-                    components::Scrollbar::new(
+-                        "file_browser_scrollbar",
+-                        self.file_browser_scroll.clone(),
++                .min_h(px(0.0))
++                .track_scroll(&self.file_browser_scroll);
++                let list = restrict_scroll_to_vertical_axis(list);
++                // Same overlay-scrollbar treatment as the branches list above.
++                let list = div()
++                    .flex_1()
++                    .min_h(px(0.0))
++                    .pt(scaled_px(2.0))
++                    .pl(scaled_px(components::ROW_HIGHLIGHT_INSET_PX))
++                    .pr(scaled_px(components::ROW_HIGHLIGHT_INSET_PX))
++                    .child(list);
++                div()
++                    .id("file_browser_scroll_container")
++                    .debug_selector(|| "file_browser_scroll_container".to_string())
++                    .relative()
++                    .flex()
++                    .flex_col()
++                    .flex_1()
++                    .h_full()
++                    .child(list.into_any_element())
++                    .child(
++                        components::Scrollbar::new(
++                            "file_browser_scrollbar",
++                            self.file_browser_scroll.clone(),
++                        )
++                        .auto_hide()
++                        .focus_on_press(self.explorer_focus.clone())
++                        .render(theme),
+                     )
+-                    .auto_hide()
+-                    .focus_on_press(self.explorer_focus.clone())
+-                    .render(theme),
+-                )
+-                .into_any_element()
++                    .into_any_element()
++            }
+         };
+ 
+         let browsing_commit = self
+@@ -187,6 +216,7 @@ impl SidebarPaneView {
+                     theme.colors.surface.chrome,
+                 ))
+             })
++            .children(scope_bar)
+             .children(search_bar)
+             .child(body)
+             .into_any()
+@@ -317,10 +347,12 @@ impl SidebarPaneView {
          let matchers = self.cached_file_matchers();
          let has_search = !matchers.is_empty();
  
@@ -4803,7 +5072,7 @@ index 8a23a06..e245aee 100644
              for (i, entry) in entries.iter().enumerate() {
                  let path_str = entry.path.to_string_lossy();
                  if file_search_matches(&matchers, path_str.as_ref()) {
-@@ -334,62 +346,147 @@ impl SidebarPaneView {
+@@ -334,62 +366,147 @@ impl SidebarPaneView {
                      }
                  }
              }
@@ -5002,7 +5271,7 @@ index 8a23a06..e245aee 100644
          rows.append(&mut tree_rows);
          rows
      }
-@@ -433,6 +530,7 @@ impl SidebarPaneView {
+@@ -433,6 +550,7 @@ impl SidebarPaneView {
          rows
      }
  
@@ -5010,7 +5279,7 @@ index 8a23a06..e245aee 100644
      pub(super) fn file_browser_visible_mask(&self, entries: &[FileEntry]) -> FxHashSet<usize> {
          let Some(repo) = self.active_repo() else {
              return FxHashSet::default();
-@@ -604,7 +702,7 @@ impl SidebarPaneView {
+@@ -604,7 +722,7 @@ impl SidebarPaneView {
          range
              .filter_map(|ix| {
                  let row = visible_rows.get(ix)?;
@@ -5019,7 +5288,7 @@ index 8a23a06..e245aee 100644
                      // The pinned section shares the list with the tree but not
                      // its shape, so both rows are built here and return early.
                      FileBrowserVisibleRow::NameEntry { depth } => {
-@@ -665,7 +763,7 @@ impl SidebarPaneView {
+@@ -665,7 +783,7 @@ impl SidebarPaneView {
                                          .min_w(px(0.0))
                                          .text_size(theme.ui_text(12.0))
                                          .text_color(theme.colors.foreground.secondary)
@@ -5028,7 +5297,7 @@ index 8a23a06..e245aee 100644
                                  )
                                  .into_any_element(),
                          );
-@@ -694,7 +792,8 @@ impl SidebarPaneView {
+@@ -694,7 +812,8 @@ impl SidebarPaneView {
                          depth,
                          is_directory,
                          is_expanded,
@@ -5038,7 +5307,7 @@ index 8a23a06..e245aee 100644
                  };
                  let entry = entries.get(entry_index)?;
                  let element = {
-@@ -1002,11 +1101,15 @@ impl SidebarPaneView {
+@@ -1002,11 +1121,15 @@ impl SidebarPaneView {
                              )
                          })
                          .child({
@@ -5057,7 +5326,7 @@ index 8a23a06..e245aee 100644
                              )
                              .profile(components::TextTruncationProfile::End)
                              .text_color(row_text_color);
-@@ -1020,11 +1123,19 @@ impl SidebarPaneView {
+@@ -1020,11 +1143,19 @@ impl SidebarPaneView {
                                      highlight_ranges.into_iter().map(|range| (range, style)),
                                  );
                              }
@@ -5150,6 +5419,854 @@ index a0447fb..a385ffd 100644
                          },
                      )
                      .debug_selector(|| "sidebar_locate_open_file".to_string())
+diff --git a/crates/gitcomet-ui-gpui/src/view/panes/sidebar/workspace_root_browser.rs b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/workspace_root_browser.rs
+new file mode 100644
+index 0000000..38047a9
+--- /dev/null
++++ b/crates/gitcomet-ui-gpui/src/view/panes/sidebar/workspace_root_browser.rs
+@@ -0,0 +1,842 @@
++//! Lazy filesystem browser for an aggregate workspace's root directory
++//! (e.g. `haomei/` containing `AGENTS.md`, `CLAUDE.md`, `praxis.toml`, `deploy/`,
++//! `knowledge/`, and all sibling child Git repositories).
++
++use super::{
++    AnyElement, AppTheme, CollapsedSidebarSection, ElementId, FontWeight, MouseButton, Msg,
++    PathBuf, Range, RepoId, SharedString, SidebarPaneView, Window, components, controls, div,
++    file_browser_row_label_color, file_icons, file_search_matches, px,
++    restrict_scroll_to_vertical_axis, selected_branch_row_bg, sidebar_list_row_height, ui_scale,
++    uniform_list, with_alpha,
++};
++use crate::kit::click::PointerClickExt;
++use crate::kit::components::ControlInteractionExt;
++use crate::kit::components::InteractiveRowExt;
++use crate::kit::tooltip::GitCometTooltipExt as _;
++use crate::kit::workspace_chrome::WorkspaceTabMeta;
++use gpui::prelude::*;
++use rustc_hash::{FxHashMap, FxHashSet};
++use std::path::Path;
++use std::sync::Arc;
++
++#[derive(Clone, Debug)]
++pub(super) struct WorkspaceRootEntry {
++    pub(super) rel_path: PathBuf,
++    pub(super) abs_path: PathBuf,
++    pub(super) name: SharedString,
++    pub(super) is_dir: bool,
++    pub(super) is_git_repo: bool,
++    pub(super) is_hidden: bool,
++}
++
++#[derive(Clone, Debug)]
++pub(super) struct WorkspaceRootVisibleRow {
++    pub(super) rel_path: PathBuf,
++    pub(super) abs_path: PathBuf,
++    pub(super) display_name: SharedString,
++    pub(super) depth: usize,
++    pub(super) is_dir: bool,
++    pub(super) is_expanded: bool,
++    pub(super) is_git_repo: bool,
++    pub(super) is_hidden: bool,
++}
++
++#[derive(Default)]
++pub(super) struct WorkspaceRootBrowserState {
++    /// Explicit per-repo override: `true` = browse aggregate workspace root, `false` = sub-repo.
++    pub(super) mode_override_by_repo: FxHashMap<RepoId, bool>,
++    pub(super) cached_root: Option<PathBuf>,
++    pub(super) expanded_dirs: FxHashSet<PathBuf>,
++    pub(super) children_cache: FxHashMap<PathBuf, Vec<WorkspaceRootEntry>>,
++    pub(super) selected_abs_path: Option<PathBuf>,
++    pub(super) visible_rows_cache: Vec<WorkspaceRootVisibleRow>,
++    pub(super) cache_dirty: bool,
++    pub(super) last_show_hidden: bool,
++    pub(super) last_search_query: String,
++}
++
++impl WorkspaceRootBrowserState {
++    pub(super) fn is_root_mode(&self, repo_id: RepoId, is_workspace_root_tab: bool) -> bool {
++        self.mode_override_by_repo
++            .get(&repo_id)
++            .copied()
++            .unwrap_or(is_workspace_root_tab)
++    }
++
++    pub(super) fn set_root_mode(&mut self, repo_id: RepoId, enabled: bool) {
++        self.mode_override_by_repo.insert(repo_id, enabled);
++        self.cache_dirty = true;
++    }
++
++    pub(super) fn ensure_root(&mut self, root: &Path) {
++        if self.cached_root.as_deref() != Some(root) {
++            self.cached_root = Some(root.to_path_buf());
++            self.expanded_dirs.clear();
++            self.children_cache.clear();
++            self.visible_rows_cache.clear();
++            self.cache_dirty = true;
++        }
++        if !self.children_cache.contains_key(Path::new("")) {
++            let entries = read_dir_entries(root, Path::new(""));
++            self.children_cache.insert(PathBuf::new(), entries);
++            self.cache_dirty = true;
++        }
++    }
++
++    pub(super) fn refresh(&mut self, root: &Path) {
++        self.children_cache.clear();
++        let entries = read_dir_entries(root, Path::new(""));
++        self.children_cache.insert(PathBuf::new(), entries);
++        let expanded: Vec<PathBuf> = self.expanded_dirs.iter().cloned().collect();
++        for rel in expanded {
++            let dir_entries = read_dir_entries(root, &rel);
++            self.children_cache.insert(rel, dir_entries);
++        }
++        self.cache_dirty = true;
++    }
++
++    pub(super) fn toggle_dir(&mut self, root: &Path, rel_path: &Path) {
++        if !self.expanded_dirs.remove(rel_path) {
++            self.expanded_dirs.insert(rel_path.to_path_buf());
++            if !self.children_cache.contains_key(rel_path) {
++                let entries = read_dir_entries(root, rel_path);
++                self.children_cache.insert(rel_path.to_path_buf(), entries);
++            }
++        }
++        self.cache_dirty = true;
++    }
++}
++
++fn should_skip_always(name: &str) -> bool {
++    matches!(
++        name,
++        ".git" | ".DS_Store" | "node_modules" | "target" | ".pnpm-store"
++    )
++}
++
++fn read_dir_entries(root: &Path, rel_parent: &Path) -> Vec<WorkspaceRootEntry> {
++    let abs_dir = if rel_parent.as_os_str().is_empty() {
++        root.to_path_buf()
++    } else {
++        root.join(rel_parent)
++    };
++    let Ok(read_dir) = std::fs::read_dir(&abs_dir) else {
++        return Vec::new();
++    };
++    let mut out = Vec::new();
++    for entry in read_dir.flatten() {
++        let name_os = entry.file_name();
++        let name_str = name_os.to_string_lossy();
++        if should_skip_always(&name_str) {
++            continue;
++        }
++        let Ok(ft) = entry.file_type() else {
++            continue;
++        };
++        if !(ft.is_dir() || ft.is_file() || ft.is_symlink()) {
++            continue;
++        }
++        let abs_path = entry.path();
++        let is_dir = if ft.is_symlink() {
++            abs_path.is_dir()
++        } else {
++            ft.is_dir()
++        };
++        let is_hidden = name_str.starts_with('.');
++        let is_git_repo = is_dir && abs_path.join(".git").exists();
++        let rel_path = if rel_parent.as_os_str().is_empty() {
++            PathBuf::from(&name_os)
++        } else {
++            rel_parent.join(&name_os)
++        };
++        out.push(WorkspaceRootEntry {
++            rel_path,
++            abs_path,
++            name: SharedString::from(name_str.into_owned()),
++            is_dir,
++            is_git_repo,
++            is_hidden,
++        });
++    }
++    // Directories first (non-hidden before hidden), then files alphabetically.
++    out.sort_by(|a, b| {
++        b.is_dir
++            .cmp(&a.is_dir)
++            .then_with(|| a.is_hidden.cmp(&b.is_hidden))
++            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
++    });
++    out
++}
++
++fn compact_segments(segments: &[String]) -> SharedString {
++    if segments.len() <= 4 {
++        segments.join("/").into()
++    } else {
++        let len = segments.len();
++        format!("{}/…/{}/{}", segments[0], segments[len - 2], segments[len - 1]).into()
++    }
++}
++
++impl SidebarPaneView {
++    pub(super) fn active_workspace_meta(&self) -> Option<WorkspaceTabMeta> {
++        let repo = self.active_repo()?;
++        crate::kit::workspace_chrome::lookup_workspace_for_path(&repo.spec.workdir)
++    }
++
++    pub(super) fn is_workspace_root_browser_active(&self) -> bool {
++        let Some(repo) = self.active_repo() else {
++            return false;
++        };
++        if repo.browsing_commit().is_some() {
++            return false;
++        }
++        let Some(_ws) = crate::kit::workspace_chrome::lookup_workspace_for_path(&repo.spec.workdir)
++        else {
++            return false;
++        };
++        let is_root_tab = crate::kit::workspace_chrome::is_workspace_root_tab(&repo.spec.workdir);
++        self.workspace_root_browser
++            .is_root_mode(repo.id, is_root_tab)
++    }
++
++    pub(super) fn render_workspace_root_scope_bar(
++        &mut self,
++        ws: &WorkspaceTabMeta,
++        root_active: bool,
++        theme: AppTheme,
++        cx: &mut gpui::Context<Self>,
++    ) -> AnyElement {
++        let ui_scale_percent = ui_scale::current(cx).percent;
++        let scaled_px = ui_scale::scaler(ui_scale_percent);
++        let Some(repo) = self.active_repo() else {
++            return div().into_any_element();
++        };
++        let repo_id = repo.id;
++        let subrepo_label = repo
++            .spec
++            .workdir
++            .file_name()
++            .map(|n| n.to_string_lossy().into_owned())
++            .unwrap_or_else(|| "当前子仓".to_string());
++        let ws_root_for_refresh = ws.workspace_root.clone();
++        let ws_root_for_finder = ws.workspace_root.clone();
++        let ws_label = format!("根目录 · {}", ws.workspace_id);
++        let sub_label = format!("子仓 · {subrepo_label}");
++        let active_bg = with_alpha(
++            theme.colors.accent.foreground,
++            if theme.is_dark { 0.22 } else { 0.14 },
++        );
++        let active_border = with_alpha(
++            theme.colors.accent.foreground,
++            if theme.is_dark { 0.45 } else { 0.35 },
++        );
++        let inactive_border = with_alpha(theme.colors.stroke.subtle, 0.7);
++        let root_pill = div()
++            .id("file_browser_scope_workspace_root")
++            .flex_1()
++            .min_w(px(0.0))
++            .h(scaled_px(22.0))
++            .px(scaled_px(6.0))
++            .rounded(scaled_px(5.0))
++            .border_1()
++            .border_color(if root_active {
++                active_border
++            } else {
++                inactive_border
++            })
++            .bg(if root_active {
++                active_bg
++            } else {
++                with_alpha(theme.colors.surface.canvas, 0.0)
++            })
++            .cursor_pointer()
++            .flex()
++            .items_center()
++            .gap(scaled_px(4.0))
++            .text_size(theme.ui_text(11.0))
++            .font_weight(if root_active {
++                FontWeight::MEDIUM
++            } else {
++                FontWeight::NORMAL
++            })
++            .text_color(if root_active {
++                theme.colors.accent.foreground
++            } else {
++                theme.colors.foreground.secondary
++            })
++            .child(crate::view::icons::svg_icon(
++                "icons/folder.svg",
++                if root_active {
++                    theme.colors.accent.foreground
++                } else {
++                    theme.colors.foreground.secondary
++                },
++                scaled_px(11.0),
++            ))
++            .child(
++                div()
++                    .flex_1()
++                    .min_w(px(0.0))
++                    .overflow_hidden()
++                    .whitespace_nowrap()
++                    .text_ellipsis()
++                    .child(ws_label),
++            )
++            .gitcomet_tooltip(
++                theme,
++                format!("浏览聚合工作区根目录：{}", ws.workspace_root.display()).into(),
++            )
++            .on_activate(
++                false,
++                controls::ControlActivation::Action,
++                cx.listener(move |this, _, _, cx| {
++                    this.workspace_root_browser.set_root_mode(repo_id, true);
++                    cx.notify();
++                }),
++            );
++
++        let sub_pill = div()
++            .id("file_browser_scope_subrepo")
++            .flex_1()
++            .min_w(px(0.0))
++            .h(scaled_px(22.0))
++            .px(scaled_px(6.0))
++            .rounded(scaled_px(5.0))
++            .border_1()
++            .border_color(if !root_active {
++                active_border
++            } else {
++                inactive_border
++            })
++            .bg(if !root_active {
++                active_bg
++            } else {
++                with_alpha(theme.colors.surface.canvas, 0.0)
++            })
++            .cursor_pointer()
++            .flex()
++            .items_center()
++            .gap(scaled_px(4.0))
++            .text_size(theme.ui_text(11.0))
++            .font_weight(if !root_active {
++                FontWeight::MEDIUM
++            } else {
++                FontWeight::NORMAL
++            })
++            .text_color(if !root_active {
++                theme.colors.accent.foreground
++            } else {
++                theme.colors.foreground.secondary
++            })
++            .child(crate::view::icons::svg_icon(
++                "icons/box.svg",
++                if !root_active {
++                    theme.colors.accent.foreground
++                } else {
++                    theme.colors.foreground.secondary
++                },
++                scaled_px(11.0),
++            ))
++            .child(
++                div()
++                    .flex_1()
++                    .min_w(px(0.0))
++                    .overflow_hidden()
++                    .whitespace_nowrap()
++                    .text_ellipsis()
++                    .child(sub_label),
++            )
++            .gitcomet_tooltip(
++                theme,
++                format!("浏览当前子仓库：{}", repo.spec.workdir.display()).into(),
++            )
++            .on_activate(
++                false,
++                controls::ControlActivation::Action,
++                cx.listener(move |this, _, _, cx| {
++                    this.workspace_root_browser.set_root_mode(repo_id, false);
++                    cx.notify();
++                }),
++            );
++
++        let refresh_btn = components::Button::new("ws_root_browser_refresh", "")
++            .borderless()
++            .style(components::ButtonStyle::Subtle)
++            .start_slot(crate::view::icons::svg_icon(
++                "icons/refresh.svg",
++                theme.colors.foreground.secondary,
++                scaled_px(11.5),
++            ))
++            .on_click(theme, cx, move |this, _, _, cx| {
++                this.workspace_root_browser.refresh(&ws_root_for_refresh);
++                cx.notify();
++            })
++            .w(scaled_px(22.0))
++            .h(scaled_px(22.0))
++            .gitcomet_tooltip(theme, "刷新聚合根目录文件树".into());
++
++        let finder_btn = components::Button::new("ws_root_browser_finder", "")
++            .borderless()
++            .style(components::ButtonStyle::Subtle)
++            .start_slot(crate::view::icons::svg_icon(
++                "icons/open_external.svg",
++                theme.colors.foreground.secondary,
++                scaled_px(11.5),
++            ))
++            .on_click(theme, cx, move |_this, _, _, cx| {
++                let target = ws_root_for_finder.clone();
++                let _ = crate::view::platform_open::launch_later(
++                    crate::view::platform_open::Launch::Path(target),
++                    |_, _| {},
++                    cx,
++                );
++            })
++            .w(scaled_px(22.0))
++            .h(scaled_px(22.0))
++            .gitcomet_tooltip(theme, "在访达中显示聚合根目录".into());
++
++        div()
++            .px(scaled_px(6.0))
++            .py(scaled_px(5.0))
++            .border_b_1()
++            .border_color(theme.colors.stroke.subtle)
++            .flex()
++            .items_center()
++            .gap(scaled_px(4.0))
++            .child(root_pill)
++            .child(sub_pill)
++            .when(root_active, |bar| bar.child(refresh_btn).child(finder_btn))
++            .into_any_element()
++    }
++
++    fn ensure_workspace_root_visible_rows(&mut self, root: &Path) {
++        let show_hidden = self
++            .active_repo()
++            .is_some_and(|r| r.file_browser.show_hidden);
++        let search_query = self
++            .active_repo()
++            .map(|r| r.file_browser.search_query.clone())
++            .unwrap_or_default();
++        self.workspace_root_browser.ensure_root(root);
++        if !self.workspace_root_browser.cache_dirty
++            && self.workspace_root_browser.last_show_hidden == show_hidden
++            && self.workspace_root_browser.last_search_query == search_query
++        {
++            return;
++        }
++        self.workspace_root_browser.last_show_hidden = show_hidden;
++        self.workspace_root_browser.last_search_query = search_query;
++        self.workspace_root_browser.cache_dirty = false;
++
++        let matchers = self.cached_file_matchers();
++        let has_search = !matchers.is_empty();
++        let mut out = Vec::new();
++        let root_buf = root.to_path_buf();
++
++        fn walk(
++            state: &mut WorkspaceRootBrowserState,
++            root: &Path,
++            parent_rel: &Path,
++            depth: usize,
++            show_hidden: bool,
++            has_search: bool,
++            matchers: &[gitcomet_core::text_search::TextSearchMatcher],
++            out: &mut Vec<WorkspaceRootVisibleRow>,
++        ) {
++            let children: Vec<WorkspaceRootEntry> = state
++                .children_cache
++                .get(parent_rel)
++                .cloned()
++                .unwrap_or_default()
++                .into_iter()
++                .filter(|e| show_hidden || !e.is_hidden)
++                .collect();
++
++            for entry in children {
++                if !entry.is_dir {
++                    let rel_str = entry.rel_path.to_string_lossy();
++                    if has_search && !file_search_matches(matchers, rel_str.as_ref()) {
++                        continue;
++                    }
++                    out.push(WorkspaceRootVisibleRow {
++                        rel_path: entry.rel_path,
++                        abs_path: entry.abs_path,
++                        display_name: entry.name,
++                        depth,
++                        is_dir: false,
++                        is_expanded: false,
++                        is_git_repo: false,
++                        is_hidden: entry.is_hidden,
++                    });
++                    continue;
++                }
++
++                // Compact single-child empty directory chains (excluding Git repo roots so
++                // sub-repository boundaries remain unmistakably clear).
++                let mut cur = entry;
++                let mut segments = vec![cur.name.to_string()];
++                while !cur.is_git_repo && state.expanded_dirs.contains(&cur.rel_path) {
++                    if !state.children_cache.contains_key(&cur.rel_path) {
++                        let loaded = read_dir_entries(root, &cur.rel_path);
++                        state.children_cache.insert(cur.rel_path.clone(), loaded);
++                    }
++                    let visible_kids: Vec<WorkspaceRootEntry> = state
++                        .children_cache
++                        .get(&cur.rel_path)
++                        .cloned()
++                        .unwrap_or_default()
++                        .into_iter()
++                        .filter(|e| show_hidden || !e.is_hidden)
++                        .collect();
++                    if visible_kids.len() == 1 && visible_kids[0].is_dir && !visible_kids[0].is_git_repo {
++                        cur = visible_kids.into_iter().next().unwrap();
++                        segments.push(cur.name.to_string());
++                    } else {
++                        break;
++                    }
++                }
++
++                let is_expanded = state.expanded_dirs.contains(&cur.rel_path);
++                let display_name = if segments.len() > 1 {
++                    compact_segments(&segments)
++                } else {
++                    cur.name.clone()
++                };
++
++                if has_search {
++                    let rel_str = cur.rel_path.to_string_lossy();
++                    let self_matches = file_search_matches(matchers, rel_str.as_ref());
++                    let start_len = out.len();
++                    out.push(WorkspaceRootVisibleRow {
++                        rel_path: cur.rel_path.clone(),
++                        abs_path: cur.abs_path.clone(),
++                        display_name,
++                        depth,
++                        is_dir: true,
++                        is_expanded,
++                        is_git_repo: cur.is_git_repo,
++                        is_hidden: cur.is_hidden,
++                    });
++                    if is_expanded {
++                        walk(
++                            state,
++                            root,
++                            &cur.rel_path,
++                            depth + 1,
++                            show_hidden,
++                            has_search,
++                            matchers,
++                            out,
++                        );
++                    }
++                    if !self_matches && out.len() == start_len + 1 {
++                        out.pop();
++                    }
++                } else {
++                    out.push(WorkspaceRootVisibleRow {
++                        rel_path: cur.rel_path.clone(),
++                        abs_path: cur.abs_path.clone(),
++                        display_name,
++                        depth,
++                        is_dir: true,
++                        is_expanded,
++                        is_git_repo: cur.is_git_repo,
++                        is_hidden: cur.is_hidden,
++                    });
++                    if is_expanded {
++                        walk(
++                            state,
++                            root,
++                            &cur.rel_path,
++                            depth + 1,
++                            show_hidden,
++                            has_search,
++                            matchers,
++                            out,
++                        );
++                    }
++                }
++            }
++        }
++
++        walk(
++            &mut self.workspace_root_browser,
++            &root_buf,
++            Path::new(""),
++            0,
++            show_hidden,
++            has_search,
++            &matchers,
++            &mut out,
++        );
++        self.workspace_root_browser.visible_rows_cache = out;
++    }
++
++    pub(super) fn render_workspace_root_browser_body(
++        &mut self,
++        ws: &WorkspaceTabMeta,
++        theme: AppTheme,
++        cx: &mut gpui::Context<Self>,
++    ) -> AnyElement {
++        let ui_scale_percent = ui_scale::current(cx).percent;
++        let scaled_px = ui_scale::scaler(ui_scale_percent);
++        self.ensure_workspace_root_visible_rows(&ws.workspace_root);
++        let row_count = self.workspace_root_browser.visible_rows_cache.len();
++        if row_count == 0 {
++            return self.explorer_empty_state(theme, "聚合根目录下暂无匹配文件。");
++        }
++
++        let list = uniform_list(
++            "workspace_root_file_browser",
++            row_count,
++            cx.processor(Self::render_workspace_root_rows),
++        )
++        .h_full()
++        .min_h(px(0.0))
++        .track_scroll(&self.file_browser_scroll);
++        let list = restrict_scroll_to_vertical_axis(list);
++        let list = div()
++            .flex_1()
++            .min_h(px(0.0))
++            .pt(scaled_px(2.0))
++            .pl(scaled_px(components::ROW_HIGHLIGHT_INSET_PX))
++            .pr(scaled_px(components::ROW_HIGHLIGHT_INSET_PX))
++            .child(list);
++
++        div()
++            .id("workspace_root_browser_scroll_container")
++            .relative()
++            .flex()
++            .flex_col()
++            .flex_1()
++            .h_full()
++            .child(list.into_any_element())
++            .child(
++                components::Scrollbar::new(
++                    "workspace_root_browser_scrollbar",
++                    self.file_browser_scroll.clone(),
++                )
++                .auto_hide()
++                .focus_on_press(self.explorer_focus.clone())
++                .render(theme),
++            )
++            .into_any_element()
++    }
++
++    fn render_workspace_root_rows(
++        this: &mut Self,
++        range: Range<usize>,
++        _window: &mut Window,
++        cx: &mut gpui::Context<Self>,
++    ) -> Vec<AnyElement> {
++        const INDENT_STEP_PX: f32 = 8.0;
++        const CHEVRON_SLOT_PX: f32 = 12.0;
++        const ICON_SLOT_PX: f32 = 16.0;
++
++        let ui_scale_percent = ui_scale::current(cx).percent;
++        let scaled_px = ui_scale::scaler(ui_scale_percent);
++        let Some(repo_id) = this.active_repo_id() else {
++            return Vec::new();
++        };
++        let Some(ws_root) = this.workspace_root_browser.cached_root.clone() else {
++            return Vec::new();
++        };
++        let theme = AppTheme::current(cx);
++        let row_height = sidebar_list_row_height(theme, ui_scale_percent);
++        let icon_muted = with_alpha(
++            theme.colors.foreground.secondary,
++            if theme.is_dark { 0.6 } else { 0.5 },
++        );
++        let icon_color = theme.colors.foreground.secondary;
++        let row_surface = if matches!(
++            this.collapsed_popover_section,
++            Some(CollapsedSidebarSection::Files)
++        ) {
++            theme.colors.surface.raised
++        } else {
++            theme.colors.surface.chrome
++        };
++        let row_style = components::InteractiveRowStyle::new(theme, row_surface).flat();
++        let open_row_bg = selected_branch_row_bg(theme);
++        let store = Arc::clone(&this.store);
++        let selected_abs = this.workspace_root_browser.selected_abs_path.clone();
++        let rows: Vec<WorkspaceRootVisibleRow> = range
++            .clone()
++            .filter_map(|ix| {
++                this.workspace_root_browser
++                    .visible_rows_cache
++                    .get(ix)
++                    .cloned()
++            })
++            .collect();
++
++        range
++            .zip(rows)
++            .map(|(ix, row)| {
++                let left_pad = scaled_px(6.0 + INDENT_STEP_PX * row.depth as f32);
++                let is_selected = selected_abs.as_ref() == Some(&row.abs_path);
++                let row_state = components::InteractiveRowState::default()
++                    .selected(is_selected, row_style.selection_fill(open_row_bg));
++                let icon_path = if row.is_git_repo {
++                    "icons/box.svg"
++                } else if row.is_dir {
++                    file_icons::folder_icon(row.is_expanded)
++                } else {
++                    file_icons::file_icon_for_path(&row.rel_path)
++                };
++                let icon_tint = if row.is_git_repo {
++                    theme.colors.accent.foreground
++                } else {
++                    file_icons::file_icon_color(icon_path, theme.is_dark).unwrap_or(icon_color)
++                };
++                let label_color = if row.is_hidden && !is_selected {
++                    theme.colors.foreground.secondary
++                } else {
++                    file_browser_row_label_color(theme, is_selected)
++                };
++
++                let rel_click = row.rel_path.clone();
++                let abs_click = row.abs_path.clone();
++                let abs_rclick = row.abs_path.clone();
++                let abs_open_repo = row.abs_path.clone();
++                let ws_root_click = ws_root.clone();
++                let store_click = Arc::clone(&store);
++                let is_dir = row.is_dir;
++                let is_git_repo = row.is_git_repo;
++                let tip_text = if is_git_repo {
++                    format!(
++                        "{}\n左键展开目录 · 点击右侧图标在新标签打开子仓 · 右键在访达中显示",
++                        row.abs_path.display()
++                    )
++                } else {
++                    row.abs_path.display().to_string()
++                };
++
++                let mut row_div = div()
++                    .id(ElementId::Name(format!("ws_root_file_row_{ix}").into()))
++                    .flex()
++                    .flex_row()
++                    .items_center()
++                    .h(row_height)
++                    .w_full()
++                    .pl(left_pad)
++                    .pr_2()
++                    .gap(scaled_px(4.0))
++                    .interactive_row(row_style, row_state)
++                    .gitcomet_tooltip(theme, tip_text.into())
++                    .on_activate(
++                        false,
++                        controls::ControlActivation::Composite,
++                        cx.listener(move |this, _e: &gpui::ClickEvent, _window, cx| {
++                            this.workspace_root_browser.selected_abs_path = Some(abs_click.clone());
++                            if is_dir {
++                                this.workspace_root_browser
++                                    .toggle_dir(&ws_root_click, &rel_click);
++                                cx.notify();
++                            } else {
++                                this.show_repository_canvas(cx);
++                                store_click.dispatch(Msg::OpenFileContent {
++                                    repo_id,
++                                    source: gitcomet_core::domain::FileSource::WorkingDirectory,
++                                    path: abs_click.clone(),
++                                });
++                                cx.notify();
++                            }
++                        }),
++                    )
++                    .on_pointer_click(
++                        MouseButton::Right,
++                        cx.listener(move |_this, _e: &gpui::MouseDownEvent, _window, cx| {
++                            cx.stop_propagation();
++                            let target = if is_dir {
++                                abs_rclick.clone()
++                            } else {
++                                abs_rclick
++                                    .parent()
++                                    .map(Path::to_path_buf)
++                                    .unwrap_or_else(|| abs_rclick.clone())
++                            };
++                            let _ = crate::view::platform_open::launch_later(
++                                crate::view::platform_open::Launch::Path(target),
++                                |_, _| {},
++                                cx,
++                            );
++                        }),
++                    )
++                    .child(
++                        div()
++                            .w(scaled_px(CHEVRON_SLOT_PX))
++                            .flex_none()
++                            .flex()
++                            .items_center()
++                            .justify_center()
++                            .when(row.is_dir, |d| {
++                                d.child(crate::view::icons::svg_icon(
++                                    file_icons::chevron_icon(row.is_expanded),
++                                    icon_muted,
++                                    scaled_px(10.0),
++                                ))
++                            }),
++                    )
++                    .child(
++                        div()
++                            .w(scaled_px(ICON_SLOT_PX))
++                            .flex_none()
++                            .flex()
++                            .items_center()
++                            .justify_center()
++                            .child(crate::view::icons::svg_icon(
++                                icon_path,
++                                icon_tint,
++                                scaled_px(12.0),
++                            )),
++                    )
++                    .child(
++                        div()
++                            .flex_1()
++                            .min_w(px(0.0))
++                            .overflow_hidden()
++                            .whitespace_nowrap()
++                            .text_ellipsis()
++                            .text_size(theme.ui_text(13.0))
++                            .text_color(label_color)
++                            .child(row.display_name),
++                    );
++
++                if is_git_repo {
++                    row_div = row_div.child(
++                        div()
++                            .id(ElementId::Name(format!("ws_root_open_repo_{ix}").into()))
++                            .flex_none()
++                            .px(scaled_px(5.0))
++                            .py(scaled_px(1.0))
++                            .rounded(scaled_px(4.0))
++                            .bg(with_alpha(
++                                theme.colors.accent.foreground,
++                                if theme.is_dark { 0.18 } else { 0.11 },
++                            ))
++                            .text_size(theme.ui_text(10.0))
++                            .text_color(theme.colors.accent.foreground)
++                            .cursor_pointer()
++                            .gitcomet_tooltip(theme, "在独立标签页打开此子仓库".into())
++                            .on_activate(
++                                false,
++                                controls::ControlActivation::Action,
++                                cx.listener(move |_this, _, window, cx| {
++                                    cx.stop_propagation();
++                                    crate::app::open_repository_from_view(
++                                        cx,
++                                        window.window_handle().window_id(),
++                                        abs_open_repo.clone(),
++                                    );
++                                }),
++                            )
++                            .child("打开仓"),
++                    );
++                }
++
++                row_div.into_any_element()
++            })
++            .collect()
++    }
++}
 diff --git a/crates/gitcomet-ui-gpui/src/view/preferences.rs b/crates/gitcomet-ui-gpui/src/view/preferences.rs
 index ae897d6..3ad5bf1 100644
 --- a/crates/gitcomet-ui-gpui/src/view/preferences.rs
@@ -5293,9 +6410,18 @@ index 3610cd1..22c8f89 100644
          common,
          column,
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff/patch_rows.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff/patch_rows.rs
-index a91956c..9caa43e 100644
+index a91956c..06481f6 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/diff/patch_rows.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/rows/diff/patch_rows.rs
+@@ -154,7 +154,7 @@ fn focused_diff_line_bg(theme: AppTheme, kind: DiffLineKind) -> gpui::Rgba {
+             focused_diff_neutral_row_bg(theme)
+         }
+     };
+-    crate::theme::composite_over(theme.colors.editor.background, background)
++    crate::theme::layer_over(theme.colors.editor.background, background)
+ }
+ 
+ /// Collapsed hunk separators stay quiet: no fill and placeholder text, so they
 @@ -1618,11 +1618,15 @@ pub(super) fn render_patch_diff_rows(
                  .unwrap_or(DiffClickKind::Line);
  
@@ -5356,7 +6482,7 @@ index a91956c..9caa43e 100644
                          streamed_spec,
                          reveal_whitespace_chars,
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs
-index e4105e8..23f5f36 100644
+index e4105e8..115d7ce 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/rows/diff_canvas.rs
 @@ -137,8 +137,9 @@ pub(in crate::view) struct RowBlamePaint {
@@ -5370,6 +6496,15 @@ index e4105e8..23f5f36 100644
      pub(in crate::view) initials: Bounds<Pixels>,
      pub(in crate::view) message: Bounds<Pixels>,
      pub(in crate::view) prior_icon: Bounds<Pixels>,
+@@ -995,7 +996,7 @@ pub(super) fn inline_diff_line_row_canvas(
+     .h(theme.editor_row_height(ui_scale_percent))
+     .min_w(min_width)
+     .w_full()
+-    .bg(bg)
++    .when(bg.alpha >= 0.99, |d| d.bg(bg))
+     .text_size(theme.editor_font_size(ui_scale_percent))
+     .whitespace_nowrap()
+     .into_any_element()
 @@ -2143,6 +2144,7 @@ fn paint_gutter_text_right_aligned(
      );
  }
@@ -5680,6 +6815,19 @@ index 992fa0f..ed0ec34 100644
                  None => None,
              };
  
+diff --git a/crates/gitcomet-ui-gpui/src/view/rows/diff_text/build.rs b/crates/gitcomet-ui-gpui/src/view/rows/diff_text/build.rs
+index e2c4f81..1042a8d 100644
+--- a/crates/gitcomet-ui-gpui/src/view/rows/diff_text/build.rs
++++ b/crates/gitcomet-ui-gpui/src/view/rows/diff_text/build.rs
+@@ -1478,7 +1478,7 @@ pub(in super::super) fn diff_line_colors(
+     // so those consumers all receive the same opaque color instead of stacking
+     // the alpha in inline mode or letting text bleed through the action mask.
+     let row_background =
+-        |background| crate::theme::composite_over(theme.colors.editor.background, background);
++        |background| crate::theme::layer_over(theme.colors.editor.background, background);
+ 
+     match kind {
+         Header => (
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/history/mod.rs b/crates/gitcomet-ui-gpui/src/view/rows/history/mod.rs
 index 90cdd18..4086925 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/history/mod.rs
@@ -5724,7 +6872,7 @@ index c4fabb4..eb469c5 100644
                      // cannot tell staged from unstaged per line; pass
                      // `is_context = false` so uncommitted lines fall back to the
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/mod.rs b/crates/gitcomet-ui-gpui/src/view/rows/mod.rs
-index 8da6afc..6d1bf2f 100644
+index 8da6afc..5306c0f 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/mod.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/rows/mod.rs
 @@ -140,13 +140,13 @@ impl CommitFileSort {
@@ -5765,6 +6913,15 @@ index 8da6afc..6d1bf2f 100644
          }
      }
  
+@@ -879,7 +879,7 @@ pub(in crate::view) fn explorer_row_tint(
+ /// tinted row still answers hover, selection and press.
+ #[inline]
+ pub(in crate::view) fn tinted_row_bg(base: gpui::Rgba, tint: Option<gpui::Rgba>) -> gpui::Rgba {
+-    tint.map_or(base, |tint| composite_over(base, tint))
++    tint.map_or(base, |tint| crate::theme::layer_over(base, tint))
+ }
+ 
+ /// Leading glyph for a file row: the file-type icon in its brand tint. A
 diff --git a/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/headers.rs b/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/headers.rs
 index 0c5b2f0..5dcc226 100644
 --- a/crates/gitcomet-ui-gpui/src/view/rows/sidebar/branch_rows/headers.rs
@@ -8639,10 +9796,28 @@ index 7583c0b..033487b 100644
              self.native_window_title.clone_from(&title);
              let window_handle = self.window_handle;
 diff --git a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
-index 9ad0c02..6296dfb 100644
+index 9ad0c02..7efb85e 100644
 --- a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
-@@ -1231,6 +1231,7 @@ impl GitCometView {
+@@ -119,8 +119,15 @@ impl GitCometView {
+             return;
+         };
+         let repo_id = repo.id;
+-        let workdir = repo.spec.workdir.clone();
+-        let repo_name = terminal_repo_name(&repo.spec.workdir);
++        let (workdir, repo_name) =
++            if let Some(ws) = crate::kit::workspace_chrome::lookup_workspace_tab_raw(&repo.spec.workdir) {
++                (ws.workspace_root, ws.workspace_id.into())
++            } else {
++                (
++                    repo.spec.workdir.clone(),
++                    terminal_repo_name(&repo.spec.workdir),
++                )
++            };
+ 
+         if self.terminal_sessions.contains_key(&repo_id) {
+             if !self.request_close_terminal_for_repo(repo_id, cx) {
+@@ -1231,6 +1238,7 @@ impl GitCometView {
          for (i, title) in tabs.iter().enumerate() {
              let is_active = i == active_index;
              let text_color = components::panel_tab_text_color(theme, is_active);
@@ -8650,7 +9825,7 @@ index 9ad0c02..6296dfb 100644
  
              let close = components::on_nested_control_click(
                  components::panel_tab_close(("terminal_tab_close", i), theme, ui_scale, text_color),
-@@ -1245,9 +1246,10 @@ impl GitCometView {
+@@ -1245,9 +1253,10 @@ impl GitCometView {
                  theme,
                  ui_scale,
                  "icons/terminal.svg",
@@ -8662,7 +9837,7 @@ index 9ad0c02..6296dfb 100644
              .child(close)
              .gitcomet_tooltip(theme, title.clone())
              .on_activate(
-@@ -1275,7 +1277,7 @@ impl GitCometView {
+@@ -1275,7 +1284,7 @@ impl GitCometView {
                  theme.colors.foreground.primary,
                  ui_scale.px(12.0),
              ))
@@ -8671,7 +9846,7 @@ index 9ad0c02..6296dfb 100644
              .on_activate(
                  false,
                  controls::ControlActivation::Action,
-@@ -1322,13 +1324,11 @@ impl GitCometView {
+@@ -1322,13 +1331,11 @@ impl GitCometView {
                              div()
                                  .text_size(theme.ui_text(11.0))
                                  .text_color(theme.colors.foreground.primary)
@@ -8687,7 +9862,7 @@ index 9ad0c02..6296dfb 100644
                          ),
                  )
              })
-@@ -1343,7 +1343,7 @@ impl GitCometView {
+@@ -1343,7 +1350,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_open_external",
                              "icons/open_external.svg",
@@ -8696,7 +9871,7 @@ index 9ad0c02..6296dfb 100644
                              false,
                          )
                          .on_activate(
-@@ -1358,7 +1358,7 @@ impl GitCometView {
+@@ -1358,7 +1365,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_clear",
                              "icons/broom.svg",
@@ -8705,7 +9880,7 @@ index 9ad0c02..6296dfb 100644
                              clear_session.is_none(),
                          )
                          .debug_selector(|| "terminal_clear".to_string())
-@@ -1387,7 +1387,7 @@ impl GitCometView {
+@@ -1387,7 +1394,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_close",
                              "icons/generic_close.svg",
@@ -8714,7 +9889,20 @@ index 9ad0c02..6296dfb 100644
                              false,
                          )
                          .on_activate(
-@@ -1761,6 +1761,38 @@ fn terminate_terminal_process_group(child_pid: Option<u32>) {
+@@ -1419,7 +1426,11 @@ impl GitCometView {
+                     .repos
+                     .iter()
+                     .find(|r| r.id == repo_id)
+-                    .map(|r| r.spec.workdir.clone())
++                    .map(|r| {
++                        crate::kit::workspace_chrome::lookup_workspace_tab_raw(&r.spec.workdir)
++                            .map(|ws| ws.workspace_root)
++                            .unwrap_or_else(|| r.spec.workdir.clone())
++                    })
+             });
+         if let Some(wd) = workdir {
+             self.open_external_terminal_at(repo_id, wd, cx);
+@@ -1761,6 +1772,38 @@ fn terminate_terminal_process_group(child_pid: Option<u32>) {
  #[cfg(not(unix))]
  fn terminate_terminal_process_group(_child_pid: Option<u32>) {}
  
@@ -9110,7 +10298,7 @@ index 74c1a92..8abcf1e 100644
  
  #[cfg(any(test, feature = "test-support"))]
 diff --git a/crates/gitcomet-ui-kit/src/theme.rs b/crates/gitcomet-ui-kit/src/theme.rs
-index 718103a..f09cafb 100644
+index 718103a..d20af05 100644
 --- a/crates/gitcomet-ui-kit/src/theme.rs
 +++ b/crates/gitcomet-ui-kit/src/theme.rs
 @@ -10,9 +10,61 @@ use std::fmt;
@@ -9176,7 +10364,7 @@ index 718103a..f09cafb 100644
  
  pub const DEFAULT_DARK_THEME_KEY: &str = "gitcomet_dark";
  pub const DEFAULT_LIGHT_THEME_KEY: &str = "gitcomet_light";
-@@ -427,6 +479,58 @@ impl AppTheme {
+@@ -427,6 +479,67 @@ impl AppTheme {
          self
      }
  
@@ -9221,6 +10409,15 @@ index 718103a..f09cafb 100644
 +            (self.colors.diff.removed.background.alpha * diff_scale).max(min_diff_alpha);
 +        self.colors.diff.modified.background.alpha =
 +            (self.colors.diff.modified.background.alpha * diff_scale).max(min_diff_alpha * 0.85);
++        let min_word_alpha = if self.is_dark { 0.42 } else { 0.34 };
++        self.colors.diff.added.word_background.alpha =
++            self.colors.diff.added.word_background.alpha.max(min_word_alpha);
++        self.colors.diff.removed.word_background.alpha =
++            self.colors.diff.removed.word_background.alpha.max(min_word_alpha);
++        self.colors.diff.added.focused_background.alpha =
++            self.colors.diff.added.focused_background.alpha.max(min_diff_alpha + 0.10);
++        self.colors.diff.removed.focused_background.alpha =
++            self.colors.diff.removed.focused_background.alpha.max(min_diff_alpha + 0.10);
 +
 +        // Keep hairline separators clearly legible over photographic backgrounds.
 +        self.colors.stroke.subtle.alpha =
@@ -9235,6 +10432,24 @@ index 718103a..f09cafb 100644
      pub fn editor_row_height(self, scale_percent: u32) -> gpui::Pixels {
          crate::ui_scale::design_px_from_percent(self.metrics.editor_line_height(), scale_percent)
      }
+@@ -2101,7 +2214,7 @@ pub fn historical_outline(is_dark: bool) -> Rgba {
+ /// surface as off-live. Deliberately faint: it sits under body text and syntax
+ /// colors, so it may tint the surface without competing with what is on it.
+ pub fn historical_surface_bg(theme: AppTheme, base: Rgba) -> Rgba {
+-    composite_over(
++    layer_over(
+         base,
+         with_alpha(
+             historical_outline(theme.is_dark),
+@@ -2114,7 +2227,7 @@ pub fn historical_surface_bg(theme: AppTheme, base: Rgba) -> Rgba {
+ /// and controls, so it can take the stronger tint that makes browse mode
+ /// obvious once the frame around the content is gone.
+ pub fn historical_header_bg(theme: AppTheme, base: Rgba) -> Rgba {
+-    composite_over(
++    layer_over(
+         base,
+         with_alpha(
+             historical_outline(theme.is_dark),
 diff --git a/crates/gitcomet-ui-kit/src/theme/window.rs b/crates/gitcomet-ui-kit/src/theme/window.rs
 index f441359..2e05177 100644
 --- a/crates/gitcomet-ui-kit/src/theme/window.rs
@@ -9651,1156 +10866,3 @@ index 1037983..4fa07d3 100644
      style.font_features = gpui::FontFeatures::disable_ligatures();
      style.font_weight = FontWeight::NORMAL;
      let appearance =
-diff --git a/crates/gitcomet-ui-gpui/src/view/panes/history/cond_filter.rs b/crates/gitcomet-ui-gpui/src/view/panes/history/cond_filter.rs
-new file mode 100644
-index 0000000..d120e51
---- /dev/null
-+++ b/crates/gitcomet-ui-gpui/src/view/panes/history/cond_filter.rs
-@@ -0,0 +1,595 @@
-+//! IntelliJ IDEA / Fork 风格的「提交历史」多条件筛选栏。
-+//!
-+//! 支持按时间范围（今天/近7天/近30天/近90天）、仅我提交、合并提交过滤（全部/排除合并/仅合并）、
-+//! 路径前缀（如 `lamp-mes/`）以及提交信息关键词联合筛选，在后台通过 `git rev-list` 异步计算命中提交集合，
-+//! 直接驱动 `HistoryProjection` 重绘真实分支提交图。
-+
-+use super::*;
-+use gpui::ColorExt;
-+use std::process::Command;
-+
-+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-+pub(super) enum HistoryMergeFilter {
-+    #[default]
-+    All,
-+    NoMerges,
-+    OnlyMerges,
-+}
-+
-+impl HistoryMergeFilter {
-+    fn label(self) -> &'static str {
-+        match self {
-+            Self::All => "全部提交",
-+            Self::NoMerges => "排除合并",
-+            Self::OnlyMerges => "仅合并提交",
-+        }
-+    }
-+
-+    fn next(self) -> Self {
-+        match self {
-+            Self::All => Self::NoMerges,
-+            Self::NoMerges => Self::OnlyMerges,
-+            Self::OnlyMerges => Self::All,
-+        }
-+    }
-+}
-+
-+pub(super) struct HistoryConditionFilter {
-+    pub(super) open: bool,
-+    pub(super) repo_id: Option<RepoId>,
-+    pub(super) date_days: Option<u32>,
-+    pub(super) merge_mode: HistoryMergeFilter,
-+    pub(super) only_mine: bool,
-+    pub(super) path_input: Entity<components::TextInput>,
-+    pub(super) message_input: Entity<components::TextInput>,
-+    pub(super) last_path: String,
-+    pub(super) last_message: String,
-+    pub(super) allowed_commits: Option<Arc<FxHashSet<CommitId>>>,
-+    pub(super) matched_count: Option<usize>,
-+    pub(super) loading: bool,
-+    pub(super) rev: u64,
-+    pub(super) query_seq: u64,
-+    pub(super) debounce_task: Option<gpui::Task<()>>,
-+    _path_sub: gpui::Subscription,
-+    _msg_sub: gpui::Subscription,
-+}
-+
-+impl HistoryConditionFilter {
-+    pub(super) fn active_condition_count(&self, cx: &App) -> usize {
-+        let mut count = 0usize;
-+        if self.date_days.is_some() {
-+            count += 1;
-+        }
-+        if self.merge_mode != HistoryMergeFilter::All {
-+            count += 1;
-+        }
-+        if self.only_mine {
-+            count += 1;
-+        }
-+        if !self.path_input.read(cx).text().trim().is_empty() {
-+            count += 1;
-+        }
-+        if !self.message_input.read(cx).text().trim().is_empty() {
-+            count += 1;
-+        }
-+        count
-+    }
-+
-+    pub(super) fn is_active(&self, cx: &App) -> bool {
-+        self.active_condition_count(cx) > 0
-+    }
-+}
-+
-+fn resolve_git_bin() -> &'static str {
-+    if std::path::Path::new("/opt/homebrew/bin/git").is_file() {
-+        "/opt/homebrew/bin/git"
-+    } else if std::path::Path::new("/usr/local/bin/git").is_file() {
-+        "/usr/local/bin/git"
-+    } else {
-+        "git"
-+    }
-+}
-+
-+fn run_rev_list_filter(
-+    workdir: &std::path::Path,
-+    current_branch_only: bool,
-+    date_days: Option<u32>,
-+    merge_mode: HistoryMergeFilter,
-+    only_mine: bool,
-+    path_filter: &str,
-+    msg_filter: &str,
-+) -> FxHashSet<CommitId> {
-+    let git = resolve_git_bin();
-+    let mut args: Vec<String> = vec![
-+        "-c".to_string(),
-+        "core.quotePath=false".to_string(),
-+        "rev-list".to_string(),
-+        if current_branch_only {
-+            "HEAD".to_string()
-+        } else {
-+            "--all".to_string()
-+        },
-+        "-n".to_string(),
-+        "20000".to_string(),
-+    ];
-+
-+    if let Some(days) = date_days {
-+        args.push(format!("--since={days} days ago"));
-+    }
-+    match merge_mode {
-+        HistoryMergeFilter::All => {}
-+        HistoryMergeFilter::NoMerges => args.push("--no-merges".to_string()),
-+        HistoryMergeFilter::OnlyMerges => args.push("--merges".to_string()),
-+    }
-+    if only_mine {
-+        if let Ok(out) = Command::new(git)
-+            .current_dir(workdir)
-+            .args(["config", "user.name"])
-+            .output()
-+            && out.status.success()
-+        {
-+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-+            if !name.is_empty() {
-+                args.push(format!("--author={name}"));
-+            }
-+        }
-+    }
-+    let msg = msg_filter.trim();
-+    if !msg.is_empty() {
-+        args.push("--regexp-ignore-case".to_string());
-+        args.push("--fixed-strings".to_string());
-+        args.push(format!("--grep={msg}"));
-+    }
-+    let path = path_filter.trim();
-+    if !path.is_empty() {
-+        args.push("--".to_string());
-+        args.push(path.to_string());
-+    }
-+
-+    let mut set = FxHashSet::default();
-+    if let Ok(out) = Command::new(git).current_dir(workdir).args(&args).output()
-+        && out.status.success()
-+    {
-+        let stdout = String::from_utf8_lossy(&out.stdout);
-+        for line in stdout.lines() {
-+            let trimmed = line.trim();
-+            if trimmed.len() >= 40 {
-+                set.insert(CommitId(Arc::from(trimmed)));
-+            }
-+        }
-+    }
-+    set
-+}
-+
-+impl HistoryView {
-+    pub(super) fn cond_filter_rev(&self) -> u64 {
-+        self.cond_filter.as_ref().map_or(0, |f| f.rev)
-+    }
-+
-+    pub(super) fn cond_filter_allowed_commits(&self) -> Option<Arc<FxHashSet<CommitId>>> {
-+        let filter = self.cond_filter.as_ref()?;
-+        let active_id = self.active_repo_id()?;
-+        if filter.repo_id != Some(active_id) {
-+            return None;
-+        }
-+        filter.allowed_commits.clone()
-+    }
-+
-+    pub(super) fn cond_filter_active_count(&self, cx: &App) -> usize {
-+        self.cond_filter
-+            .as_ref()
-+            .map_or(0, |f| f.active_condition_count(cx))
-+    }
-+
-+    pub(super) fn cond_filter_is_open(&self) -> bool {
-+        self.cond_filter.as_ref().is_some_and(|f| f.open)
-+    }
-+
-+    fn ensure_cond_filter(
-+        &mut self,
-+        window: &mut Window,
-+        cx: &mut gpui::Context<Self>,
-+    ) -> &mut HistoryConditionFilter {
-+        let repo_id = self.active_repo_id();
-+        self.cond_filter.get_or_insert_with(|| {
-+            let path_input = cx.new(|cx| {
-+                components::TextInput::new(
-+                    components::TextInputOptions {
-+                        placeholder: "路径（如 lamp-mes/）".into(),
-+                        chromeless: true,
-+                        ..Default::default()
-+                    },
-+                    window,
-+                    cx,
-+                )
-+            });
-+            let message_input = cx.new(|cx| {
-+                components::TextInput::new(
-+                    components::TextInputOptions {
-+                        placeholder: "提交信息关键词…".into(),
-+                        chromeless: true,
-+                        ..Default::default()
-+                    },
-+                    window,
-+                    cx,
-+                )
-+            });
-+            let path_sub = cx.observe_in(&path_input, window, |this, input, _window, cx| {
-+                let text = input.read(cx).text().to_owned();
-+                if this
-+                    .cond_filter
-+                    .as_ref()
-+                    .is_some_and(|f| f.last_path != text)
-+                {
-+                    if let Some(f) = this.cond_filter.as_mut() {
-+                        f.last_path = text;
-+                    }
-+                    this.schedule_cond_filter_refresh(true, cx);
-+                }
-+            });
-+            let msg_sub = cx.observe_in(&message_input, window, |this, input, _window, cx| {
-+                let text = input.read(cx).text().to_owned();
-+                if this
-+                    .cond_filter
-+                    .as_ref()
-+                    .is_some_and(|f| f.last_message != text)
-+                {
-+                    if let Some(f) = this.cond_filter.as_mut() {
-+                        f.last_message = text;
-+                    }
-+                    this.schedule_cond_filter_refresh(true, cx);
-+                }
-+            });
-+            HistoryConditionFilter {
-+                open: false,
-+                repo_id,
-+                date_days: None,
-+                merge_mode: HistoryMergeFilter::All,
-+                only_mine: false,
-+                path_input,
-+                message_input,
-+                last_path: String::new(),
-+                last_message: String::new(),
-+                allowed_commits: None,
-+                matched_count: None,
-+                loading: false,
-+                rev: 0,
-+                query_seq: 0,
-+                debounce_task: None,
-+                _path_sub: path_sub,
-+                _msg_sub: msg_sub,
-+            }
-+        })
-+    }
-+
-+    pub(super) fn toggle_cond_filter(
-+        &mut self,
-+        window: &mut Window,
-+        cx: &mut gpui::Context<Self>,
-+    ) {
-+        let filter = self.ensure_cond_filter(window, cx);
-+        filter.open = !filter.open;
-+        cx.notify();
-+    }
-+
-+    pub(super) fn reset_cond_filter(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) {
-+        let Some(filter) = self.cond_filter.as_mut() else {
-+            return;
-+        };
-+        filter.date_days = None;
-+        filter.merge_mode = HistoryMergeFilter::All;
-+        filter.only_mine = false;
-+        filter.last_path.clear();
-+        filter.last_message.clear();
-+        filter.allowed_commits = None;
-+        filter.matched_count = None;
-+        filter.loading = false;
-+        filter.debounce_task = None;
-+        filter.rev = filter.rev.wrapping_add(1);
-+        let path_input = filter.path_input.clone();
-+        let message_input = filter.message_input.clone();
-+        path_input.update(cx, |input, cx| input.set_text("", cx));
-+        message_input.update(cx, |input, cx| input.set_text("", cx));
-+        let _ = window;
-+        cx.notify();
-+    }
-+
-+    /// Re-run active conditional filters if the active repository tab changed.
-+    pub(super) fn sync_cond_filter_repo(&mut self, cx: &mut gpui::Context<Self>) {
-+        let active_id = self.active_repo_id();
-+        let needs_rerun = {
-+            let Some(filter) = self.cond_filter.as_mut() else {
-+                return;
-+            };
-+            if filter.repo_id == active_id {
-+                return;
-+            }
-+            filter.repo_id = active_id;
-+            filter.allowed_commits = None;
-+            filter.matched_count = None;
-+            filter.loading = false;
-+            filter.rev = filter.rev.wrapping_add(1);
-+            filter.is_active(cx)
-+        };
-+        if needs_rerun {
-+            self.schedule_cond_filter_refresh(false, cx);
-+        }
-+    }
-+
-+    fn schedule_cond_filter_refresh(&mut self, debounced: bool, cx: &mut gpui::Context<Self>) {
-+        let Some(repo) = self.active_repo() else {
-+            return;
-+        };
-+        let repo_id = repo.id;
-+        let workdir = repo.spec.workdir.clone();
-+        let current_branch_only = repo.history_state.history_scope.is_current_branch_mode();
-+
-+        let (active, date_days, merge_mode, only_mine, path_str, msg_str) = {
-+            let Some(filter) = self.cond_filter.as_mut() else {
-+                return;
-+            };
-+            filter.repo_id = Some(repo_id);
-+            let path = filter.path_input.read(cx).text().trim().to_string();
-+            let msg = filter.message_input.read(cx).text().trim().to_string();
-+            let active = filter.date_days.is_some()
-+                || filter.merge_mode != HistoryMergeFilter::All
-+                || filter.only_mine
-+                || !path.is_empty()
-+                || !msg.is_empty();
-+            if !active {
-+                filter.allowed_commits = None;
-+                filter.matched_count = None;
-+                filter.loading = false;
-+                filter.debounce_task = None;
-+                filter.rev = filter.rev.wrapping_add(1);
-+                cx.notify();
-+                return;
-+            }
-+            filter.query_seq = filter.query_seq.wrapping_add(1);
-+            filter.loading = true;
-+            (
-+                active,
-+                filter.date_days,
-+                filter.merge_mode,
-+                filter.only_mine,
-+                path,
-+                msg,
-+            )
-+        };
-+        let _ = active;
-+        let seq = self.cond_filter.as_ref().map_or(0, |f| f.query_seq);
-+        cx.notify();
-+
-+        let task = cx.spawn(async move |view: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-+            if debounced {
-+                cx.background_executor()
-+                    .timer(std::time::Duration::from_millis(260))
-+                    .await;
-+            }
-+            let matched = cx
-+                .background_executor()
-+                .spawn(async move {
-+                    run_rev_list_filter(
-+                        &workdir,
-+                        current_branch_only,
-+                        date_days,
-+                        merge_mode,
-+                        only_mine,
-+                        &path_str,
-+                        &msg_str,
-+                    )
-+                })
-+                .await;
-+            let _ = view.update(cx, |this, cx| {
-+                let Some(filter) = this.cond_filter.as_mut() else {
-+                    return;
-+                };
-+                if filter.query_seq != seq || filter.repo_id != Some(repo_id) {
-+                    return;
-+                }
-+                filter.loading = false;
-+                filter.matched_count = Some(matched.len());
-+                filter.allowed_commits = Some(Arc::new(matched));
-+                filter.rev = filter.rev.wrapping_add(1);
-+                cx.notify();
-+            });
-+        });
-+
-+        if let Some(filter) = self.cond_filter.as_mut() {
-+            filter.debounce_task = Some(task);
-+        }
-+    }
-+
-+    pub(super) fn render_history_cond_filter_bar(
-+        &mut self,
-+        window: &mut Window,
-+        cx: &mut gpui::Context<Self>,
-+    ) -> Option<AnyElement> {
-+        let is_open = self.cond_filter_is_open();
-+        let active_count = self.cond_filter_active_count(cx);
-+        if !is_open && active_count == 0 {
-+            return None;
-+        }
-+        let theme = AppTheme::current(cx);
-+        let scale = self.ui_scale();
-+        let (date_days, merge_mode, only_mine, loading, matched_count, path_input, msg_input) = {
-+            let f = self.ensure_cond_filter(window, cx);
-+            (
-+                f.date_days,
-+                f.merge_mode,
-+                f.only_mine,
-+                f.loading,
-+                f.matched_count,
-+                f.path_input.clone(),
-+                f.message_input.clone(),
-+            )
-+        };
-+
-+        let pill = |id: &'static str, label: &'static str, active: bool| {
-+            div()
-+                .id(id)
-+                .px(scale.px(7.0))
-+                .h(scale.px(20.0))
-+                .rounded(px(theme.radii.row))
-+                .flex()
-+                .items_center()
-+                .cursor_pointer()
-+                .text_size(theme.ui_text(11.0))
-+                .when(active, |d| {
-+                    d.bg(theme.colors.accent.solid.opacity(0.16))
-+                        .text_color(theme.colors.accent.solid)
-+                        .font_weight(FontWeight::SEMIBOLD)
-+                })
-+                .when(!active, |d| {
-+                    d.text_color(theme.colors.foreground.secondary)
-+                        .hover_style(move |s| s.bg(theme.colors.interaction.hover_background))
-+                })
-+                .child(label)
-+        };
-+
-+        let date_presets: [(&'static str, &'static str, Option<u32>); 5] = [
-+            ("hf_date_all", "不限", None),
-+            ("hf_date_1d", "今天", Some(1)),
-+            ("hf_date_7d", "7天", Some(7)),
-+            ("hf_date_30d", "30天", Some(30)),
-+            ("hf_date_90d", "90天", Some(90)),
-+        ];
-+
-+        let mut date_group = div()
-+            .flex()
-+            .flex_none()
-+            .items_center()
-+            .gap(px(2.0))
-+            .p(px(1.0))
-+            .rounded(px(theme.radii.row))
-+            .bg(theme.colors.surface.canvas)
-+            .border_1()
-+            .border_color(theme.colors.stroke.subtle);
-+        for (id, label, days) in date_presets {
-+            date_group = date_group.child(pill(id, label, date_days == days).on_click(
-+                cx.listener(move |this, _, _window, cx| {
-+                    if let Some(f) = this.cond_filter.as_mut() {
-+                        f.date_days = days;
-+                    }
-+                    this.schedule_cond_filter_refresh(false, cx);
-+                }),
-+            ));
-+        }
-+
-+        let input_shell = |entity: Entity<components::TextInput>, width: f32| {
-+            div()
-+                .w(scale.px(width))
-+                .h(scale.px(22.0))
-+                .px(scale.px(6.0))
-+                .rounded(px(theme.radii.row))
-+                .bg(theme.colors.surface.canvas)
-+                .border_1()
-+                .border_color(theme.colors.stroke.subtle)
-+                .flex()
-+                .items_center()
-+                .text_size(theme.ui_text(11.5))
-+                .child(entity)
-+        };
-+
-+        let status_label = if loading {
-+            "筛选中…".to_string()
-+        } else if let Some(n) = matched_count {
-+            format!("命中 {n} 条")
-+        } else {
-+            "全部提交".to_string()
-+        };
-+
-+        Some(
-+            div()
-+                .id("history_cond_filter_bar")
-+                .w_full()
-+                .min_h(scale.px(32.0))
-+                .px_2()
-+                .py(px(4.0))
-+                .bg(theme.colors.surface.raised)
-+                .border_b_1()
-+                .border_color(theme.colors.stroke.subtle)
-+                .flex()
-+                .flex_wrap()
-+                .items_center()
-+                .gap(scale.px(6.0))
-+                .child(date_group)
-+                .child(
-+                    pill("hf_only_mine", "仅我提交", only_mine).on_click(cx.listener(
-+                        |this, _, _window, cx| {
-+                            if let Some(f) = this.cond_filter.as_mut() {
-+                                f.only_mine = !f.only_mine;
-+                            }
-+                            this.schedule_cond_filter_refresh(false, cx);
-+                        },
-+                    )),
-+                )
-+                .child(
-+                    pill(
-+                        "hf_merge_mode",
-+                        merge_mode.label(),
-+                        merge_mode != HistoryMergeFilter::All,
-+                    )
-+                    .on_click(cx.listener(|this, _, _window, cx| {
-+                        if let Some(f) = this.cond_filter.as_mut() {
-+                            f.merge_mode = f.merge_mode.next();
-+                        }
-+                        this.schedule_cond_filter_refresh(false, cx);
-+                    })),
-+                )
-+                .child(input_shell(path_input, 148.0))
-+                .child(input_shell(msg_input, 158.0))
-+                .child(
-+                    div()
-+                        .ml_auto()
-+                        .flex()
-+                        .items_center()
-+                        .gap(scale.px(6.0))
-+                        .child(
-+                            div()
-+                                .text_size(theme.ui_text(11.0))
-+                                .text_color(if active_count > 0 {
-+                                    theme.colors.accent.solid
-+                                } else {
-+                                    theme.colors.foreground.secondary
-+                                })
-+                                .child(status_label),
-+                        )
-+                        .when(active_count > 0, |d| {
-+                            d.child(
-+                                pill("hf_reset", "重置", false).on_click(cx.listener(
-+                                    |this, _, window, cx| {
-+                                        this.reset_cond_filter(window, cx);
-+                                    },
-+                                )),
-+                            )
-+                        })
-+                        .child(
-+                            div()
-+                                .id("hf_close")
-+                                .w(scale.px(20.0))
-+                                .h(scale.px(20.0))
-+                                .rounded(px(theme.radii.row))
-+                                .flex()
-+                                .items_center()
-+                                .justify_center()
-+                                .cursor_pointer()
-+                                .hover_style(move |s| s.bg(theme.colors.interaction.hover_background))
-+                                .child(svg_icon(
-+                                    "icons/generic_close.svg",
-+                                    theme.colors.foreground.secondary,
-+                                    scale.px(11.0),
-+                                ))
-+                                .on_click(cx.listener(|this, _, window, cx| {
-+                                    if let Some(f) = this.cond_filter.as_mut() {
-+                                        f.open = false;
-+                                    }
-+                                    let _ = window;
-+                                    cx.notify();
-+                                })),
-+                        ),
-+                )
-+                .into_any_element(),
-+        )
-+    }
-+}
-diff --git a/crates/gitcomet-ui-kit/src/backdrop.rs b/crates/gitcomet-ui-kit/src/backdrop.rs
-new file mode 100644
-index 0000000..fa36cff
---- /dev/null
-+++ b/crates/gitcomet-ui-kit/src/backdrop.rs
-@@ -0,0 +1,453 @@
-+//! Window-level translucent background image engine and async image cache.
-+//!
-+//! Decodes, downscales, optionally Gaussian-blurs, and caches local or built-in
-+//! artwork as a BGRA8 [`gpui::RenderImage`] off the UI thread, while driving
-+//! translucent [`crate::theme::AppTheme`] updates across registered windows.
-+
-+use std::path::{Path, PathBuf};
-+use std::sync::Arc;
-+use std::time::UNIX_EPOCH;
-+
-+use gpui::prelude::*;
-+use gpui::{AnyElement, App, ObjectFit, RenderImage, Rgba, div};
-+
-+const MAX_BACKDROP_DIM_PX: u32 = 2560;
-+const MAX_BLUR_WORK_DIM_PX: u32 = 1280;
-+
-+/// How the background image frames itself inside the window bounds.
-+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-+pub enum WindowBackdropFit {
-+    /// Fill the entire window symmetrically while preserving aspect ratio.
-+    #[default]
-+    Cover,
-+    /// Fit the entire image inside the window without cropping.
-+    Contain,
-+    /// Stretch the image to fill the window bounds.
-+    Fill,
-+}
-+
-+impl WindowBackdropFit {
-+    pub fn to_object_fit(self) -> ObjectFit {
-+        match self {
-+            Self::Cover => ObjectFit::Cover,
-+            Self::Contain => ObjectFit::Contain,
-+            Self::Fill => ObjectFit::Fill,
-+        }
-+    }
-+}
-+
-+/// Surface frost level controlling how strongly UI chrome/cards veil the backdrop.
-+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-+pub enum WindowBackdropFrost {
-+    /// Maximum translucency across sidebars, cards, and diff tints.
-+    Clear,
-+    /// Balanced frosted separation between chrome, cards, and code canvas.
-+    #[default]
-+    Balanced,
-+    /// Stronger surface veil for maximum contrast during long review sessions.
-+    Soft,
-+}
-+
-+/// Image source for the translucent window backdrop.
-+#[derive(Clone, Debug, Default, Eq, PartialEq)]
-+pub enum WindowBackdropSource {
-+    #[default]
-+    None,
-+    /// Local raster image path (PNG / JPEG / WebP / GIF / BMP / TIFF).
-+    File(PathBuf),
-+    /// Bundled static image bytes (e.g. built-in soft light/dark artwork).
-+    BuiltinBytes {
-+        key: &'static str,
-+        bytes: &'static [u8],
-+    },
-+}
-+
-+/// Full runtime backdrop configuration applied to registered main windows.
-+#[derive(Clone, Debug, PartialEq)]
-+pub struct WindowBackdropConfig {
-+    pub enabled: bool,
-+    pub source: WindowBackdropSource,
-+    /// Visibility of the background image over the theme base (`0.05..=0.85`).
-+    pub opacity: f32,
-+    /// Optional pre-baked Gaussian blur sigma in pixels (`0.0..=24.0`).
-+    pub blur_px: f32,
-+    pub fit: WindowBackdropFit,
-+    pub frost: WindowBackdropFrost,
-+}
-+
-+impl Default for WindowBackdropConfig {
-+    fn default() -> Self {
-+        Self {
-+            enabled: false,
-+            source: WindowBackdropSource::None,
-+            opacity: 0.26,
-+            blur_px: 0.0,
-+            fit: WindowBackdropFit::Cover,
-+            frost: WindowBackdropFrost::Balanced,
-+        }
-+    }
-+}
-+
-+impl WindowBackdropConfig {
-+    pub fn clamped_opacity(&self) -> f32 {
-+        if !self.opacity.is_finite() {
-+            return 0.26;
-+        }
-+        self.opacity.clamp(0.05, 0.85)
-+    }
-+
-+    pub fn clamped_blur_px(&self) -> f32 {
-+        if !self.blur_px.is_finite() {
-+            return 0.0;
-+        }
-+        self.blur_px.clamp(0.0, 24.0)
-+    }
-+
-+    pub fn has_source(&self) -> bool {
-+        !matches!(self.source, WindowBackdropSource::None)
-+    }
-+}
-+
-+/// Resolved render-ready backdrop for the current frame.
-+#[derive(Clone)]
-+pub struct ActiveWindowBackdrop {
-+    pub image: Arc<RenderImage>,
-+    pub opacity: f32,
-+    pub fit: WindowBackdropFit,
-+    pub frost: WindowBackdropFrost,
-+    pub dimensions: (u32, u32),
-+}
-+
-+/// Diagnostics and thumbnail preview state exposed to Settings UI.
-+#[derive(Clone, Default)]
-+pub struct BackdropDiagnostics {
-+    pub enabled: bool,
-+    pub active: bool,
-+    pub loading: bool,
-+    pub dimensions: Option<(u32, u32)>,
-+    pub error: Option<String>,
-+    pub preview_image: Option<Arc<RenderImage>>,
-+    pub opacity: f32,
-+    pub fit: WindowBackdropFit,
-+}
-+
-+#[derive(Clone, Debug, Eq, PartialEq)]
-+struct BackdropCacheKey {
-+    source_id: String,
-+    mtime_nanos: u128,
-+    blur_tenths: u32,
-+}
-+
-+struct BackdropState {
-+    config: WindowBackdropConfig,
-+    loaded_key: Option<BackdropCacheKey>,
-+    render_image: Option<Arc<RenderImage>>,
-+    dimensions: Option<(u32, u32)>,
-+    loading: bool,
-+    last_error: Option<String>,
-+    load_seq: u64,
-+}
-+
-+impl Default for BackdropState {
-+    fn default() -> Self {
-+        Self {
-+            config: WindowBackdropConfig::default(),
-+            loaded_key: None,
-+            render_image: None,
-+            dimensions: None,
-+            loading: false,
-+            last_error: None,
-+            load_seq: 0,
-+        }
-+    }
-+}
-+
-+impl gpui::Global for BackdropState {}
-+
-+fn cache_key_for(source: &WindowBackdropSource, blur_px: f32) -> Option<BackdropCacheKey> {
-+    let blur_tenths = (blur_px.clamp(0.0, 24.0) * 10.0).round() as u32;
-+    match source {
-+        WindowBackdropSource::None => None,
-+        WindowBackdropSource::File(path) => {
-+            let mtime_nanos = std::fs::metadata(path)
-+                .and_then(|m| m.modified())
-+                .ok()
-+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-+                .map(|d| d.as_nanos())
-+                .unwrap_or(0);
-+            Some(BackdropCacheKey {
-+                source_id: format!("file:{}", path.display()),
-+                mtime_nanos,
-+                blur_tenths,
-+            })
-+        }
-+        WindowBackdropSource::BuiltinBytes { key, .. } => Some(BackdropCacheKey {
-+            source_id: format!("builtin:{key}"),
-+            mtime_nanos: 0,
-+            blur_tenths,
-+        }),
-+    }
-+}
-+
-+fn swap_rgba_to_bgra(buf: &mut [u8]) {
-+    for px in buf.chunks_exact_mut(4) {
-+        px.swap(0, 2);
-+    }
-+}
-+
-+fn decode_backdrop_image(
-+    source: &WindowBackdropSource,
-+    blur_px: f32,
-+) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
-+    let img = match source {
-+        WindowBackdropSource::None => return Err("未配置背景图片".to_string()),
-+        WindowBackdropSource::File(path) => {
-+            if !path.is_file() {
-+                return Err(format!("找不到背景图片文件：{}", path.display()));
-+            }
-+            image::open(path).map_err(|e| format!("无法解码图片（{}）：{e}", path.display()))?
-+        }
-+        WindowBackdropSource::BuiltinBytes { bytes, .. } => {
-+            image::load_from_memory(bytes).map_err(|e| format!("无法解码内置背景图片：{e}"))?
-+        }
-+    };
-+
-+    let orig_dims = (img.width(), img.height());
-+    if orig_dims.0 == 0 || orig_dims.1 == 0 {
-+        return Err("背景图片尺寸无效（0×0）".to_string());
-+    }
-+
-+    let blur_sigma = blur_px.clamp(0.0, 24.0);
-+    let max_dim = if blur_sigma >= 0.5 {
-+        MAX_BLUR_WORK_DIM_PX
-+    } else {
-+        MAX_BACKDROP_DIM_PX
-+    };
-+
-+    let resized = if orig_dims.0 > max_dim || orig_dims.1 > max_dim {
-+        img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
-+    } else {
-+        img
-+    };
-+
-+    let mut rgba = resized.to_rgba8();
-+    if blur_sigma >= 0.5 {
-+        let scale = (rgba.width() as f32 / orig_dims.0.max(1) as f32).clamp(0.35, 1.0);
-+        let effective_sigma = (blur_sigma * scale).max(0.5);
-+        rgba = image::imageops::fast_blur(&rgba, effective_sigma);
-+    }
-+
-+    swap_rgba_to_bgra(rgba.as_mut());
-+    let render = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
-+    Ok((render, orig_dims))
-+}
-+
-+/// Whether the window backdrop is currently enabled and ready to paint.
-+pub fn active_backdrop_frost(cx: &App) -> Option<WindowBackdropFrost> {
-+    let state = cx.try_global::<BackdropState>()?;
-+    if state.config.enabled && state.render_image.is_some() {
-+        Some(state.config.frost)
-+    } else {
-+        None
-+    }
-+}
-+
-+/// Active render-ready backdrop snapshot for the main window renderer.
-+pub fn active_window_backdrop(cx: &App) -> Option<ActiveWindowBackdrop> {
-+    let state = cx.try_global::<BackdropState>()?;
-+    if !state.config.enabled {
-+        return None;
-+    }
-+    let image = state.render_image.clone()?;
-+    Some(ActiveWindowBackdrop {
-+        image,
-+        opacity: state.config.clamped_opacity(),
-+        fit: state.config.fit,
-+        frost: state.config.frost,
-+        dimensions: state.dimensions.unwrap_or((0, 0)),
-+    })
-+}
-+
-+/// Diagnostics and live preview image for Settings UI.
-+pub fn backdrop_diagnostics(cx: &App) -> BackdropDiagnostics {
-+    let Some(state) = cx.try_global::<BackdropState>() else {
-+        return BackdropDiagnostics::default();
-+    };
-+    BackdropDiagnostics {
-+        enabled: state.config.enabled,
-+        active: state.config.enabled && state.render_image.is_some(),
-+        loading: state.loading,
-+        dimensions: state.dimensions,
-+        error: state.last_error.clone(),
-+        preview_image: state.render_image.clone(),
-+        opacity: state.config.clamped_opacity(),
-+        fit: state.config.fit,
-+    }
-+}
-+
-+/// Update the global window backdrop configuration, asynchronously decoding/blurring
-+/// any changed image off the UI thread and refreshing all open windows immediately.
-+pub fn set_window_backdrop(cx: &mut App, config: WindowBackdropConfig) {
-+    let desired_key = cache_key_for(&config.source, config.clamped_blur_px());
-+    let need_decode = {
-+        let state = cx.default_global::<BackdropState>();
-+        state.config = config.clone();
-+        match &desired_key {
-+            None => {
-+                state.loaded_key = None;
-+                state.render_image = None;
-+                state.dimensions = None;
-+                state.loading = false;
-+                state.last_error = None;
-+                state.load_seq = state.load_seq.wrapping_add(1);
-+                false
-+            }
-+            Some(key) if state.loaded_key.as_ref() == Some(key) && state.render_image.is_some() => {
-+                state.loading = false;
-+                state.last_error = None;
-+                false
-+            }
-+            Some(_) => {
-+                state.loading = true;
-+                state.last_error = None;
-+                state.load_seq = state.load_seq.wrapping_add(1);
-+                true
-+            }
-+        }
-+    };
-+
-+    // Recompute translucent themes & refresh windows immediately for instant opacity/frost/toggle feedback.
-+    crate::theme::recompute_backdrop_themes(cx);
-+    refresh_all_windows_deferred(cx);
-+
-+    if !need_decode {
-+        return;
-+    }
-+
-+    let load_seq = cx.global::<BackdropState>().load_seq;
-+    let blur_px = config.clamped_blur_px();
-+    let source = config.source;
-+    let expected_key = desired_key;
-+
-+    let bg = cx.background_executor().clone();
-+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-+        let decoded = bg
-+            .spawn(async move { decode_backdrop_image(&source, blur_px) })
-+            .await;
-+
-+        let _ = cx.update(|cx| {
-+            let state = cx.default_global::<BackdropState>();
-+            if state.load_seq != load_seq {
-+                return;
-+            }
-+            state.loading = false;
-+            match decoded {
-+                Ok((render_image, dims)) => {
-+                    state.loaded_key = expected_key;
-+                    state.render_image = Some(render_image);
-+                    state.dimensions = Some(dims);
-+                    state.last_error = None;
-+                }
-+                Err(err) => {
-+                    state.loaded_key = None;
-+                    state.render_image = None;
-+                    state.dimensions = None;
-+                    state.last_error = Some(err);
-+                }
-+            }
-+            crate::theme::recompute_backdrop_themes(cx);
-+            refresh_all_windows_deferred(cx);
-+        });
-+    })
-+    .detach();
-+}
-+
-+fn refresh_all_windows_deferred(cx: &mut App) {
-+    cx.defer(|cx| {
-+        for window in cx.windows() {
-+            let _ = window.update(cx, |_, window, _| window.refresh());
-+        }
-+    });
-+}
-+
-+/// Build the full-bleed GPU backdrop layer painted behind the main window's UI body.
-+///
-+/// Uses a calibrated theme-color veil (`1.0 - opacity`) over the image rather than
-+/// element opacity, avoiding extra opacity-stack indirection while blending smoothly
-+/// into both Light and Dark themes.
-+pub fn render_window_backdrop_layer(base_canvas: Rgba, active: &ActiveWindowBackdrop) -> AnyElement {
-+    let opaque_base = crate::theme::with_alpha(base_canvas, 1.0);
-+    let veil_alpha = (1.0 - active.opacity.clamp(0.05, 0.85)).clamp(0.15, 0.95);
-+    div()
-+        .id("window_backdrop_layer")
-+        .absolute()
-+        .top_0()
-+        .left_0()
-+        .size_full()
-+        .overflow_hidden()
-+        .bg(opaque_base)
-+        .child(
-+            gpui::img(active.image.clone())
-+                .absolute()
-+                .top_0()
-+                .left_0()
-+                .size_full()
-+                .object_fit(active.fit.to_object_fit()),
-+        )
-+        .child(
-+            div()
-+                .absolute()
-+                .top_0()
-+                .left_0()
-+                .size_full()
-+                .bg(crate::theme::with_alpha(opaque_base, veil_alpha)),
-+        )
-+        .into_any_element()
-+}
-+
-+/// Returns `true` if `path` has a recognized raster image extension.
-+pub fn is_supported_backdrop_extension(path: &Path) -> bool {
-+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-+        return false;
-+    };
-+    matches!(
-+        ext.to_ascii_lowercase().as_str(),
-+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "ico"
-+    )
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    #[test]
-+    fn decodes_and_blurs_in_memory_png_to_bgra_render_image() {
-+        let mut raw = image::RgbaImage::new(16, 12);
-+        for p in raw.pixels_mut() {
-+            *p = image::Rgba([255, 64, 32, 255]);
-+        }
-+        let mut png_bytes = Vec::new();
-+        let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
-+        image::ImageEncoder::write_image(
-+            encoder,
-+            raw.as_raw(),
-+            16,
-+            12,
-+            image::ExtendedColorType::Rgba8,
-+        )
-+        .expect("encode test png");
-+
-+        let leaked: &'static [u8] = Box::leak(png_bytes.into_boxed_slice());
-+        let source = WindowBackdropSource::BuiltinBytes {
-+            key: "test-png",
-+            bytes: leaked,
-+        };
-+        let (img_sharp, dims) = decode_backdrop_image(&source, 0.0).expect("decode sharp");
-+        assert_eq!(dims, (16, 12));
-+        assert_eq!(img_sharp.size(0).width, gpui::DevicePixels(16));
-+
-+        let (img_blur, dims_blur) = decode_backdrop_image(&source, 4.0).expect("decode blurred");
-+        assert_eq!(dims_blur, (16, 12));
-+        assert_eq!(img_blur.size(0).height, gpui::DevicePixels(12));
-+    }
-+}
-diff --git a/crates/gitcomet-ui-kit/src/workspace_chrome.rs b/crates/gitcomet-ui-kit/src/workspace_chrome.rs
-new file mode 100644
-index 0000000..26f1394
---- /dev/null
-+++ b/crates/gitcomet-ui-kit/src/workspace_chrome.rs
-@@ -0,0 +1,87 @@
-+//! Shared runtime metadata & window-routing preferences for aggregate workspace tabs.
-+//!
-+//! Keeps host chrome (`repo_tabs_bar`, `routing`, `extension_host`) decoupled from
-+//! extension internals while allowing aggregate workspaces (such as `haomei` or `aotu`)
-+//! to appear as first-class root tabs side by side in the same window.
-+
-+use std::collections::HashMap;
-+use std::path::{Path, PathBuf};
-+use std::sync::atomic::{AtomicBool, Ordering};
-+use std::sync::{OnceLock, RwLock};
-+
-+/// Display metadata attached to a repository tab that represents an aggregate workspace root.
-+#[derive(Clone, Debug, PartialEq, Eq)]
-+pub struct WorkspaceTabMeta {
-+    pub workspace_id: String,
-+    pub workspace_name: String,
-+    pub workspace_root: PathBuf,
-+    pub repo_count: usize,
-+}
-+
-+static WORKSPACE_TAB_REGISTRY: OnceLock<RwLock<HashMap<PathBuf, WorkspaceTabMeta>>> =
-+    OnceLock::new();
-+static WORKSPACE_TAB_USE_ROOT_LABEL: AtomicBool = AtomicBool::new(true);
-+static REPO_OPEN_IN_NEW_WINDOW: AtomicBool = AtomicBool::new(false);
-+static WORKSPACE_OPEN_IN_NEW_WINDOW: AtomicBool = AtomicBool::new(false);
-+
-+fn registry() -> &'static RwLock<HashMap<PathBuf, WorkspaceTabMeta>> {
-+    WORKSPACE_TAB_REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
-+}
-+
-+fn canonical_key(path: &Path) -> PathBuf {
-+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-+}
-+
-+/// Register an anchor repository path as representing an aggregate workspace root tab.
-+pub fn register_workspace_tab(anchor_repo_path: impl AsRef<Path>, meta: WorkspaceTabMeta) {
-+    let key = canonical_key(anchor_repo_path.as_ref());
-+    if let Ok(mut guard) = registry().write() {
-+        guard.insert(key, meta);
-+    }
-+}
-+
-+/// Unregister an anchor repository path (e.g., if explicitly opened as a plain sub-repo tab).
-+pub fn unregister_workspace_tab(anchor_repo_path: impl AsRef<Path>) {
-+    let key = canonical_key(anchor_repo_path.as_ref());
-+    if let Ok(mut guard) = registry().write() {
-+        guard.remove(&key);
-+    }
-+}
-+
-+/// Look up workspace root metadata regardless of the tab-label display toggle.
-+pub fn lookup_workspace_tab_raw(repo_workdir: &Path) -> Option<WorkspaceTabMeta> {
-+    let key = canonical_key(repo_workdir);
-+    registry().read().ok()?.get(&key).cloned()
-+}
-+
-+/// Look up workspace root metadata for tab-bar rendering (honors the root-label toggle).
-+pub fn lookup_workspace_tab(repo_workdir: &Path) -> Option<WorkspaceTabMeta> {
-+    if !workspace_tab_use_root_label() {
-+        return None;
-+    }
-+    lookup_workspace_tab_raw(repo_workdir)
-+}
-+
-+pub fn workspace_tab_use_root_label() -> bool {
-+    WORKSPACE_TAB_USE_ROOT_LABEL.load(Ordering::Relaxed)
-+}
-+
-+pub fn set_workspace_tab_use_root_label(enabled: bool) {
-+    WORKSPACE_TAB_USE_ROOT_LABEL.store(enabled, Ordering::Relaxed);
-+}
-+
-+pub fn repo_open_in_new_window() -> bool {
-+    REPO_OPEN_IN_NEW_WINDOW.load(Ordering::Relaxed)
-+}
-+
-+pub fn set_repo_open_in_new_window(new_window: bool) {
-+    REPO_OPEN_IN_NEW_WINDOW.store(new_window, Ordering::Relaxed);
-+}
-+
-+pub fn workspace_open_in_new_window() -> bool {
-+    WORKSPACE_OPEN_IN_NEW_WINDOW.load(Ordering::Relaxed)
-+}
-+
-+pub fn set_workspace_open_in_new_window(new_window: bool) {
-+    WORKSPACE_OPEN_IN_NEW_WINDOW.store(new_window, Ordering::Relaxed);
-+}

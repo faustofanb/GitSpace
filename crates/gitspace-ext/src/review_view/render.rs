@@ -26,16 +26,49 @@ impl Render for AiReviewView {
         };
 
         // 1. Single 36px calm top command bar (zero wrapping, zero duplicate tabs).
-        let active_req_label = self
+        let (active_req_label, active_req_tooltip) = self
             .bundle
             .as_ref()
-            .map(|b| b.req_id.clone())
+            .map(|b| {
+                let title = b.title.trim();
+                let label = if title.is_empty() || title == b.req_id {
+                    b.req_id.clone()
+                } else {
+                    format!("{} · {}", b.req_id, title)
+                };
+                let mut repo_names: Vec<&str> = Vec::new();
+                for g in &b.groups {
+                    for f in &g.files {
+                        if !repo_names.contains(&f.repo_id.as_str()) {
+                            repo_names.push(f.repo_id.as_str());
+                        }
+                    }
+                }
+                let repo_str = if repo_names.is_empty() {
+                    "-".to_string()
+                } else {
+                    repo_names.join(" + ")
+                };
+                let tip = if title.is_empty() {
+                    format!(
+                        "需求：{}\n涉及仓库：{}（{} 个改动文件）\n点击切换跨仓需求或配置聚合规则",
+                        b.req_id, repo_str, b.total_files
+                    )
+                } else {
+                    format!(
+                        "{} · {}\n涉及仓库：{}（{} 个改动文件）\n点击切换跨仓需求或配置聚合规则",
+                        b.req_id, title, repo_str, b.total_files
+                    )
+                };
+                (label, tip)
+            })
             .unwrap_or_else(|| {
-                if task_count > 0 {
+                let lbl = if task_count > 0 {
                     format!("选择需求 ({task_count})")
                 } else {
                     "无活跃需求".to_string()
-                }
+                };
+                (lbl, "切换当前审阅的跨仓需求（或配置聚合规则）".to_string())
             });
         let dirty_badge = self.bundle.as_ref().map(|b| {
             (
@@ -66,10 +99,12 @@ impl Render for AiReviewView {
             .count();
 
         let mut left_cluster = div()
+            .flex_1()
             .flex()
             .items_center()
             .gap(px(6.0))
             .min_w_0()
+            .overflow_hidden()
             .child(design::icon_toolbar_btn(
                 "toggle_sidebar_list",
                 "icons/side_panel_left.svg",
@@ -88,13 +123,14 @@ impl Render for AiReviewView {
                     cx.notify();
                 },
             ))
-            .child(design::dropdown_trigger(
+            .child(design::dropdown_trigger_sized(
                 "review_task_picker",
                 Some("icons/git_worktree.svg"),
                 active_req_label,
                 dirty_badge,
                 true,
-                "切换当前审阅的跨仓需求（或配置聚合规则）",
+                380.0,
+                active_req_tooltip,
                 theme,
                 cx,
                 |this, _, bounds, _, cx| this.open_task_menu(bounds, cx),

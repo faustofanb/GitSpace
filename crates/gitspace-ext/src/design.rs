@@ -241,6 +241,35 @@ pub fn dropdown_trigger<V: 'static>(
     cx: &mut Context<V>,
     on_click: impl Fn(&mut V, &ClickEvent, Bounds<Pixels>, &mut Window, &mut Context<V>) + 'static,
 ) -> Stateful<Div> {
+    dropdown_trigger_sized(
+        id,
+        icon_path,
+        label,
+        trailing_badge,
+        emphasized,
+        220.0,
+        tooltip,
+        theme,
+        cx,
+        on_click,
+    )
+}
+
+/// Compact 24px dropdown trigger with customizable label max-width so long requirement titles
+/// stay fully legible without pushing sibling controls off-screen.
+#[allow(clippy::too_many_arguments)]
+pub fn dropdown_trigger_sized<V: 'static>(
+    id: impl Into<SharedString>,
+    icon_path: Option<&'static str>,
+    label: impl Into<SharedString>,
+    trailing_badge: Option<(SharedString, StatusColorSet)>,
+    emphasized: bool,
+    max_label_w: f32,
+    tooltip: impl Into<SharedString>,
+    theme: AppTheme,
+    cx: &mut Context<V>,
+    on_click: impl Fn(&mut V, &ClickEvent, Bounds<Pixels>, &mut Window, &mut Context<V>) + 'static,
+) -> Stateful<Div> {
     let id: SharedString = id.into();
     let fg = if emphasized {
         theme.colors.foreground.emphasis
@@ -251,7 +280,8 @@ pub fn dropdown_trigger<V: 'static>(
         .id(id.clone())
         .h(px(24.0))
         .px(px(8.0))
-        .flex_shrink_0()
+        .min_w_0()
+        .flex_shrink(1.0)
         .rounded(px(6.0))
         .border_1()
         .border_color(if emphasized {
@@ -286,7 +316,8 @@ pub fn dropdown_trigger<V: 'static>(
     }
     inner = inner.child(
         div()
-            .max_w(px(220.0))
+            .min_w_0()
+            .max_w(px(max_label_w))
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()

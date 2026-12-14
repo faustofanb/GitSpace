@@ -1913,6 +1913,169 @@ impl Render for WorkspaceSidebarView {
             let mut repo_sec = div().flex().flex_col().gap(px(4.0)).child(repo_sec_header);
 
             if self.repos_expanded {
+                // Row #0: First-class Aggregate Workspace Root Directory card (`haomei/`, `aotu/`, etc.).
+                let ws_root_path = ws.config.root_dir.clone();
+                let ws_root_browse = ws_root_path.clone();
+                let ws_root_term = ws_root_path.clone();
+                let ws_root_ed = ws_root_path.clone();
+                let ws_root_finder = ws_root_path.clone();
+                let ws_cfg_root = ws.config.clone();
+                let anchor_repo_path = ws.config.existing_repo_paths().into_iter().next();
+                let ext_term_root = settings.external_terminal_app.clone();
+                let pref_ed_root = settings.external_editor_app.clone();
+                let pref_ed_root_disp = app_display_name(&pref_ed_root);
+                let is_on_root_tab = gitcomet_ui_kit::workspace_chrome::is_workspace_root_tab(
+                    self.context.repository.workdir(),
+                );
+                let root_row = div()
+                    .id("gs_sb_ws_root_dir_card")
+                    .px(px(7.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if is_on_root_tab {
+                        theme.colors.accent.foreground.opacity(if theme.is_dark { 0.45 } else { 0.35 })
+                    } else {
+                        theme.colors.stroke.subtle.opacity(0.85)
+                    })
+                    .bg(if is_on_root_tab {
+                        theme.colors.accent.subtle_background
+                    } else {
+                        theme.colors.surface.panel
+                    })
+                    .hover_style(move |s| {
+                        s.bg(theme.colors.surface.raised)
+                            .border_color(theme.colors.accent.foreground.opacity(0.45))
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .gitcomet_tooltip(
+                        theme,
+                        format!(
+                            "聚合根目录：{}\n点击切换到「文件」侧栏浏览整个工作区根目录",
+                            ws_root_path.display()
+                        )
+                        .into(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        crate::state::register_workspace_tab_from_config(&ws_cfg_root);
+                        gitcomet_ui_kit::workspace_chrome::request_open_workspace_root_files(
+                            ws_root_browse.clone(),
+                        );
+                        if !is_on_root_tab {
+                            if let Some(ref anchor) = anchor_repo_path {
+                                let _ = this.context.window.open_workspace(vec![anchor.clone()], cx);
+                            }
+                        }
+                        this.context
+                            .window
+                            .notifier()
+                            .notify(gitcomet_extension_api::Slot::Sidebar);
+                        this.state.update(cx, |s, cx| {
+                            s.invalidate_host_slots();
+                            cx.notify();
+                        });
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(svg_icon(
+                                "icons/folder.svg",
+                                theme.colors.accent.foreground,
+                                px(13.0),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(theme.ui_text(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.colors.foreground.emphasis)
+                                            .child(format!("聚合根目录 · {}/", ws.config.id)),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(theme.ui_text(10.0))
+                                            .text_color(theme.colors.foreground.secondary)
+                                            .child("浏览全部根目录文档与子仓"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(1.5))
+                            .child(design::icon_toolbar_btn(
+                                "gs_sb_ws_root_term",
+                                "icons/terminal.svg",
+                                "在聚合根目录打开内置终端",
+                                false,
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    execute_worktree_command(
+                                        &ws_root_term,
+                                        None,
+                                        None,
+                                        CommandRunTarget::Embedded,
+                                        &ext_term_root,
+                                        &this.context.window,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .child(design::icon_toolbar_btn(
+                                "gs_sb_ws_root_editor",
+                                "icons/open_external.svg",
+                                format!("用默认编辑器 ({pref_ed_root_disp}) 打开根目录"),
+                                false,
+                                theme,
+                                cx,
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Err(e) = open_in_external_app(&pref_ed_root, &ws_root_ed) {
+                                        let _ = this.context.window.notify(
+                                            format!("打开聚合根目录失败：{e}"),
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ))
+                            .child(design::icon_toolbar_btn(
+                                "gs_sb_ws_root_finder",
+                                "icons/folder.svg",
+                                "在访达中显示聚合根目录",
+                                false,
+                                theme,
+                                cx,
+                                move |_this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = open_in_external_app("Finder", &ws_root_finder);
+                                },
+                            )),
+                    );
+                repo_sec = repo_sec.child(root_row);
+
                 for (r_idx, repo) in repos.into_iter().enumerate() {
                     let is_pinned = layout.is_repo_pinned(&ws_id, &repo.repo_id);
                     let head_br = repo

@@ -20,9 +20,10 @@ pub mod workspace_view;
 use gitcomet_core::identity::{ProductBranding, ProductIdentity, ProductLinks, WindowKind};
 use gitcomet_extension_api::{
     BarItemLocation, BottomPanelDescriptor, ChromeDescriptor, CommandContext, CommandDescriptor,
-    Extension, ExtensionId, MenuLocation, Registrar, RepositoryViewDescriptor,
-    SettingsPageDescriptor, SettingsTarget, ShellEvent, SidebarDecorator, SidebarProvider,
-    SidebarTabDescriptor, StatusItemDescriptor, ViewTarget, WindowExtension, WindowHost,
+    Extension, ExtensionId, HostedAction, HostedMenuItem, MenuLocation, Registrar,
+    RepositoryViewDescriptor, SettingsPageDescriptor, SettingsTarget, ShellEvent,
+    SidebarDecorator, SidebarProvider, SidebarTabDescriptor, StatusItemDescriptor, ViewTarget,
+    WindowExtension, WindowHost,
 };
 use gitcomet_ui_kit::gpui::prelude::*;
 use gitcomet_ui_kit::gpui::{
@@ -33,7 +34,10 @@ use gitcomet_ui_kit::icons::svg_icon;
 use gitcomet_ui_kit::tooltip::GitCometTooltipExt as _;
 use gitspace_review::ReviewStore;
 use gitspace_turns::{TurnRepoInput, TurnSource, TurnStore};
-use gitspace_workspace::{batch_fetch_workspace, run_safe_hygiene_cleanup, sync_local_templates};
+use gitspace_workspace::{
+    CommandRunTarget, app_display_name, batch_fetch_workspace, run_safe_hygiene_cleanup,
+    sync_local_templates,
+};
 
 use crate::matrix_view::WorkspaceHubView;
 use crate::review_view::AiReviewView;
@@ -41,8 +45,8 @@ use crate::settings_view::{GitSpaceSettingsSection, GitSpaceSettingsView};
 use crate::sidebar::{sidebar_branch_overrides, sidebar_sections};
 use crate::sidebar_view::WorkspaceSidebarView;
 use crate::state::{
-    GITSPACE_SIGNAL, GitSpaceState, build_workspace_switch_menu_items, gitspace_state,
-    notify_gitspace_changed, open_in_external_app, refresh_workspace_for,
+    GITSPACE_SIGNAL, GitSpaceState, build_workspace_switch_menu_items, execute_worktree_command,
+    gitspace_state, notify_gitspace_changed, open_in_external_app, refresh_workspace_for,
 };
 use crate::turns_panel::AiTurnsPanel;
 use crate::workspace_view::AiWorkspaceView;
@@ -130,13 +134,157 @@ impl StatusStrip {
         let anchor = point(bounds.left(), (bounds.top() - px(4.0)).max(px(40.0)));
         let _ = self.window.open_menu(anchor, items, cx);
     }
+
+    fn open_root_context_menu(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let repo_opt = self.window.active_repository(cx).ok().flatten();
+        let (ws_opt, pref_editor, ext_term) = {
+            let s = self.state.read(cx);
+            let ws = repo_opt
+                .as_ref()
+                .and_then(|r| s.workspace_for_path(r.workdir()))
+                .cloned();
+            (
+                ws,
+                s.settings.external_editor_app.clone(),
+                s.settings.external_terminal_app.clone(),
+            )
+        };
+        let Some(ws) = ws_opt else {
+            self.open_switcher(bounds, cx);
+            return;
+        };
+
+        let ws_root = ws.config.root_dir.clone();
+        let ws_id = ws.config.id.clone();
+        let is_root_tab = repo_opt
+            .as_ref()
+            .is_some_and(|r| gitcomet_ui_kit::workspace_chrome::is_workspace_root_tab(r.workdir()));
+        let mut items: Vec<HostedMenuItem> = vec![HostedMenuItem::Header(
+            format!("聚合根目录 · {ws_id}").into(),
+        )];
+
+        if !is_root_tab {
+            let anchor_path = ws.config.existing_repo_paths().into_iter().next();
+            let ws_cfg = ws.config.clone();
+            let win_root = self.window.clone();
+            let st_root = self.state.clone();
+            let root_for_files = ws_root.clone();
+            items.push(
+                HostedMenuItem::action(HostedAction::new(
+                    format!("返回聚合根目录标签 ({ws_id})"),
+                    move |cx| {
+                        crate::state::register_workspace_tab_from_config(&ws_cfg);
+                        gitcomet_ui_kit::workspace_chrome::request_open_workspace_root_files(
+                            root_for_files.clone(),
+                        );
+                        if let Some(ref p) = anchor_path {
+                            let _ = win_root.open_workspace(vec![p.clone()], cx);
+                        }
+                        win_root
+                            .notifier()
+                            .notify(gitcomet_extension_api::Slot::Sidebar);
+                        st_root.update(cx, |s, cx| {
+                            s.invalidate_host_slots();
+                            cx.notify();
+                        });
+                    },
+                ))
+                .with_icon("icons/folder.svg"),
+            );
+        }
+
+        let root_browse = ws_root.clone();
+        let st_browse = self.state.clone();
+        let win_browse = self.window.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("在「文件」侧栏浏览聚合根目录", move |cx| {
+                gitcomet_ui_kit::workspace_chrome::request_open_workspace_root_files(
+                    root_browse.clone(),
+                );
+                win_browse
+                    .notifier()
+                    .notify(gitcomet_extension_api::Slot::Sidebar);
+                st_browse.update(cx, |s, cx| {
+                    s.invalidate_host_slots();
+                    cx.notify();
+                });
+            }))
+            .with_icon("icons/folder.svg"),
+        );
+
+        let root_term = ws_root.clone();
+        let win_term = self.window.clone();
+        let ext_term_c = ext_term.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("在聚合根目录打开内置终端", move |cx| {
+                execute_worktree_command(
+                    &root_term,
+                    None,
+                    None,
+                    CommandRunTarget::Embedded,
+                    &ext_term_c,
+                    &win_term,
+                    cx,
+                );
+            }))
+            .with_icon("icons/terminal.svg"),
+        );
+
+        let root_ed = ws_root.clone();
+        let win_ed = self.window.clone();
+        let ed_disp = app_display_name(&pref_editor);
+        items.push(
+            HostedMenuItem::action(HostedAction::new(
+                format!("用默认编辑器 ({ed_disp}) 打开根目录"),
+                move |cx| {
+                    if let Err(e) = open_in_external_app(&pref_editor, &root_ed) {
+                        let _ = win_ed.notify(format!("打开根目录失败：{e}"), cx);
+                    }
+                },
+            ))
+            .with_icon("icons/open_external.svg"),
+        );
+
+        let root_finder = ws_root.clone();
+        items.push(
+            HostedMenuItem::action(HostedAction::new("在访达中显示聚合根目录", move |_cx| {
+                let _ = open_in_external_app("Finder", &root_finder);
+            }))
+            .with_icon("icons/folder.svg"),
+        );
+
+        let existing_repos: Vec<_> = ws
+            .overview
+            .repositories
+            .iter()
+            .filter(|r| r.exists)
+            .collect();
+        if !existing_repos.is_empty() {
+            items.push(HostedMenuItem::Separator);
+            items.push(HostedMenuItem::Header("打开聚合子仓标签页".into()));
+            for repo in existing_repos {
+                let rp = repo.abs_path.clone();
+                let win_r = self.window.clone();
+                let lbl = format!("{} ({})", repo.name, repo.repo_id);
+                items.push(
+                    HostedMenuItem::action(HostedAction::new(lbl, move |cx| {
+                        let _ = win_r.open_workspace(vec![rp.clone()], cx);
+                    }))
+                    .with_icon("icons/box.svg"),
+                );
+            }
+        }
+
+        let anchor = point(bounds.left(), (bounds.top() - px(4.0)).max(px(40.0)));
+        let _ = self.window.open_menu(anchor, items, cx);
+    }
 }
 
 impl Render for StatusStrip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.window.theme(cx);
         let repo_opt = self.window.active_repository(cx).ok().flatten();
-        let (ws_summary, active_context) = {
+        let (ws_summary, active_context, is_root_context) = {
             let s = self.state.read(cx);
             let ws_opt = repo_opt
                 .as_ref()
@@ -154,9 +302,20 @@ impl Render for StatusStrip {
                 }
                 None => "GitSpace · 切换工作区".to_string(),
             };
+            let is_root = repo_opt
+                .as_ref()
+                .is_some_and(|repo| {
+                    gitcomet_ui_kit::workspace_chrome::lookup_workspace_tab_raw(repo.workdir())
+                        .is_some()
+                });
             let ctx = repo_opt.as_ref().and_then(|repo| {
                 let wd = repo.workdir();
                 let canon = std::fs::canonicalize(wd).unwrap_or_else(|_| wd.to_path_buf());
+                if let Some(ws_meta) =
+                    gitcomet_ui_kit::workspace_chrome::lookup_workspace_tab_raw(&canon)
+                {
+                    return Some(format!("根目录 · {}", ws_meta.workspace_id));
+                }
                 if let Some(ws) = ws_opt {
                     for r in &ws.overview.repositories {
                         let r_canon = std::fs::canonicalize(&r.abs_path)
@@ -190,7 +349,7 @@ impl Render for StatusStrip {
                 wd.file_name()
                     .map(|n| n.to_string_lossy().to_string())
             });
-            (summary, ctx)
+            (summary, ctx, is_root)
         };
 
         let trigger = div()
@@ -237,6 +396,59 @@ impl Render for StatusStrip {
             .child(switcher);
 
         if let Some(ctx_label) = active_context {
+            let ctx_icon = if is_root_context {
+                "icons/folder.svg"
+            } else {
+                "icons/git_branch.svg"
+            };
+            let ctx_tip = if is_root_context {
+                "当前位于聚合工作区根目录 — 点击浏览根目录文件、打开终端或切换子仓"
+            } else {
+                "当前位于子仓库标签 — 点击返回聚合根目录或切换其他子仓"
+            };
+            let ctx_chip = div()
+                .id("gitspace_status_root_ctx")
+                .max_w(px(340.0))
+                .h(px(20.0))
+                .px(px(6.0))
+                .rounded(px(4.0))
+                .hover_style(move |s| s.bg(theme.hover_overlay()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .text_size(theme.ui_text(11.0))
+                .text_color(if is_root_context {
+                    theme.colors.foreground.primary
+                } else {
+                    theme.colors.foreground.secondary
+                })
+                .gitcomet_tooltip(theme, ctx_tip.into())
+                .child(svg_icon(
+                    ctx_icon,
+                    if is_root_context {
+                        theme.colors.accent.foreground
+                    } else {
+                        theme.colors.foreground.secondary
+                    },
+                    px(11.5),
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(ctx_label),
+                );
+            let ctx_btn = design::with_click_bounds(
+                "gitspace_status_root_ctx".into(),
+                ctx_chip,
+                cx,
+                |this, _, bounds, _, cx| {
+                    this.open_root_context_menu(bounds, cx);
+                },
+            );
             strip = strip
                 .child(
                     div()
@@ -244,28 +456,7 @@ impl Render for StatusStrip {
                         .h(px(11.0))
                         .bg(theme.colors.stroke.subtle.opacity(0.55)),
                 )
-                .child(
-                    div()
-                        .max_w(px(340.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.5))
-                        .text_size(theme.ui_text(11.0))
-                        .text_color(theme.colors.foreground.secondary)
-                        .child(svg_icon(
-                            "icons/git_branch.svg",
-                            theme.colors.foreground.secondary,
-                            px(11.5),
-                        ))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(ctx_label),
-                        ),
-                );
+                .child(ctx_btn);
         }
 
         strip
@@ -436,11 +627,23 @@ impl GitSpaceWindow {
             .map(|m| m.workspace_root.clone())
             .or_else(|| model.read(cx).find_workspace_root(&canon_wd));
         if let Some(ref root) = detected_root {
-            // Auto-register Workspace Root Tab metadata on session restore when opening a workspace's anchor repo.
+            // Auto-register Workspace Root Tab metadata on session restore when opening a workspace's
+            // root directory (if it has its own `.git`, e.g. `aotu`) OR its first anchor sub-repo.
             if ws_meta.is_none() {
                 if let Ok(ws_cfg) = gitspace_workspace::WorkspaceConfig::load_from_dir(root) {
+                    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
                     let repos = ws_cfg.existing_repo_paths();
-                    if repos.first().is_some_and(|first| {
+                    if canon_wd == canon_root {
+                        gitcomet_ui_kit::workspace_chrome::register_workspace_tab(
+                            &canon_wd,
+                            gitcomet_ui_kit::workspace_chrome::WorkspaceTabMeta {
+                                workspace_id: ws_cfg.id.clone(),
+                                workspace_name: ws_cfg.name.clone(),
+                                workspace_root: canon_root,
+                                repo_count: repos.len(),
+                            },
+                        );
+                    } else if repos.first().is_some_and(|first| {
                         std::fs::canonicalize(first).unwrap_or_else(|_| first.clone()) == canon_wd
                     }) {
                         crate::state::register_workspace_tab_from_config(&ws_cfg);

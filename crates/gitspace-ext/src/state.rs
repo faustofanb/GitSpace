@@ -159,15 +159,16 @@ pub fn register_workspace_tab_from_config(ws_cfg: &WorkspaceConfig) {
     };
     let root_canon = std::fs::canonicalize(&ws_cfg.root_dir)
         .unwrap_or_else(|_| ws_cfg.root_dir.clone());
-    gitcomet_ui_kit::workspace_chrome::register_workspace_tab(
-        first_repo,
-        gitcomet_ui_kit::workspace_chrome::WorkspaceTabMeta {
-            workspace_id: ws_cfg.id.clone(),
-            workspace_name: ws_cfg.name.clone(),
-            workspace_root: root_canon,
-            repo_count: repos.len(),
-        },
-    );
+    let meta = gitcomet_ui_kit::workspace_chrome::WorkspaceTabMeta {
+        workspace_id: ws_cfg.id.clone(),
+        workspace_name: ws_cfg.name.clone(),
+        workspace_root: root_canon.clone(),
+        repo_count: repos.len(),
+    };
+    gitcomet_ui_kit::workspace_chrome::register_workspace_tab(first_repo, meta.clone());
+    if root_canon.join(".git").exists() {
+        gitcomet_ui_kit::workspace_chrome::register_workspace_tab(&root_canon, meta);
+    }
 }
 
 /// Convert `GitSpaceSettings::workspace_default_view` into a `ViewTarget`.
