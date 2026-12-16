@@ -1699,22 +1699,24 @@ impl WorkspaceHubView {
             }))
             .with_icon("icons/tag.svg"),
         );
-        items.push(
-            HostedMenuItem::action(HostedAction::new("重建此仓代码图谱索引", move |cx| {
-                let _ = o_cg.update(cx, |this, cx| {
-                    if let Some(ws) = this.active_workspace(cx) {
-                        rebuild_codegraph_for(
-                            ws.config,
-                            Some(rid_cg.clone()),
-                            false,
-                            Some(&this.context.window),
-                            cx,
-                        );
-                    }
-                });
-            }))
-            .with_icon("icons/code.svg"),
-        );
+        if self.state_entity.read(cx).builtin_graph_enabled() {
+            items.push(
+                HostedMenuItem::action(HostedAction::new("重建此仓代码图谱索引", move |cx| {
+                    let _ = o_cg.update(cx, |this, cx| {
+                        if let Some(ws) = this.active_workspace(cx) {
+                            rebuild_codegraph_for(
+                                ws.config,
+                                Some(rid_cg.clone()),
+                                false,
+                                Some(&this.context.window),
+                                cx,
+                            );
+                        }
+                    });
+                }))
+                .with_icon("icons/code.svg"),
+            );
+        }
         items.push(
             HostedMenuItem::action(HostedAction::new("从工作区清单注销（保留本地文件）", move |cx| {
                 let _ = o_unreg.update(cx, |this, cx| {
@@ -2588,12 +2590,13 @@ impl Render for WorkspaceHubView {
 
         match self.mode {
             HubMode::Overview => {
-                let (open_anns, cg_stats, cg_indexing) = {
+                let (open_anns, cg_stats, cg_indexing, graph_enabled) = {
                     let s = self.state_entity.read(cx);
                     (
                         s.total_open_annotations(&ws.config.id),
                         s.codegraph_stats.get(&ws.config.id).cloned(),
                         s.codegraph_indexing.contains(&ws.config.id),
+                        s.builtin_graph_enabled(),
                     )
                 };
                 let empty_shells = ws
@@ -2603,7 +2606,9 @@ impl Render for WorkspaceHubView {
                     .unwrap_or(0);
                 let ws_cfg_for_cg = ws.config.clone();
 
-                let (cg_value, cg_sub) = if cg_indexing {
+                let (cg_value, cg_sub) = if !graph_enabled {
+                    ("已停用".to_string(), "请使用独立 CodeGraph".to_string())
+                } else if cg_indexing {
                     ("索引中…".to_string(), "后台构建多仓代码图谱中".to_string())
                 } else if let Some(ref st) = cg_stats {
                     (
@@ -2666,13 +2671,18 @@ impl Render for WorkspaceHubView {
                     .child(div().w(px(1.0)).h(px(36.0)).bg(theme.colors.stroke.subtle))
                     .child(design::metric_cell(
                         "m_cg",
-                        "代码图谱 (MCP)",
+                        "内置代码图谱",
                         cg_value,
                         cg_sub,
                         theme.colors.accent.foreground,
                         theme,
                         cx,
                         move |this, _, _, cx| {
+                            if !this.state_entity.read(cx).builtin_graph_enabled() {
+                                this.notice = Some((false, "代码索引请使用独立 CodeGraph".into()));
+                                cx.notify();
+                                return;
+                            }
                             this.notice = Some((true, "正在后台增量构建多仓代码知识图谱（供 MCP AI 使用）…".into()));
                             rebuild_codegraph_for(
                                 ws_cfg_for_cg.clone(),

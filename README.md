@@ -2,6 +2,12 @@
 
 基于 **[GitComet](https://github.com/Auto-Explore/GitComet)（Rust + GPUI）** 构建的本地优先、双层插件化 **多仓 AI 工程工作区与 Git 客户端**，面向 **多项目 × 多仓 × 多工作树 × 海量需求分支 × AI 大代码量人工审阅 × 知识库与代码图谱** 全链路研发场景。
 
+## 代码索引与项目知识
+
+当前代码索引、查调用和影响面分析统一用 **独立 CodeGraph**。使用 `codegraph` MCP 的 `codegraph_explore`，`projectPath` 指向当前工作树内的单个仓库。跨仓逐仓查询，源码复核接口与表。暂不使用 GitSpace 内置代码索引、派生系统画像或自动概览。详见 [代码索引选型](docs/代码索引选型.md)。
+
+GitSpace 管理需求、工作树、审阅和项目知识。采用 [项目文档规范](docs/项目文档规范.md)，业务行为、跨模块契约或关键决策变化时维护一篇需求说明，长期规则按业务主题复用，文档全文检索与代码索引独立。
+
 ## 核心特性
 
 ### 1. AI 工作区（v2 四大核心模块，双层插件架构）
@@ -11,10 +17,8 @@
 - **工作树与仓库终端 / 快捷命令执行**：
   - 内置 GitComet 原生 GPU 终端（Alacritty）+ 可配置外部终端（默认自动识别 `cmux` / `Terminal`，支持路径选择）。
   - 按子仓技术栈预置常用编译/启动命令（如 Java `mvn -B -T 4 clean install -DskipTests`、Web/UniApp `pnpm dev` / `pnpm build`），在「AI 工作区」提供内联命令执行栏与预设芯片，并在侧边栏、智能审阅、聚合工作台所有右键菜单中随时一键启动。
-- **知识库中心（`gitspace.knowledge`）**：
-  - 增量 SQLite FTS5 + 中文二元组分词索引工作空间 `knowledge/` 与 `docs/`，支持毫秒级中文全文检索、行号切片读取、安全新建/更新文档与原生 GPUI `MarkdownView` 预览（支持 Mermaid 图表与 SQL 语法高亮）。
-- **代码图谱可视化浏览器（`gitspace.codegraph`）**：
-  - 多仓增量 SQLite 代码知识图谱（Java / Spring / MyBatis / Vue / TS / UniApp / SQL Flyway），提供 **全景拓扑 / 符号检索 / REST 端点 / SQL 表** 四视角浏览，并自动生成 Mermaid `flowchart LR` 架构拓扑与调用影响链图表。
+- **知识库中心（`gitspace.knowledge`）** 用 SQLite FTS5 检索 `knowledge/` 和 `docs/`。支持中文搜索、分段读取、文档分页、按需求写入和关联，兼容 Obsidian 属性与双链文本。
+- **内置代码图谱（`gitspace.codegraph`）** 为实验插件，默认关闭。停用时隐藏相应 MCP 工具、提示和资源，拒绝旧客户端直接调用。原有索引保留。
 - **双层插件系统（`gitspace-plugin-api`）**：
   - **Layer 1 内置模块化插件**：`gitspace.workflow`、`gitspace.knowledge`、`gitspace.codegraph`、`gitspace.ai-review`，均可在 UI 与配置中心按需开关。
   - **Layer 2 第三方进程隔离插件**：自动扫描 `~/.gitspace/plugins/*/plugin.toml` 与 `<ws>/.gitspace/plugins/*/plugin.toml`，支持标准 `mcp-stdio`（按 `plugin.<id>.<tool>` 命名空间自动挂载至统一 MCP 网关）与 `hook-cli` 生命周期钩子（含 `fail_closed` 门禁），支持一键生成可运行示例插件并实时探测工具。
@@ -29,8 +33,8 @@
   - 原生提交历史图内置条件筛选条（时间范围、仅我提交、合并提交过滤、路径与提交信息检索）。
 - **AI 影子树轮次时间线**：基于隔离 `GIT_INDEX_FILE` + `git write-tree` 记录每轮 AI 增量 Diff 与安全单轮回滚，零污染 `HEAD` 与真实暂存区。
 
-### 3. 本地统一 MCP 网关（44 内置安全工具 + 动态插件代理）
-- 提供 **44 个内置安全工具**（覆盖聚合工作空间、分支治理、工作流需求与工作树创建、知识库全文检索与沉淀、代码图谱索引与调用链、跨仓审阅、影子树快照、提交前体检）、4 套 Prompt、5 项实时 Resource，并自动聚合已启用的外部 `mcp-stdio` 插件工具。
+### 3. 本地统一 MCP 网关
+- 提供工作空间、分支治理、需求、知识库、跨仓审阅、影子树快照和提交前检查。实际工具、提示与资源清单由当前服务返回。
 - **硬安全边界**：MCP 永远不暴露 `git commit` / `push` / `reset --hard` / `discard` 等破坏性写操作，代码提交始终由人工在 GUI 确认。
 
 ## 架构组成
@@ -41,10 +45,10 @@
 | `crates/gitspace-plugin-api` | 双层插件描述、`plugin.toml` 清单发现、进程隔离 `mcp-stdio` 代理与 `hook-cli` 生命周期钩子调度 |
 | `crates/gitspace-workflow` | 轻量 SQLite 需求与跨仓工作树契约引擎（防冲突 `REQ` ID、模板同步、工作树预览与创建、历史 Praxis 兼容与导入） |
 | `crates/gitspace-knowledge` | 工作空间 `knowledge/` & `docs/` 增量 SQLite FTS5 + 中文分词检索与 Markdown/Mermaid/SQL 预览 |
-| `crates/gitspace-codegraph` | 多仓增量 SQLite 代码知识图谱索引、符号/REST/SQL 影响分析与 Mermaid 拓扑图生成 |
+| `crates/gitspace-codegraph` | 内置实验图谱，默认关闭。日常索引使用独立 CodeGraph |
 | `crates/gitspace-turns` | AI 每轮修改影子树快照引擎（隔离索引、增量 Diff、安全单轮回滚） |
 | `crates/gitspace-review` | 跨仓 `REQ` 聚合 Diff、风险分级与静态体检、已审指纹持久化、行间批注与 AI 交接包导出 |
-| `crates/gitspace-mcp` | 本地 MCP JSON-RPC 2.0（stdio）统一网关（44 内置工具 + 外部插件动态代理 / 4 Prompts / 5 Resources） |
+| `crates/gitspace-mcp` | 本地 MCP JSON-RPC 2.0（stdio）统一网关，按启用的插件提供工具、提示和资源 |
 | `crates/gitspace-ext` | 基于 `gitcomet-extension-api` 的编译期 GPUI 扩展（智能审阅、聚合工作台、AI 工作区、树形目录、快捷终端命令、配置中心、原创品牌资产） |
 | `crates/gitspace-app` | macOS 原生桌面可执行文件 `gitspace`（同二进制支持 `gitspace mcp` 子命令） |
 | `patches/` | 针对上游 GitComet 固定提交的精简定制补丁（全中文界面、历史图条件筛选条、选中行提交追溯条） |
@@ -77,6 +81,7 @@ cargo test --workspace
 ```json
 {
   "mcpServers": {
+    "codegraph": { "command": "codegraph", "args": ["serve", "--mcp"] },
     "gitspace": {
       "command": "/path/to/GitSpace/scripts/run-mcp.sh",
       "env": {

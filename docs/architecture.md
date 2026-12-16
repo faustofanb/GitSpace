@@ -8,8 +8,14 @@ GitSpace 面向 **多项目 × 5–10 子仓 × 跨仓任务工作树 × 200+ �
 - **三层分支治理**：固定置顶「生产发布分支（`release_branches`）」「上游模板分支（`template_branches`）」「本地开发模板分支（`default_branch` / `.worktrees/.templates/<repo_id>`）」；自动隐藏非本客户远端分支（如 60+ 跨客户 PDA/PAD 分支）与已合并可清理的 `praxis/*` 分支。
 - **AI 大代码量审阅工作台**：同一 `REQ` 跨仓变更按风险分级（P0 Flyway SQL / P1 事务锁并发 / P2 接口契约 / P3 业务 / P4 测试默认折叠 / P5 噪声默认折叠）；自动排除 `local_files`；复用 GitComet 原生 `DiffPane`（Tree-sitter + Difftastic + 虚拟滚动）；持久化 `Reviewed` 勾选（带内容指纹防 AI 返工漏审）与行间批注。
 - **AI 每轮修改记录（零污染影子树）**：使用临时 `GIT_INDEX_FILE` + `git write-tree` + `git commit-tree` 写入私有引用 `refs/gitspace/turns/<req>/turn-NNNN` 与本地 SQLite，绝不触碰真实 `HEAD`、`.git/index` 或 `git status`。
-- **本地 MCP 服务与安全闸门**：`gitspace-mcp`（及 `gitspace mcp` 子命令）提供 13 个安全工具供 DSH / Codex / Claude Code / Praxis 调用；**硬禁止暴露 `git commit`、`git push`、`git reset --hard` 或丢弃改动**。
+- **本地 MCP 服务与安全闸门**：`gitspace-mcp`（及 `gitspace mcp` 子命令）按启用状态提供工具供 DSH / Codex / Claude Code / Praxis 调用；**硬禁止暴露 `git commit`、`git push`、`git reset --hard` 或丢弃改动**。
 - **重型操作外置兜底**：三方冲突解决直接复用 GitComet 内置冲突解决器；复杂交互式 Rebase 一键唤起 Fork / IntelliJ IDEA。
+
+## 代码和文档索引的边界
+
+代码索引暂只用独立 CodeGraph，客户端把实际仓库路径传给独立服务。内置 `gitspace.codegraph` 插件默认关闭，桌面端不自动读取或构建图谱。MCP 同时过滤和拦截图谱工具、`explore_feature_flow`、`gitspace://project_overview` 和 `knowledge_generate_portrait`。此前显式启用的设置优先，现阶段应保持关闭。依据与候选引擎见 [[代码索引选型]]。
+
+文档索引由 `gitspace-knowledge` 单独维护。已有库第一次列出或检索时按新版本增量补扫。目录扫描失败时保留上次完整索引。保存单篇仅替换该文件的元数据和全文记录。需求文档沿用 `knowledge_upsert_doc`，再按需求编号与相对路径更新工作流关联。文件写入、全文索引和需求登记跨存储，关联失败可用相同内容重试。详见 [[项目文档规范]]。
 
 ## 2. 模块分层
 

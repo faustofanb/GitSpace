@@ -185,6 +185,14 @@ pub fn default_workspace_view_target(settings: &GitSpaceSettings) -> Option<View
 }
 
 impl GitSpaceState {
+    /// Keep desktop graph reads and jobs on the same opt-in policy as the MCP server.
+    pub fn builtin_graph_enabled(&self) -> bool {
+        self.settings.is_plugin_enabled(
+            gitspace_plugin_api::PLUGIN_CODEGRAPH,
+            gitspace_plugin_api::BUILTIN_CODEGRAPH_DEFAULT,
+        )
+    }
+
     /// Walk upward from any repository or linked worktree path to locate its aggregate workspace root.
     /// Supports BOTH `praxis.toml` workspaces AND plain folders containing child Git repositories.
     pub fn find_workspace_root(&self, any_repo_path: &Path) -> Option<PathBuf> {
@@ -413,10 +421,10 @@ pub fn notify_gitspace_changed(cx: &App) {
 /// results into `GitSpaceState` and wake host Sidebar/Status slots. Zero main-thread blocking!
 pub fn refresh_workspace_for(workdir: &Path, window: Option<&WindowHost>, cx: &mut App) {
     let model = gitspace_state(cx);
-    let (root_opt, db_path, rule) = {
+    let (root_opt, db_path, rule, graph_enabled) = {
         let s = model.read(cx);
         let root = s.find_workspace_root(workdir);
-        (root, s.db_path.clone(), s.settings.aggregation_rule.clone())
+        (root, s.db_path.clone(), s.settings.aggregation_rule.clone(), s.builtin_graph_enabled())
     };
     let Some(root) = root_opt else { return };
 
@@ -457,7 +465,7 @@ pub fn refresh_workspace_for(workdir: &Path, window: Option<&WindowHost>, cx: &m
                     }
                 }
                 let cg_db = default_codegraph_db_path(&config.id, &config.root_dir);
-                let cg_stats = if cg_db.is_file() {
+                let cg_stats = if graph_enabled && cg_db.is_file() {
                     CodeGraphStore::open(&cg_db)
                         .ok()
                         .map(|s| s.stats(&config.id, Some(&config)))
@@ -550,6 +558,9 @@ pub fn rebuild_codegraph_for(
     cx: &mut App,
 ) {
     let model = gitspace_state(cx);
+    if !model.read(cx).builtin_graph_enabled() {
+        return;
+    }
     let ws_id = ws.id.clone();
     let already = model.update(cx, |s, cx| {
         if s.codegraph_indexing.contains(&ws_id) {

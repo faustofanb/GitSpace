@@ -2,12 +2,14 @@
 
 //! Local MCP (Model Context Protocol, JSON-RPC 2.0 over stdio) server for GitSpace.
 //!
-//! Supports Tools (49 safe tools including multi-repo CodeGraph indexing & exploration,
+//! Supports Tools (built-in code indexing is opt-in,
 //! lightweight requirement/worktree workflow, knowledge FTS5 & portrait generation,
 //! workspace init & main-repo guard hooks), Prompts (`prompts/list`, `prompts/get`),
 //! and Resources (`resources/list`, `resources/read`) so Antigravity / Codex / Claude Code
 //! can run the complete multi-repo engineering lifecycle without Praxis.
 //! Destructive Git mutations (`commit`, `push`, `reset --hard`, discard) are intentionally never exposed.
+
+mod notes;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -20,7 +22,7 @@ use gitspace_codegraph::{
 };
 use gitspace_knowledge::{KnowledgeStore, default_knowledge_db_path};
 use gitspace_plugin_api::{
-    LifecycleHookEvent, PLUGIN_KNOWLEDGE, PLUGIN_WORKFLOW, builtin_plugins,
+    BUILTIN_CODEGRAPH_DEFAULT, LifecycleHookEvent, PLUGIN_CODEGRAPH, PLUGIN_KNOWLEDGE, PLUGIN_WORKFLOW, builtin_plugins,
     call_external_plugin_tool, discover_external_plugins, dispatch_lifecycle_hook,
     index_plugins_by_sanitized_id, parse_namespaced_tool, probe_external_plugin_tools,
 };
@@ -162,14 +164,14 @@ impl McpServer {
                     })),
                 }
             }
-            "prompts/list" => Ok(json!({ "prompts": prompt_definitions() })),
+            "prompts/list" => Ok(json!({ "prompts": self.visible_definitions(prompt_definitions()) })),
             "prompts/get" => {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 self.get_prompt(name, &args)
             }
-            "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+            "resources/list" => Ok(json!({ "resources": self.visible_definitions(resource_definitions()) })),
             "resources/read" => {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
@@ -314,6 +316,7 @@ impl McpServer {
                 json!({ "workspaces": per_ws })
             }
             "gitspace://project_overview" => {
+                self.require_builtin_graph()?;
                 let workspaces = discover_workspaces(&self.config.workspace_root).unwrap_or_default();
                 let mut overviews = Vec::new();
                 for ws in workspaces {
@@ -357,6 +360,10 @@ impl McpServer {
 
     /// Execute an allowlisted GitSpace MCP tool.
     pub fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
+        // Guard direct calls from cached clients as well as discovery.
+        if uses_builtin_graph(name) {
+            self.require_builtin_graph()?;
+        }
         match name {
             "workspace_list" => {
                 let root = args
@@ -1224,8 +1231,8 @@ impl McpServer {
                 let query = args.get("query").and_then(Value::as_str);
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
                 let mut store = KnowledgeStore::open(&self.knowledge_db_path(&ws))?;
-                if store.stats(&ws.id)?.total_docs == 0 {
-                    let _ = store.index_workspace(&ws, false);
+                if store.needs_inventory()? || store.stats(&ws.id)?.total_docs == 0 {
+                    store.index_workspace(&ws, false)?;
                 }
                 let docs = store.list_docs(&ws.id, category, query, limit)?;
                 let stats = store.stats(&ws.id)?;
@@ -1241,8 +1248,8 @@ impl McpServer {
                 let category = args.get("category").and_then(Value::as_str);
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 let mut store = KnowledgeStore::open(&self.knowledge_db_path(&ws))?;
-                if store.stats(&ws.id)?.total_docs == 0 {
-                    let _ = store.index_workspace(&ws, false);
+                if store.needs_inventory()? || store.stats(&ws.id)?.total_docs == 0 {
+                    store.index_workspace(&ws, false)?;
                 }
                 let hits = store.search(&ws.id, query, category, limit)?;
                 Ok(json!({ "workspace_id": ws.id, "query": query, "count": hits.len(), "hits": hits }))
@@ -1266,10 +1273,19 @@ impl McpServer {
                     return Err(anyhow!("plugin `{PLUGIN_KNOWLEDGE}` is disabled in settings"));
                 }
                 let ws = self.resolve_workspace(args)?;
-                let rel_path = require_str(args, "rel_path")?;
-                let content = args.get("content").and_then(Value::as_str).unwrap_or("");
                 let mut store = KnowledgeStore::open(&self.knowledge_db_path(&ws))?;
-                let meta = store.upsert_doc(&ws, rel_path, content)?;
+                let meta = if args.get("req_id").is_some() || args.get("kind").is_some() {
+                    if !settings.is_plugin_enabled(PLUGIN_WORKFLOW, true) {
+                        return Err(anyhow!("plugin `{PLUGIN_WORKFLOW}` is disabled in settings"));
+                    }
+                    let workflow = WorkflowStore::open(&self.workflow_db_path(&ws))?;
+                    notes::save(&mut store, &workflow, &ws, args)?
+                } else {
+                    let rel_path = require_str(args, "rel_path")?;
+                    let content = require_str(args, "content")?;
+                    let expected = args.get("expected_sha256").and_then(Value::as_str);
+                    store.save_doc(&ws, rel_path, content, expected)?
+                };
                 let plugins = self.discover_plugins_for(Some(&ws.root_dir), &settings);
                 let _ = dispatch_lifecycle_hook(
                     &plugins,
@@ -1433,8 +1449,29 @@ impl McpServer {
         }
     }
 
+    /// Refuse graph-dependent operations before opening any workspace graph store.
+    fn require_builtin_graph(&self) -> Result<()> {
+        if !self.load_settings().is_plugin_enabled(PLUGIN_CODEGRAPH, BUILTIN_CODEGRAPH_DEFAULT) {
+            return Err(anyhow!("GitSpace 内置代码图谱已停用，请使用独立 CodeGraph 并指定实际仓库 projectPath"));
+        }
+        Ok(())
+    }
+
+    /// Hide graph tools, the portrait generator, prompt and overview resource together.
+    fn visible_definitions(&self, mut definitions: Value) -> Value {
+        if self.require_builtin_graph().is_err() {
+            if let Some(items) = definitions.as_array_mut() {
+                items.retain(|item| {
+                    let id = item.get("uri").or_else(|| item.get("name"));
+                    !uses_builtin_graph(id.and_then(Value::as_str).unwrap_or_default())
+                });
+            }
+        }
+        definitions
+    }
+
     fn all_tool_definitions(&self) -> Value {
-        let mut defs = tool_definitions()
+        let mut defs = self.visible_definitions(tool_definitions())
             .as_array()
             .cloned()
             .unwrap_or_default();
@@ -1701,7 +1738,13 @@ pub fn resource_definitions() -> Value {
     ])
 }
 
-/// Static JSON Schema catalog of all 49 allowlisted MCP tools.
+/// Some knowledge and prompt operations implicitly trigger a workspace code index.
+fn uses_builtin_graph(id: &str) -> bool {
+    id.starts_with("codegraph_")
+        || matches!(id, "knowledge_generate_portrait" | "explore_feature_flow" | "gitspace://project_overview")
+}
+
+/// Static JSON Schema catalog before filtering disabled tools.
 pub fn tool_definitions() -> Value {
     json!([
         { "name": "workspace_list", "description": "Discover multi-repo workspaces and repositories.", "inputSchema": { "type": "object", "properties": { "root_dir": { "type": "string" } } } },
@@ -1748,8 +1791,22 @@ pub fn tool_definitions() -> Value {
         { "name": "workflow_import_from_praxis", "description": "Idempotently import historical requirements and worktree bindings from read-only .praxis/workspace.db into GitSpace workflow store.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "req_id": { "type": "string" } } } },
         { "name": "knowledge_list_docs", "description": "List indexed workspace knowledge/ and docs/ documents with categories, titles, and heading outlines.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "category": { "type": "string" }, "query": { "type": "string" }, "limit": { "type": "integer" } } } },
         { "name": "knowledge_search", "description": "Full-text FTS5 + CJK bigram search across workspace knowledge/ and docs/, returning matched lines and concise snippets.", "inputSchema": { "type": "object", "required": ["query"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "query": { "type": "string" }, "category": { "type": "string" }, "limit": { "type": "integer" } } } },
-        { "name": "knowledge_read_doc", "description": "Read a workspace knowledge/ or docs/ file verbatim with optional line-range slicing and Markdown preview formatting.", "inputSchema": { "type": "object", "required": ["rel_path"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "rel_path": { "type": "string" }, "start_line": { "type": "integer" }, "max_lines": { "type": "integer" } } } },
-        { "name": "knowledge_upsert_doc", "description": "Safely create or update a document under workspace knowledge/ or docs/ and immediately update the FTS5 index.", "inputSchema": { "type": "object", "required": ["rel_path", "content"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "rel_path": { "type": "string" }, "content": { "type": "string" } } } },
+        { "name": "knowledge_read_doc", "description": "Read a knowledge/ or docs/ file with its full-file sha256, optional line range and Markdown preview.", "inputSchema": { "type": "object", "required": ["rel_path"], "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "rel_path": { "type": "string" }, "start_line": { "type": "integer" }, "max_lines": { "type": "integer" } } } },
+        {
+            "name": "knowledge_upsert_doc",
+            "description": "Save a knowledge note. Use req_id + kind for canonical Markdown paths, Obsidian properties and automatic requirement links. For business_rule provide domain and topic. Pass expected_sha256 from knowledge_read_doc when updating a managed note. Generic documents still use rel_path + content.",
+            "inputSchema": {
+                "type": "object", "required": ["content"],
+                "properties": {
+                    "workspace_id": {"type": "string"}, "workspace_dir": {"type": "string"},
+                    "rel_path": {"type": "string"}, "content": {"type": "string"},
+                    "req_id": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["requirement", "business_rule", "test_guide"]},
+                    "domain": {"type": "string"}, "topic": {"type": "string"},
+                    "expected_sha256": {"type": "string", "description": "Digest of previous complete file. Empty string permits creation or identical retry only."}
+                }
+            }
+        },
         { "name": "knowledge_rebuild_index", "description": "Incrementally update (or full_rebuild=true) the workspace knowledge FTS5 index.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "full_rebuild": { "type": "boolean" } } } },
         { "name": "knowledge_generate_portrait", "description": "Generate or refresh a Chinese system portrait Markdown document under knowledge/系统画像/<workspace>/ using live CodeGraph topology, REST endpoints, and SQL tables, then index it immediately.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" }, "repo_id": { "type": "string" }, "rel_path": { "type": "string" } } } },
         { "name": "plugins_list", "description": "List all GitSpace v2 first-party modular plugins and discovered third-party external plugins with enabled status.", "inputSchema": { "type": "object", "properties": { "workspace_id": { "type": "string" }, "workspace_dir": { "type": "string" } } } }
@@ -1761,6 +1818,63 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Saving a managed note reuses the same file and registration without losing manual edits.
+    #[test]
+    fn requirement_notes_are_linked_and_guarded() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("demo");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("praxis.toml"), "schema_version = 3\n[workspace]\nid = 'demo'\nname = 'Demo'\n").unwrap();
+        let server = McpServer::new(McpConfig {
+            workspace_root: tmp.path().to_path_buf(),
+            db_path: tmp.path().join("test.db"),
+        });
+        let req = "REQ-20261207-002";
+        let created = server.call_tool("workflow_create_requirement", &json!({
+            "workspace_dir": ws, "req_id": req, "short_name": "叫模取消"
+        })).unwrap();
+        let mut args = json!({
+            "workspace_dir": ws, "req_id": req, "kind": "requirement",
+            "content": "# 叫模取消\n\n上下模处于同一阶段时可整副取消。"
+        });
+        let year = &created["requirement"]["created_at"].as_str().unwrap()[..4];
+        let path = format!("knowledge/需求/{year}/叫模取消__{req}.md");
+        let save = |input: &Value| server.call_tool("knowledge_upsert_doc", input);
+        let mut invalid = args.clone();
+        invalid["content"] = json!("---\nrequirement: OTHER\n---\n# 叫模取消\n\n不可串用其他需求。");
+        assert!(save(&invalid).is_err());
+        assert!(!ws.join(&path).exists());
+        assert_eq!(save(&args).unwrap()["rel_path"], path);
+        save(&args).unwrap();
+        let read = || server.call_tool("knowledge_read_doc", &json!({"workspace_dir": ws, "rel_path": path})).unwrap();
+        let doc = read();
+        assert!(doc["content"].as_str().unwrap().contains("requirement:"));
+        args["content"] = json!("# 叫模取消\n\n不同阶段禁止取消。");
+        assert!(save(&args).is_err());
+        args["expected_sha256"] = doc["sha256"].clone();
+        save(&args).unwrap();
+        args["content"] = json!("# 旧版\n\n旧内容");
+        assert!(save(&args).is_err());
+        assert!(read()["content"].as_str().unwrap().contains("不同阶段禁止取消"));
+        let details = server.call_tool("workflow_get_requirement", &json!({"workspace_dir": ws, "req_id": req})).unwrap();
+        assert_eq!(details["artifacts"].as_array().unwrap().len(), 1);
+        assert_eq!(details["artifacts"][0]["rel_path"], path);
+        let mut rule = json!({"workspace_dir": ws, "req_id": req, "kind": "business_rule",
+            "domain": "MES", "topic": "整模取消规则", "content": "# 整模取消规则\n\n仅同阶段可取消。"});
+        assert_eq!(save(&rule).unwrap()["rel_path"], "knowledge/业务域/MES/整模取消规则.md");
+        rule["domain"] = json!("..");
+        assert!(save(&rule).is_err());
+        rule["kind"] = json!("test_guide");
+        rule["content"] = json!("# 指南\n\n## 空标题");
+        assert!(save(&rule).is_err());
+        rule["content"] = json!("# 验收\n\n核对已签收明细。");
+        assert_eq!(save(&rule).unwrap()["rel_path"], "knowledge/测试/叫模取消/页面测试指南.md");
+        rule["req_id"] = json!("missing");
+        assert!(save(&rule).is_err());
+        assert!(!ws.join("knowledge/测试/missing").exists());
+    }
+
+    /// Check discovery and direct calls with the default local policy.
     #[test]
     fn mcp_exposes_tools_prompts_resources_and_enforces_no_mutation_guardrails() {
         let tmp = TempDir::new().unwrap();
@@ -1780,7 +1894,10 @@ mod tests {
             .handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 49);
+        assert!(tools.iter().any(|t| t["name"] == "knowledge_upsert_doc"));
+        assert!(tools.iter().any(|t| t["name"] == "workflow_get_requirement"));
+        assert!(!tools.iter().any(|t| t["name"].as_str().unwrap().starts_with("codegraph_")
+            || t["name"] == "knowledge_generate_portrait"));
         for t in tools {
             let n = t["name"].as_str().unwrap();
             assert!(!n.contains("commit") && !n.contains("push") && !n.contains("reset") && !n.contains("discard"), "forbidden tool: {n}");
@@ -1789,12 +1906,19 @@ mod tests {
         let prompts = server
             .handle_request(&json!({"jsonrpc":"2.0","id":3,"method":"prompts/list"}))
             .unwrap();
-        assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 4);
+        assert!(!prompts["result"]["prompts"].as_array().unwrap().iter()
+            .any(|p| p["name"] == "explore_feature_flow"));
 
         let resources = server
             .handle_request(&json!({"jsonrpc":"2.0","id":4,"method":"resources/list"}))
             .unwrap();
-        assert_eq!(resources["result"]["resources"].as_array().unwrap().len(), 5);
+        assert!(!resources["result"]["resources"].as_array().unwrap().iter()
+            .any(|r| r["uri"] == "gitspace://project_overview"));
+        for name in ["codegraph_explore", "codegraph_rebuild_index", "knowledge_generate_portrait"] {
+            assert!(server.call_tool(name, &json!({})).unwrap_err().to_string().contains("CodeGraph"));
+        }
+        assert!(server.get_prompt("explore_feature_flow", &json!({})).is_err());
+        assert!(server.read_resource("gitspace://project_overview").is_err());
 
         let status_res = server
             .handle_request(&json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"gitspace://status"}}))

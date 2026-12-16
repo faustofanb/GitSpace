@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 
 const MAX_DOC_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 6;
-const MAX_DISCOVERED_DOCS: usize = 2_500;
+// Invalidate the old, potentially truncated directory inventory once per database.
+const INVENTORY_VERSION: &str = "2";
 
 /// Default knowledge index DB path: `~/.gitspace/knowledge/<ws-id>-<hash>.db`.
 pub fn default_knowledge_db_path(workspace_id: &str, workspace_root: &Path) -> PathBuf {
@@ -89,6 +90,9 @@ pub struct KnowledgeDocContent {
     pub end_line: usize,
     pub content: String,
     pub preview_markdown: String,
+    /// Digest of the whole file even when only a range was requested.
+    #[serde(default)]
+    pub sha256: String,
 }
 
 /// Summary statistics for a workspace's knowledge index.
@@ -153,14 +157,17 @@ impl KnowledgeStore {
         Ok(Self { conn })
     }
 
+    /// Legacy inventories may have stopped at 2,500 candidates even with a nonzero count.
+    pub fn needs_inventory(&self) -> Result<bool> {
+        let version: Option<String> = self.conn.query_row(
+            "SELECT value FROM meta WHERE key = 'inventory_version'", [], |row| row.get(0),
+        ).optional()?;
+        Ok(version.as_deref() != Some(INVENTORY_VERSION))
+    }
+
     /// Incrementally index `knowledge/` (from `ws.knowledge_root`) and optional `docs/` directory.
     pub fn index_workspace(&mut self, ws: &WorkspaceConfig, full_rebuild: bool) -> Result<KnowledgeStats> {
         let started = Instant::now();
-        if full_rebuild {
-            self.conn.execute("DELETE FROM docs WHERE workspace_id = ?1", params![ws.id])?;
-            self.conn.execute("DELETE FROM docs_fts", [])?;
-        }
-
         let mut existing: BTreeMap<String, (i64, usize)> = BTreeMap::new();
         {
             let mut stmt = self
@@ -169,7 +176,8 @@ impl KnowledgeStore {
             let rows = stmt.query_map(params![ws.id], |r| {
                 Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, usize>(2)?)))
             })?;
-            for (p, sig) in rows.flatten() {
+            for row in rows {
+                let (p, sig) = row?;
                 existing.insert(p, sig);
             }
         }
@@ -177,9 +185,8 @@ impl KnowledgeStore {
         let roots = knowledge_scan_roots(ws);
         let mut discovered: Vec<(String, PathBuf, String)> = Vec::new();
         for (prefix, dir) in roots {
-            if dir.is_dir() && discovered.len() < MAX_DISCOVERED_DOCS {
-                collect_docs_recursive(&dir, &dir, &prefix, 0, &mut discovered);
-            }
+            // An incomplete scan must never cause unvisited notes to be evicted.
+            collect_docs_recursive(&dir, &dir, &prefix, 0, &mut discovered)?;
         }
         discovered.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -188,14 +195,16 @@ impl KnowledgeStore {
         let mut skipped_unchanged = 0usize;
 
         let tx = self.conn.transaction()?;
+        if full_rebuild {
+            tx.execute("DELETE FROM docs WHERE workspace_id = ?1", params![ws.id])?;
+            tx.execute("DELETE FROM docs_fts", [])?;
+        }
         for (rel_path, abs_path, category) in &discovered {
-            seen_paths.insert(rel_path.clone());
-            let Ok(meta) = fs::metadata(abs_path) else {
-                continue;
-            };
+            let meta = fs::metadata(abs_path)?;
             if !meta.is_file() || meta.len() > MAX_DOC_BYTES {
                 continue;
             }
+            seen_paths.insert(rel_path.clone());
             let size_bytes = meta.len() as usize;
             let mtime_secs = meta
                 .modified()
@@ -213,56 +222,10 @@ impl KnowledgeStore {
                 }
             }
 
-            let Ok(bytes) = fs::read(abs_path) else {
-                continue;
-            };
-            let body = String::from_utf8_lossy(&bytes).into_owned();
-            let kind = doc_kind_for_path(abs_path).to_string();
-            let (title, headings) = extract_title_and_headings(&body, abs_path);
-            let line_count = body.lines().count().max(1);
-
-            let fts_body_slice = truncate_utf8_prefix(&body, 32 * 1024);
-            let stored_body = truncate_utf8_prefix(&body, 128 * 1024);
-
-            tx.execute(
-                r#"
-                INSERT INTO docs (
-                    rel_path, workspace_id, title, category, kind,
-                    size_bytes, line_count, mtime_secs, headings_json, body
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                ON CONFLICT(rel_path) DO UPDATE SET
-                    title = excluded.title,
-                    category = excluded.category,
-                    kind = excluded.kind,
-                    size_bytes = excluded.size_bytes,
-                    line_count = excluded.line_count,
-                    mtime_secs = excluded.mtime_secs,
-                    headings_json = excluded.headings_json,
-                    body = excluded.body
-                "#,
-                params![
-                    rel_path,
-                    ws.id,
-                    title,
-                    category,
-                    kind,
-                    size_bytes as i64,
-                    line_count as i64,
-                    mtime_secs,
-                    serde_json::to_string(&headings)?,
-                    stored_body
-                ],
-            )?;
-            tx.execute("DELETE FROM docs_fts WHERE rel_path = ?1", params![rel_path])?;
-            tx.execute(
-                "INSERT INTO docs_fts (rel_path, title_tok, path_tok, body_tok) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    rel_path,
-                    tokenize_cjk_text(&title),
-                    tokenize_cjk_text(rel_path),
-                    tokenize_cjk_text(fts_body_slice)
-                ],
-            )?;
+            let bytes = fs::read(abs_path)?;
+            let body = String::from_utf8_lossy(&bytes);
+            index_note(&tx, ws, rel_path, category, &body, size_bytes, mtime_secs,
+                !full_rebuild && existing.contains_key(rel_path))?;
             indexed_docs += 1;
         }
 
@@ -275,6 +238,10 @@ impl KnowledgeStore {
             }
         }
 
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('inventory_version', ?1)",
+            params![INVENTORY_VERSION],
+        )?;
         let now = Local::now().to_rfc3339();
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('last_indexed_at', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -519,6 +486,7 @@ impl KnowledgeStore {
             end_line: end,
             content: sliced,
             preview_markdown,
+            sha256: format!("{:x}", Sha256::digest(raw.as_bytes())),
         })
     }
 
@@ -529,30 +497,126 @@ impl KnowledgeStore {
         rel_path: &str,
         content: &str,
     ) -> Result<KnowledgeDocMeta> {
-        let abs = resolve_safe_knowledge_path(ws, rel_path)?;
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create parent dir {}", parent.display()))?;
-        }
-        fs::write(&abs, content).with_context(|| format!("write knowledge doc {}", abs.display()))?;
-        let _ = self.index_workspace(ws, false)?;
-
-        let normalized = normalize_rel_path(rel_path);
-        self.list_docs(&ws.id, None, Some(&normalized), 10)?
-            .into_iter()
-            .find(|d| d.rel_path == normalized)
-            .ok_or_else(|| anyhow!("文档已写入但未命中索引：{}", abs.display()))
+        self.save_doc(ws, rel_path, content, None)
     }
+
+    /// Save a note, optionally checking the previous full-file SHA-256 (empty means new).
+    pub fn save_doc(
+        &mut self,
+        ws: &WorkspaceConfig,
+        rel_path: &str,
+        content: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<KnowledgeDocMeta> {
+        let abs = resolve_safe_knowledge_path(ws, rel_path)?;
+        let relative = abs.strip_prefix(&ws.root_dir)?;
+        let normalized = relative.to_string_lossy().replace('\\', "/");
+        if !is_supported_knowledge_file(&abs) || content.len() as u64 > MAX_DOC_BYTES {
+            return Err(anyhow!("文档需为可索引的文本类型且不超过 2 MiB"));
+        }
+        let (root, path) = normalized.split_once('/').context("缺少文档路径")?;
+        let category = path.split_once('/').map_or(root, |(category, _)| category);
+        // Serialize writers using the same workspace index. Accept a retry after a registration failure.
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = match fs::read(&abs) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if current.as_deref() != Some(content.as_bytes()) {
+            if let Some(expected) = expected_sha256 {
+                let actual = current.as_ref().map(|b| format!("{:x}", Sha256::digest(b))).unwrap_or_default();
+                if actual != expected {
+                    return Err(anyhow!("文档已存在或内容已变化，请读取最新全文后合并并提供 expected_sha256"));
+                }
+            }
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&abs, content).with_context(|| format!("write knowledge doc {}", abs.display()))?;
+        }
+        let mtime = fs::metadata(&abs)?.modified()?.duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        // Always replace this FTS row, including same-length edits within a single second.
+        let meta = index_note(&tx, ws, &normalized, category, content, content.len(), mtime, true)?;
+        tx.commit()?;
+        Ok(meta)
+    }
+}
+
+/// Keep filesystem scans and individual saves consistent without rescanning an entire vault per save.
+fn index_note(
+    tx: &rusqlite::Transaction<'_>,
+    ws: &WorkspaceConfig,
+    rel_path: &str,
+    category: &str,
+    body: &str,
+    size_bytes: usize,
+    mtime_secs: i64,
+    replace: bool,
+) -> Result<KnowledgeDocMeta> {
+    let abs_path = Path::new(rel_path);
+    let kind = doc_kind_for_path(abs_path).to_string();
+    let (title, headings) = extract_title_and_headings(body, abs_path);
+    let line_count = body.lines().count().max(1);
+
+    let fts_body_slice = truncate_utf8_prefix(body, 32 * 1024);
+    let stored_body = truncate_utf8_prefix(body, 128 * 1024);
+
+    tx.execute(
+        r#"
+        INSERT INTO docs (
+            rel_path, workspace_id, title, category, kind,
+            size_bytes, line_count, mtime_secs, headings_json, body
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ON CONFLICT(rel_path) DO UPDATE SET
+            title = excluded.title,
+            category = excluded.category,
+            kind = excluded.kind,
+            size_bytes = excluded.size_bytes,
+            line_count = excluded.line_count,
+            mtime_secs = excluded.mtime_secs,
+            headings_json = excluded.headings_json,
+            body = excluded.body
+        "#,
+        params![
+            rel_path,
+            ws.id,
+            title,
+            category,
+            kind,
+            size_bytes as i64,
+            line_count as i64,
+            mtime_secs,
+            serde_json::to_string(&headings)?,
+            stored_body
+        ],
+    )?;
+    if replace {
+        tx.execute("DELETE FROM docs_fts WHERE rel_path = ?1", params![rel_path])?;
+    }
+    tx.execute(
+        "INSERT INTO docs_fts (rel_path, title_tok, path_tok, body_tok) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            rel_path,
+            tokenize_cjk_text(&title),
+            tokenize_cjk_text(rel_path),
+            tokenize_cjk_text(fts_body_slice)
+        ],
+    )?;
+    Ok(KnowledgeDocMeta {
+        rel_path: rel_path.to_string(), title, category: category.to_string(),
+        kind, size_bytes, line_count, mtime_secs, headings,
+    })
 }
 
 fn knowledge_scan_roots(ws: &WorkspaceConfig) -> Vec<(String, PathBuf)> {
     let mut roots = Vec::new();
     let k_dir = ws.root_dir.join("knowledge");
-    if k_dir.is_dir() {
+    if !k_dir.is_symlink() && k_dir.is_dir() {
         roots.push(("knowledge".to_string(), k_dir));
     }
     let docs_dir = ws.root_dir.join("docs");
-    if docs_dir.is_dir() {
+    if !docs_dir.is_symlink() && docs_dir.is_dir() {
         roots.push(("docs".to_string(), docs_dir));
     }
     roots
@@ -564,20 +628,13 @@ fn collect_docs_recursive(
     root_prefix: &str,
     depth: usize,
     out: &mut Vec<(String, PathBuf, String)>,
-) {
-    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_DISCOVERED_DOCS {
-        return;
+) -> Result<()> {
+    if depth > MAX_SCAN_DEPTH {
+        return Ok(());
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= MAX_DISCOVERED_DOCS {
-            break;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
         if ft.is_symlink() {
             continue;
         }
@@ -622,7 +679,7 @@ fn collect_docs_recursive(
             ) {
                 continue;
             }
-            collect_docs_recursive(root, &path, root_prefix, depth + 1, out);
+            collect_docs_recursive(root, &path, root_prefix, depth + 1, out)?;
         } else if ft.is_file() && is_supported_knowledge_file(&path) {
             let Ok(rel_under_root) = path.strip_prefix(root) else {
                 continue;
@@ -638,6 +695,7 @@ fn collect_docs_recursive(
             out.push((full_rel, path, category));
         }
     }
+    Ok(())
 }
 
 fn is_supported_knowledge_file(path: &Path) -> bool {
@@ -679,11 +737,54 @@ fn format_for_markdown_preview(content: &str, kind: &str, title: &str) -> String
     format!("# {title}\n\n```{lang}\n{content}\n```\n")
 }
 
+/// Track Markdown fences consistently while validating notes and building their outlines.
+#[derive(Default)]
+pub struct MarkdownFence(Option<(char, usize)>);
+
+impl MarkdownFence {
+    /// Consume a fence or a line inside it. A shorter nested example cannot close the block.
+    pub fn consume(&mut self, line: &str) -> bool {
+        let line = line.trim();
+        if let Some((marker, width)) = self.0 {
+            if line.len() >= width && line.chars().all(|c| c == marker) {
+                self.0 = None;
+            }
+            return true;
+        }
+        if let Some(marker @ ('~' | '`')) = line.chars().next() {
+            let width = line.chars().take_while(|&c| c == marker).count();
+            if width >= 3 {
+                self.0 = Some((marker, width));
+            }
+        }
+        self.is_open()
+    }
+
+    /// An open fence at the end of a managed note likely indicates truncated content.
+    pub fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// Extract the outline from Markdown prose, excluding properties and source examples.
 fn extract_title_and_headings(body: &str, path: &Path) -> (String, Vec<String>) {
     let mut title = None;
     let mut headings = Vec::new();
-    for line in body.lines().take(250) {
+    let markdown = doc_kind_for_path(path) == "markdown";
+    let mut lines = body.trim_start_matches('\u{feff}').lines().take(250);
+    if markdown && lines.clone().next() == Some("---") {
+        let mut probe = lines.clone();
+        probe.next();
+        if probe.any(|line| line == "---") {
+            lines = probe;
+        }
+    }
+    let mut fence = MarkdownFence::default();
+    for line in lines {
         let trimmed = line.trim();
+        if markdown && fence.consume(trimmed) {
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("# ") {
             let h = rest.trim().to_string();
             if !h.is_empty() {
@@ -742,7 +843,14 @@ fn resolve_safe_knowledge_path(ws: &WorkspaceConfig, rel_path: &str) -> Result<P
     } else {
         PathBuf::from("knowledge").join(&normalized)
     };
-    Ok(ws.root_dir.join(final_rel))
+    let mut path = ws.root_dir.clone();
+    for component in final_rel.components() {
+        path.push(component);
+        if path.is_symlink() {
+            return Err(anyhow!("文档路径不能穿过符号链接 {rel_path}"));
+        }
+    }
+    Ok(path)
 }
 
 fn is_cjk(c: char) -> bool {
@@ -839,6 +947,38 @@ fn extract_best_snippet(body: &str, query: &str) -> (usize, String) {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Obsidian properties and fenced samples should not pollute the navigation outline.
+    #[test]
+    fn markdown_outline_shows_only_body_headings() {
+        let body = "---\n# 属性注释\ntags: [MES]\n---\n# 叫模规则\n\n~~~~md\n~~~\n## 示例\n~~~~\n## 例外\n";
+        let (title, headings) = extract_title_and_headings(body, Path::new("req.md"));
+        assert_eq!(title, "叫模规则");
+        assert_eq!(headings, ["叫模规则", "例外"]);
+    }
+
+    /// A large legacy vault must not hide newer notes or leave same-size edits stale.
+    #[test]
+    fn indexes_beyond_legacy_limit_and_refreshes_exact_note() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("praxis.toml"), "schema_version = 3\n[workspace]\nid = 'ws'\nname = 'WS'\n").unwrap();
+        let ws = WorkspaceConfig::load_from_dir(root).unwrap();
+        let dir = root.join("knowledge/需求");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..2501 {
+            fs::write(dir.join(format!("{i}.md")), "# 历史记录").unwrap();
+        }
+        let mut store = KnowledgeStore::open(&root.join("knowledge.db")).unwrap();
+        assert_eq!(store.index_workspace(&ws, false).unwrap().total_docs, 2501);
+        let path = "knowledge/业务域/MES/叫模.md";
+        store.upsert_doc(&ws, path, "# 取消预约").unwrap();
+        let meta = store.upsert_doc(&ws, path, "# 释放预占").unwrap();
+        assert_eq!(meta.title, "释放预占");
+        assert_eq!(store.search("ws", "释放预占", None, 2).unwrap().len(), 1);
+        assert!(store.search("ws", "取消预约", None, 2).unwrap().is_empty());
+        assert_eq!(store.index_workspace(&ws, false).unwrap().total_docs, 2502);
+    }
 
     #[test]
     fn indexes_searches_cjk_reads_and_upserts_knowledge_docs() {

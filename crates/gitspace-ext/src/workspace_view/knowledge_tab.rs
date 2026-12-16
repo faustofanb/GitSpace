@@ -1,6 +1,7 @@
 use super::*;
 
 impl AiWorkspaceView {
+    /// Render document navigation alongside a draft editor or Markdown preview.
     pub(super) fn render_knowledge_tab(
         &mut self,
         ws: &CachedWorkspace,
@@ -46,9 +47,34 @@ impl AiWorkspaceView {
             ));
         }
 
+        // Bound GPUI elements per render without making the rest of a large vault unreachable.
+        const PAGE_SIZE: usize = 100;
+        let pages = self.kn_docs.len().div_ceil(PAGE_SIZE);
+        if !query_active && pages > 1 {
+            let page = self.kn_page;
+            let mut pager = div().flex().items_center().gap(px(6.0))
+                .text_size(theme.ui_text(12.0))
+                .child(format!("第 {} / {} 页", page + 1, pages));
+            for (id, label, next) in [
+                ("kn_prev", "上一页", page.checked_sub(1)),
+                ("kn_next", "下一页", (page + 1 < pages).then_some(page + 1)),
+            ] {
+                if let Some(index) = next {
+                    pager = pager.child(design::compact_action(
+                        id, None, label, false, false, false, None, theme, cx,
+                        move |this, _, _, cx| {
+                            this.kn_page = index;
+                            cx.notify();
+                        },
+                    ));
+                }
+            }
+            cat_bar = cat_bar.child(pager);
+        }
+
         // Document / Search hit list
         let mut list = div()
-            .id("kn_doc_list")
+            .id(SharedString::from(format!("kn_doc_list_{}", self.kn_page)))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -133,7 +159,7 @@ impl AiWorkspaceView {
                     }),
             );
         } else {
-            for (idx, doc) in self.kn_docs.iter().enumerate() {
+            for (idx, doc) in self.kn_docs.iter().enumerate().skip(self.kn_page * PAGE_SIZE).take(PAGE_SIZE) {
                 let selected = self.kn_selected_path.as_deref() == Some(doc.rel_path.as_str());
                 let rel = doc.rel_path.clone();
                 list = list.child(

@@ -59,6 +59,8 @@ typecheck_commands = ["echo typecheck-ok"]
 "#,
     ).unwrap();
 
+    // This isolated fixture explicitly exercises the optional legacy graph.
+    fs::write(tmp.path().join("config.json"), r#"{"enabled_plugins":{"gitspace.codegraph":true}}"#).unwrap();
     let server = McpServer::new(McpConfig {
         workspace_root: tmp.path().to_path_buf(),
         db_path: tmp.path().join("gitspace.db"),
@@ -256,6 +258,8 @@ public class OrderController {
     run_git(&backend, &["commit", "-m", "init"]).unwrap();
     run_git(&backend, &["branch", "local"]).unwrap();
 
+    // This isolated fixture explicitly exercises the optional legacy graph.
+    fs::write(tmp.path().join("config.json"), r#"{"enabled_plugins":{"gitspace.codegraph":true}}"#).unwrap();
     let server = McpServer::new(McpConfig {
         workspace_root: tmp.path().to_path_buf(),
         db_path: tmp.path().join("gitspace.db"),

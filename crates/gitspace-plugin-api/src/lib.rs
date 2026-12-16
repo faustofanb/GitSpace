@@ -30,6 +30,8 @@ use serde_json::{Value, json};
 pub const PLUGIN_WORKFLOW: &str = "gitspace.workflow";
 pub const PLUGIN_KNOWLEDGE: &str = "gitspace.knowledge";
 pub const PLUGIN_CODEGRAPH: &str = "gitspace.codegraph";
+/// The standalone CodeGraph service owns code indexing unless explicitly opted in.
+pub const BUILTIN_CODEGRAPH_DEFAULT: bool = false;
 pub const PLUGIN_AI_REVIEW: &str = "gitspace.ai-review";
 
 /// Metadata for a first-party modular built-in plugin.
@@ -67,10 +69,10 @@ pub fn builtin_plugins() -> Vec<BuiltinPluginDescriptor> {
         },
         BuiltinPluginDescriptor {
             id: PLUGIN_CODEGRAPH,
-            name_zh: "代码图谱与链路预览",
-            description_zh: "多仓 Java/Vue/SQL/REST 增量代码知识图谱构建、符号与调用链 Mermaid 可视化及变更影响面分析",
+            name_zh: "内置代码图谱（实验）",
+            description_zh: "默认停用。代码索引与调用链请使用独立 CodeGraph。知识库全文检索不受影响。",
             version: env!("CARGO_PKG_VERSION"),
-            default_enabled: true,
+            default_enabled: BUILTIN_CODEGRAPH_DEFAULT,
             provides_ui: true,
             provides_mcp: true,
         },

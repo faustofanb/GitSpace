@@ -143,6 +143,7 @@ pub struct AiWorkspaceView {
     kn_loading: bool,
     kn_stats: KnowledgeStats,
     kn_docs: Vec<KnowledgeDocMeta>,
+    kn_page: usize,
     kn_hits: Vec<KnowledgeSearchHit>,
     kn_selected_path: Option<String>,
     kn_active_doc: Option<KnowledgeDocContent>,
@@ -274,6 +275,7 @@ impl AiWorkspaceView {
             kn_loading: false,
             kn_stats: KnowledgeStats::default(),
             kn_docs: Vec::new(),
+            kn_page: 0,
             kn_hits: Vec::new(),
             kn_selected_path: None,
             kn_active_doc: None,
@@ -889,6 +891,7 @@ impl AiWorkspaceView {
     // Tab 2: Knowledge Hub Async Handlers
     // =========================================================================
 
+    /// Fetch list metadata separately from bounded full-text hits.
     fn reload_knowledge_async(&mut self, force_reindex: bool, cx: &mut Context<Self>) {
         let Some(ws) = self.active_workspace(cx) else {
             cx.notify();
@@ -912,14 +915,17 @@ impl AiWorkspaceView {
                     let db = default_knowledge_db_path(&ws.config.id, &ws.config.root_dir);
                     let mut store = KnowledgeStore::open(&db).map_err(|e| e.to_string())?;
                     let mut stats = store.stats(&ws.config.id).map_err(|e| e.to_string())?;
-                    if force_reindex || stats.total_docs == 0 {
+                    if force_reindex || stats.total_docs == 0 || store.needs_inventory().map_err(|e| e.to_string())? {
                         stats = store
                             .index_workspace(&ws.config, false)
                             .map_err(|e| e.to_string())?;
                     }
-                    let docs = store
-                        .list_docs(&ws.config.id, cat_filter.as_deref(), None, 300)
-                        .map_err(|e| e.to_string())?;
+                    let docs = if query.is_empty() {
+                        store.list_docs(&ws.config.id, cat_filter.as_deref(), None, 0)
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        Vec::new()
+                    };
                     let hits = if query.is_empty() {
                         Vec::new()
                     } else {
@@ -947,6 +953,7 @@ impl AiWorkspaceView {
                             ));
                         }
                         this.kn_stats = stats;
+                        this.kn_page = 0;
                         this.kn_docs = docs;
                         this.kn_hits = hits;
 
@@ -1090,7 +1097,11 @@ impl AiWorkspaceView {
     // Tab 3: CodeGraph Explorer Async Handlers
     // =========================================================================
 
+    /// Never open the built-in index while standalone CodeGraph owns analysis.
     fn reload_codegraph_list_async(&mut self, cx: &mut Context<Self>) {
+        if !self.state_entity.read(cx).builtin_graph_enabled() {
+            return;
+        }
         let Some(ws) = self.active_workspace(cx) else {
             cx.notify();
             return;
@@ -1158,6 +1169,7 @@ impl AiWorkspaceView {
         .detach();
     }
 
+    /// Honor plugin changes even if the selection came from an older view.
     fn inspect_codegraph_target_async(
         &mut self,
         target: String,
@@ -1165,6 +1177,9 @@ impl AiWorkspaceView {
         def_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        if !self.state_entity.read(cx).builtin_graph_enabled() {
+            return;
+        }
         let Some(ws) = self.active_workspace(cx) else { return };
         self.cg_selected_title = title.into();
         self.cg_active_def_path = def_path;
@@ -1796,6 +1811,11 @@ impl Render for AiWorkspaceView {
             (_, WorkspaceTab::Plugins) => self.render_plugins_tab(cx),
             (Some(ws), WorkspaceTab::Workflow) => self.render_workflow_tab(ws, cx),
             (Some(ws), WorkspaceTab::Knowledge) => self.render_knowledge_tab(ws, cx),
+            (_, WorkspaceTab::CodeGraph) if !self.state_entity.read(cx).builtin_graph_enabled() => div()
+                .p_6()
+                .text_color(theme.colors.foreground.secondary)
+                .child("内置代码图谱已停用。请用独立 CodeGraph 并指定实际仓库路径。")
+                .into_any_element(),
             (Some(ws), WorkspaceTab::CodeGraph) => self.render_codegraph_tab(ws, cx),
             (None, _) => div()
                 .flex_1()
