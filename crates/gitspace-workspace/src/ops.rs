@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ResolvedRepoConfig, WorkspaceConfig};
 use crate::error::{Result, WorkspaceError};
-use crate::git_cmd::{run_git, run_git_locked, run_git_status_ok};
+use crate::git_cmd::{lock_repo, run_git, run_git_locked, run_git_status_ok, run_git_with_env};
+
+pub mod review_pick;
 use crate::hygiene::audit_workspace_hygiene_from_overview;
 use crate::scanner::{WorktreeKind, scan_workspace};
 use crate::settings::PullMode;
@@ -198,6 +200,13 @@ pub fn cherry_pick_commits(
     target_worktree_dir: &Path,
     commits: &[String],
 ) -> RepoOpOutcome {
+    let mutex = lock_repo(target_worktree_dir);
+    let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    cherry_pick_under_lock(repo_id, target_worktree_dir, commits)
+}
+
+/// Caller owns the common Git directory lock through validation and dispatch.
+fn cherry_pick_under_lock(repo_id: &str, target_worktree_dir: &Path, commits: &[String]) -> RepoOpOutcome {
     if commits.is_empty() {
         return RepoOpOutcome {
             repo_id: repo_id.to_string(),
@@ -211,7 +220,7 @@ pub fn cherry_pick_commits(
     for c in commits {
         args.push(c.as_str());
     }
-    match run_git_locked(target_worktree_dir, &args, &[], None) {
+    match run_git_with_env(target_worktree_dir, &args, &[], None) {
         Ok(out) => RepoOpOutcome {
             repo_id: repo_id.to_string(),
             op: "cherry-pick".to_string(),
@@ -753,7 +762,14 @@ pub fn commit_staged(
             repo_id: repo_id.to_string(),
             op: "commit".to_string(),
             ok: false,
-            message: e.to_string(),
+            // Git reports hooks on stderr. Never repeat an entire private draft in a toast.
+            message: match e {
+                WorkspaceError::GitCommand { stderr, .. } if !stderr.is_empty() => {
+                    format!("提交失败 · {stderr}")
+                }
+                WorkspaceError::GitCommand { .. } => "提交失败，请核对暂存区和提交钩子".into(),
+                other => other.to_string(),
+            },
             conflicted_files: Vec::new(),
         },
     }

@@ -11,6 +11,7 @@
 
 mod menus;
 mod commands;
+mod pick;
 mod queue;
 use queue::{Lane,TreeSnapshot,next_pending};
 mod render;
@@ -143,6 +144,8 @@ pub struct AiReviewView {
     only_unreviewed: bool,
     show_file_list: bool,
     lamp_boot_repos: BTreeSet<String>,
+    pick_generation: u64,
+    pick_panel: Option<pick::Panel>,
     debug_all: bool,
     debug_visible: bool,
     debug_editor: Option<commands::CommandEditor>,
@@ -265,6 +268,8 @@ impl AiReviewView {
             only_unreviewed: false,
             show_file_list: !settings.layout.review_tree_collapsed,
             lamp_boot_repos: BTreeSet::new(),
+            pick_generation: 0,
+            pick_panel: None,
             debug_all: false,
             debug_visible: true,
             debug_editor: None,
@@ -668,6 +673,10 @@ impl AiReviewView {
             .or_else(|| repos.iter().find(|t| self.repo_files(&t.repo_id).next().is_some()))
             .or_else(|| repos.first())
             .cloned();
+        if self.commit_repos != repos {
+            self.pick_generation += 1;
+            self.pick_panel = None;
+        }
         self.commit_repos = repos;
         self.switch_commit_target(target, cx);
     }
@@ -1577,11 +1586,12 @@ impl AiReviewView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.is_busy_op = false;
-                let _ = this
-                    .context
-                    .window
-                    .notify(format!("[{}] {}", outcome.repo_id, outcome.message), cx);
+                let message = format!("[{}] {}", outcome.repo_id, outcome.message);
                 if outcome.ok {
+                    if this.pick_panel.is_some() {
+                        this.load_picks(cx);
+                    }
+                    let _ = this.context.window.notify(message, cx);
                     if this.commit_target.as_ref() == Some(&target) {
                         if this.commit_msg_input.read(cx).text() == submitted.0 && this.commit_amend == submitted.1 {
                             this.commit_msg_input.update(cx, |inp, cx| inp.set_text("", cx));
@@ -1594,7 +1604,9 @@ impl AiReviewView {
                     refresh_workspace_for(this.context.repository.workdir(), None, cx);
                     this.reload_bundle(cx);
                 } else {
-                    cx.notify();
+                    let _ = this.context.window.report_error(message, Vec::new(), cx);
+                    // A failed hook can still edit the working copy or the index.
+                    this.reload_bundle(cx);
                 }
             });
         })

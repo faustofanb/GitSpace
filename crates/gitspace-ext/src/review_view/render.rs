@@ -150,6 +150,15 @@ impl Render for AiReviewView {
                 |this, _, bounds, _, cx| this.open_task_menu(bounds, cx),
             ));
 
+        if !self.commit_repos.is_empty() {
+            left_cluster = left_cluster.child(design::compact_action(
+                "review_pick_branches", Some("icons/git_commit.svg"), "优选到推送分支",
+                false, self.pick_panel.is_some(), false,
+                Some("预览各仓尚未优选的工作树提交，逐仓确认".into()), theme, cx,
+                |this, _, _, cx| this.toggle_picks(cx),
+            ));
+        }
+
         if let Some(praxis) = self.bundle.as_ref().and_then(|b| b.praxis.as_ref()) {
             let p_lbl = format!("需求 · {}", praxis.status_label_zh);
             left_cluster = left_cluster.child(design::compact_action(
@@ -326,7 +335,12 @@ impl Render for AiReviewView {
                     |this,_,bounds,_,cx|this.open_commit_repo_menu(bounds,cx)))
                 .child(design::compact_action("review_debug_toggle",None,"联调命令",false,self.debug_visible,false,
                     Some("显示各仓命令和工作目录".into()),theme,cx,|this,_,_,cx| {
-                        this.debug_visible=!this.debug_visible;
+                        if this.pick_panel.is_some() {
+                            this.toggle_picks(cx);
+                            this.debug_visible = true;
+                        } else {
+                            this.debug_visible = !this.debug_visible;
+                        }
                         cx.notify();
                     })));
             // Compact search bar + tree/flat toggle + expand/collapse + unreviewed filter.
@@ -1401,6 +1415,12 @@ impl Render for AiReviewView {
                                 |this, _, _, cx| this.run_manual_commit(cx),
                             )),
                     );
+
+                commit_box = commit_box.child(design::compact_action(
+                    "commit_to_pick", None, "优选到推送分支", false, self.pick_panel.is_some(), false,
+                    Some("仅列出已经提交的变更，按仓库确认".into()), theme, cx,
+                    |this, _, _, cx| this.toggle_picks(cx),
+                ));
 
                 if !self.recent_messages.is_empty() {
                     let mut rec_box = div()
@@ -2578,7 +2598,8 @@ impl Render for AiReviewView {
             .bg(theme.colors.surface.canvas)
             .text_color(theme.colors.foreground.primary)
             .child(top_bar)
-            .when(self.debug_visible && !self.commit_repos.is_empty(),|d|d.child(self.command_panel(theme,cx)))
+            .when(self.pick_panel.is_some(), |d| d.child(self.render_picks(theme, cx)))
+            .when(self.pick_panel.is_none() && self.debug_visible && !self.commit_repos.is_empty(), |d| d.child(self.command_panel(theme, cx)))
             .child(main_split)
     }
 }

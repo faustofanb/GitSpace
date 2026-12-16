@@ -150,6 +150,11 @@ fn run_git_raw(
     if observing_index(args) {
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
     }
+    // Finder launches with a minimal PATH. Let Git's hooks resolve Node and
+    // package managers just like a workspace command, without skipping hooks.
+    if matches!(args.first(), Some(&"commit" | &"cherry-pick")) {
+        cmd.env("PATH", login_shell_path());
+    }
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -241,6 +246,11 @@ pub fn login_shell_path() -> &'static str {
                 }
             }
 
+            if let Ok(home) = std::env::var("PNPM_HOME") {
+                if Path::new(&home).is_absolute() && Path::new(&home).is_dir() {
+                    push_unique(&home);
+                }
+            }
             for fallback in [
                 "/opt/homebrew/bin",
                 "/opt/homebrew/sbin",
@@ -256,7 +266,7 @@ pub fn login_shell_path() -> &'static str {
                 }
             }
             if let Ok(home) = std::env::var("HOME") {
-                for rel in [".local/bin", ".cargo/bin", ".bun/bin"] {
+                for rel in [".local/bin", "Library/pnpm", ".local/share/pnpm", ".volta/bin", ".cargo/bin", ".bun/bin"] {
                     let p = PathBuf::from(&home).join(rel);
                     if p.is_dir() {
                         push_unique(&p.to_string_lossy());
