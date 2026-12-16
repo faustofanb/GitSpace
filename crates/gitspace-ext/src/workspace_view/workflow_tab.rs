@@ -10,6 +10,7 @@ impl AiWorkspaceView {
     ) -> AnyElement {
         let theme = self.context.window.theme(cx);
         let settings = self.state_entity.read(cx).settings.clone();
+        let query=self.wf_search_input.read(cx).text().trim().to_lowercase();
         let has_legacy = self.wf_requirements.iter().any(|r| r.source == "praxis_legacy");
 
         // Left pane: requirement list
@@ -141,7 +142,7 @@ impl AiWorkspaceView {
                                         .text_size(theme.ui_text(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.colors.foreground.emphasis)
-                                        .child(req.req_id.clone()),
+                                        .child(crate::search_text::matched_text(req.req_id.clone(),&query,theme)),
                                 )
                                 .child(design::semantic_pill(
                                     req.status_label_zh.clone(),
@@ -156,7 +157,7 @@ impl AiWorkspaceView {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .child(req.short_name.clone()),
+                                .child(crate::search_text::matched_text(req.short_name.clone(),&query,theme)),
                         )
                         .child(
                             div()
@@ -247,7 +248,13 @@ impl AiWorkspaceView {
                                     )),
                             ),
                     )
-                    .child(self.wf_search_input.clone())
+                    .child(div().flex().items_center().gap_1()
+                        .child(div().min_w_0().flex_1().child(self.wf_search_input.clone()))
+                        .when(!query.is_empty(),|row|row.child(design::compact_action(
+                            "wf_clear_query",None,"清除",false,false,false,None,theme,cx,|this,_,_,cx|{
+                                this.wf_search_input.update(cx,|input,cx| input.set_text(String::new(),cx));
+                                this.reload_workflow_async(cx);
+                            }))))
                     .child(filter_bar),
             );
 

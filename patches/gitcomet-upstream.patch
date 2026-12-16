@@ -1899,10 +1899,19 @@ index e1238fb..60f42f1 100644
      }
  }
 diff --git a/crates/gitcomet-ui-gpui/src/view/mod_helpers/mode_impls.rs b/crates/gitcomet-ui-gpui/src/view/mod_helpers/mode_impls.rs
-index 8b3270b..ba2f53d 100644
+index 8b3270b..a0ce971 100644
 --- a/crates/gitcomet-ui-gpui/src/view/mod_helpers/mode_impls.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/mod_helpers/mode_impls.rs
-@@ -1337,7 +1337,7 @@ impl ThemeMode {
+@@ -982,6 +982,8 @@ pub(crate) struct TerminalInstance {
+         Option<smol::channel::Receiver<gitcomet_ui_terminal::TerminalBackendEvent>>,
+     pub(crate) connected: bool,
+     pub(crate) viewport: Entity<TerminalViewportView>,
++    /// Popup borrows the viewport. The original tab owns the PTY through every move.
++    pub(crate) detached: Option<gitcomet_extension_api::PopOutWindow>,
+     pub(crate) session_seq: u64,
+     pub(crate) title: String,
+     /// What an extension asked to type once the tab first prints: typed
+@@ -1337,7 +1339,7 @@ impl ThemeMode {
  
      pub(crate) fn label(&self) -> String {
          match self {
@@ -1911,7 +1920,7 @@ index 8b3270b..ba2f53d 100644
              Self::Named(key) => crate::theme::theme_label(key).unwrap_or_else(|| key.clone()),
          }
      }
-@@ -1345,7 +1345,7 @@ impl ThemeMode {
+@@ -1345,7 +1347,7 @@ impl ThemeMode {
      /// [`Self::label`] against an already-read theme list.
      pub(crate) fn catalog_label(&self, themes: &crate::theme::ThemeCatalog) -> String {
          match self {
@@ -1920,7 +1929,7 @@ index 8b3270b..ba2f53d 100644
              Self::Named(key) => themes
                  .get(key)
                  .map_or_else(|| key.clone(), |option| option.label.clone()),
-@@ -1395,22 +1395,22 @@ impl ChangeTrackingView {
+@@ -1395,22 +1397,22 @@ impl ChangeTrackingView {
  
      pub(crate) const fn label(self) -> &'static str {
          match self {
@@ -1949,7 +1958,7 @@ index 8b3270b..ba2f53d 100644
          }
      }
  }
-@@ -1446,10 +1446,10 @@ impl DiffScrollSync {
+@@ -1446,10 +1448,10 @@ impl DiffScrollSync {
  
      pub(crate) const fn label(self) -> &'static str {
          match self {
@@ -1964,7 +1973,7 @@ index 8b3270b..ba2f53d 100644
          }
      }
  
-@@ -1487,8 +1487,8 @@ impl DiffContentMode {
+@@ -1487,8 +1489,8 @@ impl DiffContentMode {
  
      pub(crate) const fn label(self) -> &'static str {
          match self {
@@ -10886,7 +10895,7 @@ index 7583c0b..033487b 100644
              self.native_window_title.clone_from(&title);
              let window_handle = self.window_handle;
 diff --git a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
-index 9ad0c02..1d4121d 100644
+index 9ad0c02..d9d4c08 100644
 --- a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
 @@ -119,8 +119,15 @@ impl GitCometView {
@@ -10929,7 +10938,7 @@ index 9ad0c02..1d4121d 100644
              action_bar.update(cx, |bar, cx| bar.set_open_terminal_repo_ids(repo_ids, cx));
              popover_host.update(cx, |host, cx| host.dismiss_stale_terminal_menu(cx));
          });
-@@ -328,6 +343,10 @@ impl GitCometView {
+@@ -328,9 +343,14 @@ impl GitCometView {
  
          let viewport = cx.new(|cx| {
              TerminalViewportView::new(focus_handle.clone(), term_lock, pty_sender.clone(), cx)
@@ -10940,7 +10949,132 @@ index 9ad0c02..1d4121d 100644
          });
  
          Some(TerminalInstance {
-@@ -1231,6 +1250,7 @@ impl GitCometView {
++            detached: None,
+             focus_handle,
+             pty_sender: Some(pty_sender),
+             child_pid: spawned.child_pid,
+@@ -575,6 +595,9 @@ impl GitCometView {
+     ) {
+         if let Some(session) = self.terminal_sessions.remove(&repo_id) {
+             for instance in &session.instances {
++                if let Some(popup) = &instance.detached {
++                    popup.close(cx);
++                }
+                 shutdown_terminal_instance(instance, false);
+             }
+         }
+@@ -608,6 +631,9 @@ impl GitCometView {
+                     return;
+                 }
+                 let instance = session.instances.remove(index);
++                if let Some(popup) = &instance.detached {
++                    popup.close(cx);
++                }
+                 shutdown_terminal_instance(&instance, false);
+                 if session.instances.is_empty() {
+                     session_emptied = true;
+@@ -731,6 +757,7 @@ impl GitCometView {
+             .terminal_sessions
+             .get(&repo_id)
+             .and_then(|s| s.active_instance())
++            .filter(|i| i.detached.is_none())
+             .map(|i| i.focus_handle.clone())
+         else {
+             return;
+@@ -1060,6 +1087,64 @@ impl GitCometView {
+
+     // -- Panel rendering --
+
++    /// Detach this session without starting a second process or replaying the input.
++    fn toggle_terminal_window(
++        &mut self,
++        repo: RepoId,
++        seq: u64,
++        window: &mut Window,
++        cx: &mut gpui::Context<Self>,
++    ) {
++        let Some(instance) = self.terminal_sessions.get(&repo).and_then(|s| s.instance_by_seq(seq)) else {
++            return;
++        };
++        if let Some(popup) = &instance.detached {
++            popup.close(cx);
++            return;
++        }
++        let Some(host) = self.extension_window.as_ref().map(|e| e.host()) else { return };
++        let owner = cx.weak_entity();
++        let viewport = instance.viewport.clone();
++        let focus = instance.focus_handle.clone();
++        let title = format!("终端 · {}", instance.title).into();
++        let result = super::pop_out::open(
++            host,
++            window.window_handle().window_id(),
++            title,
++            Box::new(move |window, cx| {
++                window.focus(&focus, cx);
++                viewport.into()
++            }),
++            Box::new(move |cx| {
++                // The owner may be closing the tab right now. Resolve by sequence
++                // after removal, never by an index shifted by closing another tab.
++                cx.defer(move |cx| {
++                    let _ = owner.update(cx, |this, cx| {
++                        if let Some(tab) = this.terminal_sessions.get_mut(&repo)
++                            .and_then(|s| s.instance_by_seq_mut(seq))
++                        {
++                            tab.detached = None;
++                            cx.notify();
++                        }
++                    });
++                });
++            }),
++            cx,
++        );
++        match result {
++            Ok(popup) => {
++                if let Some(tab) = self.terminal_sessions.get_mut(&repo)
++                    .and_then(|s| s.instance_by_seq_mut(seq))
++                {
++                    tab.detached = Some(popup);
++                }
++                cx.notify();
++            }
++            Err(_) => self.push_toast(components::ToastKind::Error, "无法打开终端独立窗口".into(), cx),
++        }
++    }
++
++    /// Only mount the viewport once so a second layout cannot resize the PTY.
+     pub(super) fn render_terminal_panel(
+         &mut self,
+         theme: AppTheme,
+@@ -1096,6 +1181,17 @@ impl GitCometView {
+             terminal_focused,
+             cx,
+         );
++        if self.terminal_sessions.get(&active_repo)?.active_instance()?.detached.is_some() {
++            return Some(div().flex().flex_col().bg(theme.colors.surface.canvas)
++                .child(header)
++                .child(div().id("terminal_return_from_window").px_3().py_2()
++                    .text_color(theme.colors.accent.foreground).cursor_pointer()
++                    .child("终端已在独立窗口显示 · 点击收回，保留会话")
++                    .on_click(cx.listener(move |this, _, window, cx| {
++                        this.toggle_terminal_window(active_repo, session_seq, window, cx);
++                    })))
++                .into_any_element());
++        }
+         let viewport_element = div()
+             .id("terminal_context_surface")
+             .debug_selector(|| "terminal_context_surface".to_string())
+@@ -1183,6 +1279,9 @@ impl GitCometView {
+         focused: bool,
+         cx: &mut gpui::Context<Self>,
+     ) -> AnyElement {
++        let active = self.terminal_sessions.get(&active_repo).and_then(|s| s.active_instance());
++        let detached = active.is_some_and(|tab| tab.detached.is_some());
++        let active_seq = active.map(|tab| tab.session_seq);
+         let external_repo = active_repo;
+         let clear_repo = active_repo;
+         let clear_session = self
+@@ -1231,6 +1330,7 @@ impl GitCometView {
          for (i, title) in tabs.iter().enumerate() {
              let is_active = i == active_index;
              let text_color = components::panel_tab_text_color(theme, is_active);
@@ -10948,7 +11082,7 @@ index 9ad0c02..1d4121d 100644
  
              let close = components::on_nested_control_click(
                  components::panel_tab_close(("terminal_tab_close", i), theme, ui_scale, text_color),
-@@ -1245,9 +1265,10 @@ impl GitCometView {
+@@ -1245,9 +1345,10 @@ impl GitCometView {
                  theme,
                  ui_scale,
                  "icons/terminal.svg",
@@ -10960,7 +11094,7 @@ index 9ad0c02..1d4121d 100644
              .child(close)
              .gitcomet_tooltip(theme, title.clone())
              .on_activate(
-@@ -1275,7 +1296,7 @@ impl GitCometView {
+@@ -1275,7 +1376,7 @@ impl GitCometView {
                  theme.colors.foreground.primary,
                  ui_scale.px(12.0),
              ))
@@ -10969,7 +11103,7 @@ index 9ad0c02..1d4121d 100644
              .on_activate(
                  false,
                  controls::ControlActivation::Action,
-@@ -1322,13 +1343,11 @@ impl GitCometView {
+@@ -1322,13 +1423,11 @@ impl GitCometView {
                              div()
                                  .text_size(theme.ui_text(11.0))
                                  .text_color(theme.colors.foreground.primary)
@@ -10985,7 +11119,28 @@ index 9ad0c02..1d4121d 100644
                          ),
                  )
              })
-@@ -1343,7 +1362,7 @@ impl GitCometView {
+@@ -1339,11 +1438,28 @@ impl GitCometView {
+                     .flex_row()
+                     .items_center()
+                     .gap(px(2.0))
++                    .child(
++                        icon_btn(
++                            "terminal_toggle_window",
++                            "icons/swap.svg",
++                            if detached { "收回当前终端标签" } else { "将当前终端标签移到独立窗口" },
++                            self.extension_window.is_none(),
++                        )
++                        .on_activate(
++                            false,
++                            controls::ControlActivation::Action,
++                            cx.listener(move |this, _e: &gpui::ClickEvent, window, cx| {
++                                if let Some(seq) = active_seq {
++                                    this.toggle_terminal_window(active_repo, seq, window, cx);
++                                }
++                            }),
++                        ),
++                    )
+                     .child(
                          icon_btn(
                              "terminal_open_external",
                              "icons/open_external.svg",
@@ -10994,7 +11149,7 @@ index 9ad0c02..1d4121d 100644
                              false,
                          )
                          .on_activate(
-@@ -1358,7 +1377,7 @@ impl GitCometView {
+@@ -1358,7 +1474,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_clear",
                              "icons/broom.svg",
@@ -11003,7 +11158,7 @@ index 9ad0c02..1d4121d 100644
                              clear_session.is_none(),
                          )
                          .debug_selector(|| "terminal_clear".to_string())
-@@ -1387,7 +1406,7 @@ impl GitCometView {
+@@ -1387,7 +1503,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_close",
                              "icons/generic_close.svg",
@@ -11012,7 +11167,7 @@ index 9ad0c02..1d4121d 100644
                              false,
                          )
                          .on_activate(
-@@ -1419,7 +1438,11 @@ impl GitCometView {
+@@ -1419,7 +1535,11 @@ impl GitCometView {
                      .repos
                      .iter()
                      .find(|r| r.id == repo_id)
@@ -11025,7 +11180,7 @@ index 9ad0c02..1d4121d 100644
              });
          if let Some(wd) = workdir {
              self.open_external_terminal_at(repo_id, wd, cx);
-@@ -1761,6 +1784,38 @@ fn terminate_terminal_process_group(child_pid: Option<u32>) {
+@@ -1761,6 +1881,38 @@ fn terminate_terminal_process_group(child_pid: Option<u32>) {
  #[cfg(not(unix))]
  fn terminate_terminal_process_group(_child_pid: Option<u32>) {}
  
@@ -12078,7 +12233,7 @@ index 92a6478..ceb4f7c 100644
  fn build_row_does_not_reserve_per_column_for_runs_and_backgrounds() {
      // `terminal_panel` stores both vecs on the cached row, so anything
 diff --git a/crates/gitcomet-ui-terminal/src/viewport.rs b/crates/gitcomet-ui-terminal/src/viewport.rs
-index 1037983..a3344d3 100644
+index 1037983..ece1b6b 100644
 --- a/crates/gitcomet-ui-terminal/src/viewport.rs
 +++ b/crates/gitcomet-ui-terminal/src/viewport.rs
 @@ -14,8 +14,12 @@ use crate::painting::{
@@ -12095,7 +12250,7 @@ index 1037983..a3344d3 100644
  use gitcomet_ui_kit::{Scrollbar, ScrollbarAxis, ScrollbarDriver};
  use gpui::prelude::*;
  use gpui::{
-@@ -81,6 +85,7 @@ pub(crate) struct TerminalRenderCache {
+@@ -81,12 +85,15 @@ pub(crate) struct TerminalRenderCache {
      pub(crate) rows: Vec<TerminalCachedRow>,
  }
  
@@ -12103,7 +12258,15 @@ index 1037983..a3344d3 100644
  pub struct TerminalViewportView {
      /// The theme the layout and row caches were built under.
      theme: AppTheme,
-@@ -103,6 +108,11 @@ pub struct TerminalViewportView {
+     theme_generation: ThemeGeneration,
+     pub focus_handle: FocusHandle,
+     pub(crate) focus_subscriptions: Option<[gpui::Subscription; 2]>,
++    /// Blur listeners belong to the native window that currently presents the tab.
++    focus_window: Option<gpui::WindowId>,
+     pub(crate) took_press: bool,
+     pub term_lock: Option<AlacrittyTermLock>,
+     pub pty_sender: Option<crate::backend::PtySender>,
+@@ -103,6 +110,11 @@ pub struct TerminalViewportView {
      pub(crate) paint_retry_scheduled: bool,
      pub last_content: Option<crate::backend::TerminalContent>,
      pub viewport_bounds: Option<Bounds<Pixels>>,
@@ -12115,7 +12278,7 @@ index 1037983..a3344d3 100644
      pub(crate) pressed_mouse_button: Option<gpui::MouseButton>,
      /// Last grid cell reported to the PTY for mouse-motion tracking. Used to
      /// dedupe motion reports so a TUI in any-event mode (1003) receives at most
-@@ -324,6 +334,7 @@ impl Element for TerminalSelectionTracker {
+@@ -324,6 +336,7 @@ impl Element for TerminalSelectionTracker {
                  return;
              }
              view_for_move.update(cx, |this, cx| {
@@ -12123,7 +12286,15 @@ index 1037983..a3344d3 100644
                  if !this.selecting {
                      return;
                  }
-@@ -414,6 +425,10 @@ impl TerminalViewportView {
+@@ -399,6 +412,7 @@ impl TerminalViewportView {
+             theme_generation: AppTheme::current_generation(cx),
+             focus_handle,
+             focus_subscriptions: None,
++            focus_window: None,
+             took_press: false,
+             term_lock,
+             pty_sender,
+@@ -414,6 +428,10 @@ impl TerminalViewportView {
              paint_retry_scheduled: false,
              last_content: None,
              viewport_bounds: None,
@@ -12134,7 +12305,7 @@ index 1037983..a3344d3 100644
              pressed_mouse_button: None,
              last_motion_cell: None,
              was_focused: false,
-@@ -430,6 +445,17 @@ impl TerminalViewportView {
+@@ -430,6 +448,17 @@ impl TerminalViewportView {
          }
      }
  
@@ -12152,7 +12323,7 @@ index 1037983..a3344d3 100644
      pub fn invalidate_layout(&mut self, cx: &mut gpui::Context<Self>) {
          self.layout_cache = None;
          self.render_cache = TerminalRenderCache::default();
-@@ -474,7 +500,10 @@ impl TerminalViewportView {
+@@ -474,7 +503,10 @@ impl TerminalViewportView {
              >= TERMINAL_CARET_BLINK_TIMEOUT_MS
      }
  
@@ -12163,7 +12334,7 @@ index 1037983..a3344d3 100644
          self.deactivate_cursor_blink();
          if self.was_focused {
              self.was_focused = false;
-@@ -940,6 +969,7 @@ impl TerminalViewportView {
+@@ -940,6 +972,7 @@ impl TerminalViewportView {
          true
      }
  
@@ -12171,7 +12342,7 @@ index 1037983..a3344d3 100644
      pub(super) fn handle_scroll_wheel(
          &mut self,
          event: &gpui::ScrollWheelEvent,
-@@ -951,6 +981,8 @@ impl TerminalViewportView {
+@@ -951,6 +984,8 @@ impl TerminalViewportView {
          else {
              return;
          };
@@ -12180,7 +12351,7 @@ index 1037983..a3344d3 100644
          cx.stop_propagation();
  
          // Scrolling mid-drag counts as movement, so the ticker starts re-resolving
-@@ -1023,6 +1055,7 @@ impl TerminalViewportView {
+@@ -1023,6 +1058,7 @@ impl TerminalViewportView {
              .unwrap_or_default()
      }
  
@@ -12188,7 +12359,7 @@ index 1037983..a3344d3 100644
      pub(super) fn handle_mouse_down(
          &mut self,
          event: &MouseDownEvent,
-@@ -1038,6 +1071,8 @@ impl TerminalViewportView {
+@@ -1038,6 +1074,8 @@ impl TerminalViewportView {
          // menu that copies this selection, and a middle-click paste must not
          // let the press resolver collapse it either.
          self.selection_owner.adopt(window, cx);
@@ -12197,7 +12368,7 @@ index 1037983..a3344d3 100644
  
          let mode = self.live_modes();
          if mode.mouse_mode() {
-@@ -1045,6 +1080,14 @@ impl TerminalViewportView {
+@@ -1045,6 +1083,14 @@ impl TerminalViewportView {
              self.pressed_mouse_button = Some(button);
              cx.stop_propagation();
          } else if button == gpui::MouseButton::Left {
@@ -12212,7 +12383,7 @@ index 1037983..a3344d3 100644
              // Starting a manual selection cancels a prior "select all".
              self.select_all_active = false;
              self.selecting = true;
-@@ -1076,6 +1119,7 @@ impl TerminalViewportView {
+@@ -1076,6 +1122,7 @@ impl TerminalViewportView {
          }
      }
  
@@ -12220,7 +12391,7 @@ index 1037983..a3344d3 100644
      pub(super) fn handle_mouse_up(
          &mut self,
          event: &MouseUpEvent,
-@@ -1084,6 +1128,21 @@ impl TerminalViewportView {
+@@ -1084,6 +1131,21 @@ impl TerminalViewportView {
          button: gpui::MouseButton,
      ) {
          let mode = self.live_modes();
@@ -12242,7 +12413,7 @@ index 1037983..a3344d3 100644
          if mode.mouse_mode() {
              // A release belongs to this viewport only when the matching press
              // did. Without the latch check, letting go over the terminal after
-@@ -1116,6 +1175,7 @@ impl TerminalViewportView {
+@@ -1116,6 +1178,7 @@ impl TerminalViewportView {
          cx.notify();
      }
  
@@ -12250,7 +12421,7 @@ index 1037983..a3344d3 100644
      pub(super) fn handle_mouse_move(
          &mut self,
          event: &MouseMoveEvent,
-@@ -1123,6 +1183,8 @@ impl TerminalViewportView {
+@@ -1123,6 +1186,8 @@ impl TerminalViewportView {
          cx: &mut gpui::Context<Self>,
      ) {
          let mode = self.live_modes();
@@ -12259,7 +12430,7 @@ index 1037983..a3344d3 100644
          if mode.intersects(TerminalModes::MOUSE_MOTION | TerminalModes::MOUSE_DRAG) {
              // Only forward a motion report when the pointer crosses into a new
              // grid cell. Without this, every sub-cell GPUI move event produces a
-@@ -1151,6 +1213,52 @@ impl TerminalViewportView {
+@@ -1151,6 +1216,52 @@ impl TerminalViewportView {
          // window listeners ahead of this element-local one.
      }
  
@@ -12312,7 +12483,7 @@ index 1037983..a3344d3 100644
      pub(super) fn viewport_to_grid_point(
          &self,
          position: Point<Pixels>,
-@@ -1452,6 +1560,7 @@ impl TerminalViewportView {
+@@ -1452,6 +1563,7 @@ impl TerminalViewportView {
          .detach();
      }
  
@@ -12320,7 +12491,7 @@ index 1037983..a3344d3 100644
      pub fn build_terminal_canvas_paint_state(
          &mut self,
          bounds: Bounds<Pixels>,
-@@ -1506,6 +1615,9 @@ impl TerminalViewportView {
+@@ -1506,6 +1618,9 @@ impl TerminalViewportView {
                  ..Default::default()
              };
              self.viewport_bounds = Some(bounds);
@@ -12330,15 +12501,20 @@ index 1037983..a3344d3 100644
  
              // Merge background rects across rows after building all rows
              let mut all_bg_rects: Vec<TerminalBackgroundRect> = Vec::new();
-@@ -1703,6 +1815,7 @@ impl TerminalViewportView {
+@@ -1703,8 +1818,11 @@ impl TerminalViewportView {
  }
  
  impl Render for TerminalViewportView {
 +    /// The root owns mouse gestures; leaving it also drops any browser hint.
      fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-         if self.focus_subscriptions.is_none() {
+-        if self.focus_subscriptions.is_none() {
++        let window_id = window.window_handle().window_id();
++        if self.focus_window != Some(window_id) || self.focus_subscriptions.is_none() {
++            self.focus_window = Some(window_id);
              self.focus_subscriptions = Some(gitcomet_ui_kit::window_focus::observe_blur(
-@@ -1716,12 +1829,31 @@ impl Render for TerminalViewportView {
+                 &self.focus_handle,
+                 window,
+@@ -1716,12 +1834,31 @@ impl Render for TerminalViewportView {
          let theme = AppTheme::current(cx);
          let term_lock = self.term_lock.clone();
          div()
@@ -12371,7 +12547,7 @@ index 1037983..a3344d3 100644
              .on_mouse_down(
                  MouseButton::Left,
                  cx.listener(|this, e: &MouseDownEvent, window, cx| {
-@@ -1746,6 +1878,10 @@ impl Render for TerminalViewportView {
+@@ -1746,6 +1883,10 @@ impl Render for TerminalViewportView {
                      this.handle_mouse_up(e, window, cx, gpui::MouseButton::Left);
                  }),
              )
@@ -12382,7 +12558,7 @@ index 1037983..a3344d3 100644
              .on_mouse_up(
                  MouseButton::Middle,
                  cx.listener(|this, e: &MouseUpEvent, window, cx| {
-@@ -1842,9 +1978,56 @@ impl Render for TerminalViewportView {
+@@ -1842,9 +1983,56 @@ impl Render for TerminalViewportView {
      }
  }
  
@@ -12439,7 +12615,7 @@ index 1037983..a3344d3 100644
      style.font_features = gpui::FontFeatures::disable_ligatures();
      style.font_weight = FontWeight::NORMAL;
      let appearance =
-@@ -1925,6 +2108,96 @@ fn pixels_to_u16(value: Pixels) -> u16 {
+@@ -1925,6 +2113,96 @@ fn pixels_to_u16(value: Pixels) -> u16 {
      raw as u16
  }
  
@@ -13928,3 +14104,65 @@ index 0000000..d120e51
 +        )
 +    }
 +}
+diff --git a/crates/gitcomet-ui-gpui/src/view/terminal_panel/tests/extension_host.rs b/crates/gitcomet-ui-gpui/src/view/terminal_panel/tests/extension_host.rs
+index 006cef7..6c661fd 100644
+--- a/crates/gitcomet-ui-gpui/src/view/terminal_panel/tests/extension_host.rs
++++ b/crates/gitcomet-ui-gpui/src/view/terminal_panel/tests/extension_host.rs
+@@ -409,3 +409,45 @@ fn a_relative_folder_is_joined_to_the_workdir(cx: &mut gpui::TestAppContext) {
+         );
+     });
+ }
++
++/// Closing one popup reattaches that exact tab, even after another tab closes.
++#[gpui::test]
++fn terminal_detach_keeps_sessions_independent(cx: &mut gpui::TestAppContext) {
++    let (view, host, cx) = window_with_two_repositories(cx);
++    let repo = RepoId(2);
++    let viewport = cx.update(|window, app| {
++        view.update(app, |this, cx| {
++            let session = test_terminal_session(vec![(10, None), (11, None)], 0, cx);
++            let viewport = session.instances[1].viewport.clone();
++            this.terminal_sessions.insert(repo, session);
++            this.terminal_sessions_changed(cx);
++            this.toggle_terminal_window(repo, 10, window, cx);
++            this.toggle_terminal_window(repo, 11, window, cx);
++            viewport
++        })
++    });
++    cx.update(|window, app| {
++        view.update(app, |this, cx| {
++            let session = &this.terminal_sessions[&repo];
++            for tab in &session.instances {
++                assert!(tab.detached.as_ref().is_some_and(|popup| popup.is_open(cx)));
++            }
++            this.close_terminal_tab(repo, 0, window, cx);
++        });
++    });
++    cx.update(|window, app| {
++        view.update(app, |this, cx| {
++            let tab = &this.terminal_sessions[&repo].instances[0];
++            assert_eq!(tab.session_seq, 11);
++            assert!(tab.detached.as_ref().unwrap().is_open(cx));
++            this.toggle_terminal_window(repo, 11, window, cx);
++        });
++    });
++    cx.update(|_, app| {
++        let remaining = host.terminals(app);
++        assert_eq!(remaining.len(), 1);
++        let tab = &view.read(app).terminal_sessions[&repo].instances[0];
++        assert!(tab.detached.is_none());
++        assert_eq!(tab.viewport.entity_id(), viewport.entity_id());
++    });
++}
+diff --git a/crates/gitcomet-ui-gpui/src/view/terminal_panel/tests/support.rs b/crates/gitcomet-ui-gpui/src/view/terminal_panel/tests/support.rs
+index aed57b9..b8c7320 100644
+--- a/crates/gitcomet-ui-gpui/src/view/terminal_panel/tests/support.rs
++++ b/crates/gitcomet-ui-gpui/src/view/terminal_panel/tests/support.rs
+@@ -53,6 +53,7 @@ pub(super) fn test_terminal_instance(
+     let viewport =
+         cx.new(move |cx| TerminalViewportView::with_backend(viewport_focus, None, None, cx));
+     TerminalInstance {
++        detached: None,
+         focus_handle,
+         pty_sender: None,
+         child_pid: None,

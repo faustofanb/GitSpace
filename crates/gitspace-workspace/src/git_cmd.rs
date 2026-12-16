@@ -95,9 +95,41 @@ pub fn run_git_locked(
 ) -> Result<String> {
     let mutex = lock_repo(dir);
     let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
-    run_git_raw(dir, args, envs, stdin_bytes)
+    // A lock held by another process is transient. Only retry literal, single-file
+    // staging commands that failed before Git acquired the index, never a commit/hook.
+    let mut delays = [30, 60, 120, 240].into_iter();
+    loop {
+        let result = run_git_raw(dir, args, envs, stdin_bytes);
+        if stdin_bytes.is_none() && envs.is_empty()
+            && let Err(WorkspaceError::GitCommand { stderr, .. }) = &result
+            && retry_index_collision(args, stderr)
+            && let Some(ms) = delays.next()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            continue;
+        }
+        return result;
+    }
 }
 
+/// Reject unrelated locks, permission errors and operations with other side effects.
+fn retry_index_collision(args: &[&str], stderr: &str) -> bool {
+    matches!(args,
+        ["--literal-pathspecs", "add", "--", _] |
+        ["--literal-pathspecs", "reset", "HEAD", "--", _])
+        && stderr.lines().next().is_some_and(|line| {
+            line.starts_with("fatal: Unable to create '")
+                && line.trim_end_matches('.').ends_with("/index.lock': File exists")
+        })
+}
+
+/// Status and diff are observations. Never let them refresh the on-disk index.
+fn observing_index(args: &[&str]) -> bool {
+    let args = args.strip_prefix(&["--literal-pathspecs"]).unwrap_or(args);
+    matches!(args.first(), Some(&"status" | &"diff"))
+}
+
+/// Launch the configured executable, inheriting explicit per-operation overrides.
 fn run_git_raw(
     dir: &Path,
     args: &[&str],
@@ -115,6 +147,9 @@ fn run_git_raw(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    if observing_index(args) {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -236,8 +271,11 @@ pub fn login_shell_path() -> &'static str {
 
 /// Check whether `git -C dir <args>` exits with code 0 without treating non-zero as an error.
 pub fn run_git_status_ok(dir: &Path, args: &[&str]) -> bool {
-    Command::new(git_executable())
-        .arg("-C")
+    let mut cmd = Command::new(git_executable());
+    if observing_index(args) {
+        cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    cmd.arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -247,4 +285,24 @@ pub fn run_git_status_ok(dir: &Path, args: &[&str]) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod index_lock_tests {
+    use super::*;
+
+    /// Exercise both review queries, including the path-specific post-add check.
+    #[test]
+    fn status_queries_and_lock_retries_are_narrowly_scoped() {
+        let add = ["--literal-pathspecs", "add", "--", "a"];
+        let collision = "fatal: Unable to create '/tmp/a b/.git/worktrees/task/index.lock': File exists\n\nAnother git process";
+        assert!(observing_index(&["status", "--porcelain", "-z"]));
+        assert!(observing_index(&["--literal-pathspecs", "status", "--", "a"]));
+        assert!(observing_index(&["diff", "--cached"]));
+        assert!(!observing_index(&add));
+        assert!(retry_index_collision(&add, collision));
+        assert!(!retry_index_collision(&["commit"], collision));
+        assert!(!retry_index_collision(&add, &collision.replace("index.lock", "HEAD.lock")));
+        assert!(!retry_index_collision(&add, &collision.replace("File exists", "Permission denied")));
+    }
 }

@@ -136,7 +136,10 @@ pub fn aggregate_task_review_with_keywords(
     for repo in &task.repos {
         let local_set: HashSet<&str> = repo.local_files.iter().map(String::as_str).collect();
         let status_flags = collect_porcelain_flags(&repo.worktree_path);
-        let items = collect_repo_changes(repo, scope)?;
+        let mut items = collect_repo_changes(repo, scope)?;
+        if scope == ReviewScope::WorkingTree {
+            include_cancelled_deltas(&repo.worktree_path, &status_flags, &mut items)?;
+        }
 
         for (rel_path, status_code, diff_text, ins, del) in items {
             if exclude_local_files && local_set.contains(rel_path.as_str()) {
@@ -306,6 +309,35 @@ fn collect_repo_changes(
     }
 
     Ok(results)
+}
+
+/// A staged edit can be undone in the worktree, making diff HEAD empty even
+/// though both panes must show the file. Read the index once only in that case.
+fn include_cancelled_deltas(
+    worktree: &Path,
+    flags: &HashMap<String, (bool, bool)>,
+    items: &mut Vec<(String, String, String, usize, usize)>,
+) -> Result<()> {
+    let mut missing: std::collections::BTreeSet<&str> = flags.iter()
+        .filter_map(|(name, &(index, work))| (index && work).then_some(name.as_str()))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    for (path, ..) in items.iter() {
+        missing.remove(path.as_str());
+    }
+    if !missing.is_empty() {
+        let staged = run_git(worktree, &["diff", "--cached", "--unified=3"])?;
+        let mut patches = split_unified_diff_by_file(&staged);
+        for path in missing {
+            if let Some(diff) = patches.remove(path) {
+                let (ins, del) = count_diff_lines(&diff);
+                items.push((path.to_owned(), "M".into(), diff, ins, del));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_template_merge_base(repo: &TaskRepoWorktree) -> String {
@@ -583,8 +615,14 @@ mod tests {
         std::fs::write(&lock, "").unwrap();
         assert!(apply(FileReviewStatus::Reviewed).unwrap_err().contains("暂存失败"));
         assert_eq!(status(), FileReviewStatus::Pending);
-        std::fs::remove_file(lock).unwrap();
+        // Only the fixture owner releases its own lock; a retry must not delete it.
+        assert!(lock.exists());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(75));
+            std::fs::remove_file(lock).unwrap();
+        });
         assert!(apply(FileReviewStatus::Reviewed).unwrap());
+        release.join().unwrap();
         assert_eq!(status(), FileReviewStatus::Reviewed);
         assert_eq!(run_git(wt, &["ls-files", "-z"]).unwrap(), format!("{path}\0"));
         assert_eq!(new_file_fingerprint(&abs).unwrap(), file.diff_fingerprint);
@@ -613,6 +651,30 @@ mod tests {
         let store = ReviewStore::open_in_memory().unwrap();
         assert!(apply_file_review(&store, "w", "r", &file, FileReviewStatus::Reviewed, true).is_err());
         assert!(store.load_reviewed_map("w", "r").unwrap().is_empty());
+    }
+
+    /// Inverse changes disappear from the net diff but must stay visible in both panes.
+    #[test]
+    fn partial_stage_with_zero_net_diff_is_visible_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        run_git(wt, &["init", "-q"]).unwrap();
+        let file = wt.join("a b");
+        std::fs::write(&file, "base\n").unwrap();
+        run_git(wt, &["add", "--", "a b"]).unwrap();
+        run_git(wt, &["-c", "user.name=test", "-c", "user.email=test@example.com",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "base"]).unwrap();
+        std::fs::write(&file, "index\n").unwrap();
+        run_git(wt, &["add", "--", "a b"]).unwrap();
+        std::fs::write(&file, "base\n").unwrap();
+        assert!(run_git(wt, &["diff", "HEAD"]).unwrap().is_empty());
+        let flags = collect_porcelain_flags(wt);
+        assert_eq!(flags["a b"], (true, true));
+        let mut items = Vec::new();
+        include_cancelled_deltas(wt, &flags, &mut items).unwrap();
+        include_cancelled_deltas(wt, &flags, &mut items).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].2.contains("+index"));
     }
 
     #[test]

@@ -10,6 +10,9 @@
 
 
 mod menus;
+mod commands;
+mod queue;
+use queue::{Lane,TreeSnapshot,next_pending};
 mod render;
 use menus::AnnotationComposer;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -139,6 +142,10 @@ pub struct AiReviewView {
     show_blame: bool,
     only_unreviewed: bool,
     show_file_list: bool,
+    lamp_boot_repos: BTreeSet<String>,
+    debug_all: bool,
+    debug_visible: bool,
+    debug_editor: Option<commands::CommandEditor>,
     show_commit_drawer: bool,
     commit_repos: Vec<CommitTarget>,
     commit_target: Option<CommitTarget>,
@@ -165,6 +172,11 @@ pub struct AiReviewView {
     filter_input: Entity<TextInput>,
     collapsed_groups: BTreeSet<String>,
     collapsed_dirs: BTreeSet<String>,
+    lane_scroll: [ScrollHandle;3],
+    tree_snapshot: Option<TreeSnapshot>,
+    selected_lane: Lane,
+    reveal_selection: bool,
+    reload_queued: bool,
     reload_gen: u64,
     file_load_gen: u64,
     is_loading_bundle: bool,
@@ -200,29 +212,40 @@ impl AiReviewView {
         if needs_refresh {
             refresh_workspace_for(&workdir, None, cx);
         }
-        let observe = cx.observe(&state_entity, |this, _, cx| {
+        let observe = cx.observe(&state_entity, |this, state, cx| {
+            let s = state.read(cx);
+            // Scan start and finish both notify. Wait for the final snapshot.
+            if s.find_workspace_root(this.context.repository.workdir()).is_some_and(|r| s.loading_roots.contains(&r)) {
+                return;
+            }
+            if this.bundle.is_some() && (this.is_loading_bundle || this.is_busy_op) {
+                this.reload_queued = true;
+                return;
+            }
             this.reload_bundle(cx);
         });
 
         let filter_input = cx.new(|cx| {
             TextInput::new_inert(
                 TextInputOptions {
-                    placeholder: "筛选文件名 / 路径 / 仓库…".into(),
+                    placeholder: "筛选本仓文件名 / 路径…".into(),
                     ..TextInputOptions::default()
                 },
                 cx,
             )
         });
-        let filter_sub = cx.subscribe(&filter_input, |_this, _, _: &TextInputChanged, cx| {
-            cx.notify();
+        let filter_sub = cx.subscribe(&filter_input, |this, _, _: &TextInputChanged, cx| {
+            this.sync_filter(cx);
         });
 
         let commit_multiline = settings.commit_message_multiline;
         let commit_msg_input = cx.new(|cx| commit_input(commit_multiline, String::new(), cx));
 
         let mut collapsed = BTreeSet::new();
-        collapsed.insert(ReviewBucket::Tests.label_zh().to_string());
-        collapsed.insert(ReviewBucket::GeneratedOrNoise.label_zh().to_string());
+        for lane in [Lane::Work,Lane::Index,Lane::Range] {
+            collapsed.insert(lane.section(ReviewBucket::Tests.label_zh()));
+            collapsed.insert(lane.section(ReviewBucket::GeneratedOrNoise.label_zh()));
+        }
 
         let mut view = Self {
             context,
@@ -241,6 +264,10 @@ impl AiReviewView {
             show_blame: false,
             only_unreviewed: false,
             show_file_list: !settings.layout.review_tree_collapsed,
+            lamp_boot_repos: BTreeSet::new(),
+            debug_all: false,
+            debug_visible: true,
+            debug_editor: None,
             show_commit_drawer: false,
             commit_repos: Vec::new(),
             commit_target: None,
@@ -267,6 +294,11 @@ impl AiReviewView {
             filter_input,
             collapsed_groups: collapsed,
             collapsed_dirs: BTreeSet::new(),
+            lane_scroll: Default::default(),
+            tree_snapshot: None,
+            selected_lane: Lane::Work,
+            reveal_selection: false,
+            reload_queued: false,
             reload_gen: 0,
             file_load_gen: 0,
             is_loading_bundle: false,
@@ -317,6 +349,7 @@ impl AiReviewView {
         }
 
         // Invalidate pending reloads even when there is no longer an active task.
+        self.reload_queued = false;
         self.reload_gen += 1;
         let Some(ws) = ws_opt else {
             self.set_commit_repos(Vec::new(), cx);
@@ -419,6 +452,13 @@ impl AiReviewView {
                         )?;
                         (b, HashMap::new())
                     };
+                    // Discover the application module off the UI thread. The JAR itself
+                    // may not exist until after the install command completes.
+                    let lamp_boot_repos = task.repos.iter()
+                        .filter(|r| r.repo_kind == "java-maven" && r.worktree_path
+                            .join("lamp-support/lamp-boot-server/pom.xml").is_file())
+                        .map(|r| r.repo_id.clone())
+                        .collect::<BTreeSet<_>>();
                     let audit = run_static_risk_audit(&bundle);
                     let anns = store
                         .as_ref()
@@ -449,6 +489,7 @@ impl AiReviewView {
                         active_turn_no,
                         ref_map,
                         docs,
+                        lamp_boot_repos,
                     ))
                 })
                 .await;
@@ -458,8 +499,13 @@ impl AiReviewView {
                     return;
                 }
                 this.is_loading_bundle = false;
+                if this.reload_queued && !this.is_busy_op {
+                    this.reload_bundle(cx);
+                    return;
+                }
                 match bg_res {
-                    Ok((bundle, audit, anns, turns, active_turn_no, ref_map, docs)) => {
+                    Ok((bundle, audit, anns, turns, active_turn_no, ref_map, docs, lamp_boot_repos)) => {
+                        this.lamp_boot_repos = lamp_boot_repos;
                         this.available_turns = turns;
                         this.selected_turn_filter = active_turn_no;
                         this.turn_ref_map = ref_map;
@@ -477,29 +523,31 @@ impl AiReviewView {
                                 this.open_req_doc_preview(first_doc.abs_path, cx);
                             }
                         }
+                        let changed = this.current_file().is_some_and(|previous| {
+                            bundle.groups.iter().flat_map(|g| &g.files)
+                                .find(|f| f.repo_id==previous.repo_id && f.rel_path==previous.rel_path)
+                                .is_none_or(|f| f.diff_fingerprint!=previous.diff_fingerprint
+                                    || f.staged!=previous.staged || f.unstaged!=previous.unstaged)
+                        });
                         this.bundle = Some(bundle);
                         this.status_banner = None;
-                        let filter_q = this.filter_input.read(cx).text().trim().to_lowercase();
-                        let flat = this.filtered_flat_files(&filter_q);
-                        let still_exists = this.selected_key.as_ref().is_some_and(|k| {
-                            flat.iter().any(|f| (&f.repo_id, &f.rel_path) == (&k.0, &k.1))
-                        });
-                        if !still_exists {
-                            let first_owned = flat.first().copied().cloned();
-                            if let Some(first) = first_owned {
-                                this.open_file(&first, cx);
+                        this.set_commit_repos(repos, cx);
+                        let flat = this.visible_rows(cx);
+                        if this.position(&flat).is_none() {
+                            if let Some((lane,first)) = flat.first() {
+                                this.open_lane_file(*lane,first,cx);
                             } else {
+                                this.file_load_gen += 1;
                                 this.selected_key = None;
                                 this.diff_pane = None;
                             }
                         } else if let Some(cur) = this.current_file().cloned() {
-                            if active_turn_no.is_some() {
+                            if changed || active_turn_no.is_some() {
                                 this.open_file(&cur, cx);
                             } else {
                                 this.sync_pane_decorations(&cur, cx);
                             }
                         }
-                        this.set_commit_repos(repos, cx);
                     }
                     Err(e) => {
                         this.status_banner = Some(format!("聚合审阅失败：{e}").into());
@@ -511,29 +559,13 @@ impl AiReviewView {
         .detach();
     }
 
-    fn filtered_flat_files(&self, query_lower: &str) -> Vec<&ReviewFileItem> {
-        let Some(ref bundle) = self.bundle else { return Vec::new() };
-        let mut out = Vec::new();
-        for group in &bundle.groups {
-            for f in &group.files {
-                if self.only_unreviewed && f.reviewed {
-                    continue;
-                }
-                if !query_lower.is_empty() {
-                    let hay = format!("{} {}", f.repo_id, f.rel_path).to_lowercase();
-                    if !hay.contains(query_lower) {
-                        continue;
-                    }
-                }
-                out.push(f);
-            }
-        }
-        out
-    }
-
-    fn grouped_sections(&self, query_lower: &str) -> Vec<(String, Vec<ReviewFileItem>)> {
+    /// Apply the active repository and lane before grouping, counting or navigating.
+    fn grouped_sections(&self, query_lower: &str, lane: Lane) -> Vec<(String, Vec<ReviewFileItem>)> {
         let Some(ref bundle) = self.bundle else { return Vec::new() };
         let matches = |f: &ReviewFileItem| -> bool {
+            if !lane.includes(f) || !self.commit_target.as_ref().is_some_and(|t| t.repo_id == f.repo_id) {
+                return false;
+            }
             if self.only_unreviewed && f.reviewed {
                 return false;
             }
@@ -629,10 +661,11 @@ impl AiReviewView {
             .find(|f| &f.repo_id == repo_id && &f.rel_path == rel_path)
     }
 
-    /// Prefer a previously selected target, then the initially displayed file's worktree.
+    /// Keep the active checkout, otherwise prefer a repository with changes.
     fn set_commit_repos(&mut self, repos: Vec<CommitTarget>, cx: &mut Context<Self>) {
         let target = self.commit_target.as_ref().filter(|t| repos.contains(t))
             .or_else(|| self.current_file().and_then(|f| repos.iter().find(|t| t.repo_id == f.repo_id)))
+            .or_else(|| repos.iter().find(|t| self.repo_files(&t.repo_id).next().is_some()))
             .or_else(|| repos.first())
             .cloned();
         self.commit_repos = repos;
@@ -648,7 +681,26 @@ impl AiReviewView {
             &mut self.commit_drafts, self.commit_target.take(), self.commit_msg_input.read(cx).text(),
             self.commit_amend, target.as_ref(),
         );
+        self.debug_editor = None;
+        self.debug_all = false;
         self.commit_target = target;
+        self.selected_key = None;
+        self.diff_pane = None;
+        self.file_load_gen += 1;
+        self.active_composer = None;
+        self.armed_discard_key = None;
+        self.selected_range = None;
+        self.selected_line_blame = None;
+        self.file_history.clear();
+        self.lane_scroll = Default::default();
+        if let Some((groups,_,_))=self.tree_snapshot.take() {
+            self.collapsed_groups=groups;
+        }
+        self.collapsed_dirs.clear();
+        self.sync_filter(cx);
+        if let Some((lane,first)) = self.visible_rows(cx).first() {
+            self.open_lane_file(*lane,first,cx);
+        }
         self.commit_amend = amend;
         self.commit_msg_input = cx.new(|cx| commit_input(self.commit_msg_multiline, text, cx));
         self.load_commit_history(cx);
@@ -697,8 +749,12 @@ impl AiReviewView {
         }
     }
 
-    /// Change the reviewed file without changing the commit target or its draft.
+    /// Bind diff requests to the active worktree and selected version.
     fn open_file(&mut self, file: &ReviewFileItem, cx: &mut Context<Self>) {
+        if !self.commit_target.as_ref().is_some_and(|t| t.repo_id == file.repo_id && t.worktree == Path::new(&file.worktree_path)) {
+            return;
+        }
+        self.reveal_selection = true;
         self.selected_key = Some((file.repo_id.clone(), file.rel_path.clone()));
         self.active_composer = None;
         self.armed_discard_key = None;
@@ -708,7 +764,7 @@ impl AiReviewView {
         self.file_load_gen += 1;
         let rev = self.file_load_gen;
         let file_bg = file.clone();
-        let scope = self.scope;
+        let scope = if self.selected_lane == Lane::Index { ReviewScope::StagedOnly } else { self.scope };
         let turn_refs = self
             .selected_turn_filter
             .and_then(|_| self.turn_ref_map.get(&file.repo_id).cloned());
@@ -929,11 +985,15 @@ impl AiReviewView {
         let cur = self.current_file();
         let status = cur.map(|f| self.file_status(f)).unwrap_or_default();
         let is_rev = status == FileReviewStatus::Reviewed;
-        let auto_stage = auto_stage && self.selected_turn_filter.is_none()
+        let auto_stage = self.selected_lane!=Lane::Index && auto_stage && self.selected_turn_filter.is_none()
             && self.scope != ReviewScope::StagedOnly && cur.is_some_and(|f| f.unstaged);
-        let is_fully_staged = cur.map(|f| f.staged && !f.unstaged).unwrap_or(false);
+        let is_fully_staged = self.selected_lane==Lane::Index || cur.map(|f| f.staged && !f.unstaged).unwrap_or(false);
 
-        let rev_label = if is_rev {
+        let partial_index = self.selected_lane == Lane::Index
+            && self.scope == ReviewScope::WorkingTree && cur.is_some_and(|f| f.unstaged);
+        let rev_label = if partial_index && !is_rev {
+            "查看未暂存部分"
+        } else if is_rev {
             "取消已审"
         } else if auto_stage {
             "已审暂存 →"
@@ -981,7 +1041,7 @@ impl AiReviewView {
                 let _ = owner.update(cx, |this, cx| {
                     if let Some(file) = this.current_file().cloned() {
                         let next = if active { FileReviewStatus::Unreviewed } else { decision };
-                        this.save_reviews(vec![file], next, false, cx);
+                        this.save_reviews(this.selected_lane,vec![file], next, false, cx);
                     }
                 });
             }).with_tooltip(if active { "取消此标记，恢复未审" } else { tip });
@@ -992,7 +1052,9 @@ impl AiReviewView {
                 let _ = reviewed_next_view.update(cx, |this, cx| this.mark_reviewed_and_advance(cx));
             })
             .primary()
-            .with_tooltip(if is_rev {
+            .with_tooltip(if partial_index && !is_rev {
+                "切换到此文件的未暂存部分，保留暂存区和审阅状态"
+            } else if is_rev {
                 "取消已审，不改变暂存区（快捷键 V）"
             } else if auto_stage {
                 "标记当前文件已审、自动加入 Git 暂存区并跳转下一个未审文件（快捷键 V）"
@@ -1001,13 +1063,8 @@ impl AiReviewView {
             }),
         );
 
-        let q = self.filter_input.read(cx).text().trim().to_lowercase();
-        let files = self.filtered_flat_files(&q);
-        if let Some((repo_id, rel_path)) = &self.selected_key {
-            if let Some(idx) = files.iter().position(|f| &f.repo_id == repo_id && &f.rel_path == rel_path) {
-                bar = bar.with_position(idx, files.len());
-            }
-        }
+        let rows = self.visible_rows(cx);
+        if let Some(idx) = self.position(&rows) { bar = bar.with_position(idx,rows.len()); }
         bar
     }
 
@@ -1133,22 +1190,37 @@ impl AiReviewView {
         cx.notify();
     }
 
-    /// Tree checkboxes toggle completion without navigating away from the current file.
-    fn toggle_file_reviewed(&mut self, file: &ReviewFileItem, cx: &mut Context<Self>) {
+    /// Advance when marking the current row, never when clicking another row.
+    fn toggle_file_reviewed(&mut self, lane: Lane, file: &ReviewFileItem, cx: &mut Context<Self>) {
         let status = if file.reviewed { FileReviewStatus::Unreviewed } else { FileReviewStatus::Reviewed };
-        self.save_reviews(vec![file.clone()], status, false, cx);
+        let advance = status == FileReviewStatus::Reviewed && self.selected_lane == lane
+            && self.current_file().is_some_and(|cur| cur.repo_id == file.repo_id && cur.rel_path == file.rel_path);
+        self.save_reviews(lane,vec![file.clone()], status, advance, cx);
     }
 
     /// Share one staged-then-saved sequence between checkboxes, directory actions and the V key.
-    fn save_reviews(&mut self, files: Vec<ReviewFileItem>, status: FileReviewStatus, advance: bool, cx: &mut Context<Self>) {
-        if self.is_busy_op || self.is_loading_bundle || files.is_empty() { return; }
+    fn save_reviews(&mut self, lane: Lane, files: Vec<ReviewFileItem>, status: FileReviewStatus, advance: bool, cx: &mut Context<Self>) {
+        if files.is_empty() { return; }
+        if self.is_busy_op || self.is_loading_bundle {
+            let _ = self.context.window.notify("正在刷新审阅状态，请稍后重试", cx);
+            return;
+        }
+        if files.iter().any(|f| !self.commit_target.as_ref().is_some_and(|t| t.repo_id==f.repo_id && t.worktree==Path::new(&f.worktree_path))) {
+            return;
+        }
+        // A file-level decision on an index fragment would also hide unreviewed edits.
+        if lane==Lane::Index && self.scope==ReviewScope::WorkingTree && status.is_complete()
+            && files.iter().any(|f| f.unstaged) {
+            let _=self.context.window.notify("包含部分暂存文件，请先在未暂存栏审阅剩余修改",cx);
+            return;
+        }
         let Some(bundle) = &self.bundle else { return };
         let ws_id = bundle.workspace_id.clone();
         let req_id = bundle.req_id.clone();
         let settings = self.state_entity.read(cx);
         let db_path = settings.db_path.clone();
         // A historical snapshot or index-only diff does not review unstaged worktree contents.
-        let auto_stage = settings.settings.review_auto_stage_on_reviewed
+        let auto_stage = lane!=Lane::Index && settings.settings.review_auto_stage_on_reviewed
             && self.selected_turn_filter.is_none() && self.scope != ReviewScope::StagedOnly;
         let selection = self.file_load_gen;
         let generation = self.reload_gen;
@@ -1185,18 +1257,10 @@ impl AiReviewView {
                 let ok = result.is_ok();
                 let _ = this.context.window.notify(result.unwrap_or_else(|err| err), cx);
                 if ok && advance && this.file_load_gen == selection && this.reload_gen == generation {
-                    let q = this.filter_input.read(cx).text().trim().to_lowercase();
-                    let files = this.filtered_flat_files(&q);
-                    let current = files.iter().position(|file| {
-                        this.selected_key.as_ref().is_some_and(|(repo, path)| {
-                            repo == &file.repo_id && path == &file.rel_path
-                        })
-                    });
-                    // Wrap once, excluding the just-reviewed file from the pre-refresh list.
-                    let next = current.and_then(|idx| {
-                        files[idx + 1..].iter().chain(&files[..idx]).copied().find(|file| !file.reviewed)
-                    }).cloned();
-                    if let Some(next) = next { this.open_file(&next, cx); }
+                    let rows = this.visible_rows(cx);
+                    if let Some((lane,next)) = this.position(&rows).and_then(|i| next_pending(&rows,i)) {
+                        this.open_lane_file(lane,&next,cx);
+                    }
                 }
                 this.reload_bundle(cx);
             });
@@ -1232,10 +1296,9 @@ impl AiReviewView {
 
     fn collapse_all_dirs(&mut self, cx: &mut Context<Self>) {
         let query_lower = self.filter_input.read(cx).text().trim().to_lowercase();
-        let sections = self.grouped_sections(&query_lower);
-        for (group_label, files) in sections {
-            for key in collect_section_dir_keys(&group_label, &files, self.compact_empty_dirs) {
-                self.collapsed_dirs.insert(key);
+        for &lane in self.lanes() {
+            for (label,files) in self.grouped_sections(&query_lower,lane) {
+                self.collapsed_dirs.extend(collect_section_dir_keys(&lane.section(&label),&files,self.compact_empty_dirs));
             }
         }
         cx.notify();
@@ -1244,6 +1307,7 @@ impl AiReviewView {
     /// Match the actual files in the directory, reporting only persisted decisions.
     fn mark_dir_files_reviewed(
         &mut self,
+        lane: Lane,
         keys: Vec<(String, String)>,
         reviewed: bool,
         cx: &mut Context<Self>,
@@ -1254,7 +1318,7 @@ impl AiReviewView {
             .filter(|f| key_set.contains(&(f.repo_id.clone(), f.rel_path.clone())))
             .cloned().collect();
         let status = if reviewed { FileReviewStatus::Reviewed } else { FileReviewStatus::Unreviewed };
-        self.save_reviews(files, status, false, cx);
+        self.save_reviews(lane,files, status, false, cx);
     }
 
     /// Only leave the current file after successfully recording the review.
@@ -1262,12 +1326,20 @@ impl AiReviewView {
         let Some(file) = self.current_file().cloned() else { return };
         let undo = self.file_status(&file) == FileReviewStatus::Reviewed;
         let status = if undo { FileReviewStatus::Unreviewed } else { FileReviewStatus::Reviewed };
-        self.save_reviews(vec![file], status, !undo, cx);
+        if !undo && self.selected_lane == Lane::Index && self.scope == ReviewScope::WorkingTree && file.unstaged {
+            self.open_lane_file(Lane::Work, &file, cx);
+            return;
+        }
+        self.save_reviews(self.selected_lane, vec![file], status, !undo, cx);
     }
 
     /// Use the same literal path and index verification as automatic staging.
     fn stage_file_async(&mut self, file: ReviewFileItem, unstage: bool, cx: &mut Context<Self>) {
         if self.is_busy_op || self.is_loading_bundle { return; }
+        if !self.commit_target.as_ref().is_some_and(|t| t.repo_id == file.repo_id
+            && t.worktree == Path::new(&file.worktree_path)) {
+            return;
+        }
         if self.selected_turn_filter.is_some() {
             let _ = self.context.window.notify("请切换到工作树视图后再暂存", cx);
             return;
@@ -1345,7 +1417,12 @@ impl AiReviewView {
         .detach();
     }
 
+    /// Reject obsolete context-menu actions after a repository or checkout switch.
     fn arm_or_discard_file(&mut self, file: ReviewFileItem, cx: &mut Context<Self>) {
+        if !self.commit_target.as_ref().is_some_and(|t| t.repo_id == file.repo_id
+            && t.worktree == Path::new(&file.worktree_path)) {
+            return;
+        }
         let key = (file.repo_id.clone(), file.rel_path.clone());
         if self.armed_discard_key.as_ref() != Some(&key) {
             self.armed_discard_key = Some(key);
@@ -1558,7 +1635,11 @@ impl AiReviewView {
             .and_then(|b| b.groups.iter().flat_map(|g| g.files.iter()).find(|f| f.repo_id == repo_id && f.rel_path == file_path))
             .cloned();
         if let Some(target) = found {
-            self.open_file(&target, cx);
+            let repo = self.commit_repos.iter().find(|t| t.repo_id == repo_id).cloned();
+            self.switch_commit_target(repo,cx);
+            if let Some(&lane) = self.lanes().iter().find(|l| l.includes(&target)) {
+                self.open_lane_file(lane,&target,cx);
+            }
             if line > 0 {
                 if let Some(pane) = &self.diff_pane {
                     pane.reveal(DiffLineSide::New, line as u32, cx);
@@ -1627,21 +1708,13 @@ impl AiReviewView {
         .detach();
     }
 
+    /// Keyboard shortcuts and pane arrows use the same order as automatic advance.
     fn step_file(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let q = self.filter_input.read(cx).text().trim().to_lowercase();
-        let files: Vec<ReviewFileItem> = self.filtered_flat_files(&q).into_iter().cloned().collect();
-        if files.is_empty() {
-            return;
-        }
-        let idx = self
-            .selected_key
-            .as_ref()
-            .and_then(|(r, p)| files.iter().position(|f| &f.repo_id == r && &f.rel_path == p))
-            .unwrap_or(0);
-        let next = (idx as isize + delta).clamp(0, files.len() as isize - 1) as usize;
-        if let Some(target) = files.get(next) {
-            self.open_file(target, cx);
-        }
+        let rows = self.visible_rows(cx);
+        if rows.is_empty() { return; }
+        let next = self.position(&rows).map(|i| (i as isize+delta).clamp(0,rows.len() as isize-1) as usize).unwrap_or(0);
+        let (lane,file)=&rows[next];
+        self.open_lane_file(*lane,file,cx);
     }
 
     pub(super) fn on_review_key_down(
@@ -1653,6 +1726,14 @@ impl AiReviewView {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
+        if self.debug_editor.as_ref().is_some_and(|ed| ed.focused(window,cx)) {
+            if key=="escape" {
+                self.debug_editor=None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         if self.commit_msg_input.read(cx).focus_handle().is_focused(window) {
             if key == "enter" && (mods.platform || mods.control) {
                 cx.stop_propagation();
@@ -1670,7 +1751,7 @@ impl AiReviewView {
                 cx.stop_propagation();
                 self.filter_input
                     .update(cx, |inp, cx| inp.set_text(String::new(), cx));
-                cx.notify();
+                self.sync_filter(cx);
             }
             return;
         }
@@ -1703,7 +1784,7 @@ impl AiReviewView {
             "s" => {
                 cx.stop_propagation();
                 if let Some(cur) = self.current_file().cloned() {
-                    let unstage = cur.staged;
+                    let unstage = self.selected_lane == Lane::Index || (cur.staged && !cur.unstaged);
                     self.stage_file_async(cur, unstage, cx);
                 }
             }

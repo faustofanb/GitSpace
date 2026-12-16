@@ -2,17 +2,16 @@ use super::*;
 
 /// Show explicit pending and skipped states in both tree and flat file lists.
 fn review_marker(status: FileReviewStatus, theme: AppTheme) -> impl IntoElement {
-    let (icon, color) = match status {
-        FileReviewStatus::Pending => ("icons/history.svg", theme.colors.status.warning.foreground),
-        FileReviewStatus::Skipped => ("icons/minus.svg", theme.colors.foreground.secondary),
-        FileReviewStatus::Reviewed => ("icons/circle_check.svg", theme.colors.status.success.foreground),
-        FileReviewStatus::Unreviewed => {
-            return div().w(px(11.0)).h(px(11.0)).rounded(px(999.0))
-                .border_1().border_color(theme.colors.stroke.default).into_any_element();
-        }
+    let (label, color) = match status {
+        FileReviewStatus::Pending => ("复核", theme.colors.status.warning.foreground),
+        FileReviewStatus::Skipped => ("跳过", theme.colors.foreground.secondary),
+        FileReviewStatus::Reviewed => ("已审", theme.colors.status.success.foreground),
+        FileReviewStatus::Unreviewed => ("未审", theme.colors.foreground.secondary),
     };
-    svg_icon(icon, color, px(13.0)).into_any_element()
+    div().text_size(theme.ui_text(10.5)).text_color(color).child(label)
 }
+
+use crate::search_text::matched_text;
 
 impl Render for AiReviewView {
     /// Draw the review workspace, including per-file decisions and the independent commit drawer.
@@ -299,7 +298,6 @@ impl Render for AiReviewView {
 
         // 2. Resizable Left File Panel (Compact Directory Tree + Flat fallback) + Collapsible Human Commit Drawer.
         let query_lower = self.filter_input.read(cx).text().trim().to_lowercase();
-        let sections = self.grouped_sections(&query_lower);
         let review_tree_w = self.state_entity.read(cx).settings.layout.review_tree_width;
         let review_collapsed = self
             .state_entity
@@ -320,6 +318,17 @@ impl Render for AiReviewView {
                 .flex_col()
                 .text_size(theme.ui_text(12.0));
 
+            let repo_id = self.commit_target.as_ref().map(|t|t.repo_id.as_str()).unwrap_or("");
+            left_panel = left_panel.child(div().flex().items_center().gap_1().px_2().pt_1()
+                .child(design::dropdown_trigger_sized("review_repo_picker",None,
+                    format!("审阅 · {repo_id}"),None,true,(review_tree_w-110.0).max(80.0),
+                    "切换审阅和提交仓库，保留各仓提交草稿",theme,cx,
+                    |this,_,bounds,_,cx|this.open_commit_repo_menu(bounds,cx)))
+                .child(design::compact_action("review_debug_toggle",None,"联调命令",false,self.debug_visible,false,
+                    Some("显示各仓命令和工作目录".into()),theme,cx,|this,_,_,cx| {
+                        this.debug_visible=!this.debug_visible;
+                        cx.notify();
+                    })));
             // Compact search bar + tree/flat toggle + expand/collapse + unreviewed filter.
             let any_dir_collapsed = !self.collapsed_dirs.is_empty();
             let mut search_row = div()
@@ -373,24 +382,29 @@ impl Render for AiReviewView {
                 cx,
                 |this, _, _, cx| {
                     this.only_unreviewed = !this.only_unreviewed;
-                    cx.notify();
+                    this.sync_filter(cx);
                 },
             ));
 
+            if !query_lower.is_empty() {
+                search_row = search_row.child(design::compact_action("review_clear",None,"清除",false,false,false,None,
+                    theme,cx,|this,_,_,cx| {
+                        this.filter_input.update(cx,|i,cx|i.set_text(String::new(),cx));
+                        this.sync_filter(cx);
+                    }));
+            }
             left_panel = left_panel.child(search_row);
 
             // Quiet borderless review progress strip (reviewed + staged counts).
-            if let Some(ref bundle) = self.bundle {
-                let staged_total: usize = bundle
-                    .groups
-                    .iter()
-                    .flat_map(|g| g.files.iter())
-                    .filter(|f| f.staged)
-                    .count();
-                let pct = if bundle.total_files == 0 {
+            if self.bundle.is_some() {
+                let files = self.repo_files(repo_id).collect::<Vec<_>>();
+                let total=files.len();
+                let done=files.iter().filter(|f|f.reviewed).count();
+                let staged_total=files.iter().filter(|f|f.staged).count();
+                let pct = if total == 0 {
                     0.0
                 } else {
-                    (bundle.reviewed_files as f32 / bundle.total_files as f32).clamp(0.0, 1.0)
+                    (done as f32 / total as f32).clamp(0.0, 1.0)
                 };
                 let fill_w = px((review_tree_w - 20.0).max(20.0) * pct);
                 left_panel = left_panel.child(
@@ -416,7 +430,7 @@ impl Render for AiReviewView {
                                         .child(
                                             div()
                                                 .text_color(theme.colors.foreground.secondary)
-                                                .child(format!("已处理 {}/{}", bundle.reviewed_files, bundle.total_files)),
+                                                .child(format!("已处理 {}/{}", done, total)),
                                         )
                                         .child(
                                             div()
@@ -442,8 +456,8 @@ impl Render for AiReviewView {
                                         }),
                                 )
                                 .child(design::diff_delta_text(
-                                    bundle.total_insertions,
-                                    bundle.total_deletions,
+                                    files.iter().map(|f| f.insertions).sum(),
+                                    files.iter().map(|f| f.deletions).sum(),
                                     theme,
                                 )),
                         )
@@ -464,9 +478,23 @@ impl Render for AiReviewView {
                 );
             }
 
+            // Flat children let GPUI reveal the exact row, including nested files.
+            let reveal = std::mem::take(&mut self.reveal_selection);
+            for &lane in self.lanes() {
+            let mut row_index=0usize;
+            let sections = self.grouped_sections(&query_lower,lane);
+            let count:usize=sections.iter().map(|(_,v)| v.len()).sum();
+            left_panel=left_panel.child(div().flex_shrink_0().px_2().py_1().border_t_1()
+                .border_color(theme.colors.stroke.subtle).bg(theme.colors.surface.chrome)
+                .text_size(theme.ui_text(11.5)).font_weight(FontWeight::MEDIUM)
+                .child(format!("{}  {count}",lane.title())));
             let mut left_scroll = div()
-                .id("gitspace_review_list")
-                .flex_1()
+                .id(SharedString::from(format!("gitspace_review_list_{lane:?}_{}",self.tree_snapshot.is_some())))
+                .track_scroll(&self.lane_scroll[lane as usize])
+                .when(count>0 || self.bundle.is_none(),|d|d.flex_1())
+                .when(count==0 && self.bundle.is_some(),|d| d.h(px(30.0)).child(
+                    div().pl_1().text_color(theme.colors.foreground.secondary).child(
+                        if self.tree_snapshot.is_some() { "没有匹配文件" } else { "暂无文件" })))
                 .min_h_0()
                 .overflow_y_scroll()
                 .px_1()
@@ -477,14 +505,16 @@ impl Render for AiReviewView {
 
             if self.bundle.is_some() {
                 for (g_idx, (group_label, files)) in sections.into_iter().enumerate() {
-                    let collapsed = self.collapsed_groups.contains(&group_label);
+                    row_index+=1;
+                    let g_idx = format!("{lane:?}_{g_idx}");
+                    let section_key = lane.section(&group_label);
+                    let collapsed = self.collapsed_groups.contains(&section_key);
                     let chevron = if collapsed {
                         "icons/chevron_right.svg"
                     } else {
                         "icons/chevron_down.svg"
                     };
-                    let gk = group_label.clone();
-                    let section_key = group_label.clone();
+                    let gk = section_key.clone();
                     let rail_color = files
                         .first()
                         .map(|f| design::bucket_accent(f.bucket, theme))
@@ -492,6 +522,7 @@ impl Render for AiReviewView {
                     left_scroll = left_scroll.child(
                         div()
                             .id(SharedString::from(format!("grp_hdr_{g_idx}")))
+                            .flex_shrink_0()
                             .w_full()
                             .px_2()
                             .py(px(4.0))
@@ -548,7 +579,6 @@ impl Render for AiReviewView {
                                 self.compact_empty_dirs,
                                 &self.collapsed_dirs,
                             );
-                            let mut tree_list = div().w_full().flex().flex_col().gap(px(0.0));
                             let guide_color = theme
                                 .colors
                                 .stroke
@@ -628,7 +658,7 @@ impl Render for AiReviewView {
                                                 MouseButton::Right,
                                                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.open_dir_context_menu(
+                                                    this.open_dir_context_menu(lane,
                                                         ck_ctx.clone(),
                                                         full_rel_ctx.clone(),
                                                         abs_dir_path.clone(),
@@ -686,7 +716,7 @@ impl Render for AiReviewView {
                                                     } else {
                                                         theme.colors.foreground.primary
                                                     })
-                                                    .child(display_label),
+                                                    .child(matched_text(display_label.to_string(), &query_lower,theme)),
                                             )
                                             .child(
                                                 div()
@@ -704,14 +734,15 @@ impl Render for AiReviewView {
                                                         format!("{file_count}")
                                                     }),
                                             );
-                                        tree_list = tree_list.child(dir_row);
+                                        left_scroll = left_scroll.child(dir_row.flex_shrink_0());
+                                        row_index+=1;
                                     }
                                     FileTreeRow::File {
                                         depth,
                                         file_name,
                                         item: file,
                                     } => {
-                                        let is_selected = self.selected_key.as_ref()
+                                        let is_selected = self.selected_lane == lane && self.selected_key.as_ref()
                                             == Some(&(file.repo_id.clone(), file.rel_path.clone()));
                                         let status_letter = match file.status_code.as_str() {
                                             "?" | "A" => "A",
@@ -784,13 +815,13 @@ impl Render for AiReviewView {
                                             .items_center()
                                             .gitcomet_tooltip(theme, tip)
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_file(&file_open, cx);
+                                                this.open_lane_file(lane,&file_open, cx);
                                             }))
                                             .on_mouse_down(
                                                 MouseButton::Right,
                                                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.open_file_context_menu(
+                                                    this.open_file_context_menu(lane,
                                                         file_ctx.clone(),
                                                         e.position,
                                                         editor_ctx.clone(),
@@ -819,7 +850,7 @@ impl Render for AiReviewView {
                                                 div()
                                                     .id(SharedString::from(format!("tfchk_{g_idx}_{r_idx}")))
                                                     .ml(px(1.0))
-                                                    .w(px(15.0))
+                                                    .w(px(26.0))
                                                     .h(px(15.0))
                                                     .flex_shrink_0()
                                                     .rounded(px(4.0))
@@ -829,7 +860,7 @@ impl Render for AiReviewView {
                                                     .justify_center()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.toggle_file_reviewed(&file_rev, cx);
+                                                        this.toggle_file_reviewed(lane,&file_rev, cx);
                                                     }))
                                                     .child(review_marker(self.file_status(&file), theme)),
                                             )
@@ -866,7 +897,7 @@ impl Render for AiReviewView {
                                                     } else {
                                                         theme.colors.foreground.primary
                                                     })
-                                                    .child(file_name),
+                                                    .child(matched_text(file_name.to_string(), &query_lower,theme)),
                                             )
                                             .child(
                                                 div()
@@ -922,14 +953,15 @@ impl Render for AiReviewView {
                                                     ),
                                             );
 
-                                        tree_list = tree_list.child(row);
+                                        if reveal && is_selected { self.lane_scroll[lane as usize].scroll_to_item(row_index); }
+                                        row_index+=1;
+                                        left_scroll = left_scroll.child(row.flex_shrink_0());
                                     }
                                 }
                             }
-                            left_scroll = left_scroll.child(tree_list);
                         } else {
                             for (f_idx, file) in files.into_iter().enumerate() {
-                                let is_selected = self.selected_key.as_ref()
+                                let is_selected = self.selected_lane == lane && self.selected_key.as_ref()
                                     == Some(&(file.repo_id.clone(), file.rel_path.clone()));
                                 let (parent_dir, file_name) = split_parent_and_name(&file.rel_path);
                                 let status_letter = match file.status_code.as_str() {
@@ -978,13 +1010,13 @@ impl Render for AiReviewView {
                                     .items_center()
                                     .gap(px(6.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_file(&file_open, cx);
+                                        this.open_lane_file(lane,&file_open, cx);
                                     }))
                                     .on_mouse_down(
                                         MouseButton::Right,
                                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
-                                            this.open_file_context_menu(
+                                            this.open_file_context_menu(lane,
                                                 file_ctx.clone(),
                                                 e.position,
                                                 editor_ctx.clone(),
@@ -1009,7 +1041,7 @@ impl Render for AiReviewView {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("fchk_{g_idx}_{f_idx}")))
-                                            .w(px(16.0))
+                                            .w(px(26.0))
                                             .h(px(16.0))
                                             .flex_shrink_0()
                                             .rounded(px(4.0))
@@ -1019,7 +1051,7 @@ impl Render for AiReviewView {
                                             .justify_center()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.toggle_file_reviewed(&file_rev, cx);
+                                                this.toggle_file_reviewed(lane,&file_rev, cx);
                                             }))
                                             .child(review_marker(self.file_status(&file), theme)),
                                     )
@@ -1062,7 +1094,7 @@ impl Render for AiReviewView {
                                                             } else {
                                                                 theme.colors.foreground.primary
                                                             })
-                                                            .child(file_name.to_string()),
+                                                            .child(matched_text(file_name.to_string(), &query_lower,theme)),
                                                     )
                                                     .child(
                                                         div()
@@ -1119,7 +1151,9 @@ impl Render for AiReviewView {
                                             ),
                                     );
 
-                                left_scroll = left_scroll.child(row);
+                                if reveal && is_selected { self.lane_scroll[lane as usize].scroll_to_item(row_index); }
+                                row_index+=1;
+                                left_scroll = left_scroll.child(row.flex_shrink_0());
                             }
                         }
                     }
@@ -1135,6 +1169,7 @@ impl Render for AiReviewView {
             }
 
             left_panel = left_panel.child(left_scroll);
+            }
 
             // Clean Fork-style collapsible Human Commit Footer (zero button crowding when collapsed).
             let cur_repo_label = self
@@ -2226,7 +2261,12 @@ impl Render for AiReviewView {
 
             if cur.staged {
                 left_meta = left_meta.child(design::semantic_pill(
-                    if cur.unstaged { "部分暂存" } else { "已暂存" },
+                    match (cur.unstaged, self.selected_lane) {
+                        (true, Lane::Index) => "已暂存部分",
+                        (true, Lane::Work) => "未暂存部分",
+                        (true, Lane::Range) => "部分暂存",
+                        _ => "已暂存",
+                    },
                     theme.colors.status.success,
                     theme,
                 ));
@@ -2299,7 +2339,7 @@ impl Render for AiReviewView {
                     theme,
                     cx,
                     move |this, _, bounds, _, cx| {
-                        this.open_file_context_menu(
+                        this.open_file_context_menu(this.selected_lane,
                             cur_for_menu.clone(),
                             design::anchor_below(bounds),
                             editor_menu.clone(),
@@ -2538,6 +2578,7 @@ impl Render for AiReviewView {
             .bg(theme.colors.surface.canvas)
             .text_color(theme.colors.foreground.primary)
             .child(top_bar)
+            .when(self.debug_visible && !self.commit_repos.is_empty(),|d|d.child(self.command_panel(theme,cx)))
             .child(main_split)
     }
 }
@@ -2549,6 +2590,7 @@ fn split_parent_and_name(rel_path: &str) -> (&str, &str) {
     }
 }
 
+/// Compare HEAD → index in the lower pane and index → worktree for partial edits above.
 pub(super) fn load_old_and_new_text(
     file: &ReviewFileItem,
     scope: ReviewScope,
@@ -2556,6 +2598,11 @@ pub(super) fn load_old_and_new_text(
     template_branch: Option<&str>,
 ) -> (Arc<str>, Arc<str>) {
     let wt = Path::new(&file.worktree_path);
+    if scope == ReviewScope::WorkingTree && file.staged && file.unstaged {
+        let old = run_git(wt, &["show", &format!(":{}", file.rel_path)]).unwrap_or_default();
+        let new = std::fs::read_to_string(wt.join(&file.rel_path)).unwrap_or_default();
+        return (Arc::from(old), Arc::from(new));
+    }
     if scope == ReviewScope::StagedOnly {
         let old = run_git(wt, &["show", &format!("HEAD:{}", file.rel_path)]).unwrap_or_default();
         let new = run_git(wt, &["show", &format!(":{}", file.rel_path)]).unwrap_or_default();

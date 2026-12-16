@@ -389,3 +389,70 @@ public class OrderController {
             .contains("模板同步阻断")
     );
 }
+
+/// The desktop and MCP must see the same staged/reviewed state. Exercise actual
+/// linked Git indexes, including a lock outside the checkout and identical paths.
+#[test]
+fn review_two_worktrees_recovers_from_lock_without_cross_staging() {
+    use gitspace_review::{FileReviewStatus, ReviewFileItem, ReviewStore, apply_file_review};
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("review-demo");
+    let req = "REQ-20261216-002";
+    let task = format!("{req}__双仓审阅");
+    let task_dir = root.join(".worktrees").join(&task);
+    fs::create_dir_all(&task_dir).unwrap();
+    let mut manifest = String::from(
+        "schema_version = 3\n[workspace]\nid = \"review-demo\"\nname = \"Review\"\nworktree_root = \".worktrees\"\n[[systems]]\nid = \"app\"\nname = \"App\"\n",
+    );
+    for (id, kind) in [("backend", "java-maven"), ("mes-pad", "pnpm-uniapp")] {
+        let main = root.join(id);
+        setup_repo(&main, "main");
+        let wt = task_dir.join(format!("{task}__{id}"));
+        run_git(&main, &["worktree", "add", "-b", &format!("praxis/{task}"), wt.to_str().unwrap(), "main"]).unwrap();
+        fs::write(wt.join("OrderService.java"), format!("// {id}\n")).unwrap();
+        manifest.push_str(&format!(
+            "[[systems.repositories]]\nid = \"{id}\"\nname = \"{id}\"\nkind = \"{kind}\"\npath = \"{id}\"\ndefault_branch = \"main\"\ntemplate_branches = [\"main\"]\n"
+        ));
+    }
+    fs::write(root.join("gitspace.toml"), manifest).unwrap();
+    let db_path = tmp.path().join("gitspace.db");
+    let store = ReviewStore::open(&db_path).unwrap();
+    let server = McpServer::new(McpConfig { workspace_root: tmp.path().to_owned(), db_path });
+    let summary = |scope: &str| server.call_tool("review_task_summary", &json!({
+        "workspace_id": "review-demo", "req_id": req, "scope": scope
+    })).unwrap();
+    let read = || {
+        let data = summary("working_tree");
+        data["groups"].as_array().unwrap().iter()
+            .flat_map(|g| g["files"].as_array().unwrap())
+            .map(|file| serde_json::from_value::<ReviewFileItem>(file.clone()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let initial = read();
+    assert_eq!(initial.len(), 2);
+    let backend = initial.iter().find(|f| f.repo_id == "backend").unwrap();
+    let wt = Path::new(&backend.worktree_path);
+    let git_dir = run_git(wt, &["rev-parse", "--absolute-git-dir"]).unwrap();
+    let lock = Path::new(git_dir.trim()).join("index.lock");
+    fs::write(&lock, b"fixture").unwrap();
+    let stage = || apply_file_review(&store, "review-demo", req, backend, FileReviewStatus::Reviewed, true);
+    assert!(stage().is_err());
+    assert_eq!(fs::read(&lock).unwrap(), b"fixture");
+    assert!(read().iter().all(|f| !f.reviewed && !f.staged));
+    let owner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        fs::remove_file(lock).unwrap();
+    });
+    assert!(stage().unwrap());
+    owner.join().unwrap();
+    assert_eq!(summary("staged_only")["total_files"], 1);
+    for file in read() {
+        let expected = file.repo_id == "backend";
+        assert_eq!((file.staged, file.unstaged, file.reviewed), (expected, !expected, expected));
+    }
+    fs::write(wt.join("OrderService.java"), "// changed after review\n").unwrap();
+    let updated = read();
+    assert_eq!(updated.len(), 2);
+    let changed = updated.iter().find(|f| f.repo_id == "backend").unwrap();
+    assert!(changed.staged && changed.unstaged && !changed.reviewed);
+}

@@ -118,6 +118,7 @@ pub struct AiWorkspaceView {
     // --- Tab 1: Workflow (Requirements & Worktrees) ---
     wf_status_filter: String,
     wf_search_input: Entity<TextInput>,
+    wf_generation: u64,
     wf_requirements: Vec<WorkflowRequirement>,
     wf_selected_req_id: Option<String>,
     wf_show_create_form: bool,
@@ -271,6 +272,7 @@ impl AiWorkspaceView {
             pane_drag: None,
             wf_status_filter: "with_worktrees".to_string(),
             wf_search_input,
+            wf_generation: 0,
             wf_requirements: Vec::new(),
             wf_selected_req_id: None,
             wf_show_create_form: false,
@@ -422,7 +424,10 @@ impl AiWorkspaceView {
     // Tab 1: Workflow Engine Async Handlers
     // =========================================================================
 
+    /// Suppress late results when users type quickly or clear the active search.
     fn reload_workflow_async(&mut self, cx: &mut Context<Self>) {
+        self.wf_generation+=1;
+        let generation=self.wf_generation;
         let Some(ws) = self.active_workspace(cx) else {
             cx.notify();
             return;
@@ -456,6 +461,7 @@ impl AiWorkspaceView {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
+                if generation!=this.wf_generation {return;}
                 if let Ok(list) = res {
                     let still_ok = this
                         .wf_selected_req_id

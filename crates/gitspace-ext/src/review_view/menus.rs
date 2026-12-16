@@ -1,7 +1,7 @@
 use super::*;
 
 impl AiReviewView {
-    /// Select a commit worktree independently of the diff shown in the right pane.
+    /// Use the same worktree in the list, diff, commands and commit drawer.
     pub(super) fn open_commit_repo_menu(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
         let mut items = Vec::new();
         for target in &self.commit_repos {
@@ -9,7 +9,9 @@ impl AiReviewView {
             let selected = self.commit_target.as_ref() == Some(target);
             let target = target.clone();
             let (staged, total) = self.staged_count_for_repo(&target.repo_id);
-            let label = format!("{} · 暂存 {staged}/{total}", target.repo_id);
+            let work = self.repo_files(&target.repo_id).filter(|f| f.unstaged).count();
+            let done = self.repo_files(&target.repo_id).filter(|f| f.reviewed).count();
+            let label = format!("{} · 处理 {done}/{total} · 未暂存 {work} · 已暂存 {staged}", target.repo_id);
             let item = HostedMenuItem::action(HostedAction::new(label, move |cx| {
                 let _ = owner.update(cx, |this, cx| this.switch_commit_target(Some(target.clone()), cx));
             }));
@@ -228,7 +230,7 @@ impl AiReviewView {
         let unrev_item = HostedMenuItem::action(HostedAction::new("仅显示未审阅文件", move |cx| {
             let _ = o_unrev.update(cx, |this, cx| {
                 this.only_unreviewed = !this.only_unreviewed;
-                cx.notify();
+                this.sync_filter(cx);
             });
         }));
         let unrev_item = if self.only_unreviewed {
@@ -450,6 +452,7 @@ impl AiReviewView {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_dir_context_menu(
         &mut self,
+        lane: Lane,
         collapse_key: String,
         full_rel_path: String,
         abs_dir_path: Option<PathBuf>,
@@ -502,7 +505,7 @@ impl AiReviewView {
                 },
                 move |cx| {
                     let _ = o_rev.update(cx, |this, cx| {
-                        this.mark_dir_files_reviewed(keys_rev.clone(), !all_reviewed, cx);
+                        this.mark_dir_files_reviewed(lane,keys_rev.clone(), !all_reviewed, cx);
                     });
                 },
             ))
@@ -543,6 +546,7 @@ impl AiReviewView {
     /// Context menu for any file (used by both right-click on file list rows AND top-right `···` menu).
     pub(super) fn open_file_context_menu(
         &mut self,
+        lane: Lane,
         file: ReviewFileItem,
         anchor: Point<Pixels>,
         editor_name: String,
@@ -551,7 +555,7 @@ impl AiReviewView {
         let owner = cx.weak_entity();
         let abs_path = Path::new(&file.worktree_path).join(&file.rel_path);
         let wt_path = PathBuf::from(&file.worktree_path);
-        let is_fully_staged = file.staged && !file.unstaged;
+        let is_fully_staged = lane == Lane::Index || (file.staged && !file.unstaged);
         let (settings_file, ws_id_file, backup_editor, ext_git, repo_kind, tcmds, scmds) = {
             let s = self.state_entity.read(cx);
             let ws_opt = s.workspace_for_path(self.context.repository.workdir());
@@ -595,7 +599,7 @@ impl AiReviewView {
             HostedMenuItem::action(HostedAction::new(
                 if file.reviewed { "标记为未审阅" } else { "标记为已审阅" },
                 move |cx| {
-                    let _ = o_rev.update(cx, |this, cx| this.toggle_file_reviewed(&f_rev, cx));
+                    let _ = o_rev.update(cx, |this, cx| this.toggle_file_reviewed(lane,&f_rev, cx));
                 },
             ))
             .with_icon("icons/check.svg"),
@@ -607,7 +611,7 @@ impl AiReviewView {
             HostedMenuItem::action(HostedAction::new("查看文件提交历史", move |cx| {
                 let _ = o_hist.update(cx, |this, cx| {
                     if this.selected_key.as_ref() != Some(&(f_hist.repo_id.clone(), f_hist.rel_path.clone())) {
-                        this.open_file(&f_hist, cx);
+                        this.open_lane_file(lane,&f_hist, cx);
                     }
                     this.toggle_file_history(cx);
                 });

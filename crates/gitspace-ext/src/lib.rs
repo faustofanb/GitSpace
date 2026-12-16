@@ -9,6 +9,7 @@ pub mod design;
 pub mod file_tree;
 pub mod matrix_view;
 pub mod review_view;
+mod search_text;
 pub mod settings_view;
 pub mod sidebar;
 pub mod sidebar_view;
