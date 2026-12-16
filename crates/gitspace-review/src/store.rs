@@ -24,6 +24,57 @@ pub enum ReviewError {
 
 pub type Result<T> = std::result::Result<T, ReviewError>;
 
+/// A decision applies only to the exact diff that was reviewed. No row means unreviewed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FileReviewStatus {
+    #[default]
+    Unreviewed,
+    Pending,
+    Skipped,
+    Reviewed,
+}
+
+impl FileReviewStatus {
+    /// Pending files must remain in the review queue and readiness checks.
+    pub fn is_complete(self) -> bool {
+        matches!(self, Self::Reviewed | Self::Skipped)
+    }
+
+    /// Stable storage values, independent of localized labels.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreviewed => "unreviewed",
+            Self::Pending => "pending",
+            Self::Skipped => "skipped",
+            Self::Reviewed => "reviewed",
+        }
+    }
+
+    /// Unknown statuses cannot mark a file complete.
+    fn from_db(value: &str) -> Self {
+        match value {
+            "pending" => Self::Pending,
+            "skipped" => Self::Skipped,
+            "reviewed" => Self::Reviewed,
+            _ => Self::Unreviewed,
+        }
+    }
+}
+
+/// Review decisions for one workspace task, keyed by repository and file path.
+#[derive(Clone, Debug, Default)]
+pub struct FileReviews(HashMap<(String, String), (String, FileReviewStatus)>);
+
+impl FileReviews {
+    /// Invalidate all decisions, including exemptions, when the file changes.
+    pub fn status(&self, key: &(String, String), fingerprint: &str) -> FileReviewStatus {
+        self.0.get(key)
+            .filter(|(saved, _)| saved == fingerprint)
+            .map(|(_, status)| *status)
+            .unwrap_or_default()
+    }
+}
+
 /// Lifecycle state of an inline code review annotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +197,7 @@ impl ReviewStore {
         Ok(store)
     }
 
+    /// Preserve existing reviewed rows when installing support for additional decisions.
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS reviewed_files (
@@ -155,6 +207,7 @@ impl ReviewStore {
                 file_path TEXT NOT NULL,
                 diff_fingerprint TEXT NOT NULL,
                 reviewed_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'reviewed',
                 PRIMARY KEY (workspace_id, req_id, repo_id, file_path)
             );
             CREATE TABLE IF NOT EXISTS review_annotations (
@@ -177,6 +230,20 @@ impl ReviewStore {
             );
             CREATE INDEX IF NOT EXISTS idx_annotations_ws_req ON review_annotations(workspace_id, req_id, status);",
         )?;
+        let has_status = || self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('reviewed_files') WHERE name='status')",
+            [], |row| row.get::<_, bool>(0),
+        );
+        if !has_status()? {
+            if let Err(err) = self.conn.execute(
+                "ALTER TABLE reviewed_files ADD COLUMN status TEXT NOT NULL DEFAULT 'reviewed'", [],
+            ) {
+                // Another view may have opened and migrated this database concurrently.
+                if !has_status()? {
+                    return Err(err.into());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -191,12 +258,26 @@ impl ReviewStore {
         diff_fingerprint: &str,
         reviewed: bool,
     ) -> Result<()> {
-        if reviewed {
+        self.set_file_status(workspace_id, req_id, repo_id, file_path, diff_fingerprint,
+            if reviewed { FileReviewStatus::Reviewed } else { FileReviewStatus::Unreviewed })
+    }
+
+    /// Replace the decision for this file or explicitly return it to the unreviewed queue.
+    pub fn set_file_status(
+        &self,
+        workspace_id: &str,
+        req_id: &str,
+        repo_id: &str,
+        file_path: &str,
+        diff_fingerprint: &str,
+        status: FileReviewStatus,
+    ) -> Result<()> {
+        if status != FileReviewStatus::Unreviewed {
             let now = Utc::now().to_rfc3339();
             self.conn.execute(
-                "INSERT OR REPLACE INTO reviewed_files (workspace_id, req_id, repo_id, file_path, diff_fingerprint, reviewed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![workspace_id, req_id, repo_id, file_path, diff_fingerprint, now],
+                "INSERT OR REPLACE INTO reviewed_files (workspace_id, req_id, repo_id, file_path, diff_fingerprint, reviewed_at, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![workspace_id, req_id, repo_id, file_path, diff_fingerprint, now, status.as_str()],
             )?;
         } else {
             self.conn.execute(
@@ -207,24 +288,27 @@ impl ReviewStore {
         Ok(())
     }
 
-    /// Load all saved `(repo_id, file_path) -> diff_fingerprint` reviewed entries for a REQ.
+    /// Compatibility view for callers interested only in completed reviews.
     pub fn load_reviewed_map(
         &self,
         workspace_id: &str,
         req_id: &str,
     ) -> Result<HashMap<(String, String), String>> {
+        Ok(self.load_file_reviews(workspace_id, req_id)?.0.into_iter()
+            .filter_map(|(key, (fp, status))| status.is_complete().then_some((key, fp)))
+            .collect())
+    }
+
+    /// Load all decisions including pending reviews in one query.
+    pub fn load_file_reviews(&self, workspace_id: &str, req_id: &str) -> Result<FileReviews> {
         let mut stmt = self.conn.prepare(
-            "SELECT repo_id, file_path, diff_fingerprint FROM reviewed_files WHERE workspace_id = ?1 AND req_id = ?2",
+            "SELECT repo_id, file_path, diff_fingerprint, status FROM reviewed_files WHERE workspace_id = ?1 AND req_id = ?2",
         )?;
         let rows = stmt.query_map(params![workspace_id, req_id], |r| {
-            Ok(((r.get::<_, String>(0)?, r.get::<_, String>(1)?), r.get::<_, String>(2)?))
+            let status = FileReviewStatus::from_db(&r.get::<_, String>(3)?);
+            Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, status)))
         })?;
-        let mut map = HashMap::new();
-        for row in rows {
-            let (k, v) = row?;
-            map.insert(k, v);
-        }
-        Ok(map)
+        Ok(FileReviews(rows.collect::<rusqlite::Result<_>>()?))
     }
 
     /// Add a new inline review annotation.

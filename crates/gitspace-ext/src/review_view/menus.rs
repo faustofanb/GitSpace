@@ -1,6 +1,25 @@
 use super::*;
 
 impl AiReviewView {
+    /// Select a commit worktree independently of the diff shown in the right pane.
+    pub(super) fn open_commit_repo_menu(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let mut items = Vec::new();
+        for target in &self.commit_repos {
+            let owner = cx.weak_entity();
+            let selected = self.commit_target.as_ref() == Some(target);
+            let target = target.clone();
+            let (staged, total) = self.staged_count_for_repo(&target.repo_id);
+            let label = format!("{} · 暂存 {staged}/{total}", target.repo_id);
+            let item = HostedMenuItem::action(HostedAction::new(label, move |cx| {
+                let _ = owner.update(cx, |this, cx| this.switch_commit_target(Some(target.clone()), cx));
+            }));
+            items.push(if selected { item.with_icon("icons/check.svg") } else { item });
+        }
+        if !items.is_empty() {
+            let _ = self.context.window.open_menu(design::anchor_below(bounds), items, cx);
+        }
+    }
+
     pub(super) fn open_worktree_app_menu(
         &mut self,
         worktree_path: PathBuf,
@@ -134,7 +153,7 @@ impl AiReviewView {
         items.push(HostedMenuItem::Separator);
         let win_cfg = self.context.window.clone();
         items.push(
-            HostedMenuItem::action(HostedAction::new("配置需求流与工作树聚合规则…", move |cx| {
+            HostedMenuItem::action(HostedAction::new("需求与工作树…", move |cx| {
                 if let Ok(cid) = extension_id().contribution(SETTINGS_WORKFLOW_PAGE) {
                     let _ = win_cfg.open_settings_at(SettingsTarget::Extension(cid), cx);
                 }

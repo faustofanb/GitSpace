@@ -1,6 +1,21 @@
 use super::*;
 
+/// Show explicit pending and skipped states in both tree and flat file lists.
+fn review_marker(status: FileReviewStatus, theme: AppTheme) -> impl IntoElement {
+    let (icon, color) = match status {
+        FileReviewStatus::Pending => ("icons/history.svg", theme.colors.status.warning.foreground),
+        FileReviewStatus::Skipped => ("icons/minus.svg", theme.colors.foreground.secondary),
+        FileReviewStatus::Reviewed => ("icons/circle_check.svg", theme.colors.status.success.foreground),
+        FileReviewStatus::Unreviewed => {
+            return div().w(px(11.0)).h(px(11.0)).rounded(px(999.0))
+                .border_1().border_color(theme.colors.stroke.default).into_any_element();
+        }
+    };
+    svg_icon(icon, color, px(13.0)).into_any_element()
+}
+
 impl Render for AiReviewView {
+    /// Draw the review workspace, including per-file decisions and the independent commit drawer.
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.context.window.theme(cx);
         let workdir = self.context.repository.workdir().to_path_buf();
@@ -401,7 +416,7 @@ impl Render for AiReviewView {
                                         .child(
                                             div()
                                                 .text_color(theme.colors.foreground.secondary)
-                                                .child(format!("已审 {}/{}", bundle.reviewed_files, bundle.total_files)),
+                                                .child(format!("已处理 {}/{}", bundle.reviewed_files, bundle.total_files)),
                                         )
                                         .child(
                                             div()
@@ -816,22 +831,7 @@ impl Render for AiReviewView {
                                                         cx.stop_propagation();
                                                         this.toggle_file_reviewed(&file_rev, cx);
                                                     }))
-                                                    .child(if file.reviewed {
-                                                        svg_icon(
-                                                            "icons/circle_check.svg",
-                                                            theme.colors.status.success.foreground,
-                                                            px(12.5),
-                                                        )
-                                                        .into_any_element()
-                                                    } else {
-                                                        div()
-                                                            .w(px(10.5))
-                                                            .h(px(10.5))
-                                                            .rounded(px(999.0))
-                                                            .border_1()
-                                                            .border_color(theme.colors.stroke.default)
-                                                            .into_any_element()
-                                                    }),
+                                                    .child(review_marker(self.file_status(&file), theme)),
                                             )
                                             .child(
                                                 div()
@@ -1021,22 +1021,7 @@ impl Render for AiReviewView {
                                                 cx.stop_propagation();
                                                 this.toggle_file_reviewed(&file_rev, cx);
                                             }))
-                                            .child(if file.reviewed {
-                                                svg_icon(
-                                                    "icons/circle_check.svg",
-                                                    theme.colors.status.success.foreground,
-                                                    px(13.0),
-                                                )
-                                                .into_any_element()
-                                            } else {
-                                                div()
-                                                    .w(px(11.0))
-                                                    .h(px(11.0))
-                                                    .rounded(px(999.0))
-                                                    .border_1()
-                                                    .border_color(theme.colors.stroke.default)
-                                                    .into_any_element()
-                                            }),
+                                            .child(review_marker(self.file_status(&file), theme)),
                                     )
                                     .child(svg_icon(
                                         f_icon,
@@ -1153,11 +1138,12 @@ impl Render for AiReviewView {
 
             // Clean Fork-style collapsible Human Commit Footer (zero button crowding when collapsed).
             let cur_repo_label = self
-                .current_file()
-                .map(|f| f.repo_id.clone())
+                .commit_target.as_ref()
+                .map(|target| target.repo_id.clone())
                 .unwrap_or_else(|| "-".to_string());
             let (staged_n, total_n) = self.staged_count_for_repo(&cur_repo_label);
             let mut commit_box = div()
+                .flex_shrink_0()
                 .border_t_1()
                 .border_color(theme.colors.stroke.subtle)
                 .bg(theme.colors.surface.chrome)
@@ -1166,21 +1152,24 @@ impl Render for AiReviewView {
 
             commit_box = commit_box.child(
                 div()
-                    .id("toggle_commit_drawer_row")
                     .w_full()
                     .h(px(34.0))
                     .px_2()
-                    .hover_style(move |s| s.bg(theme.hover_overlay()))
-                    .cursor_pointer()
                     .flex()
+                    .gap_1()
                     .items_center()
                     .justify_between()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_commit_drawer = !this.show_commit_drawer;
-                        cx.notify();
-                    }))
                     .child(
                         div()
+                            .id("toggle_commit_drawer_row")
+                            .h_full()
+                            .flex_shrink_0()
+                            .hover_style(move |s| s.bg(theme.hover_overlay()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_commit_drawer = !this.show_commit_drawer;
+                                cx.notify();
+                            }))
                             .flex()
                             .items_center()
                             .gap(px(5.0))
@@ -1203,9 +1192,14 @@ impl Render for AiReviewView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(theme.ui_text(12.0))
                                     .text_color(theme.colors.foreground.primary)
-                                    .child(format!("提交 · {cur_repo_label}")),
+                                    .child("提交"),
                             ),
                     )
+                    .child(design::dropdown_trigger_sized(
+                        "review_commit_repo_picker", None, cur_repo_label.clone(), None, false,
+                        158.0, format!("切换提交仓库 · {cur_repo_label}"), theme, cx,
+                        |this, _, bounds, _, cx| this.open_commit_repo_menu(bounds, cx),
+                    ))
                     .child(design::semantic_pill(
                         format!("暂存 {staged_n}/{total_n}"),
                         if staged_n > 0 {
@@ -1217,7 +1211,7 @@ impl Render for AiReviewView {
                     )),
             );
 
-            if self.show_commit_drawer {
+            if self.show_commit_drawer && self.commit_target.is_some() {
                 let mut drawer = div()
                     .px_2()
                     .pb_2()
@@ -1229,14 +1223,15 @@ impl Render for AiReviewView {
                 // Stage all / unstage all + conventional prefix chips inside drawer.
                 let mut chip_row = div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_1();
-                let mut prefixes = div().flex().items_center().gap(px(3.0));
+                let mut prefixes = div().flex().flex_wrap().items_center().gap(px(3.0));
                 for (p_idx, (lbl, pfx)) in [
-                    ("feat", "feat(mes): "),
-                    ("fix", "fix(mes): "),
-                    ("refactor", "refactor: "),
+                    ("feat", format!("feat({cur_repo_label}): ")),
+                    ("fix", format!("fix({cur_repo_label}): ")),
+                    ("refactor", "refactor: ".to_string()),
                 ]
                 .into_iter()
                 .enumerate()
@@ -1254,7 +1249,7 @@ impl Render for AiReviewView {
                         move |this, _, _, cx| {
                             this.commit_msg_input.update(cx, |inp, cx| {
                                 let cur = inp.text().to_string();
-                                if !cur.starts_with(pfx) {
+                                if !cur.starts_with(&pfx) {
                                     inp.set_text(format!("{pfx}{cur}"), cx);
                                 }
                             });
@@ -1307,19 +1302,8 @@ impl Render for AiReviewView {
                         )),
                 );
 
-                let commit_input_wrap = if self.commit_msg_multiline {
-                    div()
-                        .w_full()
-                        .h(px(78.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(theme.colors.stroke.default)
-                        .bg(theme.colors.surface.input)
-                        .overflow_hidden()
-                        .child(self.commit_msg_input.clone())
-                } else {
-                    div().w_full().child(self.commit_msg_input.clone())
-                };
+                // TextInput grows with visual lines and owns the caret-aware scroll viewport.
+                let commit_input_wrap = div().w_full().flex_shrink_0().child(self.commit_msg_input.clone());
                 drawer = drawer
                     .child(chip_row)
                     .child(commit_input_wrap)
@@ -1372,11 +1356,11 @@ impl Render for AiReviewView {
                             .child(design::compact_action(
                                 "exec_commit_btn",
                                 Some("icons/git_commit.svg"),
-                                format!("提交 {cur_repo_label}"),
+                                "提交",
                                 true,
                                 false,
                                 false,
-                                None,
+                                Some(format!("提交到 {cur_repo_label}").into()),
                                 theme,
                                 cx,
                                 |this, _, _, cx| this.run_manual_commit(cx),
@@ -1394,8 +1378,9 @@ impl Render for AiReviewView {
                         .text_size(theme.ui_text(10.5))
                         .text_color(theme.colors.foreground.secondary);
                     for (r_idx, m) in self.recent_messages.iter().take(3).enumerate() {
-                        let m_fill = m.clone();
-                        let short: String = m.chars().take(34).collect();
+                        let subject = m.lines().next().unwrap_or_default();
+                        let m_fill = if self.commit_msg_multiline { m.clone() } else { subject.to_owned() };
+                        let short: String = subject.chars().take(34).collect();
                         rec_box = rec_box.child(
                             div()
                                 .id(SharedString::from(format!("rec_msg_{r_idx}")))
@@ -1494,7 +1479,7 @@ impl Render for AiReviewView {
                         .p_2()
                         .text_size(theme.ui_text(11.0))
                         .text_color(theme.colors.foreground.secondary)
-                        .child("未发现关联文档，可在「需求流与工作树」设置中调整检索目录。"),
+                        .child("未发现关联文档，可在「需求与工作树」调整检索目录。"),
                 );
             } else {
                 for (d_idx, doc) in self.req_docs.iter().enumerate() {

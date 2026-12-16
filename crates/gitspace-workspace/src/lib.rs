@@ -85,7 +85,7 @@ pub use settings::{
     DiffHighlightMode, FileListGrouping, GitSpaceSettings, LayoutPreferences,
     OpenTargetWindowMode, PullMode, RequirementDocConfig, ResolvedCommandPreset, SidebarDensity,
     SidebarReqTitleMode, TaskAggregationMode, TaskAggregationRule, WorkflowConfigRule,
-    WorkspaceDefaultView,
+    RecentCommand, WorkspaceDefaultView, command_directory,
 };
 pub use taxonomy::{
     BranchRole, BranchTaxonomy, ClassifiedBranch, DEFAULT_TASK_BRANCH_PREFIXES,
@@ -763,6 +763,69 @@ template_branches = ["auto/test"]
         assert!(repo.is_dir());
     }
 
+    /// A command's folder is part of its identity, including in history and groups.
+    #[test]
+    fn command_folders_follow_context_unless_explicit() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("工作树");
+        let other = tmp.path().join("outside repo");
+        let old: CommandPreset = serde_json::from_str(r#"{"label":"启动","command":"dev"}"#).unwrap();
+        assert_eq!(command_directory(&base, &old.working_dir), base);
+        assert_eq!(command_directory(&base, "app"), base.join("app"));
+        assert_eq!(command_directory(&base, other.to_str().unwrap()), other);
+        let mut cfg = GitSpaceSettings::default();
+        let scope = CommandPresetScope::Stack("default".into());
+        for dir in ["app", "", "app"] {
+            cfg.upsert_command_preset(&scope, None, CommandPreset {
+                working_dir: dir.into(), ..old.clone()
+            });
+            cfg.record_recent_command_in("dev", dir);
+        }
+        let path = tmp.path().join("test.json");
+        cfg.save_to(&path).unwrap();
+        let cfg = GitSpaceSettings::load_from(&path);
+        assert_eq!(cfg.recent_commands.len(), 2);
+        assert_eq!(cfg.recent_commands[0].parts(), ("dev", "app"));
+        assert_eq!(cfg.resolve_commands_for_repo(None, None, "default", &["dev".into()], &[]).len(), 2);
+        let group = cfg.synthesize_compound_group_for_repos("ws", &[("ui".into(), "default".into())], None, CommandRunTarget::Embedded);
+        assert_eq!(group.steps[0].working_dir, "app");
+        let step: CompoundCommandStep = serde_json::from_str(r#"{"repo_id":"ui","command":"dev"}"#).unwrap();
+        assert!(step.working_dir.is_empty());
+    }
+
+    /// Moving a command keeps its pin; duplicate and stale edits must not destroy another row.
+    #[test]
+    fn command_edits_keep_the_pin_and_reject_stale_or_duplicate_changes() {
+        let mut cfg = GitSpaceSettings::default();
+        let repo = CommandPresetScope::Repo("demo/web".into());
+        let stack = CommandPresetScope::Stack("custom".into());
+        let mut cmd = CommandPreset {
+            label: "启动".into(),
+            command: "dev".into(),
+            working_dir: "app".into(),
+            target: CommandRunTarget::External,
+            pinned: true,
+        };
+        cfg.save_command_edit(&repo, None, cmd.clone()).unwrap();
+        let original = (repo.clone(), 0, cmd.clone());
+        assert!(cfg.save_command_edit(&CommandPresetScope::Manifest, Some(&original), cmd.clone()).is_err());
+        assert!(cfg.save_command_edit(&repo, None, CommandPreset { command: " ".into(), ..cmd.clone() }).is_err());
+        cmd.pinned = false;
+        cmd.working_dir = "/other".into();
+        cfg.save_command_edit(&stack, Some(&original), cmd.clone()).unwrap();
+        assert!(cfg.repo_id_command_presets["demo/web"].is_empty());
+        assert!(cfg.save_command_edit(&stack, None, cmd.clone()).is_err());
+        assert!(cfg.save_command_edit(&repo, Some(&original), cmd.clone()).is_err());
+        cmd.pinned = true;
+        assert_eq!(cfg.repo_command_presets["custom"], [cmd]);
+        let group = cfg.synthesize_compound_group_for_repos(
+            "demo", &[("web".into(), "custom".into())],
+            Some(("web", "serve", "dist")), CommandRunTarget::Embedded,
+        );
+        assert_eq!(group.steps[0].working_dir, "dist");
+        assert_eq!(group.steps[0].command, "serve");
+    }
+
     #[test]
     fn persists_per_repo_and_stack_command_presets_with_pins_and_history() {
         let tmp = TempDir::new().unwrap();
@@ -775,6 +838,7 @@ template_branches = ["auto/test"]
             None,
             CommandPreset {
                 label: "启动后台服务".to_string(),
+                working_dir: String::new(),
                 command: "mvn -pl lamp-support/lamp-boot-server spring-boot:run".to_string(),
                 target: CommandRunTarget::External,
                 pinned: true,
@@ -786,7 +850,7 @@ template_branches = ["auto/test"]
         settings.save_to(&cfg_path).unwrap();
 
         let loaded = GitSpaceSettings::load_from(&cfg_path);
-        assert_eq!(loaded.recent_commands[0], "pnpm dev");
+        assert_eq!(loaded.recent_commands[0].parts(), ("pnpm dev", ""));
         assert_eq!(loaded.recent_commands.len(), 2);
 
         let resolved = loaded.resolve_commands_for_repo(

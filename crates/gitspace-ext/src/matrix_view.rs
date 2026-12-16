@@ -1576,7 +1576,7 @@ impl WorkspaceHubView {
                 });
             }))
             .with_icon("icons/refresh.svg"),
-            HostedMenuItem::action(HostedAction::new("分支治理与清理设置…", move |cx| {
+            HostedMenuItem::action(HostedAction::new("分支治理…", move |cx| {
                 let _ = o5.update(cx, |this, cx| {
                     if let Ok(cid) = extension_id().contribution(SETTINGS_GOVERNANCE_PAGE) {
                         let _ = this.context.window.open_settings_at(SettingsTarget::Extension(cid), cx);

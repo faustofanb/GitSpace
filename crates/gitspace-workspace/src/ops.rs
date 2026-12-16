@@ -759,20 +759,38 @@ pub fn commit_staged(
     }
 }
 
-/// Fetch recent non-merge commit subjects for Fork-style "Recent Commit Messages" quick-fill.
+/// Load complete non-merge messages for quick-fill, keeping blank lines inside each body.
 pub fn list_recent_commit_messages(repo_dir: &Path, limit: usize) -> Vec<String> {
     let lim = limit.clamp(1, 30).to_string();
-    run_git(repo_dir, &["log", "-n", &lim, "--no-merges", "--format=%s"])
+    run_git(repo_dir, &["log", "-n", &lim, "--no-merges", "-z", "--format=%B"])
         .map(|s| {
             let mut out = Vec::new();
-            for line in s.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if !out.iter().any(|existing: &String| existing == line) {
-                    out.push(line.to_string());
+            for message in s.split('\0').map(str::trim).filter(|m| !m.is_empty()) {
+                if !out.iter().any(|existing: &String| existing == message) {
+                    out.push(message.to_string());
                 }
             }
             out
         })
         .unwrap_or_default()
+}
+
+/// Equal subjects may have different bodies; only identical messages are duplicates.
+#[test]
+fn recent_commit_messages_preserve_multiline_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    run_git(repo, &["init"]).unwrap();
+    let first = "fix: 标题\n\n正文第一行\n  第二行";
+    let second = "fix: 标题\n\n另一段正文";
+    for message in [first, second, second] {
+        run_git(repo, &[
+            "-c", "user.name=Reviewer", "-c", "user.email=review@example.invalid",
+            "commit", "--no-gpg-sign", "--allow-empty", "-m", message,
+        ]).unwrap();
+    }
+    assert_eq!(list_recent_commit_messages(repo, 3), [second, first]);
+    assert_eq!(list_recent_commit_messages(repo, 1), [second]);
 }
 
 /// Stage all changes in `worktree_dir`.

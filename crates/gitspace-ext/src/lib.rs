@@ -828,7 +828,7 @@ impl Extension for GitSpaceExtension {
             .settings_page(
                 SETTINGS_APPEARANCE_PAGE,
                 SettingsPageDescriptor::new(
-                    "背景与界面布局",
+                    "外观与布局",
                     "icons/palette.svg",
                     |context, _, cx| {
                         cx.new(|cx| {
@@ -848,7 +848,7 @@ impl Extension for GitSpaceExtension {
             .settings_page(
                 SETTINGS_PAGE,
                 SettingsPageDescriptor::new(
-                    "聚合工作区与软件",
+                    "工作区与应用",
                     "icons/folder_check.svg",
                     |context, _, cx| {
                         cx.new(|cx| {
@@ -862,13 +862,13 @@ impl Extension for GitSpaceExtension {
                     },
                 )
                 .with_keywords(
-                    "gitspace workspace 聚合工作区 本机软件 默认编辑器 备选编辑器 外部终端 git路径 winc idea fork cmux",
+                    "gitspace workspace 聚合工作区 本机软件 默认编辑器 备选编辑器 外部终端 git路径 标签页 窗口 winc idea fork cmux",
                 ),
             )
             .settings_page(
                 SETTINGS_WORKFLOW_PAGE,
                 SettingsPageDescriptor::new(
-                    "需求流与工作树",
+                    "需求与工作树",
                     "icons/git_worktree.svg",
                     |context, _, cx| {
                         cx.new(|cx| {
@@ -888,7 +888,7 @@ impl Extension for GitSpaceExtension {
             .settings_page(
                 SETTINGS_REVIEW_PAGE,
                 SettingsPageDescriptor::new(
-                    "智能审阅与 AI",
+                    "审阅与 Agent",
                     "icons/eye.svg",
                     |context, _, cx| {
                         cx.new(|cx| {
@@ -902,13 +902,13 @@ impl Extension for GitSpaceExtension {
                     },
                 )
                 .with_keywords(
-                    "审阅 代码阅读 树形目录 压缩空目录 语义对比 高危关键字 review ai diff tree difftastic",
+                    "智能审阅 代码阅读 树形目录 压缩空目录 语义对比 高危关键字 提交说明 提交模板 review ai agent codex claude dsh opencode antigravity cli diff tree difftastic",
                 ),
             )
             .settings_page(
                 SETTINGS_COMMANDS_PAGE,
                 SettingsPageDescriptor::new(
-                    "命令预设与联调",
+                    "命令与联调",
                     "icons/terminal.svg",
                     |context, _, cx| {
                         cx.new(|cx| {
@@ -928,7 +928,7 @@ impl Extension for GitSpaceExtension {
             .settings_page(
                 SETTINGS_GOVERNANCE_PAGE,
                 SettingsPageDescriptor::new(
-                    "分支治理与清理",
+                    "分支治理",
                     "icons/git_branch.svg",
                     |context, _, cx| {
                         cx.new(|cx| {
@@ -948,7 +948,7 @@ impl Extension for GitSpaceExtension {
             .settings_page(
                 SETTINGS_PLUGINS_MCP_PAGE,
                 SettingsPageDescriptor::new(
-                    "扩展插件与 MCP",
+                    "插件与 MCP",
                     "icons/box.svg",
                     |context, _, cx| {
                         cx.new(|cx| {

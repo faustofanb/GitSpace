@@ -289,10 +289,7 @@ impl AiWorkspaceView {
                                         None,
                                         theme,
                                         cx,
-                                        |this, _, _, cx| {
-                                            this.kn_show_new_form = !this.kn_show_new_form;
-                                            cx.notify();
-                                        },
+                                        |this, _, _, cx| this.toggle_new_document(cx),
                                     ))
                                     .child(design::icon_toolbar_btn(
                                         "kn_collapse_btn",
@@ -327,7 +324,7 @@ impl AiWorkspaceView {
 
         if self.kn_show_new_form {
             right_pane = right_pane.child(
-                div().p_4().child(
+                div().id("kn_new_doc_scroll").h_full().overflow_y_scroll().p_4().child(
                     design::elevated_card(theme)
                         .child(
                             div()

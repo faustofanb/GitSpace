@@ -102,6 +102,36 @@ pub fn detect_configured_agents(profiles: &[AiAgentProfile]) -> Vec<DetectedAgen
         .collect()
 }
 
+/// Validate the command and arguments entered in settings without launching the agent.
+/// Installation is optional: a login shell or another machine may resolve the name later.
+pub fn validate_agent_launch(profile: &AiAgentProfile) -> Result<(), &'static str> {
+    let command = profile.command.trim();
+    if command.is_empty() || command.contains(['\0', '\n', '\r']) {
+        return Err("请填写单行命令或应用路径");
+    }
+    if profile.mode == AiAgentLaunchMode::DesktopApp {
+        // Desktop launches pass the directory directly, not the stored CLI template.
+        return Ok(());
+    }
+    if command.ends_with(".app") {
+        return Err("打开 .app 请选「桌面应用」");
+    }
+    if !command.contains('/') && command.contains(char::is_whitespace) {
+        return Err("命令只填程序名，启动参数请分开填写");
+    }
+    let args = profile.args_template.trim();
+    if args.contains(['\0', '\n', '\r']) {
+        return Err("启动参数须写在一行内");
+    }
+    if split_template_args(args).1.is_some() {
+        return Err("请补齐启动参数中的引号");
+    }
+    if profile.mode == AiAgentLaunchMode::CliPrompt && !args.is_empty() && !args.contains("{prompt}") {
+        return Err("CLI 参数须包含 {prompt}，或留空以直接传入提示词");
+    }
+    Ok(())
+}
+
 /// Render an interactive shell command line for launching `profile` on `target_dir` with optional `prompt`.
 pub fn format_agent_command_line(
     profile: &AiAgentProfile,
@@ -163,7 +193,9 @@ pub fn run_agent_prompt_cli(
     let raw_args: Vec<String> = if tpl.is_empty() {
         vec![prompt.to_string()]
     } else {
+        // Keep accepting previously persisted templates; only new edits require balanced quotes.
         split_template_args(tpl)
+            .0
             .into_iter()
             .map(|tok| {
                 tok.replace("{prompt}", prompt)
@@ -236,7 +268,8 @@ fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn split_template_args(input: &str) -> Vec<String> {
+/// Return parsed CLI tokens and any unmatched opening quote for form validation.
+fn split_template_args(input: &str) -> (Vec<String>, Option<char>) {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
@@ -256,5 +289,47 @@ fn split_template_args(input: &str) -> Vec<String> {
     if !cur.is_empty() {
         out.push(cur);
     }
-    out
+    (out, quote)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every shipped preset, including the desktop template, remains editable.
+    #[test]
+    fn validates_default_agent_launches() {
+        for profile in AiAgentProfile::default_profiles() {
+            assert_eq!(validate_agent_launch(&profile), Ok(()), "{}", profile.id);
+        }
+    }
+
+    /// An empty CLI template passes the prompt directly; a custom one must place it.
+    #[test]
+    fn validates_agent_launch_by_mode() {
+        let mut profile = AiAgentProfile {
+            id: "local".into(),
+            name: "Local".into(),
+            command: "/path with spaces/local".into(),
+            args_template: String::new(),
+            mode: AiAgentLaunchMode::CliPrompt,
+            enabled: true,
+        };
+        assert_eq!(validate_agent_launch(&profile), Ok(()));
+        profile.args_template = "--cwd '{path}'".into();
+        assert!(validate_agent_launch(&profile).is_err());
+        profile.mode = AiAgentLaunchMode::InteractiveTerminal;
+        assert_eq!(validate_agent_launch(&profile), Ok(()));
+        profile.args_template = "--cwd '{path}".into();
+        assert!(validate_agent_launch(&profile).is_err());
+        profile.args_template.clear();
+        profile.command = "local --flag".into();
+        assert!(validate_agent_launch(&profile).is_err());
+        profile.command = "Local.app".into();
+        assert!(validate_agent_launch(&profile).is_err());
+        profile.mode = AiAgentLaunchMode::DesktopApp;
+        assert_eq!(validate_agent_launch(&profile), Ok(()));
+        profile.command.clear();
+        assert!(validate_agent_launch(&profile).is_err());
+    }
 }

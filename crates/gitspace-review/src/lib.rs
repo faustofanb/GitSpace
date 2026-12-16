@@ -26,7 +26,10 @@ pub use classifier::{
     ChangedSymbol, ReviewBucket, classify_file_risk, classify_file_risk_with_keywords,
     extract_changed_symbols,
 };
-pub use store::{AnnotationSeverity, AnnotationStatus, NewAnnotation, Result, ReviewAnnotation, ReviewError, ReviewStore};
+pub use store::{
+    AnnotationSeverity, AnnotationStatus, FileReviewStatus, FileReviews, NewAnnotation, Result,
+    ReviewAnnotation, ReviewError, ReviewStore,
+};
 
 /// Diff comparison mode for cross-repo task review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +83,9 @@ pub struct TaskReviewBundle {
     pub filtered_local_files: usize,
     pub total_files: usize,
     pub reviewed_files: usize,
+    /// Local decisions used for status badges; do not include other scopes' fingerprints in exports.
+    #[serde(skip)]
+    pub file_reviews: FileReviews,
     pub total_insertions: usize,
     pub total_deletions: usize,
     pub groups: Vec<ReviewGroup>,
@@ -110,10 +116,8 @@ pub fn aggregate_task_review_with_keywords(
     extra_risk_keywords: &[String],
     store: Option<&ReviewStore>,
 ) -> Result<TaskReviewBundle> {
-    let reviewed_map = match store {
-        Some(s) => s.load_reviewed_map(workspace_id, &task.req_id)?,
-        None => HashMap::new(),
-    };
+    let file_reviews = store.map(|s| s.load_file_reviews(workspace_id, &task.req_id))
+        .transpose()?.unwrap_or_default();
     let mut ann_counts: HashMap<(String, String), usize> = HashMap::new();
     if let Some(s) = store {
         for ann in s.list_annotations(workspace_id, &task.req_id, Some(AnnotationStatus::Open))? {
@@ -151,11 +155,18 @@ pub fn aggregate_task_review_with_keywords(
             let (staged, unstaged) = status_flags
                 .get(&rel_path)
                 .copied()
-                .unwrap_or((scope == ReviewScope::StagedOnly, scope != ReviewScope::StagedOnly));
+                .unwrap_or((scope == ReviewScope::StagedOnly, scope == ReviewScope::WorkingTree));
             let symbols = extract_changed_symbols(&diff_text);
-            let fp = fingerprint_diff(&diff_text);
+            let fp = if scope != ReviewScope::StagedOnly && matches!(status_code.as_str(), "?" | "A") {
+                // Synthetic previews omit Git's index header and truncate large files. Hash the
+                // actual new file so staging it cannot invalidate a decision or hide later edits.
+                new_file_fingerprint(&repo.worktree_path.join(&rel_path))
+                    .unwrap_or_else(|| fingerprint_diff(&diff_text))
+            } else {
+                fingerprint_diff(&diff_text)
+            };
             let key = (repo.repo_id.clone(), rel_path.clone());
-            let is_reviewed = reviewed_map.get(&key).map(|saved| saved == &fp).unwrap_or(false);
+            let is_reviewed = file_reviews.status(&key, &fp).is_complete();
             let open_annotations = *ann_counts.get(&key).unwrap_or(&0);
 
             total_files += 1;
@@ -204,6 +215,7 @@ pub fn aggregate_task_review_with_keywords(
         filtered_local_files,
         total_files,
         reviewed_files,
+        file_reviews,
         total_insertions,
         total_deletions,
         groups,
@@ -228,7 +240,7 @@ fn collect_repo_changes(
             for line in name_status.lines() {
                 let mut cols = line.split('\t');
                 let status = cols.next().unwrap_or("").trim();
-                let path = cols.next_back().unwrap_or("").trim();
+                let path = cols.next_back().unwrap_or("");
                 if path.is_empty() {
                     continue;
                 }
@@ -267,7 +279,7 @@ fn collect_repo_changes(
         for line in name_status.lines() {
             let mut cols = line.split('\t');
             let status = cols.next().unwrap_or("").trim();
-            let path = cols.next_back().unwrap_or("").trim();
+            let path = cols.next_back().unwrap_or("");
             if path.is_empty() || !seen.insert(path.to_string()) {
                 continue;
             }
@@ -280,9 +292,9 @@ fn collect_repo_changes(
     // 2. Untracked new files.
     if let Ok(untracked) = run_git(
         &repo.worktree_path,
-        &["ls-files", "--others", "--exclude-standard"],
+        &["ls-files", "--others", "--exclude-standard", "-z"],
     ) {
-        for rel in untracked.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        for rel in untracked.split('\0').filter(|s| !s.is_empty()) {
             if !seen.insert(rel.to_string()) {
                 continue;
             }
@@ -340,20 +352,25 @@ fn split_unified_diff_by_file(full_diff: &str) -> HashMap<String, String> {
     map
 }
 
+/// NUL-delimited porcelain preserves literal paths (including spaces and ` -> `).
 fn collect_porcelain_flags(worktree_path: &Path) -> HashMap<String, (bool, bool)> {
     let mut map = HashMap::new();
-    let Ok(out) = run_git(worktree_path, &["status", "--porcelain"]) else {
+    let Ok(out) = run_git(worktree_path, &["status", "--porcelain", "-z"]) else {
         return map;
     };
-    for line in out.lines() {
+    let mut fields = out.split('\0');
+    while let Some(line) = fields.next() {
         if line.len() < 4 {
             continue;
         }
         let bytes = line.as_bytes();
         let x = bytes[0];
         let y = bytes[1];
-        let path_part = line[3..].trim();
-        let rel = path_part.rsplit(" -> ").next().unwrap_or(path_part);
+        let rel = &line[3..];
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            // With -z the destination comes first, followed by the old path.
+            fields.next();
+        }
         let staged = x != b' ' && x != b'?';
         let unstaged = y != b' ' || x == b'?';
         map.insert(rel.to_string(), (staged, unstaged));
@@ -408,10 +425,77 @@ fn count_diff_lines(diff: &str) -> (usize, usize) {
     (ins, del)
 }
 
+/// Hash new files without following a symlink outside the worktree.
+fn new_file_fingerprint(path: &Path) -> Option<String> {
+    let meta = path.symlink_metadata().ok()?;
+    let mut hash = Sha256::new();
+    if meta.is_symlink() {
+        hash.update(b"symlink");
+        hash.update(std::fs::read_link(path).ok()?.as_os_str().as_encoded_bytes());
+    } else if meta.is_file() {
+        hash.update(b"file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            hash.update((meta.permissions().mode() & 0o100).to_le_bytes());
+        }
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+    } else {
+        return None;
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
 fn fingerprint_diff(diff: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(diff.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+/// Stage just this literal path, then verify the index rather than trusting a no-op `git add`.
+pub fn stage_review_file(file: &ReviewFileItem) -> Result<()> {
+    let wt = Path::new(&file.worktree_path);
+    let path = file.rel_path.as_str();
+    run_git_locked(wt, &["--literal-pathspecs", "add", "--", path], &[], None)?;
+    let out = run_git(wt, &["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--", path])?;
+    // An ignored path, clean worktree or concurrent edit must not be reported as fully staged.
+    let entry = out.split('\0').next().unwrap_or_default();
+    if !matches!(entry.as_bytes(), [b'M' | b'A' | b'D' | b'R' | b'C' | b'T', b' ', b' ', ..])
+        || entry.get(3..) != Some(path)
+    {
+        return Err(ReviewError::NotFound(format!("未确认文件已完整暂存：{path}")));
+    }
+    Ok(())
+}
+
+/// Save only after any required Git operation succeeds. Return whether this call staged a file.
+pub fn apply_file_review(
+    store: &ReviewStore,
+    workspace_id: &str,
+    req_id: &str,
+    file: &ReviewFileItem,
+    status: FileReviewStatus,
+    auto_stage: bool,
+) -> std::result::Result<bool, String> {
+    let stage = auto_stage && status == FileReviewStatus::Reviewed && file.unstaged;
+    if stage {
+        stage_review_file(file).map_err(|e| format!("暂存失败：{e}"))?;
+    }
+    store.set_file_status(workspace_id, req_id, &file.repo_id, &file.rel_path,
+        &file.diff_fingerprint, status).map_err(|e| {
+        let prefix = if stage { "已暂存，但" } else { "" };
+        format!("{prefix}保存审阅状态失败：{e}")
+    })?;
+    Ok(stage)
 }
 
 /// Stage a selected unified diff patch (hunk or line selection) into the index.
@@ -439,6 +523,97 @@ pub fn unstage_patch(worktree_path: &Path, unified_patch: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Migrate original rows without marking new pending decisions as completed.
+    #[test]
+    fn review_status_migrates_and_expires_on_content_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.db");
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE reviewed_files (
+                workspace_id TEXT, req_id TEXT, repo_id TEXT, file_path TEXT,
+                diff_fingerprint TEXT, reviewed_at TEXT,
+                PRIMARY KEY (workspace_id, req_id, repo_id, file_path)
+            ); INSERT INTO reviewed_files VALUES ('w', 'r', 'ui', 'a', 'fp', 'then');",
+        ).unwrap();
+        let store = ReviewStore::open(&path).unwrap();
+        let key = ("ui".into(), "a".into());
+        let read = || store.load_file_reviews("w", "r").unwrap();
+        assert_eq!(read().status(&key, "fp"), FileReviewStatus::Reviewed);
+        for (status, complete) in [
+            (FileReviewStatus::Pending, false),
+            (FileReviewStatus::Skipped, true),
+            (FileReviewStatus::Reviewed, true),
+            (FileReviewStatus::Unreviewed, false),
+        ] {
+            store.set_file_status("w", "r", "ui", "a", "fp", status).unwrap();
+            assert_eq!(read().status(&key, "fp"), status);
+            assert_eq!(read().status(&key, "changed"), FileReviewStatus::Unreviewed);
+            assert_eq!(store.load_reviewed_map("w", "r").unwrap().contains_key(&key), complete);
+        }
+        assert!(ReviewStore::open(&path).unwrap().load_reviewed_map("w", "r").unwrap().is_empty());
+    }
+
+    /// A blocked index must not turn a pending file green; retry stages only the literal path.
+    #[test]
+    fn review_staging_verifies_index_before_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        run_git(wt, &["init", "-q"]).unwrap();
+        let path = "view[1].vue";
+        let abs = wt.join(path);
+        std::fs::write(&abs, "<template/>\n").unwrap();
+        std::fs::write(wt.join("view1.vue"), "other\n").unwrap();
+        let store = ReviewStore::open_in_memory().unwrap();
+        let file = ReviewFileItem {
+            repo_id: "ui".into(), repo_name: "ui".into(),
+            worktree_path: wt.to_string_lossy().into_owned(), rel_path: path.into(),
+            status_code: "?".into(), staged: false, unstaged: true,
+            insertions: 1, deletions: 0, bucket: ReviewBucket::Tests,
+            risk_reasons: vec![], symbols: vec![], diff_fingerprint: new_file_fingerprint(&abs).unwrap(),
+            reviewed: false, open_annotations: 0, unified_diff: String::new(),
+        };
+        let apply = |status| apply_file_review(&store, "w", "r", &file, status, true);
+        let key = (file.repo_id.clone(), file.rel_path.clone());
+        let status = || store.load_file_reviews("w", "r").unwrap().status(&key, &file.diff_fingerprint);
+        assert!(!apply(FileReviewStatus::Skipped).unwrap());
+        assert!(!apply(FileReviewStatus::Pending).unwrap());
+        assert!(run_git(wt, &["ls-files"]).unwrap().is_empty());
+        let lock = wt.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert!(apply(FileReviewStatus::Reviewed).unwrap_err().contains("暂存失败"));
+        assert_eq!(status(), FileReviewStatus::Pending);
+        std::fs::remove_file(lock).unwrap();
+        assert!(apply(FileReviewStatus::Reviewed).unwrap());
+        assert_eq!(status(), FileReviewStatus::Reviewed);
+        assert_eq!(run_git(wt, &["ls-files", "-z"]).unwrap(), format!("{path}\0"));
+        assert_eq!(new_file_fingerprint(&abs).unwrap(), file.diff_fingerprint);
+        std::fs::write(&abs, "changed\n").unwrap();
+        assert_ne!(new_file_fingerprint(&abs).unwrap(), file.diff_fingerprint);
+    }
+
+    /// A successful exit code from `git add` on a clean tracked file is not a staged diff.
+    #[test]
+    fn review_staging_rejects_clean_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        run_git(wt, &["init", "-q"]).unwrap();
+        std::fs::write(wt.join("a"), "unchanged\n").unwrap();
+        run_git(wt, &["add", "--", "a"]).unwrap();
+        run_git(wt, &["-c", "user.name=test", "-c", "user.email=test@example.com",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "base"]).unwrap();
+        let file = ReviewFileItem {
+            repo_id: "ui".into(), repo_name: "ui".into(),
+            worktree_path: wt.to_string_lossy().into_owned(), rel_path: "a".into(),
+            status_code: "M".into(), staged: false, unstaged: true,
+            insertions: 1, deletions: 0, bucket: ReviewBucket::Tests,
+            risk_reasons: vec![], symbols: vec![], diff_fingerprint: "stale".into(),
+            reviewed: false, open_annotations: 0, unified_diff: String::new(),
+        };
+        let store = ReviewStore::open_in_memory().unwrap();
+        assert!(apply_file_review(&store, "w", "r", &file, FileReviewStatus::Reviewed, true).is_err());
+        assert!(store.load_reviewed_map("w", "r").unwrap().is_empty());
+    }
 
     #[test]
     fn classifies_flyway_locks_contracts_and_tests_accurately() {
@@ -495,6 +670,7 @@ mod tests {
             filtered_local_files: 0,
             total_files: 2,
             reviewed_files: 0,
+            file_reviews: FileReviews::default(),
             total_insertions: 10,
             total_deletions: 0,
             groups: vec![ReviewGroup {

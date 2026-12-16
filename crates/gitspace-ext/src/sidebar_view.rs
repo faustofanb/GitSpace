@@ -675,7 +675,7 @@ impl WorkspaceSidebarView {
 
         let win_bd_cfg = win.clone();
         items.push(
-            HostedMenuItem::action(HostedAction::new("背景与界面布局设置…", move |cx| {
+            HostedMenuItem::action(HostedAction::new("外观与布局…", move |cx| {
                 if let Ok(scid) = extension_id().contribution(SETTINGS_APPEARANCE_PAGE) {
                     let _ = win_bd_cfg.open_settings_at(SettingsTarget::Extension(scid), cx);
                 }
@@ -699,7 +699,7 @@ impl WorkspaceSidebarView {
 
         let win_cfg = win.clone();
         items.push(
-            HostedMenuItem::action(HostedAction::new("聚合工作区与软件设置…", move |cx| {
+            HostedMenuItem::action(HostedAction::new("工作区与应用…", move |cx| {
                 if let Ok(scid) = extension_id().contribution(SETTINGS_PAGE) {
                     let _ = win_cfg.open_settings_at(SettingsTarget::Extension(scid), cx);
                 }

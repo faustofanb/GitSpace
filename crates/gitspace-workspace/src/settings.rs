@@ -307,10 +307,46 @@ impl CommandRunTarget {
 pub struct CommandPreset {
     pub label: String,
     pub command: String,
+    /// Empty follows the current worktree/repository; relative paths use it as their base.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub working_dir: String,
     #[serde(default)]
     pub target: CommandRunTarget,
     #[serde(default)]
     pub pinned: bool,
+}
+
+/// Resolve without shell expansion or falling back when the explicit path is missing.
+/// Callers validate the result at launch, not while rendering the presets.
+pub fn command_directory(base: &Path, binding: &str) -> PathBuf {
+    let path = binding.trim();
+    if path.is_empty() {
+        return base.to_owned();
+    }
+    if path == "~" || path.starts_with("~/") {
+        return std::env::home_dir()
+            .map(|home| home.join(path[1..].trim_start_matches('/')))
+            .unwrap_or_default();
+    }
+    base.join(path)
+}
+
+/// Old unbound history entries remain JSON strings; a bound entry also retains its folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RecentCommand {
+    Unbound(String),
+    Bound { command: String, working_dir: String },
+}
+
+impl RecentCommand {
+    /// Return editable values; don't turn implicit directories into fixed paths.
+    pub fn parts(&self) -> (&str, &str) {
+        match self {
+            Self::Unbound(command) => (command, ""),
+            Self::Bound { command, working_dir } => (command, working_dir),
+        }
+    }
 }
 
 /// Storage scope of a resolved command preset.
@@ -347,6 +383,9 @@ pub struct ResolvedCommandPreset {
 pub struct CompoundCommandStep {
     pub repo_id: String,
     pub command: String,
+    /// Preserve the preset binding, even if the group runs in another requirement.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub working_dir: String,
     #[serde(default)]
     pub target: CommandRunTarget,
 }
@@ -380,9 +419,14 @@ pub struct WorkflowConfigRule {
     pub auto_run_setup_commands: bool,
     /// Automatically include legacy read-only `.praxis/workspace.db` requirements alongside native workflow records.
     pub merge_legacy_praxis_records: bool,
+    /// Literal initial description for the new requirement form; empty disables prefill.
+    pub requirement_template: String,
+    /// Literal initial body for the new knowledge document form; never a file path.
+    pub document_template: String,
 }
 
 impl Default for WorkflowConfigRule {
+    /// Preserve the original workflow, with both templates opt-in.
     fn default() -> Self {
         Self {
             req_id_prefix: "REQ-".to_string(),
@@ -392,7 +436,44 @@ impl Default for WorkflowConfigRule {
             auto_sync_template_before_create: false,
             auto_run_setup_commands: true,
             merge_legacy_praxis_records: true,
+            requirement_template: String::new(),
+            document_template: String::new(),
         }
+    }
+}
+
+impl WorkflowConfigRule {
+    /// Supply a literal template only when opening an empty form, never on render or submit.
+    pub fn prefill<'a>(template: &'a str, draft: &str) -> Option<&'a str> {
+        (draft.trim().is_empty() && !template.trim().is_empty()).then_some(template)
+    }
+
+    /// Check the shared path/Git naming contract before saving a new workflow rule.
+    pub fn validate_naming(&self) -> Result<(), &'static str> {
+        let invalid = |s: &str| {
+            s.contains("..")
+                || s.contains("@{")
+                || s.chars().any(|c| c.is_control() || c.is_whitespace() || "\\:*?\"<>|~^[".contains(c))
+        };
+        let id = self.req_id_prefix.as_str();
+        if id.is_empty() || id.starts_with(['.', '-']) || id.contains('/') || invalid(id) {
+            return Err("需求编号前缀不能为空、以点或短横线开头，或包含空格、路径及 Git 禁用字符");
+        }
+        // The scanner splits once; the generated date and sequence already use digits and '-'.
+        let delim = self.slug_delimiter.as_str();
+        if delim.is_empty() || delim == "-" || id.contains(delim) || invalid(delim)
+            || delim.contains('/') || delim.chars().any(|c| c.is_ascii_digit())
+        {
+            return Err("请使用与需求编号不冲突的分隔符，如 __ 或 --，不能含数字、空格或路径符");
+        }
+        // A trailing slash is valid: the requirement ID becomes the final branch component.
+        let branch = format!("{}{id}20000101-001{delim}示例", self.branch_prefix);
+        if branch.starts_with('-') || invalid(&branch) || branch.split('/').any(|part| {
+            part.is_empty() || part.starts_with('.') || part.ends_with(".lock")
+        }) {
+            return Err("分支前缀不符合 Git 命名规则，请使用如 feature/ 的前缀或留空");
+        }
+        Ok(())
     }
 }
 
@@ -1037,7 +1118,7 @@ pub struct GitSpaceSettings {
     /// Per-repository dedicated command presets keyed by `"<ws_id>/<repo_id>"` (e.g. `"aotu/backend"`).
     pub repo_id_command_presets: BTreeMap<String, Vec<CommandPreset>>,
     /// Most-recently executed custom commands (capped at 12, persisted across restarts).
-    pub recent_commands: Vec<String>,
+    pub recent_commands: Vec<RecentCommand>,
     /// Multi-repository compound command groups keyed by `workspace_id`.
     pub compound_commands: BTreeMap<String, Vec<CompoundCommandGroup>>,
     /// Optional per-repo-kind default editor overrides (e.g. `java-maven` -> `IntelliJ IDEA`, `pnpm-uniapp` -> `HBuilderX`).
@@ -1133,12 +1214,14 @@ impl Default for GitSpaceSettings {
                 CommandPreset {
                     label: "Maven 极速安装 (-T 4)".to_string(),
                     command: "mvn -B -T 4 clean install -DskipTests -Dmaven.test.skip=true".to_string(),
+                    working_dir: String::new(),
                     target: CommandRunTarget::Embedded,
                     pinned: true,
                 },
                 CommandPreset {
                     label: "Maven 快速编译校验".to_string(),
                     command: "mvn -q -DskipTests compile".to_string(),
+                    working_dir: String::new(),
                     target: CommandRunTarget::Embedded,
                     pinned: false,
                 },
@@ -1150,18 +1233,21 @@ impl Default for GitSpaceSettings {
                 CommandPreset {
                     label: "启动前端 (pnpm dev)".to_string(),
                     command: "pnpm dev".to_string(),
+                    working_dir: String::new(),
                     target: CommandRunTarget::Embedded,
                     pinned: true,
                 },
                 CommandPreset {
                     label: "离线安装依赖".to_string(),
                     command: "pnpm install --offline --frozen-lockfile".to_string(),
+                    working_dir: String::new(),
                     target: CommandRunTarget::Embedded,
                     pinned: false,
                 },
                 CommandPreset {
                     label: "前端打包构建".to_string(),
                     command: "pnpm build".to_string(),
+                    working_dir: String::new(),
                     target: CommandRunTarget::Embedded,
                     pinned: false,
                 },
@@ -1173,12 +1259,14 @@ impl Default for GitSpaceSettings {
                 CommandPreset {
                     label: "启动 H5 调试 (pnpm dev:h5)".to_string(),
                     command: "pnpm dev:h5".to_string(),
+                    working_dir: String::new(),
                     target: CommandRunTarget::Embedded,
                     pinned: true,
                 },
                 CommandPreset {
                     label: "离线安装依赖".to_string(),
                     command: "pnpm install --offline --frozen-lockfile".to_string(),
+                    working_dir: String::new(),
                     target: CommandRunTarget::Embedded,
                     pinned: false,
                 },
@@ -1190,12 +1278,14 @@ impl Default for GitSpaceSettings {
                 CommandPreset {
                     label: "启动可视化大屏 (pnpm dev)".to_string(),
                     command: "pnpm dev".to_string(),
+                    working_dir: String::new(),
                     target: CommandRunTarget::Embedded,
                     pinned: true,
                 },
                 CommandPreset {
                     label: "离线安装依赖".to_string(),
                     command: "pnpm install --offline --frozen-lockfile".to_string(),
+                    working_dir: String::new(),
                     target: CommandRunTarget::Embedded,
                     pinned: false,
                 },
@@ -1355,14 +1445,14 @@ impl GitSpaceSettings {
         setup_commands: &[String],
     ) -> Vec<ResolvedCommandPreset> {
         let mut out: Vec<ResolvedCommandPreset> = Vec::new();
-        let mut seen_cmds: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_cmds = std::collections::HashSet::new();
 
         if let (Some(ws), Some(rid)) = (workspace_id, repo_id) {
             let key = Self::repo_preset_key(ws, rid);
             if let Some(list) = self.repo_id_command_presets.get(&key) {
                 for (idx, p) in list.iter().enumerate() {
                     let cmd = p.command.trim();
-                    if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
+                    if !cmd.is_empty() && seen_cmds.insert((cmd, p.working_dir.trim())) {
                         out.push(ResolvedCommandPreset {
                             scope: CommandPresetScope::Repo(key.clone()),
                             index: Some(idx),
@@ -1375,7 +1465,7 @@ impl GitSpaceSettings {
         if let Some(list) = self.repo_command_presets.get(repo_kind) {
             for (idx, p) in list.iter().enumerate() {
                 let cmd = p.command.trim();
-                if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
+                if !cmd.is_empty() && seen_cmds.insert((cmd, p.working_dir.trim())) {
                     out.push(ResolvedCommandPreset {
                         scope: CommandPresetScope::Stack(repo_kind.to_string()),
                         index: Some(idx),
@@ -1388,7 +1478,7 @@ impl GitSpaceSettings {
             if let Some(list) = self.repo_command_presets.get("default") {
                 for (idx, p) in list.iter().enumerate() {
                     let cmd = p.command.trim();
-                    if !cmd.is_empty() && seen_cmds.insert(cmd.to_string()) {
+                    if !cmd.is_empty() && seen_cmds.insert((cmd, p.working_dir.trim())) {
                         out.push(ResolvedCommandPreset {
                             scope: CommandPresetScope::Stack("default".to_string()),
                             index: Some(idx),
@@ -1400,13 +1490,14 @@ impl GitSpaceSettings {
         }
         for cmd in typecheck_commands {
             let trimmed = cmd.trim();
-            if !trimmed.is_empty() && seen_cmds.insert(trimmed.to_string()) {
+            if !trimmed.is_empty() && seen_cmds.insert((trimmed, "")) {
                 out.push(ResolvedCommandPreset {
                     scope: CommandPresetScope::Manifest,
                     index: None,
                     preset: CommandPreset {
                         label: format!("项目校验 · {}", trimmed.chars().take(20).collect::<String>()),
                         command: trimmed.to_string(),
+                        working_dir: String::new(),
                         target: CommandRunTarget::Embedded,
                         pinned: false,
                     },
@@ -1415,13 +1506,14 @@ impl GitSpaceSettings {
         }
         for cmd in setup_commands {
             let trimmed = cmd.trim();
-            if !trimmed.is_empty() && seen_cmds.insert(trimmed.to_string()) {
+            if !trimmed.is_empty() && seen_cmds.insert((trimmed, "")) {
                 out.push(ResolvedCommandPreset {
                     scope: CommandPresetScope::Manifest,
                     index: None,
                     preset: CommandPreset {
                         label: format!("环境初始化 · {}", trimmed.chars().take(18).collect::<String>()),
                         command: trimmed.to_string(),
+                        working_dir: String::new(),
                         target: CommandRunTarget::Embedded,
                         pinned: false,
                     },
@@ -1448,6 +1540,61 @@ impl GitSpaceSettings {
             .collect()
     }
 
+    /// Guard actions from a menu or editor that predates another window's changes.
+    pub fn ensure_command_current(
+        &self,
+        scope: &CommandPresetScope,
+        index: usize,
+        expected: &CommandPreset,
+    ) -> std::io::Result<()> {
+        let list = match scope {
+            CommandPresetScope::Repo(key) => self.repo_id_command_presets.get(key),
+            CommandPresetScope::Stack(key) => self.repo_command_presets.get(key),
+            CommandPresetScope::Manifest => None,
+        };
+        if list.and_then(|items| items.get(index)) != Some(expected) {
+            return Err(std::io::Error::other("命令已变动，请重新编辑"));
+        }
+        Ok(())
+    }
+
+    /// Validate source and destination before moving a command between scopes.
+    pub fn save_command_edit(
+        &mut self,
+        scope: &CommandPresetScope,
+        editing: Option<&(CommandPresetScope, usize, CommandPreset)>,
+        mut preset: CommandPreset,
+    ) -> std::io::Result<()> {
+        let list = match scope {
+            CommandPresetScope::Repo(key) => self.repo_id_command_presets.get(key),
+            CommandPresetScope::Stack(key) => self.repo_command_presets.get(key),
+            CommandPresetScope::Manifest => return Err(std::io::Error::other("项目清单只读")),
+        };
+        if preset.command.trim().is_empty() || preset.command.chars().any(char::is_control)
+            || preset.label.chars().any(char::is_control)
+            || preset.working_dir.chars().any(char::is_control)
+        {
+            return Err(std::io::Error::other("请输入单行命令，路径不能含控制字符"));
+        }
+        let mut index = None;
+        if let Some((old_scope, i, old)) = editing {
+            self.ensure_command_current(old_scope, *i, old)?;
+            preset.pinned = old.pinned;
+            index = (scope == old_scope).then_some(*i);
+        }
+        if list.is_some_and(|l| l.iter().enumerate().any(|(i, p)| {
+            Some(i) != index && p.command.trim() == preset.command.trim()
+                && p.working_dir.trim() == preset.working_dir.trim()
+        })) {
+            return Err(std::io::Error::other("此目录已有相同命令，请直接编辑"));
+        }
+        if let Some((old_scope, i, _)) = editing && old_scope != scope {
+            self.remove_command_preset(old_scope, *i);
+        }
+        self.upsert_command_preset(scope, index, preset);
+        Ok(())
+    }
+
     /// Add or update a command preset in the chosen scope (`Repo` or `Stack`).
     pub fn upsert_command_preset(
         &mut self,
@@ -1466,7 +1613,9 @@ impl GitSpaceSettings {
                 return;
             }
         }
-        if let Some(existing) = map.iter_mut().find(|p| p.command.trim() == preset.command.trim()) {
+        if let Some(existing) = map.iter_mut().find(|p| {
+            p.command.trim() == preset.command.trim() && p.working_dir.trim() == preset.working_dir.trim()
+        }) {
             *existing = preset;
         } else {
             map.push(preset);
@@ -1501,12 +1650,23 @@ impl GitSpaceSettings {
 
     /// Record a command into persisted recent history (deduplicated MRU, max 12 items).
     pub fn record_recent_command(&mut self, cmd: &str) {
+        self.record_recent_command_in(cmd, "");
+    }
+
+    /// Deduplicate only exact command-and-directory pairs.
+    pub fn record_recent_command_in(&mut self, cmd: &str, working_dir: &str) {
         let trimmed = cmd.trim();
         if trimmed.is_empty() {
             return;
         }
-        self.recent_commands.retain(|c| c != trimmed);
-        self.recent_commands.insert(0, trimmed.to_string());
+        let dir = working_dir.trim();
+        self.recent_commands.retain(|c| c.parts() != (trimmed, dir));
+        let entry = if dir.is_empty() {
+            RecentCommand::Unbound(trimmed.into())
+        } else {
+            RecentCommand::Bound { command: trimmed.into(), working_dir: dir.into() }
+        };
+        self.recent_commands.insert(0, entry);
         self.recent_commands.truncate(12);
     }
 
@@ -1526,15 +1686,15 @@ impl GitSpaceSettings {
         &self,
         workspace_id: &str,
         repos: &[(String, String)],
-        override_repo: Option<(&str, &str)>,
+        override_repo: Option<(&str, &str, &str)>,
         default_target: CommandRunTarget,
     ) -> CompoundCommandGroup {
         let mut steps = Vec::new();
         let mut names = Vec::new();
         for (repo_id, repo_kind) in repos {
-            let cmd = if let Some((ov_repo, ov_cmd)) = override_repo {
+            let cmd = if let Some((ov_repo, ov_cmd, dir)) = override_repo {
                 if ov_repo == repo_id && !ov_cmd.trim().is_empty() {
-                    Some((ov_cmd.trim().to_string(), default_target))
+                    Some((ov_cmd.trim().to_string(), default_target, dir.trim().to_string()))
                 } else {
                     None
                 }
@@ -1545,14 +1705,15 @@ impl GitSpaceSettings {
                 self.resolve_commands_for_repo(Some(workspace_id), Some(repo_id), repo_kind, &[], &[])
                     .into_iter()
                     .next()
-                    .map(|r| (r.preset.command, r.preset.target))
+                    .map(|r| (r.preset.command, r.preset.target, r.preset.working_dir))
             });
 
-            if let Some((command, target)) = cmd {
+            if let Some((command, target, working_dir)) = cmd {
                 names.push(repo_id.clone());
                 steps.push(CompoundCommandStep {
                     repo_id: repo_id.clone(),
                     command,
+                    working_dir,
                     target,
                 });
             }
@@ -1713,5 +1874,63 @@ impl GitSpaceSettings {
     /// Persist settings to the default per-user location.
     pub fn save_default(&self) -> std::io::Result<()> {
         self.save_to(&Self::default_path())
+    }
+}
+
+#[cfg(test)]
+mod workflow_rule_tests {
+    use super::*;
+
+    /// Old profiles must retain their naming rules without enabling a template.
+    #[test]
+    fn old_workflow_settings_accept_and_round_trip_multiline_templates() {
+        let mut rule: WorkflowConfigRule = serde_json::from_str(
+            r#"{"req_id_prefix":"BUG-","auto_run_setup_commands":false}"#,
+        )
+        .unwrap();
+        assert_eq!(rule.req_id_prefix, "BUG-");
+        assert!(!rule.auto_run_setup_commands);
+        assert_eq!(rule.slug_delimiter, "__");
+        assert!(rule.requirement_template.is_empty());
+        assert!(rule.document_template.is_empty());
+
+        rule.requirement_template = "背景：\n\n验收：\n".into();
+        rule.document_template = "# 标题\n\n    示例\n".into();
+        let json = serde_json::to_string(&rule).unwrap();
+        assert_eq!(serde_json::from_str::<WorkflowConfigRule>(&json).unwrap(), rule);
+    }
+
+    /// Reopening a form never overwrites the user's draft or trims Markdown indentation.
+    #[test]
+    fn workflow_prefill_only_targets_blank_bodies() {
+        let body = "    原样保留\n\n";
+        assert_eq!(WorkflowConfigRule::prefill(body, " \n"), Some(body));
+        assert_eq!(WorkflowConfigRule::prefill(body, "草稿"), None);
+        assert_eq!(WorkflowConfigRule::prefill(" \t\n", ""), None);
+    }
+
+    /// The scanner splits at the first delimiter, and a slug also becomes a path and Git ref.
+    #[test]
+    fn workflow_naming_rejects_invalid_or_ambiguous_components() {
+        let mut rule = WorkflowConfigRule::default();
+        assert!(rule.validate_naming().is_ok());
+        for prefix in ["", "../../", ".hidden", "-flag", "BAD ID", "REQ__"] {
+            rule.req_id_prefix = prefix.into();
+            assert!(rule.validate_naming().is_err(), "{prefix}");
+        }
+        rule.req_id_prefix = "任务-".into();
+        for delimiter in ["", "-", "/", "..", "1", " "] {
+            rule.slug_delimiter = delimiter.into();
+            assert!(rule.validate_naming().is_err(), "{delimiter}");
+        }
+        rule.slug_delimiter = "--".into();
+        for prefix in ["/", "../", "-b/", "bug//", "a@{b/", "bad.lock/", "a?", "dev/.git/"] {
+            rule.branch_prefix = prefix.into();
+            assert!(rule.validate_naming().is_err(), "{prefix}");
+        }
+        for prefix in ["", "版本/迭代/", "feature-"] {
+            rule.branch_prefix = prefix.into();
+            assert!(rule.validate_naming().is_ok());
+        }
     }
 }

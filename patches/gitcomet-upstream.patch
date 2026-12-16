@@ -4607,17 +4607,21 @@ index a86b891..3631a3e 100644
  
      /// Batches a pass over the visible rows' source-backed text.
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/collapsed_projection.rs b/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/collapsed_projection.rs
-index 014266d..bc1e026 100644
+index 014266d..fd123e9 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/collapsed_projection.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panes/diff/diff_cache/collapsed_projection.rs
-@@ -124,13 +124,19 @@ impl DiffRenderer {
+@@ -124,15 +124,24 @@ impl DiffRenderer {
          }
      }
  
++    /// Use file change blocks when a patch cannot describe the displayed rows.
 +    pub(super) fn uses_synthetic_collapsed_hunks(&self) -> bool {
 +        self.has_large_file_text_diff()
 +            || self.structural_diff_active()
 +            || !self.rendered_patch_diff_cache_is_current()
++            // Text snapshots have current cache metadata but never load a patch.
++            || (self.diff_source_id() == Some(DiffSourceId::Snapshot)
++                && matches!(self.rendered_patch_diff_loadable(), Some(Loadable::NotLoaded)))
 +    }
 +
      pub(super) fn ensure_collapsed_diff_hunks_initialized(&mut self) {
@@ -4627,11 +4631,14 @@ index 014266d..bc1e026 100644
          }
  
 -        if self.has_large_file_text_diff() || self.structural_diff_active() {
+-            // The Git patch addresses pointer lines. Build payload hunks from
+-            // the content diff, with the usual three lines of context.
 +        if self.uses_synthetic_collapsed_hunks() {
-             // The Git patch addresses pointer lines. Build payload hunks from
-             // the content diff, with the usual three lines of context.
++            // Build hunks from the content diff with the usual three lines of context.
              let blocks = match self.diff_view {
-@@ -608,7 +614,7 @@ impl DiffRenderer {
+                 DiffViewMode::Inline => self
+                     .file_diff_inline_row_provider
+@@ -608,7 +617,7 @@ impl DiffRenderer {
                  .min(total_rows.saturating_sub(hunk.base_row_end_exclusive))
                  > 0
          };
@@ -5206,10 +5213,18 @@ index deb26f3..fd3b54a 100644
          let page = LogPage {
              commits,
 diff --git a/crates/gitcomet-ui-gpui/src/view/panes/history/tests/base_cache.rs b/crates/gitcomet-ui-gpui/src/view/panes/history/tests/base_cache.rs
-index 076b4bb..50642ba 100644
+index 076b4bb..3a26cbb 100644
 --- a/crates/gitcomet-ui-gpui/src/view/panes/history/tests/base_cache.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/panes/history/tests/base_cache.rs
-@@ -50,6 +50,7 @@ fn author_run_base(commits: Vec<Commit>) -> (HistoryBaseCache, LogPage) {
+@@ -2,6 +2,7 @@ use super::*;
+ 
+ #[test]
+ fn a_focused_walk_does_not_infer_detached_head_from_its_first_commit() {
++    use crate::view::caches::build_history_visible_indices;
+     use gitcomet_core::domain::{HistoryFocus, HistoryFocusSet};
+ 
+     let commits = vec![commit("feature", &["base"], "feature tip")];
+@@ -50,6 +51,7 @@ fn author_run_base(commits: Vec<Commit>) -> (HistoryBaseCache, LogPage) {
              remote_branches: Default::default(),
              stashes_rev: 0,
              line_tips: Default::default(),
@@ -5217,7 +5232,7 @@ index 076b4bb..50642ba 100644
          },
          &page,
          AppTheme::gitcomet_dark(),
-@@ -216,6 +217,7 @@ fn the_base_cache_indexes_every_visible_commit_by_id() {
+@@ -216,6 +218,7 @@ fn the_base_cache_indexes_every_visible_commit_by_id() {
              remote_branches: Default::default(),
              stashes_rev: 0,
              line_tips: Default::default(),
@@ -10871,7 +10886,7 @@ index 7583c0b..033487b 100644
              self.native_window_title.clone_from(&title);
              let window_handle = self.window_handle;
 diff --git a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
-index 9ad0c02..64ae71d 100644
+index 9ad0c02..1d4121d 100644
 --- a/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
 +++ b/crates/gitcomet-ui-gpui/src/view/terminal_panel.rs
 @@ -119,8 +119,15 @@ impl GitCometView {
@@ -10914,7 +10929,18 @@ index 9ad0c02..64ae71d 100644
              action_bar.update(cx, |bar, cx| bar.set_open_terminal_repo_ids(repo_ids, cx));
              popover_host.update(cx, |host, cx| host.dismiss_stale_terminal_menu(cx));
          });
-@@ -1231,6 +1246,7 @@ impl GitCometView {
+@@ -328,6 +343,10 @@ impl GitCometView {
+ 
+         let viewport = cx.new(|cx| {
+             TerminalViewportView::new(focus_handle.clone(), term_lock, pty_sender.clone(), cx)
++                .with_web_links(
++                    self.tooltip_host.downgrade(),
++                    super::platform_open::open_url_later,
++                )
+         });
+ 
+         Some(TerminalInstance {
+@@ -1231,6 +1250,7 @@ impl GitCometView {
          for (i, title) in tabs.iter().enumerate() {
              let is_active = i == active_index;
              let text_color = components::panel_tab_text_color(theme, is_active);
@@ -10922,7 +10948,7 @@ index 9ad0c02..64ae71d 100644
  
              let close = components::on_nested_control_click(
                  components::panel_tab_close(("terminal_tab_close", i), theme, ui_scale, text_color),
-@@ -1245,9 +1261,10 @@ impl GitCometView {
+@@ -1245,9 +1265,10 @@ impl GitCometView {
                  theme,
                  ui_scale,
                  "icons/terminal.svg",
@@ -10934,7 +10960,7 @@ index 9ad0c02..64ae71d 100644
              .child(close)
              .gitcomet_tooltip(theme, title.clone())
              .on_activate(
-@@ -1275,7 +1292,7 @@ impl GitCometView {
+@@ -1275,7 +1296,7 @@ impl GitCometView {
                  theme.colors.foreground.primary,
                  ui_scale.px(12.0),
              ))
@@ -10943,7 +10969,7 @@ index 9ad0c02..64ae71d 100644
              .on_activate(
                  false,
                  controls::ControlActivation::Action,
-@@ -1322,13 +1339,11 @@ impl GitCometView {
+@@ -1322,13 +1343,11 @@ impl GitCometView {
                              div()
                                  .text_size(theme.ui_text(11.0))
                                  .text_color(theme.colors.foreground.primary)
@@ -10959,7 +10985,7 @@ index 9ad0c02..64ae71d 100644
                          ),
                  )
              })
-@@ -1343,7 +1358,7 @@ impl GitCometView {
+@@ -1343,7 +1362,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_open_external",
                              "icons/open_external.svg",
@@ -10968,7 +10994,7 @@ index 9ad0c02..64ae71d 100644
                              false,
                          )
                          .on_activate(
-@@ -1358,7 +1373,7 @@ impl GitCometView {
+@@ -1358,7 +1377,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_clear",
                              "icons/broom.svg",
@@ -10977,7 +11003,7 @@ index 9ad0c02..64ae71d 100644
                              clear_session.is_none(),
                          )
                          .debug_selector(|| "terminal_clear".to_string())
-@@ -1387,7 +1402,7 @@ impl GitCometView {
+@@ -1387,7 +1406,7 @@ impl GitCometView {
                          icon_btn(
                              "terminal_close",
                              "icons/generic_close.svg",
@@ -10986,7 +11012,7 @@ index 9ad0c02..64ae71d 100644
                              false,
                          )
                          .on_activate(
-@@ -1419,7 +1434,11 @@ impl GitCometView {
+@@ -1419,7 +1438,11 @@ impl GitCometView {
                      .repos
                      .iter()
                      .find(|r| r.id == repo_id)
@@ -10999,7 +11025,7 @@ index 9ad0c02..64ae71d 100644
              });
          if let Some(wd) = workdir {
              self.open_external_terminal_at(repo_id, wd, cx);
-@@ -1761,6 +1780,38 @@ fn terminate_terminal_process_group(child_pid: Option<u32>) {
+@@ -1761,6 +1784,38 @@ fn terminate_terminal_process_group(child_pid: Option<u32>) {
  #[cfg(not(unix))]
  fn terminate_terminal_process_group(_child_pid: Option<u32>) {}
  
@@ -11081,6 +11107,83 @@ index de1aa7c..8c2c843 100644
                  }
              }
          }
+diff --git a/crates/gitcomet-ui-gpui/src/view/tests/hosted_panes.rs b/crates/gitcomet-ui-gpui/src/view/tests/hosted_panes.rs
+index 8210208..cdb7dac 100644
+--- a/crates/gitcomet-ui-gpui/src/view/tests/hosted_panes.rs
++++ b/crates/gitcomet-ui-gpui/src/view/tests/hosted_panes.rs
+@@ -2557,6 +2557,72 @@ fn snapshot_panes_diff_texts_without_a_repository(cx: &mut gpui::TestAppContext)
+     assert_eq!(rows_with(cx, &pane, "two"), 1);
+ }
+ 
++/// Review snapshots supply both sides of a Vue file, but no Git hunk headers.
++#[gpui::test]
++fn vue_text_snapshot_collapses_unchanged_lines_in_both_layouts(cx: &mut gpui::TestAppContext) {
++    use gitcomet_core::diff_engine::DiffEngine;
++    use gitcomet_extension_api::DiffLayout;
++
++    install_example(cx);
++    let (store, events) = AppStore::new_test(Arc::new(TestBackend));
++    let (root, app_cx) =
++        cx.add_window_view(|window, cx| GitCometView::new(store, events, None, window, cx));
++    let old = "<template>
++  <main>
++    <header>
++      <nav />
++    </header>
++    <section>
++      <h1>Before</h1>
++      <hr />
++      <p>Body</p>
++    </section>
++    <footer />
++  </main>
++</template>
++";
++    let pane = app_cx.update(|_, app| {
++        let host = root.read(app).extension_window.as_ref().unwrap().host();
++        host.create_snapshot_pane(
++            DiffSnapshot::new("Title.vue", old, old.replace("Before", "After")),
++            DiffPaneOptions {
++                engine_override: Some(DiffEngine::LineByLine),
++                ..Default::default()
++            },
++            app,
++        )
++        .unwrap()
++    });
++    let any = pane.view();
++    let (_holder, cx) = cx.add_window_view(move |_, _| PaneHolder(any));
++    cx.run_until_parked();
++    crate::view::test_support::redraw(cx);
++    cx.run_until_parked();
++    let renderer = hosted_renderer(cx, &pane);
++    for layout in [DiffLayout::Inline, DiffLayout::Split] {
++        cx.update(|_, app| pane.set_layout(layout, app));
++        for (mode, expected) in [
++            (DiffContentMode::Collapsed, 4u32..=10),
++            (DiffContentMode::Full, 1..=13),
++        ] {
++            cx.update(|_, app| {
++                renderer.update(app, |pane, cx| {
++                    pane.set_diff_content_mode_and_persist(mode, cx)
++                });
++            });
++            cx.run_until_parked();
++            crate::view::test_support::redraw(cx);
++            cx.update(|_, app| {
++                let pane = renderer.read(app);
++                let lines = (0..pane.diff_visible_len())
++                    .filter_map(|row| pane.hosted_line_numbers(row).1)
++                    .collect::<Vec<_>>();
++                assert_eq!(lines, expected.collect::<Vec<_>>(), "{layout:?} {mode:?}");
++            });
++        }
++    }
++}
++
+ #[gpui::test]
+ fn hosted_raw_bytes_finish_across_metadata_updates_and_reject_replaced_content(
+     cx: &mut gpui::TestAppContext,
 diff --git a/crates/gitcomet-ui-kit/Cargo.toml b/crates/gitcomet-ui-kit/Cargo.toml
 index 64eb308..d2cd54b 100644
 --- a/crates/gitcomet-ui-kit/Cargo.toml
@@ -11975,10 +12078,311 @@ index 92a6478..ceb4f7c 100644
  fn build_row_does_not_reserve_per_column_for_runs_and_backgrounds() {
      // `terminal_panel` stores both vecs on the cached row, so anything
 diff --git a/crates/gitcomet-ui-terminal/src/viewport.rs b/crates/gitcomet-ui-terminal/src/viewport.rs
-index 1037983..4fa07d3 100644
+index 1037983..a3344d3 100644
 --- a/crates/gitcomet-ui-terminal/src/viewport.rs
 +++ b/crates/gitcomet-ui-terminal/src/viewport.rs
-@@ -1842,9 +1842,56 @@ impl Render for TerminalViewportView {
+@@ -14,8 +14,12 @@ use crate::painting::{
+ use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
+ use alacritty_terminal::index::{Column, Line};
+ use alacritty_terminal::term::cell::{Cell as AlacCell, Flags};
+-use gitcomet_ui_kit::text_selection::{SelectionUnit, UnitAnchor};
++use gitcomet_ui_kit::click::SubtargetClick;
++use gitcomet_ui_kit::text_selection::{
++    MessageLinkKind, SelectionUnit, UnitAnchor, commit_message_link_ranges,
++};
+ use gitcomet_ui_kit::theme::{AppTheme, ThemeGeneration};
++use gitcomet_ui_kit::tooltip_host::TooltipHost;
+ use gitcomet_ui_kit::{Scrollbar, ScrollbarAxis, ScrollbarDriver};
+ use gpui::prelude::*;
+ use gpui::{
+@@ -81,6 +85,7 @@ pub(crate) struct TerminalRenderCache {
+     pub(crate) rows: Vec<TerminalCachedRow>,
+ }
+ 
++/// Interactive terminal grid, backed by the PTY and the latest painted snapshot.
+ pub struct TerminalViewportView {
+     /// The theme the layout and row caches were built under.
+     theme: AppTheme,
+@@ -103,6 +108,11 @@ pub struct TerminalViewportView {
+     pub(crate) paint_retry_scheduled: bool,
+     pub last_content: Option<crate::backend::TerminalContent>,
+     pub viewport_bounds: Option<Bounds<Pixels>>,
++    /// The host owns platform URL launching. Standalone viewports opt in explicitly.
++    open_link: Option<fn(&str, &mut App)>,
++    link_click: SubtargetClick<(TerminalGridPoint, String)>,
++    link_tooltip: Option<WeakEntity<TooltipHost>>,
++    hovered_link: Option<gpui::SharedString>,
+     pub(crate) pressed_mouse_button: Option<gpui::MouseButton>,
+     /// Last grid cell reported to the PTY for mouse-motion tracking. Used to
+     /// dedupe motion reports so a TUI in any-event mode (1003) receives at most
+@@ -324,6 +334,7 @@ impl Element for TerminalSelectionTracker {
+                 return;
+             }
+             view_for_move.update(cx, |this, cx| {
++                this.link_click.moved(event);
+                 if !this.selecting {
+                     return;
+                 }
+@@ -414,6 +425,10 @@ impl TerminalViewportView {
+             paint_retry_scheduled: false,
+             last_content: None,
+             viewport_bounds: None,
++            open_link: None,
++            link_click: SubtargetClick::default(),
++            link_tooltip: None,
++            hovered_link: None,
+             pressed_mouse_button: None,
+             last_motion_cell: None,
+             was_focused: false,
+@@ -430,6 +445,17 @@ impl TerminalViewportView {
+         }
+     }
+ 
++    /// Route terminal web links through the host's tooltip and deferred platform opener.
++    pub fn with_web_links(
++        mut self,
++        tooltip: WeakEntity<TooltipHost>,
++        open: fn(&str, &mut App),
++    ) -> Self {
++        self.open_link = Some(open);
++        self.link_tooltip = Some(tooltip);
++        self
++    }
++
+     pub fn invalidate_layout(&mut self, cx: &mut gpui::Context<Self>) {
+         self.layout_cache = None;
+         self.render_cache = TerminalRenderCache::default();
+@@ -474,7 +500,10 @@ impl TerminalViewportView {
+             >= TERMINAL_CARET_BLINK_TIMEOUT_MS
+     }
+ 
++    /// Cancel transient pointer interactions when focus leaves this terminal.
+     fn reset_focus(&mut self, cx: &mut gpui::Context<Self>) {
++        self.link_click = SubtargetClick::default();
++        self.update_link_hover(None, cx);
+         self.deactivate_cursor_blink();
+         if self.was_focused {
+             self.was_focused = false;
+@@ -940,6 +969,7 @@ impl TerminalViewportView {
+         true
+     }
+ 
++    /// Scroll or forward the wheel, invalidating the link under the pointer first.
+     pub(super) fn handle_scroll_wheel(
+         &mut self,
+         event: &gpui::ScrollWheelEvent,
+@@ -951,6 +981,8 @@ impl TerminalViewportView {
+         else {
+             return;
+         };
++        self.link_click = SubtargetClick::default();
++        self.update_link_hover(None, cx);
+         cx.stop_propagation();
+ 
+         // Scrolling mid-drag counts as movement, so the ticker starts re-resolving
+@@ -1023,6 +1055,7 @@ impl TerminalViewportView {
+             .unwrap_or_default()
+     }
+ 
++    /// Reserve a modified web-link press without starting a selection or opening it yet.
+     pub(super) fn handle_mouse_down(
+         &mut self,
+         event: &MouseDownEvent,
+@@ -1038,6 +1071,8 @@ impl TerminalViewportView {
+         // menu that copies this selection, and a middle-click paste must not
+         // let the press resolver collapse it either.
+         self.selection_owner.adopt(window, cx);
++        self.link_click = SubtargetClick::default();
++        self.update_link_hover(None, cx);
+ 
+         let mode = self.live_modes();
+         if mode.mouse_mode() {
+@@ -1045,6 +1080,14 @@ impl TerminalViewportView {
+             self.pressed_mouse_button = Some(button);
+             cx.stop_propagation();
+         } else if button == gpui::MouseButton::Left {
++            if event.click_count == 1
++                && event.modifiers == gpui::Modifiers::secondary_key()
++                && let Some(link) = self.link_at(event.position)
++            {
++                self.link_click.press(Some(link), event);
++                cx.stop_propagation();
++                return;
++            }
+             // Starting a manual selection cancels a prior "select all".
+             self.select_all_active = false;
+             self.selecting = true;
+@@ -1076,6 +1119,7 @@ impl TerminalViewportView {
+         }
+     }
+ 
++    /// Recheck the displayed target, shortcut and live reporting mode on release.
+     pub(super) fn handle_mouse_up(
+         &mut self,
+         event: &MouseUpEvent,
+@@ -1084,6 +1128,21 @@ impl TerminalViewportView {
+         button: gpui::MouseButton,
+     ) {
+         let mode = self.live_modes();
++        let link = if !mode.mouse_mode()
++            && button == MouseButton::Left
++            && event.click_count == 1
++            && event.modifiers == gpui::Modifiers::secondary_key()
++        {
++            self.link_at(event.position)
++        } else {
++            None
++        };
++        if self.link_click.release(link.as_ref(), event).is_some()
++            && let (Some((_, url)), Some(open)) = (link, self.open_link)
++        {
++            open(&url, cx);
++            cx.stop_propagation();
++        }
+         if mode.mouse_mode() {
+             // A release belongs to this viewport only when the matching press
+             // did. Without the latch check, letting go over the terminal after
+@@ -1116,6 +1175,7 @@ impl TerminalViewportView {
+         cx.notify();
+     }
+ 
++    /// Mouse reporting takes precedence over links, including when a TUI just started.
+     pub(super) fn handle_mouse_move(
+         &mut self,
+         event: &MouseMoveEvent,
+@@ -1123,6 +1183,8 @@ impl TerminalViewportView {
+         cx: &mut gpui::Context<Self>,
+     ) {
+         let mode = self.live_modes();
++        let hover = !mode.mouse_mode() && event.pressed_button.is_none();
++        self.update_link_hover(hover.then_some(event.position), cx);
+         if mode.intersects(TerminalModes::MOUSE_MOTION | TerminalModes::MOUSE_DRAG) {
+             // Only forward a motion report when the pointer crosses into a new
+             // grid cell. Without this, every sub-cell GPUI move event produces a
+@@ -1151,6 +1213,52 @@ impl TerminalViewportView {
+         // window listeners ahead of this element-local one.
+     }
+ 
++    /// Only clear a tooltip we own: another component may already hold the shared host.
++    fn update_link_hover(&mut self, position: Option<Point<Pixels>>, cx: &mut gpui::Context<Self>) {
++        let Some(host) = self.link_tooltip.as_ref() else {
++            return;
++        };
++        let next = position.and_then(|pos| self.link_at(pos)).map(|(_, url)| {
++            let key = if cfg!(target_os = "macos") {
++                "Cmd"
++            } else {
++                "Ctrl"
++            };
++            gpui::SharedString::from(format!("{key}+Click to open {url}"))
++        });
++        if self.hovered_link == next {
++            return;
++        }
++        let _ = host.update(cx, |host, cx| {
++            if let (Some(text), Some(pos)) = (&next, position) {
++                host.on_mouse_moved(pos, cx);
++                host.set_tooltip_text_if_changed(Some(text.clone()), cx);
++            } else if let Some(previous) = &self.hovered_link {
++                host.clear_tooltip_if_matches(previous, cx);
++            }
++        });
++        self.hovered_link = next;
++        cx.notify();
++    }
++
++    /// Hit-test only painted cells, not the gutter or spare pixels clamped for TUI input.
++    fn link_at(&self, position: Point<Pixels>) -> Option<(TerminalGridPoint, String)> {
++        self.open_link?;
++        let bounds = self.viewport_bounds?;
++        let content = self.last_content.as_ref()?;
++        let metrics = self.layout_cache.as_ref()?.metrics;
++        if content.mode.mouse_mode()
++            || position.x >= bounds.right()
++            || position.y >= bounds.bottom()
++            || position.x - bounds.left()
++                >= metrics.cell_width * content.terminal_bounds.columns as f32
++        {
++            return None;
++        }
++        let point = self.viewport_to_grid_point(position)?;
++        terminal_web_link(content, point).map(|url| (point, url))
++    }
++
+     pub(super) fn viewport_to_grid_point(
+         &self,
+         position: Point<Pixels>,
+@@ -1452,6 +1560,7 @@ impl TerminalViewportView {
+         .detach();
+     }
+ 
++    /// Snapshot the visible grid and keep any displayed link hint in sync with PTY output.
+     pub fn build_terminal_canvas_paint_state(
+         &mut self,
+         bounds: Bounds<Pixels>,
+@@ -1506,6 +1615,9 @@ impl TerminalViewportView {
+                 ..Default::default()
+             };
+             self.viewport_bounds = Some(bounds);
++            if self.hovered_link.is_some() {
++                self.update_link_hover(Some(window.mouse_position()), cx);
++            }
+ 
+             // Merge background rects across rows after building all rows
+             let mut all_bg_rects: Vec<TerminalBackgroundRect> = Vec::new();
+@@ -1703,6 +1815,7 @@ impl TerminalViewportView {
+ }
+ 
+ impl Render for TerminalViewportView {
++    /// The root owns mouse gestures; leaving it also drops any browser hint.
+     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+         if self.focus_subscriptions.is_none() {
+             self.focus_subscriptions = Some(gitcomet_ui_kit::window_focus::observe_blur(
+@@ -1716,12 +1829,31 @@ impl Render for TerminalViewportView {
+         let theme = AppTheme::current(cx);
+         let term_lock = self.term_lock.clone();
+         div()
++            .id("terminal-viewport")
+             .track_focus(&self.focus_handle)
+             // The shell completes with Tab.
+             .key_context(gitcomet_ui_kit::focus_order::key_context("Terminal", true))
+             .w_full()
+             .h_full()
+-            .cursor(gpui::CursorStyle::IBeam)
++            .cursor(
++                if self.hovered_link.is_some()
++                    && window.modifiers() == gpui::Modifiers::secondary_key()
++                {
++                    gpui::CursorStyle::PointingHand
++                } else {
++                    gpui::CursorStyle::IBeam
++                },
++            )
++            .on_modifiers_changed(cx.listener(|this, _, _, cx| {
++                if this.hovered_link.is_some() {
++                    cx.notify();
++                }
++            }))
++            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
++                if !hovered {
++                    this.update_link_hover(None, cx);
++                }
++            }))
+             .on_mouse_down(
+                 MouseButton::Left,
+                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
+@@ -1746,6 +1878,10 @@ impl Render for TerminalViewportView {
+                     this.handle_mouse_up(e, window, cx, gpui::MouseButton::Left);
+                 }),
+             )
++            .on_mouse_up_out(
++                MouseButton::Left,
++                cx.listener(|this, _, _, _| this.link_click = SubtargetClick::default()),
++            )
+             .on_mouse_up(
+                 MouseButton::Middle,
+                 cx.listener(|this, e: &MouseUpEvent, window, cx| {
+@@ -1842,9 +1978,56 @@ impl Render for TerminalViewportView {
      }
  }
  
@@ -12035,6 +12439,304 @@ index 1037983..4fa07d3 100644
      style.font_features = gpui::FontFeatures::disable_ligatures();
      style.font_weight = FontWeight::NORMAL;
      let appearance =
+@@ -1925,6 +2108,96 @@ fn pixels_to_u16(value: Pixels) -> u16 {
+     raw as u16
+ }
+ 
++/// Resolve a cell in the last painted snapshot. Alacritty displays complete rows in
++/// grid order; only soft wraps can continue a plain-text URL across row boundaries.
++fn terminal_web_link(content: &TerminalContent, point: TerminalGridPoint) -> Option<String> {
++    let cells = &content.cells;
++    let cols = content.terminal_bounds.columns;
++    let row = usize::try_from(point.row + content.display_offset as i32).ok()?;
++    let col = usize::from(point.col);
++    if col >= cols || row >= content.terminal_bounds.screen_lines {
++        return None;
++    }
++    let mut hit = row * cols + col;
++    if cells.get(hit)?.cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
++        hit = hit.checked_sub(1)?;
++    }
++    let cell = &cells.get(hit)?.cell;
++    if cell
++        .flags
++        .intersects(Flags::HIDDEN | Flags::LEADING_WIDE_CHAR_SPACER)
++    {
++        return None;
++    }
++    if let Some(link) = cell.hyperlink() {
++        // OSC 8 supplies an exact target, not prose. An empty fragment in the
++        // validation copy protects legal trailing punctuation from prose trimming.
++        // Only a match spanning the whole copy validates the supplied URI.
++        let uri = link.uri();
++        if !is_terminal_web_url(uri) {
++            return None;
++        }
++        let probe = format!("{uri}#");
++        return commit_message_link_ranges(&probe, 40)
++            .iter()
++            .any(|link| link.kind == MessageLinkKind::Url && link.range == (0..probe.len()))
++            .then(|| uri.to_owned());
++    }
++    if cell.c.is_whitespace() {
++        return None;
++    }
++    let mut start = row * cols;
++    while start >= cols && cells[start - 1].cell.flags.contains(Flags::WRAPLINE) {
++        start -= cols;
++    }
++    let mut end = (row + 1) * cols;
++    while cells.get(end - 1)?.cell.flags.contains(Flags::WRAPLINE) {
++        // The next row may be below the visible snapshot. Never open a prefix.
++        end += cols;
++    }
++
++    // The shared prose linkifier works in UTF-8 bytes, not terminal columns.
++    let mut text = String::new();
++    let mut offset = None;
++    for (i, indexed) in cells.get(start..end)?.iter().enumerate() {
++        let cell = &indexed.cell;
++        if cell
++            .flags
++            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
++        {
++            continue;
++        }
++        if i + start == hit {
++            offset = Some(text.len());
++        }
++        if cell.flags.contains(Flags::HIDDEN) || cell.hyperlink().is_some() {
++            text.push(' ');
++            continue;
++        }
++        text.push(cell.c);
++        if let Some(marks) = cell.zerowidth() {
++            text.extend(marks);
++        }
++    }
++    let offset = offset?;
++    if !text.contains("://") {
++        return None;
++    }
++    let range = commit_message_link_ranges(&text, 40)
++        .into_iter()
++        .find(|link| link.kind == MessageLinkKind::Url && link.range.contains(&offset))?
++        .range;
++    let url = &text[range];
++    is_terminal_web_url(url).then(|| url.to_owned())
++}
++
++/// Terminal output is untrusted; never dispatch a custom scheme to the OS.
++fn is_terminal_web_url(url: &str) -> bool {
++    url.split_once("://").is_some_and(|(scheme, _)| {
++        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
++    })
++}
++
+ /// Appends `row`'s characters in `cols`, blanks as spaces and wide-char
+ /// spacers skipped.
+ fn push_row_text(
+diff --git a/crates/gitcomet-ui-terminal/src/viewport/tests/input.rs b/crates/gitcomet-ui-terminal/src/viewport/tests/input.rs
+index 3351650..5dc9010 100644
+--- a/crates/gitcomet-ui-terminal/src/viewport/tests/input.rs
++++ b/crates/gitcomet-ui-terminal/src/viewport/tests/input.rs
+@@ -25,6 +25,196 @@ fn with_recording_pty(
+     messages
+ }
+ 
++/// A real OSC 8 label owns its cells, even when its target is not a web URL.
++#[test]
++fn terminal_link_uses_the_osc8_target_or_declines_the_entire_label() {
++    let term = test_term_with_lines(0);
++    let mut parser: Processor = Processor::new();
++    parser.advance(
++        &mut *term.lock(),
++        b"\x1b]8;;https://example.org/a!\x07docs\x1b]8;;\x07 \r\n\
++          \x1b]8;;file:///tmp/info\x07https://label\x1b]8;;\x07\r\n\
++          \x1b]8;;https://bad:port\x07bad\x1b]8;;\x07\r\n\
++          ssh://host\r\nmailto:x@y.org",
++    );
++    let content = make_terminal_content(&term.lock());
++    let at = |row, col| terminal_web_link(&content, TerminalGridPoint::new(row, col));
++    assert_eq!(at(0, 2).as_deref(), Some("https://example.org/a!"));
++    assert_eq!(at(0, 4), None);
++    for row in 1..=4 {
++        assert_eq!(at(row, 1), None, "row {row}");
++    }
++}
++
++/// UTF-8 bytes and terminal columns differ on both sides of the URL boundary.
++#[test]
++fn terminal_link_maps_wide_cells_and_combining_marks_in_scrollback() {
++    let term = test_term_with_lines(0);
++    let mut parser: Processor = Processor::new();
++    parser.advance(
++        &mut *term.lock(),
++        "好 e\u{301} https://x/界.\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6".as_bytes(),
++    );
++    term.lock().scroll_display(Scroll::Delta(1));
++    let content = make_terminal_content(&term.lock());
++    let at = |col| terminal_web_link(&content, TerminalGridPoint::new(-1, col));
++    assert_eq!(at(4), None);
++    for col in [5, 15, 16] {
++        assert_eq!(at(col).as_deref(), Some("https://x/界"));
++    }
++    assert_eq!(at(17), None);
++    assert_eq!(at(TEST_COLS as u16), None);
++}
++
++/// Use the test platform's URL recorder rather than launching a browser.
++#[gpui::test]
++fn terminal_link_opens_on_modified_release_and_keeps_selection(cx: &mut gpui::TestAppContext) {
++    let term = test_term_with_lines(0);
++    let mut parser: Processor = Processor::new();
++    parser.advance(&mut *term.lock(), b"(http://localhost:8080/docs).\r\nnext");
++    let (view, cx) = test_viewport(term.clone(), cx);
++    let mut down = test_mouse_down(test_cell_pos(1, 2));
++    down.modifiers = Modifiers::secondary_key();
++    with_viewport(&view, cx, |this, window, cx| {
++        this.open_link = Some(|url, cx| cx.open_url(url));
++        this.last_content = Some(make_terminal_content(&term.lock()));
++        this.select_all(window, cx);
++        this.handle_mouse_down(&down, window, cx, MouseButton::Left);
++        assert!(!this.selecting);
++        assert!(this.select_all_active);
++    });
++    assert!(cx.cx.opened_url().is_none());
++    with_viewport(&view, cx, |this, window, cx| {
++        let up = MouseUpEvent {
++            button: down.button,
++            position: down.position,
++            modifiers: down.modifiers,
++            click_count: 1,
++        };
++        this.handle_mouse_up(&up, window, cx, MouseButton::Left);
++        assert!(this.select_all_active);
++    });
++    assert_eq!(
++        cx.cx.opened_url().as_deref(),
++        Some("http://localhost:8080/docs")
++    );
++}
++
++/// A stale, dragged, unmodified or mismatched click must never launch a browser.
++#[gpui::test]
++fn terminal_link_requires_a_complete_matching_click(cx: &mut gpui::TestAppContext) {
++    let term = test_term_with_lines(0);
++    let mut parser: Processor = Processor::new();
++    parser.advance(&mut *term.lock(), b"https://x https://y");
++    let (view, cx) = test_viewport(term.clone(), cx);
++    with_viewport(&view, cx, |this, window, cx| {
++        this.open_link = Some(|url, cx| cx.open_url(url));
++        this.last_content = Some(make_terminal_content(&term.lock()));
++        let mut down = test_mouse_down(test_cell_pos(0, 2));
++        let up = MouseUpEvent {
++            button: MouseButton::Left,
++            position: down.position,
++            modifiers: Modifiers::secondary_key(),
++            click_count: 1,
++        };
++        this.handle_mouse_up(&up, window, cx, up.button);
++        this.handle_mouse_down(&down, window, cx, down.button);
++        assert!(this.selecting);
++        this.handle_mouse_up(&up, window, cx, up.button);
++        down.modifiers = up.modifiers;
++        for cancelled in [
++            MouseUpEvent {
++                modifiers: Modifiers::default(),
++                ..up.clone()
++            },
++            MouseUpEvent {
++                position: test_cell_pos(0, 14),
++                ..up.clone()
++            },
++            MouseUpEvent {
++                button: MouseButton::Right,
++                ..up.clone()
++            },
++        ] {
++            this.handle_mouse_down(&down, window, cx, down.button);
++            this.handle_mouse_up(&cancelled, window, cx, cancelled.button);
++            this.handle_mouse_up(&up, window, cx, up.button);
++        }
++        this.handle_mouse_down(&down, window, cx, down.button);
++        this.link_click.moved(&MouseMoveEvent {
++            position: test_cell_pos(0, 6),
++            pressed_button: Some(MouseButton::Left),
++            modifiers: down.modifiers,
++        });
++        this.handle_mouse_up(&up, window, cx, up.button);
++        this.handle_mouse_down(&down, window, cx, down.button);
++        parser.advance(&mut *term.lock(), b"\rhttps://z");
++        this.last_content = Some(make_terminal_content(&term.lock()));
++        this.handle_mouse_up(&up, window, cx, up.button);
++    });
++    assert!(cx.cx.opened_url().is_none());
++}
++
++/// A TUI can enable reporting before the next viewport snapshot is painted.
++#[gpui::test]
++fn terminal_link_yields_to_live_mouse_reporting(cx: &mut gpui::TestAppContext) {
++    let term = test_term_with_lines(0);
++    let mut parser: Processor = Processor::new();
++    parser.advance(&mut *term.lock(), b"https://example.org");
++    let (view, cx) = test_viewport(term.clone(), cx);
++    let messages = with_recording_pty(&view, cx, |this, window, cx| {
++        this.open_link = Some(|url, cx| cx.open_url(url));
++        this.last_content = Some(make_terminal_content(&term.lock()));
++        parser.advance(&mut *term.lock(), b"\x1b[?1000h\x1b[?1006h");
++        let mut down = test_mouse_down(test_cell_pos(0, 2));
++        down.modifiers = Modifiers::secondary_key();
++        this.handle_mouse_down(&down, window, cx, down.button);
++        assert_eq!(this.pressed_mouse_button, Some(MouseButton::Left));
++        let up = MouseUpEvent {
++            button: down.button,
++            position: down.position,
++            modifiers: down.modifiers,
++            click_count: 1,
++        };
++        this.handle_mouse_up(&up, window, cx, up.button);
++    });
++    assert!(cx.cx.opened_url().is_none());
++    assert!(matches!(messages.try_recv(), Ok(Msg::Input(_))));
++    assert!(matches!(messages.try_recv(), Ok(Msg::Input(_))));
++    assert!(messages.is_empty());
++}
++
++/// Hover must advertise the OSC 8 destination, not its label, and clear on exit.
++#[gpui::test]
++fn terminal_link_hover_exposes_the_target_and_shortcut(cx: &mut gpui::TestAppContext) {
++    let term = test_term_with_lines(0);
++    let mut parser: Processor = Processor::new();
++    parser.advance(&mut *term.lock(), b"\x1b]8;;https://x\x07docs\x1b]8;;\x07");
++    let (view, cx) = test_viewport(term.clone(), cx);
++    with_viewport(&view, cx, |this, window, cx| {
++        let host = cx.new(|_| TooltipHost::default());
++        this.link_tooltip = Some(host.downgrade());
++        this.open_link = Some(|url, cx| cx.open_url(url));
++        this.last_content = Some(make_terminal_content(&term.lock()));
++        let mut event = MouseMoveEvent {
++            position: test_cell_pos(0, 1),
++            pressed_button: None,
++            modifiers: Modifiers::default(),
++        };
++        this.handle_mouse_move(&event, window, cx);
++        let tip = host.read(cx).tooltip_text_for_test().expect("link tooltip");
++        assert!(tip.contains("https://x"));
++        assert!(tip.contains(if cfg!(target_os = "macos") {
++            "Cmd"
++        } else {
++            "Ctrl"
++        }));
++        event.position = test_cell_pos(0, 6);
++        this.handle_mouse_move(&event, window, cx);
++        assert!(host.read(cx).tooltip_text_for_test().is_none());
++    });
++}
++
+ #[gpui::test]
+ fn application_cursor_wheel_reports_direction_with_bounded_repeats(cx: &mut gpui::TestAppContext) {
+     let term = test_term_with_lines(30);
 diff --git a/crates/gitcomet-ui-kit/src/backdrop.rs b/crates/gitcomet-ui-kit/src/backdrop.rs
 new file mode 100644
 index 0000000..fa36cff

@@ -349,10 +349,23 @@ impl GitSpaceState {
 
     /// Save current `GitSpaceSettings` to disk and sync runtime overrides safely.
     pub fn save_settings(&mut self) -> std::io::Result<()> {
+        self.settings.save_default()?;
         gitspace_workspace::git_cmd::set_git_binary_override(Some(self.settings.git_binary.trim()));
         self.sync_runtime_host_prefs();
         self.refresh_known_workspaces();
-        self.settings.save_default()
+        Ok(())
+    }
+
+    /// Apply command changes only if the current configuration accepts the edit and persists it.
+    pub fn save_command_change(
+        &mut self,
+        change: impl FnOnce(&mut GitSpaceSettings) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut next = self.settings.clone();
+        change(&mut next)?;
+        next.save_default()?;
+        self.settings = next;
+        Ok(())
     }
 
     /// Return the currently selected `req_id` for a workspace, falling back to the first active task.
@@ -624,6 +637,29 @@ pub fn open_in_external_app(app_name: &str, path: &Path) -> std::io::Result<()> 
     open_path_with_app(app_name, path)
 }
 
+/// Select an explicit command folder. Only keep a weak input handle while the panel is open.
+pub fn pick_command_directory(
+    input: &Entity<gitcomet_ui_kit::components::TextInput>,
+    directory: Option<PathBuf>,
+    cx: &mut App,
+) {
+    let input = input.downgrade();
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("选择运行目录".into()),
+        directory,
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Ok(Ok(Some(paths))) = rx.await
+            && let Some(path) = paths.first().and_then(|p| p.to_str())
+        {
+            let _ = input.update(cx, |input, cx| input.set_text(path.to_owned(), cx));
+        }
+    }).detach();
+}
+
 /// Run a shell command (or open a bare shell) inside either the embedded GPU terminal
 /// or the configured external terminal (`cmux` / `Terminal.app`), and persist MRU command history.
 pub fn execute_worktree_command(
@@ -635,48 +671,70 @@ pub fn execute_worktree_command(
     window: &WindowHost,
     cx: &mut App,
 ) {
+    execute_bound_command(cwd, "", command, title, target, external_terminal_app, window, cx);
+}
+
+/// Both terminal backends share directory validation. A missing base is allowed only
+/// for an absolute binding. A directory-only fallback is not a dispatched command.
+pub fn execute_bound_command(
+    base: &Path,
+    binding: &str,
+    command: Option<&str>,
+    title: Option<&str>,
+    target: CommandRunTarget,
+    external_terminal_app: &str,
+    window: &WindowHost,
+    cx: &mut App,
+) -> bool {
+    let resolved = gitspace_workspace::command_directory(base, binding);
+    let cwd = resolved.as_path();
+    if !cwd.is_absolute() || !cwd.is_dir() || cwd.to_string_lossy().chars().any(char::is_control) {
+        let _ = window.notify(format!("未运行，目录不可用：{}", cwd.display()), cx);
+        return false;
+    }
     let clean_cmd = command
         .map(|c| c.replace(['\r', '\n'], " "))
         .map(|c| c.trim().to_string())
         .filter(|c| !c.is_empty());
 
-    if let Some(ref cmd_str) = clean_cmd {
-        if let Some(model) = try_gitspace_state(cx) {
-            model.update(cx, |s, cx| {
-                s.settings.record_recent_command(cmd_str);
-                let _ = s.save_settings();
-                cx.notify();
-            });
-        }
+    if clean_cmd.as_ref().is_some_and(|c| c.chars().any(char::is_control)) {
+        let _ = window.notify("未运行，命令含控制字符", cx);
+        return false;
     }
+    let remember = |cx: &mut App| {
+        let Some(cmd_str) = clean_cmd.as_deref() else { return; };
+        if let Some(model) = try_gitspace_state(cx) {
+            let result = model.update(cx, |s, cx| {
+                s.save_command_change(|cfg| {
+                    cfg.record_recent_command_in(cmd_str, binding);
+                    Ok(())
+                })?;
+                cx.notify();
+                Ok::<_, std::io::Error>(())
+            });
+            if let Err(err) = result {
+                let _ = window.notify(format!("命令已发送，历史记录保存失败：{err}"), cx);
+            }
+        }
+    };
 
-    match target {
-        CommandRunTarget::Embedded => {
+    if target == CommandRunTarget::Embedded {
             if let Ok(Some(repo)) = window.active_repository(cx) {
                 let res = match clean_cmd.as_deref() {
                     Some(cmd) => window.open_terminal_with_command(&repo, cwd, cmd, cx),
                     None => window.open_terminal(&repo, cwd, cx),
                 };
                 if res.is_ok() {
+                    remember(cx);
                     if let Some(cmd) = clean_cmd.as_deref() {
                         let short: String = cmd.chars().take(48).collect();
-                        let _ = window.notify(format!("已在内置终端启动：{short}"), cx);
+                        let _ = window.notify(format!("已发送到内置终端：{short}"), cx);
                     }
-                    return;
+                    return true;
                 }
             }
-            // Fallback to external terminal if embedded terminal unavailable.
-            execute_worktree_command(
-                cwd,
-                clean_cmd.as_deref(),
-                title,
-                CommandRunTarget::External,
-                external_terminal_app,
-                window,
-                cx,
-            );
-        }
-        CommandRunTarget::External => {
+    }
+    // Fall back only for an unavailable embedded terminal, never to another directory.
             let term_app = if external_terminal_app.trim().is_empty() {
                 "Terminal"
             } else {
@@ -685,16 +743,18 @@ pub fn execute_worktree_command(
             let disp = app_display_name(term_app);
             match run_command_in_external_terminal(term_app, cwd, title, clean_cmd.as_deref()) {
                 Ok(true) => {
+                    remember(cx);
                     if let Some(cmd) = clean_cmd.as_deref() {
                         let short: String = cmd.chars().take(44).collect();
                         let _ = window.notify(format!("已在 {disp} 新页签启动：{short}"), cx);
                     } else {
                         let _ = window.notify(format!("已在 {disp} 打开目录"), cx);
                     }
+                    true
                 }
                 Ok(false) => {
-                    if let Some(cmd) = clean_cmd {
-                        cx.write_to_clipboard(gitcomet_ui_kit::gpui::ClipboardItem::new_string(cmd));
+                    if let Some(cmd) = clean_cmd.as_ref() {
+                        cx.write_to_clipboard(gitcomet_ui_kit::gpui::ClipboardItem::new_string(cmd.clone()));
                         let _ = window.notify(
                             format!("已在 {disp} 打开目录（命令已复制到剪贴板，⌘V 粘贴运行）"),
                             cx,
@@ -702,12 +762,12 @@ pub fn execute_worktree_command(
                     } else {
                         let _ = window.notify(format!("已在 {disp} 打开目录"), cx);
                     }
+                    clean_cmd.is_none()
                 }
                 Err(e) => {
                     let _ = window.notify(format!("打开外部终端 {disp} 失败：{e}"), cx);
+                    false
                 }
-            }
-        }
     }
 }
 
@@ -723,33 +783,26 @@ pub fn execute_compound_group(
 ) -> usize {
     let mut launched = 0usize;
     for step in &group.steps {
-        let Some(dir) = repo_dirs.get(&step.repo_id) else {
-            continue;
-        };
-        if !dir.is_dir() {
+        let dir = repo_dirs.get(&step.repo_id).map(PathBuf::as_path).unwrap_or(Path::new(""));
+        if step.command.trim().is_empty() {
             continue;
         }
         let target = target_override.unwrap_or(step.target);
         let title = format!("{} · {}", step.repo_id, group.label);
-        execute_worktree_command(
+        if execute_bound_command(
             dir,
+            &step.working_dir,
             Some(&step.command),
             Some(&title),
             target,
             external_terminal_app,
             window,
             cx,
-        );
-        launched += 1;
+        ) {
+            launched += 1;
+        }
     }
-    if launched > 0 {
-        let _ = window.notify(
-            format!("已跨仓启动 {} 个联调终端任务：{}", launched, group.label),
-            cx,
-        );
-    } else {
-        let _ = window.notify("未找到可启动的关联工作树目录", cx);
-    }
+    let _ = window.notify(format!("{}：已发送 {launched}/{} 条命令", group.label, group.steps.len()), cx);
     launched
 }
 
@@ -875,17 +928,21 @@ pub fn build_terminal_and_command_items_for_repo(
             let target_p = preset.target;
             let ext_p = ext_term.clone();
             let win_p = win.clone();
-            let suffix = if target_p == CommandRunTarget::External {
+            let mut suffix = if target_p == CommandRunTarget::External {
                 format!(" ({ext_term_disp})")
             } else {
                 String::new()
             };
+            if !preset.working_dir.is_empty() {
+                suffix.push_str(&format!(" · {}", preset.working_dir));
+            }
             items.push(
                 HostedMenuItem::action(HostedAction::new(
                     format!("运行 · {}{suffix}", preset.label),
                     move |cx| {
-                        execute_worktree_command(
+                        execute_bound_command(
                             &dir_p,
+                            &preset.working_dir,
                             Some(&cmd_p),
                             Some(&lbl_p),
                             target_p,
