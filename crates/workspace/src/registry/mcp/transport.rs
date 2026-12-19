@@ -1,6 +1,7 @@
 //! 桌面是权限所有者。独立 stdio 进程只能转发本用户私有套接字的单次会话。
 use super::*;
 use gitspace_application::mcp::Session;
+use gitspace_application::mcp::approval::Queue;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
@@ -26,11 +27,15 @@ pub(super) struct Grant {
     pub(super) entry: WorkspaceRef,
     pub(super) scope: Scope,
     pub(super) replies: bool,
+    pub(super) edits: bool,
+    pub(super) days: u64,
+    pub(super) requests: Mutex<Queue>,
+    pub(super) debug: Mutex<Session>,
     token: Uuid,
     created: Instant,
     enabled: AtomicBool,
     clients: AtomicUsize,
-    gate: Mutex<()>,
+    pub(super) gate: Mutex<()>,
 }
 impl Grant {
     /// 到期或用户关闭后，已建立连接也不再获得调用结果。
@@ -49,7 +54,7 @@ impl Grant {
         }
         socket.write_all(b"1")?;
         socket.set_read_timeout(Some(Duration::from_secs(3600)))?;
-        let mut session = Session::new(self.scope.clone(), self.replies);
+        let mut session = Session::new(self.scope.clone(), self.replies).with_edits(self.edits);
         while self.live() {
             let Some(line) = frame(&mut r, INPUT)? else {
                 break;
@@ -59,13 +64,7 @@ impl Grant {
                 break;
             }
             let response = match serde_json::from_slice::<Value>(&line) {
-                Ok(value) => session.handle(
-                    &value,
-                    &Call {
-                        grant: self,
-                        current: Default::default(),
-                    },
-                ),
+                Ok(value) => self.dispatch(&mut session, &value, "stdio")?,
                 Err(_) => Some(
                     json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
                 ),
@@ -118,7 +117,7 @@ fn endpoint(db: &LocalRegistry, id: Uuid) -> io::Result<PathBuf> {
 
 /// 只由原工作区的视图持有，离开页面不自动结束会话。
 pub struct Server {
-    grant: Arc<Grant>,
+    pub(super) grant: Arc<Grant>,
     id: Uuid,
 }
 impl Server {
@@ -142,7 +141,22 @@ impl Server {
         }
         let id = Uuid::new_v4();
         let path = endpoint(&db, id)?;
+        let edits = replies && current.policy.allowed.contains(&Operation::McpEdit);
+        let days = current
+            .policy
+            .fields
+            .get("mcp.audit_days")
+            .filter(|v| !v.disabled)
+            .and_then(|v| v.values.first())
+            .and_then(|s| s.parse().ok())
+            .filter(|n| (1..=365).contains(n))
+            .ok_or_else(|| io::Error::other("审计留存未启用，拒绝开放"))?;
+        let debug = Mutex::new(Session::new(current.scope.clone(), replies).with_edits(edits));
         let grant = Arc::new(Grant {
+            edits,
+            days,
+            debug,
+            requests: Mutex::default(),
             db,
             entry,
             scope: current.scope,
@@ -153,6 +167,7 @@ impl Server {
             clients: AtomicUsize::new(0),
             gate: Mutex::new(()),
         });
+        grant.event("desktop", "enable", id, id, "requested", 0)?;
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
         let state = grant.clone();
@@ -185,6 +200,7 @@ impl Server {
                     }
                 }
                 state.enabled.store(false, Ordering::SeqCst);
+                let _ = state.event("desktop", "close", id, id, "revoked", 0);
                 if path.symlink_metadata().is_ok_and(|m| m.ino() == inode) {
                     let _ = std::fs::remove_file(path);
                 }
@@ -203,7 +219,11 @@ impl Server {
         format!(
             "{} · {} 个连接 · 剩余 {} 分钟",
             if self.grant.replies {
-                "可回应批注"
+                if self.grant.edits {
+                    "可回应 · 改行须审批"
+                } else {
+                    "可回应批注"
+                }
             } else {
                 "只读"
             },

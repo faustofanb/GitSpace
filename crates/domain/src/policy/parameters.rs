@@ -217,6 +217,7 @@ impl Effective {
                     "review.snapshot_bytes" => {
                         value.parse::<usize>().is_ok_and(|n| n <= 1024 * 1024)
                     }
+                    "mcp.audit_days" => value.parse::<u16>().is_ok_and(|n| (1..=365).contains(&n)),
                     "sync.method" => method(value).is_some(),
                     "template.path" => fixed_path(value, repo).is_some(),
                     "template.placement" => matches!(

@@ -263,17 +263,11 @@ pub fn hooks(root: &Path) -> io::Result<PathBuf> {
     Ok(root.join(path))
 }
 
-/// 执行已审批动作，不给编辑器、网络协议或命令行插值留入口。
-fn execute(
+/// 单仓与交付共用受控命令、钩子与签名约束。
+pub(crate) fn checked_command(
     root: &Path,
-    args: &[&str],
-    paths: &[&Path],
-    message: Option<&str>,
     enable_hooks: bool,
-) -> io::Result<()> {
-    if paths.iter().any(|p| !work_path(p)) {
-        return Err(io::Error::other("交付路径越界"));
-    }
+) -> io::Result<std::process::Command> {
     let mut cmd = safe_command(root, &[])?;
     if enable_hooks {
         let path = hooks(root)?;
@@ -304,6 +298,21 @@ fn execute(
             ));
         }
     }
+    Ok(cmd)
+}
+
+/// 执行已审批动作，不给编辑器、网络协议或命令行插值留入口。
+fn execute(
+    root: &Path,
+    args: &[&str],
+    paths: &[&Path],
+    message: Option<&str>,
+    enable_hooks: bool,
+) -> io::Result<()> {
+    if paths.iter().any(|p| !work_path(p)) {
+        return Err(io::Error::other("交付路径越界"));
+    }
+    let mut cmd = checked_command(root, enable_hooks)?;
     cmd.args(args)
         .args(paths)
         .stdout(Stdio::null())

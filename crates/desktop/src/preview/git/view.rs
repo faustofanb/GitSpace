@@ -429,7 +429,9 @@ impl WorkspacePreview {
     }
 
     /// 展示计划指纹和各层权限。即便通过本地检查，预览也不签发写入授权。
-    pub(super) fn impact(&self, plan: GitPreview, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn impact(&self, action: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        let plan = action.preview().clone();
         let Some(p) = &self.git else { return };
         let title = p.title();
         let counts = format!(
@@ -444,6 +446,8 @@ impl WorkspacePreview {
             .map_or("无本地目标", Oid::as_str)
             .to_owned();
         w.open_dialog(cx, move |dialog, _, cx| {
+            let owner = owner.clone();
+            let action = action.clone();
             let mut data = v_flex()
                 .id("git-impact")
                 .max_h(px(430.))
@@ -469,15 +473,41 @@ impl WorkspacePreview {
             for line in &plan.trace {
                 data = data.child(div().px_3().text_xs().child(line.clone()))
             }
+            for line in action.detail() {
+                data = data.child(div().px_3().text_sm().child(line.clone()))
+            }
             data = data
                 .child(shell::field(3, "快照摘要", plan.before.0.clone(), cx))
                 .child(shell::field(4, "生效配置", plan.config.0.clone(), cx))
                 .child(shell::field(5, "预览摘要", plan.digest.0.clone(), cx));
             dialog
-                .title(format!("{} · 仅预览", plan.intent.action.label()))
+                .title(format!("{} · 核对影响", plan.intent.action.label()))
                 .w(px(640.))
                 .child(data)
-                .child("写入未开放。本次未联系远端，未修改 Git 状态。")
+                .child("批准仅本次有效，五分钟内复核现场。冲突或远端状态不明时保留原状。")
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("git-back")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .when(plan.reasons.is_empty(), |f| {
+                            f.child(
+                                Button::new("git-approved")
+                                    .small()
+                                    .primary()
+                                    .label(format!("本人确认{}", plan.intent.action.label()))
+                                    .on_click(move |_, w, cx| {
+                                        w.close_dialog(cx);
+                                        let _ = owner.update(cx, |v, cx| {
+                                            v.run_action(action.clone(), w, cx)
+                                        });
+                                    }),
+                            )
+                        }),
+                )
         });
     }
 

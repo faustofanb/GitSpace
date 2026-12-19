@@ -14,6 +14,7 @@ pub(super) fn providers() -> Vec<Provider> {
         ("merge", "sync.method", "merge", 0),
         ("source", "base.template", "upstream", 0),
         ("review-text", "review.snapshot_bytes", "524288", 0),
+        ("audit-local", "mcp.audit_days", "30", 0),
         ("test-title", "delivery.test_type", "test", 0),
         ("test-proof", "delivery.test_body", "测试代码", 0),
         ("business-title", "delivery.business", "{id} {summary}", 0),

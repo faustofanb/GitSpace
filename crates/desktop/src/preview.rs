@@ -138,7 +138,9 @@ impl WorkspacePreview {
                 .update(cx, |view, cx| {
                     if view.busy()
                         && (view.board.as_ref().is_some_and(|b| b.review.is_some())
-                            || view.ops.is_some())
+                            || view.ops.is_some()
+                            || view.git.is_some()
+                            || view.mcp.is_some())
                     {
                         view.error = Some("正在复核操作结果，请稍候再关闭".into());
                         cx.notify();

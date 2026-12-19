@@ -1,5 +1,6 @@
 //! 本机新版登记。独立快照先落盘，只有成功替换索引才改变活动工作区。
 
+pub(crate) mod actions;
 mod delivery;
 pub(crate) mod documents;
 mod editor;

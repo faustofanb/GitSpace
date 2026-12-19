@@ -1,4 +1,5 @@
 //! 仅处理本地 MCP 的协议和上下文。连接身份、策略上限由服务端交给本会话。
+pub mod approval;
 pub mod index;
 use crate::{invalid, policy::Fingerprint};
 use gitspace_domain::WorkspaceKey;
@@ -57,6 +58,21 @@ const fn tool(
 }
 
 const TOOLS: &[Tool] = &[
+    tool(
+        "propose",
+        "申请替换一条开放批注所在行。key 为本次幂等 UUID，待本人批准后执行一次",
+        &["version", "note", "text", "key"],
+        true,
+        true,
+    ),
+    tool(
+        "proposal_status",
+        "仅查询本人提出的返工",
+        &["key"],
+        true,
+        true,
+    ),
+    tool("cancel", "撤销本连接尚未批准的返工", &["key"], true, true),
     tool(
         "codegraph",
         "按实树检索符号、调用方与下游。索引有缺口时仅回查源码",
@@ -156,6 +172,7 @@ pub struct Session {
     started: Instant,
     phase: u8,
     replies: bool,
+    edits: bool,
 }
 /// 固定错误码，不向客户端转发系统错误、文件内容或栈。
 pub type Response = Result<Value, &'static str>;
@@ -177,11 +194,32 @@ impl Session {
             started: Instant::now(),
             phase: 0,
             replies,
+            edits: false,
         }
     }
     /// 用于审计关联，无认证能力。
     pub fn client(&self) -> Uuid {
         self.client
+    }
+    /// 桌面为当前原授权创建独立调试连接，实际指令仍经全部作用域检查。
+    pub fn debug_context(&mut self) -> io::Result<Uuid> {
+        if self.started.elapsed() >= Duration::from_secs(3600) {
+            return Err(invalid("调试会话过期"));
+        }
+        self.phase = 2;
+        Ok(*self.context.get_or_insert_with(Uuid::new_v4))
+    }
+    /// 只由服务端依据显式协作授权和生效策略追加。
+    pub fn with_edits(mut self, edits: bool) -> Self {
+        self.edits = edits;
+        self
+    }
+    /// 所有入口共用同一能力掩码。
+    fn allows(&self, t: &Tool) -> bool {
+        match t.name {
+            "propose" | "proposal_status" | "cancel" => self.edits,
+            _ => !t.write || self.replies,
+        }
     }
     /// 不把任意输入用作日志中的操作名。
     pub fn command(v: &Value) -> &'static str {
@@ -200,7 +238,7 @@ impl Session {
     fn call(&mut self, p: &Value, h: &impl Handler) -> Response {
         let t = TOOLS
             .iter()
-            .find(|t| p["name"] == t.name && (!t.write || self.replies))
+            .find(|t| p["name"] == t.name && self.allows(t))
             .ok_or("POLICY_DENIED")?;
         let empty = json!({});
         let args = p.get("arguments").unwrap_or(&empty);
@@ -267,7 +305,7 @@ impl Session {
             }
             _ if self.phase != 2 => return error(-32002, "Not initialized"),
             "tools/list" => {
-                json!({"tools":TOOLS.iter().filter(|t|!t.write||self.replies).map(|t|t.schema()).collect::<Vec<_>>()})
+                json!({"tools":TOOLS.iter().filter(|t|self.allows(t)).map(|t|t.schema()).collect::<Vec<_>>()})
             }
             "tools/call" => {
                 let (failed, text) = match self.call(p, h) {

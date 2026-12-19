@@ -17,6 +17,8 @@ use uuid::Uuid;
 const LIMIT: &[Operation] = &[
     Operation::Mount,
     Operation::Sync,
+    Operation::SingleGit,
+    Operation::Reorder,
     Operation::Install,
     Operation::Compile,
     Operation::Check,

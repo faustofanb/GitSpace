@@ -86,6 +86,10 @@ pub enum Operation {
     Sync,
     /// 改写基线还须此独立能力。
     Rebase,
+    /// 单仓本人操作。与模板同步完全分权。
+    SingleGit,
+    /// 仅允许在本人确认后重排未发布的本地提交。
+    Reorder,
     /// 安装器。
     Install,
     /// 已配置的最小编译。
@@ -119,6 +123,8 @@ impl Operation {
             Self::Mount => "mount",
             Self::Sync => "sync",
             Self::Rebase => "rebase",
+            Self::SingleGit => "git_write",
+            Self::Reorder => "git_reorder",
             Self::Install => "install",
             Self::Compile => "compile",
             Self::Check => "check",
@@ -203,6 +209,7 @@ fn field_supported(key: &str) -> bool {
             | "init.link"
             | "init.command"
             | "review.snapshot_bytes"
+            | "mcp.audit_days"
             | "delivery.requires"
             | "delivery.environment"
             | "delivery.targets"

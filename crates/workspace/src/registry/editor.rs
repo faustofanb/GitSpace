@@ -95,7 +95,7 @@ impl EditorPort for LocalWorkspace {
         })
     }
 
-    /// 临时文件与原文件同目录，保留原执行位。发布前在仓锁内再次逐字节核对输入。
+    /// 人工编辑就地暂存，外部批准暂存于已核实的 Git 管理目录。跨卷时拒绝非原子替换。
     fn publish_source(&self, request: Save<'_>) -> Result<File, SaveError> {
         let (scope, original) = request.target();
         let _guard = self.registry.lock_registry()?;
@@ -106,7 +106,7 @@ impl EditorPort for LocalWorkspace {
             .parent()
             .ok_or_else(|| io::Error::other("文件位置无效"))?;
         let original_meta = target.symlink_metadata()?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(request.temp_parent(dir))?;
         temp.write_all(local.as_bytes())?;
         temp.as_file()
             .set_permissions(original_meta.permissions())?;

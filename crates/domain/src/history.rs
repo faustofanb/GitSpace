@@ -360,8 +360,8 @@ impl GitAction {
     /// 在确认前标明引用、暂存区、文件及远端影响。
     pub fn effect(self) -> &'static str {
         match self {
-            Self::Fetch => "联系远端，更新远端跟踪引用与 FETCH_HEAD",
-            Self::Pull => "获取上游并更新当前分支、索引和工作文件，可能发生冲突",
+            Self::Fetch => "获取当前分支对应的单个远端跟踪引用，不写 FETCH_HEAD",
+            Self::Pull => "获取上游，仅快进到已批准版本。跟踪引用改变后需重新核对",
             Self::Push => "将本地分支推送至对应远端分支，可能公开历史",
             Self::NewBranch => "从选中提交创建本地分支，保留当前检出",
             Self::Switch => "切换 HEAD、索引和工作文件",
@@ -373,7 +373,7 @@ impl GitAction {
             Self::ResetHard => "重置当前引用、暂存区及工作文件，可能丢失本地修改",
             Self::Revert => "将反向补丁应用到当前分支，可能冲突并生成提交",
             Self::Pick => "将选中提交应用到当前分支，可能冲突并生成新提交",
-            Self::SaveStash => "保存已跟踪修改并清理对应的暂存区和工作文件",
+            Self::SaveStash => "储藏已跟踪修改，保留现有暂存条目和未跟踪文件",
             Self::ApplyStash => "将储藏应用到当前工作区，保留原储藏",
             Self::PopStash => "应用成功后移除原储藏，冲突时须核对",
             Self::DropStash => "永久移除选中的储藏引用",
@@ -388,6 +388,7 @@ impl GitAction {
             Self::Fetch | Self::Pull | Self::Push => Some("远端名称"),
             Self::Switch | Self::DeleteBranch => Some("本地分支名"),
             Self::NewBranch => Some("新分支名"),
+            Self::Rebase => Some("从旧到新编号，输入新顺序，如 2 1"),
             Self::CreateTag | Self::DeleteTag => Some("标签名"),
             Self::ApplyStash | Self::PopStash | Self::DropStash => Some("储藏编号，如 stash@{0}"),
             _ => None,
@@ -414,6 +415,15 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
     let status = &history.status;
     let name = &intent.parameter;
     let action = intent.action;
+    if history.checkout.git_dir != history.checkout.repo.common.path {
+        block("受管任务树的写操作需回到原需求")
+    }
+    if status.changes.iter().any(|c| c.side == Side::Index) && action == ResetSoft {
+        block("已有暂存条目，不能自动移动基线")
+    }
+    if matches!(action, Fetch | Pull | Push) && !matches!(&history.head, Head::Branch(_)) {
+        block("远端操作需要明确的本地分支")
+    }
     if status.operation.is_some() || status.changes.iter().any(|c| c.side == Side::Conflict) {
         block("存在未完成的 Git 操作或未合并索引");
     }

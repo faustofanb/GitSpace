@@ -1,5 +1,10 @@
 //! 每个桌面授权只关联一仓一轮。原文、策略、审阅和写锁全部使用本机既有入口。
+mod approval;
+mod audit;
 mod index;
+pub use approval::Operator;
+pub use audit::Event;
+use gitspace_application::mcp::approval::revision;
 mod transport;
 use super::LocalRegistry;
 use crate::{LocalWorkspace, VaultStatus};
@@ -148,9 +153,7 @@ impl Current {
         if Fingerprint::of(&r.tree).map_err(|_| "TREE_CHANGED")? != self.scope.binding {
             return Err("TREE_CHANGED");
         }
-        let version = Fingerprint::of(&(&r.facts, &r.book, &r.notes, &page.version))
-            .map_err(|_| "STALE_PLAN")?
-            .0;
+        let version = revision(&r, &page.version).map_err(|_| "STALE_PLAN")?;
         if name == "review" {
             let notes=r.comments().filter(|n|n.state!=NoteState::Resolved).map(|n|{
                 let messages=n.messages.iter().map(|s|self.share(&n.change.path,s.as_bytes()).unwrap_or_else(|_|"[受限]".into())).collect::<Vec<_>>();
@@ -218,12 +221,15 @@ impl Handler for Call<'_> {
             .set(current)
             .map_err(|_| io::Error::other("重复校验"))
     }
-    fn invoke(&self, _client: Uuid, s: &Scope, name: &str, args: &Value) -> Response {
+    fn invoke(&self, client: Uuid, s: &Scope, name: &str, args: &Value) -> Response {
         let c = self
             .current
             .get()
             .filter(|v| v.scope == *s && self.grant.live())
             .ok_or("STALE_CONTEXT")?;
+        if matches!(name, "propose" | "proposal_status" | "cancel") {
+            return self.grant.proposal(c, client, name, args);
+        }
         c.run(name, args, self.grant.replies)
     }
 }

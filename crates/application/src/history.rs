@@ -94,11 +94,12 @@ pub fn preview_git(
     if permissions.disabled
         || permissions.conflict.is_some()
         || !permissions.values.iter().any(|v| v == intent.action.key())
-        || row.proposed.allowed.is_empty()
+        || !row.proposed.allowed.contains(&Operation::SingleGit)
+        || row.proposed.conflicted()
     {
         reasons.push("当前项目或仓库策略不允许该操作".into());
     }
-    if intent.action == Rebase && !row.proposed.allowed.contains(&Operation::Rebase) {
+    if intent.action == Rebase && !row.proposed.allowed.contains(&Operation::Reorder) {
         reasons.push("变基超出当前执行权限".into());
     }
     let find = |prefix: &str| {

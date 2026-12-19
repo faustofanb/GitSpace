@@ -39,7 +39,7 @@ enum Receipt {
 }
 
 /// 核对会实际执行的仓级钩子。钩子路径与内容变化均需重新批准。
-fn settings(common: &Path, hooks: &[PathBuf; 2]) -> io::Result<Fingerprint> {
+pub(super) fn settings(common: &Path, hooks: &[PathBuf; 2]) -> io::Result<Fingerprint> {
     let mut inputs = BTreeMap::new();
     let names = [
         "pre-commit",
@@ -50,6 +50,10 @@ fn settings(common: &Path, hooks: &[PathBuf; 2]) -> io::Result<Fingerprint> {
         "reference-transaction",
         "post-index-change",
         "post-rewrite",
+        "pre-rebase",
+        "pre-merge-commit",
+        "post-merge",
+        "pre-push",
     ];
     for path in std::iter::once(common.join("config"))
         .chain(hooks.iter().flat_map(|dir| names.map(|n| dir.join(n))))

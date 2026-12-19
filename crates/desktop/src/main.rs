@@ -11,7 +11,17 @@ use gpui_kit::{
 /// 装配组件、图标与窗口。关闭最后一个窗口时退出，不留下后台进程。
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--gitspace-sequence")) {
+        if let Some(path) = args.next()
+            && args.next().is_none()
+            && gitspace_workspace::sequence_editor(std::path::Path::new(&path)).is_ok()
+        {
+            return;
+        }
+        std::process::exit(1)
+    }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
         if let Some(id) = args.next().and_then(|id| id.into_string().ok())
             && args.next().is_none()
             && gitspace_workspace::mcp::stdio(&id).is_ok()

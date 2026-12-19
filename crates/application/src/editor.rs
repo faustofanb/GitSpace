@@ -71,11 +71,20 @@ pub fn scope(port: &impl EditorPort, page: Arc<Page>, repo: &str) -> io::Result<
 
 /// 单次条件写入。界面不能自行更改应用校验结果。
 pub struct Save<'a> {
+    guard: Option<&'a dyn Fn() -> io::Result<()>>,
     original: &'a File,
     scope: &'a Scope,
     local: String,
 }
 impl Save<'_> {
+    /// 返工时临时文件本身不能作为未跟踪修改进入第二次 Git 版本复核。
+    pub fn temp_parent<'a>(&'a self, ordinary: &'a Path) -> &'a Path {
+        if self.guard.is_some() {
+            &self.scope.tree.control.path
+        } else {
+            ordinary
+        }
+    }
     /// 仅用于取得原工作区、仓锁和目标路径。
     pub fn target(&self) -> (&Scope, &File) {
         (self.scope, self.original)
@@ -97,6 +106,9 @@ impl Save<'_> {
         if let Some(reason) = latest.blocked {
             return Err(invalid(reason).into());
         }
+        if let Some(guard) = self.guard {
+            guard()?
+        }
         Ok(&self.local)
     }
 }
@@ -108,6 +120,17 @@ pub fn save(
     original: &File,
     text: &str,
 ) -> Result<File, SaveError> {
+    save_checked(port, scope, original, text, None)
+}
+
+/// 外部返工与原生编辑仅追加不同的批准条件，持锁重验和原子写入共用原入口。
+pub(crate) fn save_checked(
+    port: &impl EditorPort,
+    scope: &Scope,
+    original: &File,
+    text: &str,
+    guard: Option<&dyn Fn() -> io::Result<()>>,
+) -> Result<File, SaveError> {
     if original.blocked.is_some() || !work_path(&original.path) {
         return Err(invalid("文件不可直接写入").into());
     }
@@ -116,6 +139,7 @@ pub fn save(
         return Err(invalid("编辑文件超过 1 MiB").into());
     }
     port.publish_source(Save {
+        guard,
         original,
         scope,
         local,

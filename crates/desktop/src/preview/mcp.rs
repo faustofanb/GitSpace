@@ -1,6 +1,9 @@
 //! MCP 视图。工作区控制自己的授权，离开页面不会将旧连接改绑到新需求。
 use super::*;
+use gitspace_workspace::mcp::Event;
 use gitspace_workspace::mcp::{Server, Target};
+use gpui_kit::component::input::{Input, InputState};
+mod approval;
 
 /// 只保留当前区的分工选择，切区丢弃。
 pub(super) struct Panel {
@@ -10,10 +13,20 @@ pub(super) struct Panel {
     replies: bool,
     issue: Option<String>,
     coverage: Option<String>,
+    audit: Vec<Event>,
+    debug: Entity<InputState>,
+    output: Option<String>,
+    _monitor: Task<()>,
 }
 /// 新建监听和刷新列表均从同一后台调度返回。
 pub(super) enum Reply {
-    List(WorkspaceKey, io::Result<Vec<Target>>),
+    List(
+        WorkspaceKey,
+        io::Result<Vec<Target>>,
+        io::Result<Vec<Event>>,
+    ),
+    Decision(String),
+    Debug(String),
     Started(Server),
     Coverage(Target, String),
 }
@@ -29,19 +42,29 @@ impl WorkspacePreview {
             Ok(Outcome::Mcp(Box::new(Reply::List(
                 entry.key,
                 db.targets(&entry),
+                db.mcp_history(entry.key),
             ))))
         })
     }
     /// 同一区可开启不同仓，切换视图不改变已签发的范围。
     pub(super) fn show_mcp(&mut self, reply: Reply, w: &mut Window, cx: &mut Context<Self>) {
         match reply {
-            Reply::List(key, result) if self.session.catalog.active == Some(key) => {
+            Reply::List(key, result, audit) if self.session.catalog.active == Some(key) => {
                 let selected = self.mcp.take().and_then(|p| p.selected);
                 let (list, issue) = match result {
                     Ok(items) => (items, None),
                     Err(e) => (vec![], Some(e.to_string())),
                 };
                 self.mcp = Some(Panel {
+                    audit: audit.unwrap_or_else(|e| {
+                        self.error = Some(e.to_string());
+                        vec![]
+                    }),
+                    debug: cx.new(|cx| {
+                        InputState::new(w, cx).placeholder(r#"工具请求 JSON · {"name":"review"}"#)
+                    }),
+                    output: None,
+                    _monitor: Self::watch_mcp(key, cx),
                     key,
                     selected: selected.filter(|t| list.contains(t)),
                     list,
@@ -57,6 +80,12 @@ impl WorkspacePreview {
             }
             Reply::Started(s) if self.session.catalog.active == Some(s.scope().workspace) => {
                 self.servers.push(s)
+            }
+            Reply::Decision(msg) => self.receipt = Some(msg),
+            Reply::Debug(out) => {
+                if let Some(p) = &mut self.mcp {
+                    p.output = Some(out)
+                }
             }
             Reply::Coverage(t, s) => {
                 if let Some(p) = &mut self.mcp
@@ -86,7 +115,7 @@ impl WorkspacePreview {
             target.repo,
             entry.root.path.display(),
             if replies {
-                "同时允许回应开放批注，仍需人工核销。"
+                "同时允许回应开放批注，并可按策略申请替换批注所在行。每次改文件均须本人批准。"
             } else {
                 "仅限读取。"
             }
@@ -155,7 +184,7 @@ impl WorkspacePreview {
         }
         head = head
             .child(
-                shell::pill("allow-reply", "允许回应".into(), p.replies).on_click(cx.listener(
+                shell::pill("allow-reply", "允许协作".into(), p.replies).on_click(cx.listener(
                     |v, _, _, cx| {
                         if let Some(p) = &mut v.mcp {
                             p.replies = !p.replies;
@@ -176,10 +205,12 @@ impl WorkspacePreview {
             .id("mcp-list")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .children(self.pending_rows(p.key, cx));
         for (i, s) in local {
             let q = s.scope();
             let key = q.workspace;
+            let op = s.operator();
             list = list.child(
                 h_flex()
                     .px_2()
@@ -190,6 +221,22 @@ impl WorkspacePreview {
                         ("active", i),
                         format!("{} / {} · {} · {}", q.request, q.round, q.repo, s.status()),
                     ))
+                    .child(
+                        Button::new(("debug", i))
+                            .small()
+                            .ghost()
+                            .label("调试")
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                let Some(p) = v.mcp.as_mut() else { return };
+                                let raw = p.debug.read(cx).value().to_string();
+                                let op = op.clone();
+                                p.output = None;
+                                v.run("按连接权限调试", None, w, cx, move |_| {
+                                    Ok(Outcome::Mcp(Box::new(Reply::Debug(op.debug(&raw)?))))
+                                })
+                            })),
+                    )
                     .child(
                         Button::new(("config", i))
                             .small()
@@ -225,6 +272,16 @@ impl WorkspacePreview {
                             })),
                     ),
             );
+        }
+        if self.servers.iter().any(|s| s.scope().workspace == p.key) {
+            list = list.child(
+                div()
+                    .px_2()
+                    .child(Input::new(&p.debug).small().disabled(self.busy())),
+            );
+            if let Some(out) = &p.output {
+                list = list.child(shell::field(6, "调试结果 · 脱敏", out.clone(), cx))
+            }
         }
         if let Some(target) = &p.selected {
             let target = target.clone();
@@ -290,6 +347,7 @@ impl WorkspacePreview {
                     })),
             )
         }
+        list = list.children(self.audit_rows(p, cx));
         h_flex()
             .size_full()
             .items_start()

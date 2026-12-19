@@ -3,11 +3,12 @@
 mod view;
 use super::*;
 use crate::repositories::head;
-use gitspace_application::history::{GitPreview, HistoryReader, preview_git};
+use gitspace_application::history::HistoryReader;
 use gitspace_domain::{
     CheckoutIdentity,
     history::{Change, GitAction, History, Intent, Lane, Oid, lanes},
 };
+use gitspace_workspace::ActionPlan;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use std::sync::Arc;
 pub(super) use view::change_text;
@@ -311,10 +312,18 @@ impl GitPage {
 /// 只接受窗口原请求的结果，不在 GUI 线程执行 Git。
 pub(super) enum Response {
     Choices(Vec<CheckoutIdentity>),
-    Loaded(Query, Arc<History>, Vec<Lane>, Vec<TreeRow>, Details, bool),
+    Loaded(
+        Box<Query>,
+        Arc<History>,
+        Vec<Lane>,
+        Vec<TreeRow>,
+        Details,
+        bool,
+    ),
     Details(Details, bool),
     Patch(usize, Patch),
-    Impact(GitPreview),
+    Impact(Box<ActionPlan>),
+    Executed(Result<String, String>),
 }
 
 impl Response {
@@ -446,7 +455,10 @@ impl WorkspacePreview {
             };
             let graph = lanes(&h.commits);
             let refs = tree(&h);
-            Ok(Response::Loaded(query, Arc::new(h), graph, refs, detail, history).outcome())
+            Ok(
+                Response::Loaded(Box::new(query), Arc::new(h), graph, refs, detail, history)
+                    .outcome(),
+            )
         });
     }
 
@@ -455,6 +467,7 @@ impl WorkspacePreview {
         match response {
             Response::Choices(items) => self.show_choices(items, w, cx),
             Response::Loaded(query, snapshot, graph, tree, detail, history) => {
+                let query = *query;
                 let same = self.git.take().filter(|p| {
                     p.query.checkout == query.checkout && p.query.anchor == query.anchor
                 });
@@ -528,7 +541,16 @@ impl WorkspacePreview {
                     w.focus(&self.focus, cx);
                 }
             }
-            Response::Impact(plan) => self.impact(plan, w, cx),
+            Response::Impact(plan) => self.impact(*plan, w, cx),
+            Response::Executed(result) => {
+                if let Some(page) = &self.git {
+                    self.open_git(Query::new(page.query.checkout.clone()), w, cx);
+                }
+                match result {
+                    Ok(msg) => self.receipt = Some(msg),
+                    Err(err) => self.error = Some(err),
+                }
+            }
         }
     }
 
@@ -604,17 +626,22 @@ impl WorkspacePreview {
             commit: p.detail.commit.map(|i| h.commits[i].oid.clone()),
         };
         self.run("复核引用和权限", None, w, cx, move |db| {
-            let reader = LocalWorkspace::new(db.clone(), catalog.clone());
-            let plan = preview_git(
-                &db,
-                &reader,
-                &catalog,
-                &h,
-                q.anchor.as_ref().map(|a| &a.oid),
-                q.limit,
-                intent,
-            )?;
-            Ok(Response::Impact(plan).outcome())
+            let reader = LocalWorkspace::new(db, catalog);
+            let plan = reader.prepare_action(h, q.anchor.map(|a| a.oid), q.limit, intent)?;
+            Ok(Response::Impact(Box::new(plan)).outcome())
         });
+    }
+
+    /// 原计划消费一次，成功、失败均刷新真实引用，不再沿用旧 Reflog 选择。
+    fn run_action(&mut self, plan: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
+        let catalog = self.session.catalog.clone();
+        self.run("持锁复核并执行 Git", None, w, cx, move |db| {
+            Ok(Response::Executed(
+                LocalWorkspace::new(db, catalog)
+                    .execute_action(&plan)
+                    .map_err(|e| e.to_string()),
+            )
+            .outcome())
+        })
     }
 }

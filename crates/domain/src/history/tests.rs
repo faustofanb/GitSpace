@@ -114,3 +114,47 @@ fn dirty_reset_conflict_and_missing_mainline_are_blocked() -> Result<(), String>
     }
     Ok(())
 }
+
+/// 单仓动作不能从任务树入口绕开暂存保护。
+#[test]
+fn protected_writes() -> Result<(), String> {
+    let mut h = snapshot()?;
+    h.status.changes.push(Change {
+        path: "file".into(),
+        previous: None,
+        side: Side::Index,
+        code: 'M',
+    });
+    for action in [
+        GitAction::ResetSoft,
+        GitAction::ResetMixed,
+        GitAction::ResetHard,
+    ] {
+        assert!(
+            !blockers(
+                &h,
+                &Intent {
+                    action,
+                    parameter: String::new(),
+                    commit: h.oid.clone()
+                }
+            )
+            .is_empty()
+        )
+    }
+    h.checkout.git_dir = "linked".into();
+    for action in GitAction::ALL {
+        assert!(
+            !blockers(
+                &h,
+                &Intent {
+                    action,
+                    parameter: "up".into(),
+                    commit: h.oid.clone()
+                }
+            )
+            .is_empty()
+        )
+    }
+    Ok(())
+}
