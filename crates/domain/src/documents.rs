@@ -1,0 +1,317 @@
+//! Markdown 主记录的格式、身份和条件编辑。只处理传入的文本，不访问文件系统。
+
+mod frontmatter;
+#[cfg(test)]
+mod tests;
+
+use crate::WorkspaceKey;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+};
+
+/// 独立文档根下的命名约定。映射只改变已知属性的名称，不决定业务权限。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Layout {
+    /// 需求子目录。
+    pub requirements: String,
+    /// 知识子目录。
+    pub knowledge: String,
+    /// 需求主文件名。
+    pub primary: String,
+    /// 逻辑属性到物理键名的单项覆盖。
+    pub fields: BTreeMap<String, String>,
+}
+
+impl Default for Layout {
+    /// 通用预设。版本由本区文档绑定持有。
+    fn default() -> Self {
+        Self {
+            requirements: "需求".into(),
+            knowledge: "知识".into(),
+            primary: "需求.md".into(),
+            fields: BTreeMap::new(),
+        }
+    }
+}
+
+/// 一个需求只能有一份主记录，知识文档独立保存。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    /// 有业务状态、轮次与简称的需求文档。
+    Requirement,
+    /// 仅有身份、标题和关系的知识文档。
+    Knowledge,
+}
+
+/// 根目录和简称都是单段文件名，禁止把配置扩展为路径。
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && !name.starts_with('.')
+        && name.trim() == name
+        && !name.ends_with('.')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "/\\:*?\"<>|#[]^".contains(c))
+}
+
+/// 验证外部输入的稳定文档标识。禁止分隔符、路径与锚点。
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 80
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+impl Layout {
+    /// 解析映射后的属性名。
+    pub fn field<'a>(&'a self, key: &'a str) -> &'a str {
+        self.fields.get(key).map(String::as_str).unwrap_or(key)
+    }
+
+    /// 目录及所有受管属性应一一对应，不能覆盖未知业务字段。
+    pub fn validate(&self) -> Result<(), String> {
+        const KEYS: &[&str] = &[
+            "schema_version",
+            "id",
+            "workspace",
+            "title",
+            "slug",
+            "state",
+            "round",
+            "acceptance",
+            "relations",
+        ];
+        let mut seen = BTreeSet::new();
+        if !safe_name(&self.requirements)
+            || !safe_name(&self.knowledge)
+            || !safe_name(&self.primary)
+            || self.requirements.to_lowercase() == self.knowledge.to_lowercase()
+            || !self.primary.ends_with(".md")
+            || self.fields.keys().any(|k| !KEYS.contains(&k.as_str()))
+            || KEYS
+                .iter()
+                .any(|k| !valid_id(self.field(k)) || !seen.insert(self.field(k)))
+        {
+            return Err("文档布局存在越界目录、重复属性或未知映射".into());
+        }
+        Ok(())
+    }
+
+    /// 仅认可本区的两类正文，批注和其他文件留给各自的工作包。
+    pub fn kind(&self, path: &Path) -> Option<Kind> {
+        if path.to_str()?.split('/').any(|s| !safe_name(s)) || path.extension()? != "md" {
+            return None;
+        }
+        let parts = path
+            .components()
+            .map(|c| match c {
+                Component::Normal(n) => n.to_str(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        match parts.as_slice() {
+            [dir, year, folder, file]
+                if *dir == self.requirements
+                    && year.len() == 4
+                    && year.bytes().all(|c| c.is_ascii_digit())
+                    && folder.contains("__")
+                    && *file == self.primary =>
+            {
+                Some(Kind::Requirement)
+            }
+            [dir, _, ..] if *dir == self.knowledge => Some(Kind::Knowledge),
+            _ => None,
+        }
+    }
+}
+
+/// 业务键跨工作区永不相等，路径和标题不是身份。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DocKey {
+    /// 所属工作区。
+    pub workspace: WorkspaceKey,
+    /// 本区唯一的稳定 ID。
+    pub id: String,
+}
+
+/// 有向关系类型。只有前置与重开关系禁止成环。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    /// 关联。
+    Related,
+    /// 重开自。
+    Reopens,
+    /// 前置依赖。
+    Requires,
+    /// 正文中显式的双链。
+    Wiki,
+}
+
+/// 尚未在同区目录中解析的文档引用。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Reference {
+    /// 属性关系或正文双链。
+    pub kind: Relation,
+    /// 目标 ID 或相对文档根的精确路径。
+    pub target: String,
+}
+
+/// 只把可安全读取的内容转换成可索引字段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Document {
+    /// 工作区和 ID。
+    pub key: DocKey,
+    /// 类型由本区相对路径确定。
+    pub kind: Kind,
+    /// 标题可改，文件位置保持稳定。
+    pub title: String,
+    /// 工作流声明不构成验收或执行凭证。
+    pub state: Option<String>,
+    /// 需求轮次，知识文档没有轮次。
+    pub round: Option<u64>,
+    /// YAML 和正文中的引用。
+    pub references: BTreeSet<Reference>,
+    /// 正文的原始 UTF-8 字节偏移。
+    pub body_start: usize,
+}
+
+/// 新建文档只接受初始内容。状态与验收声明不由编辑器提供。
+#[derive(Clone, Debug)]
+pub struct Draft {
+    /// 稳定 ID。
+    pub id: String,
+    /// 类型。
+    pub kind: Kind,
+    /// 首次标题。
+    pub title: String,
+    /// Markdown 正文，必须有且仅有一个一级标题。
+    pub body: String,
+}
+
+impl Draft {
+    /// 为没有外部编号的新文档建议稳定标识，首次保存前允许改成业务编号。
+    pub fn suggested_id() -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    /// 首次命名使用标题的安全简称。后续编辑不移动目录。
+    pub fn render(
+        &self,
+        workspace: WorkspaceKey,
+        layout: &Layout,
+        year: i16,
+    ) -> Result<(PathBuf, String), String> {
+        layout.validate()?;
+        let slug: String = self
+            .title
+            .trim()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+            .take(24)
+            .collect();
+        if !valid_id(&self.id) || !safe_name(&slug) || !(1000..=9999).contains(&year) {
+            return Err("请核对文档 ID、年份和标题中的有效字符".into());
+        }
+        let mut text = String::from("---\n");
+        let mut put =
+            |key: &str, v: String| text.push_str(&format!("{}: {v}\n", layout.field(key)));
+        put("schema_version", "1".into());
+        put("id", frontmatter::quoted(&self.id)?);
+        put("workspace", frontmatter::quoted(&workspace.0.to_string())?);
+        put("title", frontmatter::quoted(self.title.trim())?);
+        let stem = format!("{}__{slug}", self.id);
+        let path = match self.kind {
+            Kind::Requirement => {
+                put("slug", frontmatter::quoted(&slug)?);
+                put("state", "new".into());
+                put("round", "1".into());
+                put("acceptance", "pending".into());
+                PathBuf::from(&layout.requirements)
+                    .join(year.to_string())
+                    .join(stem)
+                    .join(&layout.primary)
+            }
+            Kind::Knowledge => PathBuf::from(&layout.knowledge).join(format!("{stem}.md")),
+        };
+        text.push_str("---\n");
+        text.push_str(&self.body);
+        Document::parse(workspace, layout, &path, &text)?;
+        Ok((path, text))
+    }
+}
+
+/// 用户明确修改的部分。未提供的属性和正文逐字节保留。
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    /// 只改元数据标题，不据此改目录。
+    pub title: Option<String>,
+    /// 只在显式编辑正文时替换。
+    pub body: Option<String>,
+}
+
+/// 对单一顶层受管属性的语法更新。业务状态的实际发布由后续工作流校验。
+#[derive(Clone, Copy, Debug)]
+pub enum Property {
+    /// 文档标题。
+    Title,
+    /// 已由调用方核准的状态声明。普通编辑器不提供此操作。
+    State,
+}
+
+impl Document {
+    /// 在原有格式上仅替换标题或状态标量。复杂 YAML 不做推测性更新。
+    pub fn replace_property(
+        source: &str,
+        layout: &Layout,
+        field: Property,
+        value: &str,
+    ) -> Result<String, String> {
+        let key = match field {
+            Property::Title => "title",
+            Property::State => "state",
+        };
+        if value.trim().is_empty()
+            || value.chars().any(char::is_control)
+            || (matches!(field, Property::State) && !valid_id(value))
+        {
+            return Err("属性不能为空或包含控制字符".into());
+        }
+        frontmatter::replace(source, layout.field(key), value)
+    }
+
+    /// 编辑正文时沿用原文的换行格式，混合换行的全文编辑交回编辑器处理。
+    pub fn edit(source: &str, layout: &Layout, changes: &Changes) -> Result<String, String> {
+        let mut output = match &changes.title {
+            Some(title) => Self::replace_property(source, layout, Property::Title, title)?,
+            None => source.to_owned(),
+        };
+        if let Some(body) = &changes.body {
+            let (_, start) = frontmatter::split(&output)?;
+            let old = &output[start..];
+            let normalized = body.replace("\r\n", "\n");
+            if normalized != old.replace("\r\n", "\n") {
+                if old.contains("\r\n") && old.replace("\r\n", "").contains('\n') {
+                    return Err("正文含混合换行，请先在外部编辑器核对".into());
+                }
+                let crlf = if old.contains('\n') {
+                    old.contains("\r\n")
+                } else {
+                    output[..start].contains("\r\n")
+                };
+                output.truncate(start);
+                if crlf {
+                    output.push_str(&normalized.replace('\n', "\r\n"));
+                } else {
+                    output.push_str(&normalized);
+                }
+            }
+        }
+        Ok(output)
+    }
+}

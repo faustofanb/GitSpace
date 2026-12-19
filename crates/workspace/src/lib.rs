@@ -9,6 +9,7 @@ use gitspace_domain::{
     discovery::{DiscoveryConfig, Evidence, MANIFESTS, NODE_MANAGERS, RULE_FILES},
 };
 pub use registry::LocalRegistry;
+pub use registry::documents::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
 use serde::Deserialize;
 use std::{
     fs, io,

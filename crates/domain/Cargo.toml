@@ -10,4 +10,7 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+markdown.workspace = true
 uuid.workspace = true

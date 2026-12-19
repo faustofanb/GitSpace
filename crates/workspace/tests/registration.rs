@@ -1,15 +1,17 @@
-//! A01 / A02 / A22 隔离集成。仅在单独获准后执行，test-core 不包含此目标。
+//! A01 / A02 / A04 / A05 / A22 隔离集成。仅在单独获准后执行，test-core 不包含此目标。
 
 use gitspace_application::{
     Registry, confirm_registration,
+    documents::{SaveError, create_document, save_document},
     policy::{PolicyStore, Source, confirm_policy, preview_policy},
     prepare_registration, preview_workspace, reconcile_candidates, restore, switch_workspace,
 };
 use gitspace_domain::{
     Head, Observation,
+    documents::{Changes, Draft, Kind},
     policy::{Pack, Timing},
 };
-use gitspace_workspace::{LocalRegistry, LocalWorkspace};
+use gitspace_workspace::{LocalRegistry, LocalWorkspace, VaultStatus};
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -47,9 +49,8 @@ fn setup(temp: &Path, dir: &Path, args: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
-/// 合成两客户，使用不同分支、同名后端、旧资料哨兵和真实外部挂载。无真实远端或客户路径。
-#[test]
-fn two_customers_three_repositories_and_restart() -> io::Result<()> {
+/// 所有集成夹具均限定在当前源码工作树内。
+fn isolated_directory() -> io::Result<tempfile::TempDir> {
     // 临时 Git 仓和测试挂载必须留在源码工作树内，不得回退到系统临时目录。
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -60,7 +61,13 @@ fn two_customers_three_repositories_and_restart() -> io::Result<()> {
             "本工程 target 指向其他位置，已停止准备测试仓",
         ));
     }
-    let temp = tempfile::tempdir_in(target)?;
+    tempfile::tempdir_in(target)
+}
+
+/// 合成两客户，使用不同分支、同名后端、旧资料哨兵和真实外部挂载。无真实远端或客户路径。
+#[test]
+fn two_customers_three_repositories_and_restart() -> io::Result<()> {
+    let temp = isolated_directory()?;
     let base = temp.path().canonicalize()?;
     let data = base.join("user-data");
     let registry = LocalRegistry::at(data.clone());
@@ -216,5 +223,101 @@ fn verify_policy(
     confirm_policy(registry, &reader, plan)?;
     assert_eq!(fs::read_to_string(package)?, manifest);
     assert!(!root.join(".worktrees").exists());
+    Ok(())
+}
+
+/// A04、A05 独立入口。用操作系统的真实监听捕获外部编辑，再确认重启后单区投影可重建。
+#[test]
+fn documents_watch_conflict_and_rebuild() -> io::Result<()> {
+    let temp = isolated_directory()?;
+    let base = temp.path().canonicalize()?;
+    let root = base.join("客户");
+    let repo = root.join("service");
+    fs::create_dir_all(&repo)?;
+    setup(&base, &repo, &["init", "--template=", "-b", "develop"])?;
+    let db = LocalRegistry::at(base.join("data"));
+    let catalog = db.load()?;
+    let reader = LocalWorkspace::new(db.clone(), catalog.clone());
+    let mut preview = preview_workspace(&reader, &root)?;
+    reconcile_candidates(&db, &catalog, &mut preview)?;
+    let selected = BTreeSet::from([PathBuf::from("service")]);
+    let plan = prepare_registration(&db, &catalog, &preview, &selected)?;
+    let session = confirm_registration(&db, &reader, plan)?;
+    let entry = session
+        .profile
+        .ok_or_else(|| io::Error::other("未登记"))?
+        .workspace;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("未请求首次确认"));
+    };
+    let vault = db.enable_vault(plan)?;
+    let draft = Draft {
+        id: "A".into(),
+        kind: Kind::Requirement,
+        title: "中文需求".into(),
+        body: "# 中文需求\n\n仓外 Excel 仅作说明\n".into(),
+    };
+    let page = create_document(&vault, &draft).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let note = Draft {
+        id: "B".into(),
+        kind: Kind::Knowledge,
+        title: "本区知识".into(),
+        body: format!("# 本区知识\n\n{}\n", page.wiki()),
+    };
+    create_document(&vault, &note).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let first = vault.refresh(None, false)?;
+    let watch = vault.watch()?;
+    let external = page
+        .raw
+        .replace("state: new", "state: new  # 保留\n扩展: '中文属性'")
+        .replace("仅作说明", "外部变动")
+        .replace('\n', "\r\n");
+    let path = vault.root().join(&page.path);
+    fs::write(&path, &external)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !watch.pending() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    assert!(watch.pending(), "未接收到外部编辑通知");
+    let updated = watch.refresh(&first, false)?;
+    let changes = Changes {
+        title: Some("修改标题".into()),
+        body: None,
+    };
+    assert!(matches!(
+        save_document(&vault, page.clone(), &changes),
+        Err(SaveError::Conflict(_))
+    ));
+    assert_eq!(fs::read_to_string(&path)?, external);
+    let current = updated.library.pages["A"].clone();
+    save_document(&vault, current, &changes).map_err(|e| io::Error::other(format!("{e:?}")))?;
+    assert_eq!(
+        fs::read_to_string(&path)?,
+        external.replacen("中文需求", "修改标题", 1)
+    );
+    drop(watch);
+    let baseline = vault.refresh(None, false)?;
+    assert!(baseline.warning.is_none());
+    fs::remove_file(vault.cache_path())?;
+    let reopened = LocalRegistry::at(base.join("data"));
+    let VaultStatus::Ready(again) = reopened.inspect_vault(&entry)? else {
+        return Err(io::Error::other("已确认的文档根未恢复"));
+    };
+    let fresh = again.refresh(None, true)?;
+    assert_eq!(
+        fresh.library.fingerprint()?,
+        baseline.library.fingerprint()?
+    );
+    assert_eq!(
+        fresh.library.links(&page.document.key, true),
+        ["B".into()].into()
+    );
+    assert_eq!(again.search(&fresh, "外部变动")?, (vec!["A".into()], false));
+    let cache = fs::read(again.cache_path())?;
+    let offline = base.join("暂离");
+    fs::rename(again.root(), &offline)?;
+    assert!(again.refresh(Some(&fresh), true).is_err());
+    assert_eq!(fs::read(again.cache_path())?, cache);
+    fs::rename(offline, again.root())?;
     Ok(())
 }

@@ -1,0 +1,323 @@
+//! 仅在临时目录中单测文档适配器和进程内查询投影。没有真实 Git 操作或用户数据。
+
+use super::super::tests::synthetic;
+use super::*;
+use gitspace_application::documents::{create_document, save_document};
+use gitspace_domain::documents::{Changes, Draft, Kind};
+use rusqlite::Connection;
+
+/// 复用登记夹具。只需真实目录身份，无需创建任何 Git 仓库。
+fn register(db: &LocalRegistry, root: &Path) -> io::Result<WorkspaceRef> {
+    fs::create_dir(root)?;
+    let mut profile = synthetic(&root.canonicalize()?);
+    profile.workspace.root = identity(root)?;
+    let before = db.load()?;
+    let mut next = before.clone();
+    next.active = Some(profile.workspace.key);
+    next.workspaces.push(profile.workspace.clone());
+    db.publish(&before, &next, Some(&profile))?;
+    Ok(profile.workspace)
+}
+
+/// 每项测试使用独立的新目录。
+fn setup(temp: &Path) -> io::Result<LocalVault> {
+    let db = LocalRegistry::at(temp.canonicalize()?.join("data"));
+    let entry = register(&db, &temp.join("甲"))?;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("应当先预览"));
+    };
+    assert!(!plan.path().exists());
+    db.enable_vault(plan)
+}
+
+/// 合成需求和知识，不借用现场数据。
+fn draft(id: &str, kind: Kind, content: &str) -> Draft {
+    Draft {
+        id: id.into(),
+        kind,
+        title: format!("示例{id}"),
+        body: format!("# 示例{id}\n\n{content}\n"),
+    }
+}
+
+/// 在测试入口保留拒绝原因。
+fn failed(error: SaveError) -> io::Error {
+    io::Error::other(format!("{error:?}"))
+}
+
+/// 已有目录，即便名称与通用预设相同也不得读取、覆盖或初始化。
+#[test]
+fn initialization_is_explicit_and_rechecks_root() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = LocalRegistry::at(temp.path().join("data"));
+    let entry = register(&db, &temp.path().join("甲"))?;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("需要预览"));
+    };
+    let path = plan.path().to_owned();
+    fs::create_dir_all(&path)?;
+    fs::write(path.join("old.md"), "保留原文")?;
+    assert!(db.enable_vault(plan).is_err());
+    assert!(db.inspect_vault(&entry).is_err());
+    assert_eq!(fs::read_to_string(path.join("old.md"))?, "保留原文");
+    assert!(!db.folder(entry.key).join("vault.json").exists());
+    Ok(())
+}
+
+/// 保留三版，拒绝重复 ID。成功编辑只改标题，原版进入独立恢复目录。
+#[test]
+fn checked_save_retains_ancestor_and_conflicting_edits() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let page = create_document(&vault, &draft("T1", Kind::Requirement, "原文")).map_err(failed)?;
+    let path = vault.root().join(&page.path);
+    let mut duplicate = draft("T1", Kind::Knowledge, "同区重号");
+    duplicate.title = "其他位置".into();
+    assert!(create_document(&vault, &duplicate).is_err());
+    assert!(!vault.root().join("知识/T1__其他位置.md").exists());
+    let change = Changes {
+        title: Some("新标题".into()),
+        ..Changes::default()
+    };
+    let updated = save_document(&vault, page.clone(), &change).map_err(failed)?;
+    assert_eq!(updated.path, page.path);
+    assert_eq!(updated.body(), page.body());
+    let history = fs::read_dir(vault.data().join("recovery"))?
+        .next()
+        .ok_or_else(|| io::Error::other("缺少前像"))??;
+    assert_eq!(fs::read_to_string(history.path())?, page.raw.as_ref());
+    let disk = format!("{}\n外部编辑", updated.raw);
+    fs::write(&path, &disk)?;
+    let edit = Changes {
+        body: Some("# 新标题\n本地修改".into()),
+        ..Changes::default()
+    };
+    let Err(SaveError::Conflict(conflict)) = save_document(&vault, updated.clone(), &edit) else {
+        return Err(io::Error::other("未拦截过期写入"));
+    };
+    assert_eq!(conflict.opened, updated.raw);
+    assert_eq!(conflict.disk.as_deref(), Some(disk.as_str()));
+    assert!(conflict.local.contains("本地修改"));
+    assert_eq!(fs::read_to_string(&path)?, disk);
+    Ok(())
+}
+
+/// 中文长短检索、双链和删除重建。缓存失效不得使原文或双链丢失。
+#[test]
+fn search_and_rebuild_are_derived_only() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let a = create_document(
+        &vault,
+        &draft("A", Kind::Requirement, "中文全文检索 仓外 Excel 说明"),
+    )
+    .map_err(failed)?;
+    let b = create_document(&vault, &draft("B", Kind::Knowledge, &a.wiki())).map_err(failed)?;
+    let initial = vault.refresh(None, false)?;
+    assert!(initial.warning.is_none(), "{:?}", initial.warning);
+    for q in ["文", "中文", "全文检索", "excel"] {
+        assert_eq!(vault.search(&initial, q)?, (vec!["A".into()], false));
+    }
+    assert_eq!(initial.library.pages.len(), 2);
+    assert_eq!(
+        initial.library.links(&a.document.key, true),
+        ["B".into()].into()
+    );
+    fs::remove_file(vault.cache_path())?;
+    assert_eq!(
+        vault.search(&initial, "全文检索")?,
+        (vec!["A".into()], true)
+    );
+    let rebuilt = vault.refresh(Some(&initial), true)?;
+    assert_eq!(rebuilt.revision, initial.revision);
+    assert_eq!(rebuilt.library.edges, initial.library.edges);
+    assert_eq!(
+        vault.search(&rebuilt, "全文检索")?,
+        (vec!["A".into()], false)
+    );
+    assert_eq!(
+        fs::read_to_string(vault.root().join(&b.path))?,
+        b.raw.as_ref()
+    );
+    Ok(())
+}
+
+/// 模拟按路径合并的改名、删除通知。整根离线时不生成批量墓碑。
+#[test]
+fn renamed_paths_and_removed_volume_keep_identity() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let a = create_document(&vault, &draft("A", Kind::Knowledge, "文档甲")).map_err(failed)?;
+    let shelf = vault.refresh(None, false)?;
+    let renamed = PathBuf::from("知识/新名称.md");
+    fs::rename(vault.root().join(&a.path), vault.root().join(&renamed))?;
+    let changed = [a.path.clone(), renamed.clone()].into();
+    let moved = vault.update(Some(&shelf), Some(&changed), false)?;
+    assert!(moved.warning.is_none(), "{:?}", moved.warning);
+    assert_eq!(moved.library.pages["A"].path, renamed);
+    let backup = vault.root().with_file_name("暂离");
+    let cache = fs::read(vault.cache_path())?;
+    fs::rename(vault.root(), &backup)?;
+    assert!(vault.refresh(Some(&moved), true).is_err());
+    assert_eq!(fs::read(vault.cache_path())?, cache);
+    fs::rename(backup, vault.root())?;
+    fs::remove_file(vault.root().join(&renamed))?;
+    let deleted = vault.update(Some(&moved), Some(&[renamed].into()), false)?;
+    assert!(deleted.library.pages.is_empty() && deleted.warning.is_none());
+    let db = Connection::open(vault.cache_path()).map_err(io::Error::other)?;
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM tombstones WHERE id='A'", [], |row| {
+            row.get(0)
+        })
+        .map_err(io::Error::other)?;
+    assert_eq!(count, 2);
+    Ok(())
+}
+
+/// 手工改坏原文不能污染上一个有效库，切换工作区后旧视图失去读写权。
+#[test]
+fn invalid_sources_freeze_cache_and_scope() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let page = create_document(&vault, &draft("A", Kind::Knowledge, "甲区")).map_err(failed)?;
+    let shelf = vault.refresh(None, false)?;
+    let saved = fs::read(vault.cache_path())?;
+    fs::write(vault.root().join("知识/重号.md"), page.raw.as_bytes())?;
+    let invalid = vault.refresh(Some(&shelf), true)?;
+    assert_eq!(invalid.library.issues.len(), 2);
+    assert_eq!(fs::read(vault.cache_path())?, saved);
+    let db = &vault.registry;
+    let entry = register(db, &temp.path().join("乙"))?;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("乙应未绑定"));
+    };
+    let other = db.enable_vault(plan)?;
+    let doc = create_document(&other, &draft("A", Kind::Knowledge, "乙区")).map_err(failed)?;
+    assert!(vault.search(&shelf, "甲区").is_err());
+    assert!(other.search(&shelf, "甲区").is_err());
+    assert!(save_document(&other, page, &Changes::default()).is_err());
+    assert!(vault.refresh(None, false).is_err());
+    let new_shelf = other.refresh(None, false)?;
+    assert_eq!(new_shelf.library.pages["A"].document.key, doc.document.key);
+    assert!(other.search(&new_shelf, "甲区")?.0.is_empty());
+    Ok(())
+}
+
+/// 外置根预览后若配置改变应重新确认。跨区嵌套会让监听读到另一客户的原文。
+#[test]
+fn custom_root_reserves_an_independent_namespace() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let db = LocalRegistry::at(base.join("data"));
+    let first = register(&db, &base.join("甲"))?;
+    let VaultStatus::Proposed(standard) = db.inspect_vault(&first)? else {
+        return Err(io::Error::other("需要预览"));
+    };
+    let root = base.join("独立资料");
+    fs::write(db.document_settings(first.key), serde_json::json!({
+        "schema_version":1,"root": root, "layout": {"requirements":"任务", "primary":"记录.md", "fields":{"title":"标题"}}
+    }).to_string())?;
+    assert!(db.enable_vault(standard).is_err());
+    assert!(!first.root.path.join(".gitspace-v2").exists());
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&first)? else {
+        return Err(io::Error::other("需要确认新位置"));
+    };
+    assert_eq!(
+        plan.overrides(),
+        ["文档根", "需求目录", "主文件名", "属性映射"]
+    );
+    let vault = db.enable_vault(plan)?;
+    let p = create_document(&vault, &draft("A", Kind::Requirement, "甲区")).map_err(failed)?;
+    assert!(p.path.starts_with("任务") && p.path.ends_with("记录.md"));
+    assert!(p.raw.contains("标题: "));
+    let second = register(&db, &base.join("乙"))?;
+    let child = root.join("知识/其他资料");
+    fs::write(
+        db.document_settings(second.key),
+        serde_json::json!({"schema_version":1,"root": child}).to_string(),
+    )?;
+    assert!(db.inspect_vault(&second).is_err());
+    assert!(!child.exists());
+    Ok(())
+}
+
+/// 同区未来版本只允许读取原文。跨区、冒用身份或属性歧义都不得经诊断通道回显。
+#[test]
+fn diagnostic_reader_checks_owner_and_keeps_the_last_index() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let page = create_document(&vault, &draft("A", Kind::Knowledge, "原文")).map_err(failed)?;
+    let file = vault.root().join(&page.path);
+    let before = vault.refresh(None, false)?;
+    let index = fs::read(vault.cache_path())?;
+    let future = page.raw.replace("schema_version: 1", "schema_version: 2");
+    fs::write(&file, &future)?;
+    let after = vault.refresh(Some(&before), true)?;
+    assert!(after.library.issues.contains_key(&page.path));
+    assert_eq!(vault.read_original(&page.path)?.as_ref(), future);
+    assert_eq!(fs::read(vault.cache_path())?, index);
+    fs::write(
+        &file,
+        future.replace(
+            &vault.workspace().0.to_string(),
+            &Uuid::new_v4().to_string(),
+        ),
+    )?;
+    assert!(vault.read_original(&page.path).is_err());
+    let foreign = fs::read(&file)?;
+    assert!(matches!(
+        save_document(&vault, page.clone(), &Changes::default()),
+        Err(SaveError::Refused(_))
+    ));
+    assert_eq!(fs::read(&file)?, foreign);
+    assert!(vault.read_original(Path::new("../其他资料.md")).is_err());
+    fs::write(
+        &file,
+        future.replace("workspace:", "workspace: other\nworkspace:"),
+    )?;
+    assert!(vault.read_original(&page.path).is_err());
+    Ok(())
+}
+
+/// 卷内目录被软链替换不能产生整批删除，文件硬链接也不能绕过本区读取边界。
+#[cfg(unix)]
+#[test]
+fn linked_subtrees_never_turn_into_deletions() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let page = create_document(&vault, &draft("A", Kind::Requirement, "甲区")).map_err(failed)?;
+    let file = vault.root().join(&page.path);
+    let shelf = vault.refresh(None, false)?;
+    let index = fs::read(vault.cache_path())?;
+    let link = temp.path().join("副本.md");
+    fs::hard_link(&file, &link)?;
+    assert!(vault.read_original(&page.path).is_err());
+    fs::remove_file(link)?;
+    let original = file.parent().ok_or_else(|| io::Error::other("无主目录"))?;
+    let elsewhere = temp.path().join("原目录");
+    fs::rename(original, &elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, original)?;
+    assert!(vault.refresh(Some(&shelf), false).is_err());
+    assert_eq!(fs::read(vault.cache_path())?, index);
+    Ok(())
+}
+
+/// 未知版本不得回退为默认值，预览后即便只改空格也需重新核对。
+#[test]
+fn settings_version_binds_the_exact_preview() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = LocalRegistry::at(temp.path().join("data"));
+    let entry = register(&db, &temp.path().join("甲"))?;
+    let settings = db.document_settings(entry.key);
+    fs::write(&settings, r#"{"schema_version":9}"#)?;
+    assert!(db.inspect_vault(&entry).is_err());
+    fs::write(&settings, r#"{"schema_version":1}"#)?;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("必须先确认"));
+    };
+    assert!(plan.overrides().is_empty());
+    fs::write(settings, r#"{"schema_version": 1}"#)?;
+    assert!(db.enable_vault(plan).is_err());
+    assert!(!entry.root.path.join(".gitspace-v2").exists());
+    Ok(())
+}

@@ -20,8 +20,14 @@ pub fn icon(name: &'static str) -> Icon {
         .size(px(18.))
 }
 
-/// 五个固定位置只标注当前可用视图。后四项是带说明的静态标识，没有交互回调。
-pub fn rail(cx: &App) -> Div {
+/// 仅在已登记且无待处理操作时允许需求与文档互切，其余位置保留静态标识。
+pub fn rail(
+    documents: bool,
+    available: bool,
+    switch: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let switch = std::rc::Rc::new(switch);
     let mut rail = v_flex().w(px(56.)).flex_shrink_0().items_center().gap_1();
     for (i, (name, glyph)) in [
         ("需求", "list-checks"),
@@ -33,7 +39,10 @@ pub fn rail(cx: &App) -> Div {
     .into_iter()
     .enumerate()
     {
-        let selected = i == 0;
+        let selected = i == if documents { 3 } else { 0 };
+        let implemented = matches!(i, 0 | 3);
+        let enabled = implemented && !selected && available;
+        let switch = switch.clone();
         rail = rail.child(
             v_flex()
                 .id(("view", i))
@@ -49,10 +58,17 @@ pub fn rail(cx: &App) -> Div {
                     e.bg(cx.theme().sidebar_accent)
                         .text_color(cx.theme().sidebar_accent_foreground)
                 })
-                .when(!selected, |e| e.opacity(0.65))
+                .when(enabled, |e| {
+                    e.cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(move |event, window, cx| switch(event, window, cx))
+                })
+                .when(!selected && !enabled, |e| e.opacity(0.65))
                 .tooltip(move |window, cx| {
-                    Tooltip::new(if selected {
-                        "需求工作流".to_owned()
+                    Tooltip::new(if selected || enabled {
+                        name.to_owned()
+                    } else if implemented {
+                        "请先完成登记或当前操作".to_owned()
                     } else {
                         format!("{name} · 尚未开放")
                     })

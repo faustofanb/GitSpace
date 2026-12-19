@@ -1,5 +1,6 @@
 //! 原有工作区窗口。选择、预览、确认、恢复和切换共用一个带请求序号的后台入口。
 
+mod documents;
 mod policy;
 use gitspace_application::policy::{Audit, PolicyPlan, Source};
 use gitspace_application::{
@@ -59,6 +60,7 @@ pub(super) fn register_actions(cx: &mut App) {
 
 /// 后台任务只能返回对应的会话、预览或待确认计划。
 enum Outcome {
+    Documents(Box<documents::Response>),
     Active(Session),
     Policy(Box<PolicyPlan>),
     Applied(Box<Audit>),
@@ -77,6 +79,7 @@ struct Pending {
 pub(super) struct WorkspacePreview {
     registry: Result<LocalRegistry, String>,
     session: Session,
+    desk: Option<documents::Desk>,
     policy: Option<policy::PolicyPage>,
     receipt: Option<String>,
     pub(super) selection: Option<Selection>,
@@ -96,6 +99,7 @@ impl WorkspacePreview {
         let mut view = Self {
             registry: LocalRegistry::for_user().map_err(|e| e.to_string()),
             session: Session::default(),
+            desk: None,
             policy: None,
             receipt: None,
             selection: None,
@@ -106,6 +110,19 @@ impl WorkspacePreview {
             ticket: 0,
             loaded: false,
         };
+        let owner = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            owner
+                .update(cx, |view, cx| {
+                    if view.editing() {
+                        view.error = Some("请保存或放弃文档草稿后再关闭窗口".into());
+                        cx.notify();
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(true)
+        });
         view.reload(window, cx);
         view
     }
@@ -147,7 +164,11 @@ impl WorkspacePreview {
                     }
                     view.busy = None;
                     match result {
+                        Ok(Outcome::Documents(response)) => {
+                            view.show_documents(*response, window, cx)
+                        }
                         Ok(Outcome::Active(session)) => {
+                            view.desk = None;
                             view.loaded = true;
                             view.session = session;
                             view.selection = None;
@@ -156,6 +177,7 @@ impl WorkspacePreview {
                             window.focus(&view.focus, cx);
                         }
                         Ok(Outcome::Preview(snapshot, previous)) => {
+                            view.desk = None;
                             view.policy = None;
                             view.selection = Some(Selection::new(snapshot, previous, window, cx));
                             view.pinned = None;
@@ -213,6 +235,9 @@ impl WorkspacePreview {
 
     /// 仅加载新版注册表，失败保留明确的重试入口。
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing() {
+            return;
+        }
         if self.registry.is_err() {
             self.registry = LocalRegistry::for_user().map_err(|e| e.to_string());
         }
@@ -223,6 +248,9 @@ impl WorkspacePreview {
 
     /// 只允许本窗口当前目录列表中的身份参与切换。
     fn switch(&mut self, key: WorkspaceKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing() {
+            return;
+        }
         let catalog = self.session.catalog.clone();
         self.run("切换工作区", None, window, cx, move |db| {
             switch_workspace(&db, &catalog, key).map(Outcome::Active)
@@ -231,7 +259,7 @@ impl WorkspacePreview {
 
     /// 目录选择器取消时不改先前的预览或勾选。
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.loaded || self.busy.is_some() || window.has_active_dialog(cx) {
+        if !self.loaded || self.busy.is_some() || self.editing() || window.has_active_dialog(cx) {
             return;
         }
         self.ticket += 1;
@@ -289,7 +317,9 @@ impl WorkspacePreview {
         if self.busy.is_some() || window.has_active_dialog(cx) {
             return;
         }
-        if let Some(page) = &self.policy {
+        if self.desk.is_some() {
+            self.refresh_documents(true, false, window, cx);
+        } else if let Some(page) = &self.policy {
             self.load_policy(page.plan.source(), window, cx);
         } else if let Some(selection) = &self.selection {
             self.scan(selection.snapshot.root.path.clone(), window, cx);
@@ -419,12 +449,16 @@ impl WorkspacePreview {
 
     /// 取消扫描会使旧请求失效，退出预览会释放该区的搜索、详情和选项。
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing() {
+            return;
+        }
         if let Some(pending) = &self.busy {
             let Some(reader) = &pending.scan else { return };
             reader.cancel();
             self.busy = None;
         } else {
             self.selection = None;
+            self.desk = None;
             self.policy = None;
             self.pinned = None;
         }
@@ -477,7 +511,7 @@ impl WorkspacePreview {
         Button::new("workspace")
             .small()
             .ghost()
-            .disabled(self.busy())
+            .disabled(self.busy() || self.editing())
             .icon(shell::icon("layers"))
             .label(short_name(&profile.workspace.root.path))
             .tooltip(profile.workspace.root.path.display().to_string())
@@ -534,6 +568,7 @@ impl WorkspacePreview {
                     self.selection
                         .as_ref()
                         .map(|s| format!("仓库登记   ·   {}", s.snapshot.root.path.display()))
+                        .or_else(|| self.desk.as_ref().map(|_| "文档".into()))
                         .or_else(|| self.policy.as_ref().map(|_| "需求   /   策略预览".into()))
                         .unwrap_or_else(|| "需求".into()),
                 ))
@@ -751,6 +786,9 @@ impl WorkspacePreview {
         if let Some(receipt) = &self.receipt {
             return receipt.clone();
         }
+        if let Some(desk) = &self.desk {
+            return desk.status();
+        }
         if let Some(page) = &self.policy {
             return page.status();
         }
@@ -787,7 +825,9 @@ fn short_name(path: &Path) -> String {
 impl Render for WorkspacePreview {
     /// 原生壳层统一分配导航、工作区、详情和底部状态。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = if let Some(page) = &self.policy {
+        let body = if let Some(desk) = &self.desk {
+            self.document_body(desk, window, cx)
+        } else if let Some(page) = &self.policy {
             self.policy_body(page, window, cx)
         } else if self.selection.is_some() {
             self.repositories(window, cx)
@@ -805,13 +845,19 @@ impl Render for WorkspacePreview {
             .on_action(
                 cx.listener(|view, _: &ToggleDetails, window, cx| view.toggle_panel(window, cx)),
             )
-            .on_action(
-                cx.listener(|view, _: &FindRepository, window, cx| view.focus_search(window, cx)),
-            )
+            .on_action(cx.listener(|view, _: &FindRepository, window, cx| {
+                if let Some(desk) = &view.desk {
+                    desk.focus_search(window, cx);
+                } else {
+                    view.focus_search(window, cx);
+                }
+            }))
             .on_action(|_: &ChangeTheme, window, cx| Self::theme(window, cx))
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
                     view.cancel(window, cx);
+                } else if view.focus.is_focused(window) && view.desk.is_some() {
+                    view.navigate_documents(&event.keystroke.key, window, cx);
                 } else if view.focus.is_focused(window) && view.policy.is_some() {
                     view.navigate_policy(&event.keystroke.key, window, cx);
                 } else if view.focus.is_focused(window) {
@@ -829,7 +875,12 @@ impl Render for WorkspacePreview {
                     .items_start()
                     .pt_1()
                     .pr_2()
-                    .child(shell::rail(cx))
+                    .child(shell::rail(
+                        self.desk.is_some(),
+                        self.may_switch_view(),
+                        cx.listener(|view, _, window, cx| view.switch_view(window, cx)),
+                        cx,
+                    ))
                     .child(body),
             )
             .child(shell::feedback(self.status(), self.error.is_some(), cx))

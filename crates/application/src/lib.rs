@@ -1,5 +1,6 @@
 //! 工作区预览、登记和切换命令。依赖只读扫描和原子发布端口，界面不实现业务决策。
 
+pub mod documents;
 pub mod policy;
 
 use gitspace_domain::discovery::{RULE_FILES, RuleSource};

@@ -7,7 +7,7 @@ tags: [GitSpace, engineering]
 
 GitSpace 是面向个人的原生多仓研发工作台。以需求为首页，开发者在同一页完成选仓、审阅、返工、验收和逐目标优选。外部 AI 客户端负责发起任务，GitSpace 通过 MCP 提供上下文、工具和审批。
 
-**M1.1–M1.3 已实现工作区登记、切换和策略预览，待真实多仓和人工验收。** 在需求首页选择客户目录，预览根和非隐藏直属子目录的 Git 实况、工具候选、规则来源与工作树占用。勾选并确认后，应用只写本机新版登记。下次启动恢复最近使用的工作区及其勾选。需求建项、工作树写操作、服务与 MCP 尚未开放。
+**M1.1–M1.4 已实现工作区登记、切换、策略预览和独立文档库，待真实多仓和人工验收。** 在需求首页选择客户目录，预览根和非隐藏直属子目录的 Git 实况、工具候选、规则来源与工作树占用。勾选并确认后，应用只写本机新版登记。下次启动恢复最近使用的工作区及其勾选。需求建项、工作树写操作、服务与 MCP 尚未开放。
 
 ## 从这里开始
 
@@ -44,7 +44,7 @@ cargo desktop
 2. 用 `⌘F` 搜仓名、分支或工具，用「可登记」「已选」核对范围。列表获焦后，上下键切行，空格勾选，回车展开详情。点规则文件可只读查看原文。工具候选不代表依赖已经安装。
 3. 点「登记 N」，在「确认保存工作区」核对完整根路径、登记和移出清单。点「返回核对」或按 Esc 不写盘。点「确认登记 N 仓」后重新核实所选对象。成功进入空需求首页。修改既有清单时，移出登记只改变新版本中的选择，仓及工作树原地保留。
 4. 在左上工作区菜单选「添加工作区…」登记另一客户。菜单按完整路径切换。重新启动后核对当前客户，按 `⌘R` 扫描并恢复身份相符的勾选。再次扫描会舍弃尚未保存的临时勾选。
-5. `⌘⇧D` 收放右栏，`⌘⇧L` 切换亮暗主题。导轨仅需求页已启用。查看 [[03-实施与验收#M1.1 与 M1.2 本轮记录|本轮验收记录]] 和 [人工走查](docs/03-实施与验收.md)。
+5. `⌘⇧D` 收放右栏，`⌘⇧L` 切换亮暗主题。登记后可从导轨切换需求和文档。查看 [[03-实施与验收#M1.1 与 M1.2 本轮记录|本轮验收记录]] 和 [人工走查](docs/03-实施与验收.md)。
 
 ### 登记文件与可选配置
 
@@ -60,20 +60,27 @@ macOS 默认根为 `~/Library/Application Support/GitSpace-Native-v1/`，由系�
 2. 点「预览草稿」，检查每仓的原值、候选和受影响的计划。修正文件后按 `⌘R`。点「核对启用」再点「确认启用策略」才保存。草稿、仓身份、分支或有效版本变化都会使原计划失效。
 3. 回退时点「上一版」核对差异，再确认回退。应用会保留旧版本和草稿。要恢复通用预设也可以把草稿改为 `{"schema_version":1}` 后重新核对并启用。单独删除草稿不会改变生效版本。
 
+### 本区文档
+
+1. 已登记工作区后，点左侧「文档」。首次进入先核对将要创建的路径、目录、属性和来源。取消不会创建目录。默认位置为当前客户根下的 `.gitspace-v2/vault`。它位于客户根内，若根本身是 Git 仓，新增文件可能显示为未跟踪。可以在确认前按 [[02-架构与交互设计#2.4 当前版本的文档实现|文档设置]] 选择独立的新位置。
+2. 点「确认创建」后，用「新建 → 需求文档」或「新建 → 知识文档」。可改首次建议的文档 ID，填写标题，正文用 `# 标题` 起首。点「保存」才写 Markdown。文档页只编辑标题和正文，需求首页暂未接入选仓建项与结案。
+3. 右栏可复制 Obsidian 双链，粘贴到另一篇本区文档正文并保存。点「链接」「反链」下的标题跳转。按 `⌘F` 搜正文或属性，`⌘R` 核对外部变化，必要时点「重建索引」。
+4. 发生版本冲突时先复制要保留的文本。点「放弃草稿」读取当前磁盘版，再合并并保存。切区、刷新和关窗前先结束编辑。草稿只在内存中，异常退出后不能恢复。
+
 ## 当前源码地图
 
 |包|现有职责|下一步|
 |---|---|---|
-|[gitspace-domain](crates/domain/src/lib.rs)|身份、预览、占用与[发现规则](crates/domain/src/discovery.rs)、[模板与同步策略](crates/domain/src/policy.rs)|需求与文档身份|
-|[gitspace-application](crates/application/src/lib.rs)|`WorkspaceReader`、`preview_workspace`、候选对账、确认登记、切换恢复及[策略复核](crates/application/src/policy.rs)|文档条件保存|
+|[gitspace-domain](crates/domain/src/lib.rs)|身份、预览、占用与[发现规则](crates/domain/src/discovery.rs)、[模板与同步策略](crates/domain/src/policy.rs)、[文档身份与布局](crates/domain/src/documents.rs)|需求与仓库选择|
+|[gitspace-application](crates/application/src/lib.rs)|`WorkspaceReader`、`preview_workspace`、候选对账、确认登记、切换恢复及[策略复核](crates/application/src/policy.rs)、[文档条件保存](crates/application/src/documents.rs)|需求建项用例|
 |[gitspace-git](crates/git/src/lib.rs)|本地 HEAD、公共目录、远端名称和工作树注册|双向核对与分支角色|
-|[gitspace-workspace](crates/workspace/src/lib.rs)|`LocalWorkspace`、证据白名单、[新版登记](crates/workspace/src/registry.rs)和[配置版本与审计](crates/workspace/src/registry/policy.rs)|独立文档根与索引|
-|[gitspace-desktop](crates/desktop/src/main.rs)|[窗口与会话](crates/desktop/src/preview.rs)、[共享控件](crates/desktop/src/shell.rs)、[候选与详情](crates/desktop/src/repositories.rs)、[配置预览](crates/desktop/src/preview/policy.rs)|文档与需求建项|
+|[gitspace-workspace](crates/workspace/src/lib.rs)|`LocalWorkspace`、证据白名单、[新版登记](crates/workspace/src/registry.rs)和[配置版本与审计](crates/workspace/src/registry/policy.rs)、[独立文档根与索引](crates/workspace/src/registry/documents.rs)|建项草稿持久化|
+|[gitspace-desktop](crates/desktop/src/main.rs)|[窗口与会话](crates/desktop/src/preview.rs)、[共享控件](crates/desktop/src/shell.rs)、[候选与详情](crates/desktop/src/repositories.rs)、[配置预览](crates/desktop/src/preview/policy.rs)、[文档与反链](crates/desktop/src/preview/documents.rs)|需求建项与切换|
 
 仅登记直属独立主仓。已核实仓的 Git 注册提供挂载、锁定和疑似失效证据。单独的 `.git` 文件无法证明归属，只显示间接标记。子目录软链、隐藏目录、裸仓、深层仓及无法无损表示的登记路径不在当前支持范围。应用不会沿指针探测旧树业务文件、接管、修剪、安装或运行脚本。
 
 ## 接下来的目标
 
-**M1.4** 从本区独立的文档根和条件写入开始，接通同区双链、全文检索与索引重建。真实多仓集成、A22 的集成部分与 A26 人工验收仍待验证。
+**M1.5** 从需求首页接入本区主记录，完成选仓建项、草稿恢复、策略预览与只读型需求结案。真实多仓与文档集成、A22 的集成部分与 A26 人工验收仍待验证。
 
 真正的需求单页八步、并行任务上下文隔离与逐目标核对分别由 A23、A24、A25 验证。设计文档包括后续工作包，请以实施记录核对已交付范围。
