@@ -1,0 +1,282 @@
+//! MCP 视图。工作区控制自己的授权，离开页面不会将旧连接改绑到新需求。
+use super::*;
+use gitspace_workspace::mcp::{Server, Target};
+
+/// 只保留当前区的分工选择，切区丢弃。
+pub(super) struct Panel {
+    key: WorkspaceKey,
+    list: Vec<Target>,
+    selected: Option<Target>,
+    replies: bool,
+    issue: Option<String>,
+}
+/// 新建监听和刷新列表均从同一后台调度返回。
+pub(super) enum Reply {
+    List(WorkspaceKey, io::Result<Vec<Target>>),
+    Started(Server),
+}
+
+impl WorkspacePreview {
+    /// 文档根离线也要允许用户停止原授权。
+    pub(super) fn open_mcp(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.session.profile else {
+            return;
+        };
+        let entry = p.workspace.clone();
+        self.run("核对本区分工", None, w, cx, move |db| {
+            Ok(Outcome::Mcp(Box::new(Reply::List(
+                entry.key,
+                db.targets(&entry),
+            ))))
+        })
+    }
+    /// 同一区可开启不同仓，切换视图不改变已签发的范围。
+    pub(super) fn show_mcp(&mut self, reply: Reply, w: &mut Window, cx: &mut Context<Self>) {
+        match reply {
+            Reply::List(key, result) if self.session.catalog.active == Some(key) => {
+                let selected = self.mcp.take().and_then(|p| p.selected);
+                let (list, issue) = match result {
+                    Ok(items) => (items, None),
+                    Err(e) => (vec![], Some(e.to_string())),
+                };
+                self.mcp = Some(Panel {
+                    key,
+                    selected: selected.filter(|t| list.contains(t)),
+                    list,
+                    replies: false,
+                    issue,
+                });
+                self.board = None;
+                self.ops = None;
+                self.git = None;
+                self.desk = None;
+                w.focus(&self.focus, cx);
+            }
+            Reply::Started(s) if self.session.catalog.active == Some(s.scope().workspace) => {
+                self.servers.push(s)
+            }
+            _ => {}
+        }
+        cx.notify()
+    }
+    /// 最终开放范围写明仓、轮次与写入类型。没有默认确认键。
+    fn ask_mcp(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(panel), Some(profile)) = (&self.mcp, &self.session.profile) else {
+            return;
+        };
+        let Some(target) = panel.selected.clone() else {
+            return;
+        };
+        let entry = profile.workspace.clone();
+        let replies = panel.replies;
+        let desc = format!(
+            "{} · 第 {} 轮 · {}\n{}\n持有配置者可读取本轮正文、规则来源、批注及允许的差异。{}有效期一小时，切换页面后仍然生效。",
+            target.id,
+            target.round,
+            target.repo,
+            entry.root.path.display(),
+            if replies {
+                "同时允许回应开放批注，仍需人工核销。"
+            } else {
+                "仅限读取。"
+            }
+        );
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let (owner, target, entry) = (owner.clone(), target.clone(), entry.clone());
+            dialog
+                .title("开放本机 MCP")
+                .description(desc.clone())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("mcp-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("mcp-enable")
+                                .small()
+                                .primary()
+                                .label("确认开放")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let (target, entry) = (target.clone(), entry.clone());
+                                    let _ = owner.update(cx, |v, cx| {
+                                        v.run("复核权限和检出", None, w, cx, move |db| {
+                                            Ok(Outcome::Mcp(Box::new(Reply::Started(
+                                                Server::start(db, entry, target, replies)?,
+                                            ))))
+                                        })
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+    /// 状态、配置和关停必须从本区的真实服务读取。
+    pub(super) fn mcp_body(&self, p: &Panel, w: &Window, cx: &Context<Self>) -> AnyElement {
+        let local = self
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.scope().workspace == p.key)
+            .collect::<Vec<_>>();
+        let duplicate = local.iter().any(|(_, s)| {
+            p.selected.as_ref().is_some_and(|t| {
+                t.repo == s.scope().repo && t.id == s.scope().request && t.round == s.scope().round
+            })
+        });
+        let mut head =
+            shell::toolbar(cx).child(shell::title(format!("本机授权   ·   {}", local.len())));
+        if !local.is_empty() {
+            let key = p.key;
+            head = head.child(
+                Button::new("mcp-off")
+                    .small()
+                    .ghost()
+                    .label("关闭本区全部")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.servers.retain(|s| s.scope().workspace != key);
+                        cx.notify()
+                    })),
+            )
+        }
+        head = head
+            .child(
+                shell::pill("allow-reply", "允许回应".into(), p.replies).on_click(cx.listener(
+                    |v, _, _, cx| {
+                        if let Some(p) = &mut v.mcp {
+                            p.replies = !p.replies;
+                            cx.notify()
+                        }
+                    },
+                )),
+            )
+            .child(
+                Button::new("mcp-start")
+                    .small()
+                    .primary()
+                    .label("开放所选仓")
+                    .disabled(self.busy() || p.selected.is_none() || duplicate)
+                    .on_click(cx.listener(|v, _, w, cx| v.ask_mcp(w, cx))),
+            );
+        let mut list = v_flex()
+            .id("mcp-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        for (i, s) in local {
+            let q = s.scope();
+            let key = q.workspace;
+            list = list.child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .child(shell::icon("plug"))
+                    .child(shell::text(
+                        ("active", i),
+                        format!("{} / {} · {} · {}", q.request, q.round, q.repo, s.status()),
+                    ))
+                    .child(
+                        Button::new(("config", i))
+                            .small()
+                            .ghost()
+                            .label("复制含凭据配置")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if let Some(s) =
+                                    v.servers.get(i).filter(|s| s.scope().workspace == key)
+                                {
+                                    match s.config() {
+                                        Ok(c) => {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(c));
+                                            v.receipt = Some(
+                                                "已复制临时配置，请只交给受信任的本机客户端".into(),
+                                            )
+                                        }
+                                        Err(e) => v.error = Some(e.to_string()),
+                                    }
+                                    cx.notify()
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(("close", i))
+                            .small()
+                            .ghost()
+                            .label("关闭")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if v.servers.get(i).is_some_and(|s| s.scope().workspace == key) {
+                                    v.servers.remove(i);
+                                    cx.notify()
+                                }
+                            })),
+                    ),
+            );
+        }
+        if let Some(issue) = &p.issue {
+            list = list.child(shell::feedback(issue.clone(), true, cx))
+        } else if p.list.is_empty() {
+            list = list.child(shell::empty(
+                "plug",
+                "暂无可选分工",
+                "先在需求中立项并完成任务树初始化",
+                cx,
+            ))
+        }
+        for (i, t) in p.list.iter().enumerate() {
+            list = list.child(
+                shell::row(("mcp-target", i), p.selected.as_ref() == Some(t), false, cx)
+                    .child(shell::icon("git-branch"))
+                    .child(shell::text(
+                        ("scope", i),
+                        format!("{}   ·   第 {} 轮   /   {}", t.id, t.round, t.repo),
+                    ))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(p) = &mut v.mcp {
+                            p.selected = p.list.get(i).cloned();
+                            p.replies = false;
+                            cx.notify()
+                        }
+                    })),
+            )
+        }
+        h_flex()
+            .size_full()
+            .items_start()
+            .gap_2()
+            .child(shell::panel(cx).flex_1().child(head).child(list))
+            .when(self.docked(w), |row| {
+                row.child(
+                    shell::panel(cx)
+                        .w(px(310.))
+                        .child(shell::toolbar(cx).child(shell::title("作用域")))
+                        .child(shell::field(0, "工作区", p.key.0.to_string(), cx))
+                        .child(shell::field(
+                            1,
+                            "选定目标",
+                            p.selected
+                                .as_ref()
+                                .map(|t| format!("{} / {} · {}", t.id, t.round, t.repo))
+                                .unwrap_or_else(|| "尚未选择".into()),
+                            cx,
+                        ))
+                        .child(shell::field(
+                            2,
+                            "绑定顺序",
+                            "scope → bind → request / review / diff / policy".into(),
+                            cx,
+                        ))
+                        .child(shell::field(
+                            3,
+                            "限制",
+                            "不开放提交、暂存、核销、终端代输或签验".into(),
+                            cx,
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+}

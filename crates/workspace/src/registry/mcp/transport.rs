@@ -1,0 +1,270 @@
+//! 桌面是权限所有者。独立 stdio 进程只能转发本用户私有套接字的单次会话。
+use super::*;
+use gitspace_application::mcp::Session;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    },
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const INPUT: u64 = 64 * 1024;
+const OUTPUT: u64 = 512 * 1024;
+const TOKEN: &str = "GITSPACE_MCP_TOKEN";
+
+/// 短期授权只在桌面进程保留。调用序列化，避免同时扫描同一任务树。
+pub(super) struct Grant {
+    pub(super) db: LocalRegistry,
+    pub(super) entry: WorkspaceRef,
+    pub(super) scope: Scope,
+    pub(super) replies: bool,
+    token: Uuid,
+    created: Instant,
+    enabled: AtomicBool,
+    clients: AtomicUsize,
+    gate: Mutex<()>,
+}
+impl Grant {
+    /// 到期或用户关闭后，已建立连接也不再获得调用结果。
+    pub(super) fn live(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst) && self.created.elapsed() < Duration::from_secs(3600)
+    }
+    /// 在同一连接内依次解析请求和通知。任何失败均不记录入参。
+    fn serve(&self, mut socket: UnixStream) -> io::Result<()> {
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let mut r = BufReader::new(socket.try_clone()?);
+        let mut secret = [0u8; 16];
+        r.read_exact(&mut secret)?;
+        if &secret != self.token.as_bytes() || !self.live() {
+            return Err(denied());
+        }
+        socket.write_all(b"1")?;
+        socket.set_read_timeout(Some(Duration::from_secs(3600)))?;
+        let mut session = Session::new(self.scope.clone(), self.replies);
+        while self.live() {
+            let Some(line) = frame(&mut r, INPUT)? else {
+                break;
+            };
+            let _gate = self.gate.lock().map_err(|_| denied())?;
+            if !self.live() {
+                break;
+            }
+            let response = match serde_json::from_slice::<Value>(&line) {
+                Ok(value) => session.handle(
+                    &value,
+                    &Call {
+                        grant: self,
+                        current: Default::default(),
+                    },
+                ),
+                Err(_) => Some(
+                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
+                ),
+            };
+            if !self.live() {
+                break;
+            }
+            let mut bytes = match response {
+                Some(v) => serde_json::to_vec(&v)?,
+                None => vec![],
+            };
+            if bytes.len() as u64 >= OUTPUT {
+                return Err(denied());
+            }
+            // 内部空帧表示通知已处理。外部 stdout 对通知不写任何字节。
+            bytes.push(b'\n');
+            socket.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+}
+/// 身份或帧错误均不暴露令牌、套接字和原始消息。
+fn denied() -> io::Error {
+    io::Error::other("本机授权已失效或消息越界")
+}
+
+/// 拒绝超长或未结束的消息，不将余下字节解释成独立命令。
+fn frame(r: &mut impl BufRead, max: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = vec![];
+    if r.take(max).read_until(b'\n', &mut bytes)? == 0 {
+        return Ok(None);
+    }
+    if bytes.pop() != Some(b'\n') {
+        return Err(denied());
+    }
+    Ok(Some(bytes))
+}
+
+/// 套接字位于本用户已经完成登记的私有目录。随机文件名避免清理他人或旧实例的路径。
+fn endpoint(db: &LocalRegistry, id: Uuid) -> io::Result<PathBuf> {
+    let m = db.directory().symlink_metadata()?;
+    let home = dirs::home_dir().ok_or_else(denied)?.metadata()?;
+    if !m.is_dir() || m.uid() != home.uid() || m.permissions().mode() & 0o077 != 0 {
+        return Err(denied());
+    }
+    Ok(db
+        .directory()
+        .join(format!("s-{}", &id.simple().to_string()[..16])))
+}
+
+/// 只由原工作区的视图持有，离开页面不自动结束会话。
+pub struct Server {
+    grant: Arc<Grant>,
+    id: Uuid,
+}
+impl Server {
+    /// 每次开启都签发新的客户端配置。先验明桌面选择和当前有效权限。
+    pub fn start(
+        mut db: LocalRegistry,
+        entry: WorkspaceRef,
+        target: Target,
+        replies: bool,
+    ) -> io::Result<Self> {
+        if db.load()?.active != Some(entry.key) {
+            return Err(denied());
+        }
+        db.pinned = Some(entry.clone());
+        let current = Current::read(&db, &entry, &target.id, &target.repo)?;
+        if current.page.version != target.version
+            || current.scope.round != target.round
+            || replies && !current.policy.allowed.contains(&Operation::McpReply)
+        {
+            return Err(io::Error::other("目标已变或禁止回应，请重新核对"));
+        }
+        let id = Uuid::new_v4();
+        let path = endpoint(&db, id)?;
+        let grant = Arc::new(Grant {
+            db,
+            entry,
+            scope: current.scope,
+            replies,
+            token: Uuid::new_v4(),
+            created: Instant::now(),
+            enabled: AtomicBool::new(true),
+            clients: AtomicUsize::new(0),
+            gate: Mutex::new(()),
+        });
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        let state = grant.clone();
+        let inode = path.symlink_metadata()?.ino();
+        thread::Builder::new()
+            .name("mcp-local".into())
+            .spawn(move || {
+                while state.live() {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            if state.clients.load(Ordering::Relaxed) >= 4 {
+                                continue;
+                            }
+                            state.clients.fetch_add(1, Ordering::Relaxed);
+                            let c = state.clone();
+                            if thread::Builder::new()
+                                .spawn(move || {
+                                    let _ = c.serve(socket);
+                                    c.clients.fetch_sub(1, Ordering::Relaxed);
+                                })
+                                .is_err()
+                            {
+                                state.clients.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(100))
+                        }
+                        Err(_) => break,
+                    }
+                }
+                state.enabled.store(false, Ordering::SeqCst);
+                if path.symlink_metadata().is_ok_and(|m| m.ino() == inode) {
+                    let _ = std::fs::remove_file(path);
+                }
+            })?;
+        Ok(Self { grant, id })
+    }
+    /// 仅用于展示当前授权对象。
+    pub fn scope(&self) -> &Scope {
+        &self.grant.scope
+    }
+    /// 连接与有效期从真实监听状态读取。
+    pub fn status(&self) -> String {
+        if !self.grant.live() {
+            return "已失效，请关闭后重开".into();
+        }
+        format!(
+            "{} · {} 个连接 · 剩余 {} 分钟",
+            if self.grant.replies {
+                "可回应批注"
+            } else {
+                "只读"
+            },
+            self.grant.clients.load(Ordering::Relaxed),
+            60 - self.grant.created.elapsed().as_secs() / 60
+        )
+    }
+    /// 只响应明确的本机复制动作，禁止在调试输出或审计中显示配置内容。
+    pub fn config(&self) -> io::Result<String> {
+        if !self.grant.live() {
+            return Err(denied());
+        }
+        Ok(json!({"mcpServers":{"gitspace":{"command":std::env::current_exe()?.to_str().ok_or_else(denied)?,"args":["--mcp-stdio",self.id],"env":{(TOKEN):self.grant.token}}}}).to_string())
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.grant.enabled.store(false, Ordering::SeqCst)
+    }
+}
+
+/// 无窗口转发。未认证时立即退出，不启动后备服务器或写入登记表。
+pub fn stdio(id: &str) -> io::Result<()> {
+    let id = Uuid::parse_str(id).map_err(|_| denied())?;
+    let secret =
+        Uuid::parse_str(&std::env::var(TOKEN).map_err(|_| denied())?).map_err(|_| denied())?;
+    let mut socket = UnixStream::connect(endpoint(&LocalRegistry::for_user()?, id)?)?;
+    socket.set_read_timeout(Some(Duration::from_secs(60)))?;
+    socket.write_all(secret.as_bytes())?;
+    let mut auth = [0];
+    socket.read_exact(&mut auth)?;
+    if auth != *b"1" {
+        return Err(denied());
+    }
+    let mut r = BufReader::new(socket.try_clone()?);
+    let mut input = io::stdin().lock();
+    let mut out = io::stdout().lock();
+    while let Some(mut line) = frame(&mut input, INPUT)? {
+        line.push(b'\n');
+        socket.write_all(&line)?;
+        let Some(mut reply) = frame(&mut r, OUTPUT)? else {
+            break;
+        };
+        if !reply.is_empty() {
+            reply.push(b'\n');
+            out.write_all(&reply)?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// 不以换行后的片段挽救一条越界指令。
+    #[test]
+    fn bounded_lines() -> io::Result<()> {
+        assert_eq!(frame(&mut &b"a\nb\n"[..], 2)?, Some(vec![b'a']));
+        assert!(frame(&mut &b"aa\n"[..], 2).is_err());
+        assert!(frame(&mut &b"a"[..], 10).is_err());
+        Ok(())
+    }
+}

@@ -2,6 +2,7 @@
 
 mod documents;
 mod git;
+mod mcp;
 mod ops;
 mod policy;
 mod work;
@@ -63,6 +64,7 @@ pub(super) fn register_actions(cx: &mut App) {
 
 /// 后台任务只能返回对应的会话、预览或待确认计划。
 enum Outcome {
+    Mcp(Box<mcp::Reply>),
     Ops(Box<ops::Reply>),
     Git(Box<git::Response>),
     Work(Box<work::Response>),
@@ -87,6 +89,8 @@ pub(super) struct WorkspacePreview {
     session: Session,
     board: Option<work::Board>,
     ops: Option<ops::Ops>,
+    mcp: Option<mcp::Panel>,
+    servers: Vec<gitspace_workspace::mcp::Server>,
     console: ops::services::Console,
     verification: Option<LocalWorkspace>,
     desk: Option<documents::Desk>,
@@ -112,6 +116,8 @@ impl WorkspacePreview {
             session: Session::default(),
             board: None,
             ops: None,
+            mcp: None,
+            servers: vec![],
             console: Default::default(),
             verification: None,
             desk: None,
@@ -199,6 +205,7 @@ impl WorkspacePreview {
                         p.running = None;
                     }
                     match result {
+                        Ok(Outcome::Mcp(reply)) => view.show_mcp(*reply, window, cx),
                         Ok(Outcome::Ops(response)) => view.show_ops(*response, window, cx),
                         Ok(Outcome::Git(response)) => view.show_git(*response, window, cx),
                         Ok(Outcome::Work(response)) => view.show_work(*response, window, cx),
@@ -206,6 +213,7 @@ impl WorkspacePreview {
                             view.show_documents(*response, window, cx)
                         }
                         Ok(Outcome::Active(session)) => {
+                            view.mcp = None;
                             view.git = None;
                             view.ops = None;
                             view.desk = None;
@@ -219,6 +227,7 @@ impl WorkspacePreview {
                             view.read_work(false, window, cx);
                         }
                         Ok(Outcome::Preview(snapshot, previous)) => {
+                            view.mcp = None;
                             view.git = None;
                             view.ops = None;
                             view.desk = None;
@@ -364,7 +373,9 @@ impl WorkspacePreview {
         if self.busy.is_some() || self.editing_work() || window.has_active_dialog(cx) {
             return;
         }
-        if self.ops.is_some() {
+        if self.mcp.is_some() {
+            self.open_mcp(window, cx)
+        } else if self.ops.is_some() {
             self.open_ops(window, cx)
         } else if let Some(page) = &self.git {
             self.open_git(page.query.clone(), window, cx);
@@ -514,7 +525,8 @@ impl WorkspacePreview {
         if self.editing() {
             return;
         }
-        let return_home = self.ops.is_some()
+        let return_home = self.mcp.is_some()
+            || self.ops.is_some()
             || self.git.is_some()
             || self.desk.is_some()
             || (self.selection.is_some() && self.board.is_none());
@@ -524,6 +536,7 @@ impl WorkspacePreview {
             self.busy = None;
         } else {
             self.selection = None;
+            self.mcp = None;
             self.desk = None;
             self.git = None;
             self.ops = None;
@@ -639,6 +652,7 @@ impl WorkspacePreview {
                     self.selection
                         .as_ref()
                         .map(|s| format!("仓库登记   ·   {}", s.snapshot.root.path.display()))
+                        .or_else(|| self.mcp.as_ref().map(|_| "MCP".into()))
                         .or_else(|| self.ops.as_ref().map(|_| "运维".into()))
                         .or_else(|| self.git.as_ref().map(|page| page.title()))
                         .or_else(|| self.desk.as_ref().map(|_| "文档".into()))
@@ -872,6 +886,9 @@ impl WorkspacePreview {
         if let Some(receipt) = &self.receipt {
             return receipt.clone();
         }
+        if self.mcp.is_some() {
+            return "仅本区 · 本机 stdio · 配置含短期凭据，请勿转发或提交".into();
+        }
         if let Some(page) = &self.git {
             return page.status();
         }
@@ -921,7 +938,9 @@ impl Render for WorkspacePreview {
     /// 原生壳层统一分配导航、工作区、详情和底部状态。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.weak_entity();
-        let body = if let Some(ops) = &self.ops {
+        let body = if let Some(panel) = &self.mcp {
+            self.mcp_body(panel, window, cx)
+        } else if let Some(ops) = &self.ops {
             self.ops_body(ops, window, cx)
         } else if let Some(page) = &self.git {
             self.git_body(page, window, cx)
@@ -990,7 +1009,9 @@ impl Render for WorkspacePreview {
                     .pt_1()
                     .pr_2()
                     .child(shell::rail(
-                        if self.ops.is_some() {
+                        if self.mcp.is_some() {
+                            4
+                        } else if self.ops.is_some() {
                             2
                         } else if self.git.is_some() {
                             1

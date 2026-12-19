@@ -40,8 +40,7 @@ pub fn rail(
     .enumerate()
     {
         let selected = i == current;
-        let implemented = i <= 3;
-        let enabled = implemented && !selected && available;
+        let enabled = !selected && available;
         let switch = switch.clone();
         rail = rail.child(
             v_flex()
@@ -67,10 +66,8 @@ pub fn rail(
                 .tooltip(move |window, cx| {
                     Tooltip::new(if selected || enabled {
                         name.to_owned()
-                    } else if implemented {
-                        "请先完成登记或当前操作".to_owned()
                     } else {
-                        format!("{name} · 尚未开放")
+                        "请先完成登记或当前操作".to_owned()
                     })
                     .build(window, cx)
                 })

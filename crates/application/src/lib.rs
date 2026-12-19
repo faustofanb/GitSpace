@@ -5,6 +5,7 @@ pub mod documents;
 pub mod editor;
 pub mod history;
 pub mod jobs;
+pub mod mcp;
 pub mod policy;
 pub mod remote;
 pub mod review;

@@ -335,6 +335,7 @@ impl WorkspacePreview {
             1 => self.pick_checkout(w, cx),
             2 => self.open_ops(w, cx),
             3 => self.switch_view(w, cx),
+            4 => self.open_mcp(w, cx),
             _ => {}
         }
     }
@@ -500,6 +501,7 @@ impl WorkspacePreview {
                 self.board = None;
                 self.desk = None;
                 self.ops = None;
+                self.mcp = None;
                 self.git = Some(page);
                 w.focus(&self.focus, cx);
             }

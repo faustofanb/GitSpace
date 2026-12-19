@@ -10,6 +10,17 @@ use gpui_kit::{
 
 /// 装配组件、图标与窗口。关闭最后一个窗口时退出，不留下后台进程。
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
+        if let Some(id) = args.next().and_then(|id| id.into_string().ok())
+            && args.next().is_none()
+            && gitspace_workspace::mcp::stdio(&id).is_ok()
+        {
+            return;
+        }
+        eprintln!("MCP 本机授权或传输失效，请在原工作区重新核对");
+        std::process::exit(1);
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {

@@ -96,6 +96,12 @@ pub enum Operation {
     Test,
     /// 产物打包。
     Package,
+    /// 允许在已绑定的范围读取。
+    McpRead,
+    /// 允许受限回应本轮批注。
+    McpReply,
+    /// 允许请求人工审批的定向返工。
+    McpEdit,
     /// 远端只读查询。
     Pipeline,
     /// 单次流水线触发。
@@ -118,6 +124,9 @@ impl Operation {
             Self::Check => "check",
             Self::Test => "test",
             Self::Package => "package",
+            Self::McpRead => "mcp_read",
+            Self::McpReply => "mcp_reply",
+            Self::McpEdit => "mcp_edit",
             Self::Pipeline => "pipeline",
             Self::Trigger => "trigger",
             Self::Service => "service",

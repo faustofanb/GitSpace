@@ -4,6 +4,7 @@ mod delivery;
 pub(crate) mod documents;
 mod editor;
 mod jobs;
+pub mod mcp;
 mod policy;
 pub(crate) mod remote;
 pub(crate) mod review;
@@ -25,6 +26,8 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct LocalRegistry {
     directory: PathBuf,
+    /// 仅供服务端在用户选定范围内查询和返工，不改登记表的活动指针。
+    pinned: Option<WorkspaceRef>,
 }
 
 /// 入口文件的格式标识，意外重名、未知字段及未来版本均不得覆写。
@@ -58,7 +61,10 @@ impl LocalRegistry {
 
     /// 指定独占的新版目录，供装配和隔离测试使用。
     pub fn at(directory: PathBuf) -> Self {
-        Self { directory }
+        Self {
+            directory,
+            pinned: None,
+        }
     }
 
     /// 向用户说明真实保存位置。
@@ -170,11 +176,21 @@ impl Registry for LocalRegistry {
             return Err(io::Error::other("登记格式或版本不受支持，已保留原文件"));
         }
         index.catalog.validate()?;
-        Ok(index.catalog)
+        let mut catalog = index.catalog;
+        if let Some(entry) = &self.pinned {
+            if catalog.find(entry.key)? != entry {
+                return Err(io::Error::other("工作区已重新登记"));
+            }
+            catalog.active = Some(entry.key);
+        }
+        Ok(catalog)
     }
 
     /// 快照的工作区键、根、版本和仓身份都必须一致。
     fn read(&self, entry: &WorkspaceRef) -> io::Result<Registration> {
+        if self.pinned.as_ref().is_some_and(|scope| scope != entry) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
         require_directory(&self.directory)?;
         require_directory(&self.folder(entry.key))?;
         let profile: Registration = read_json(&self.snapshot_path(entry))?;
@@ -189,6 +205,9 @@ impl Registry for LocalRegistry {
         after: &Catalog,
         change: Option<&Registration>,
     ) -> io::Result<()> {
+        if self.pinned.is_some() {
+            return Err(io::Error::other("外部会话不可变更登记"));
+        }
         after.validate()?;
         let active = after.find(
             after

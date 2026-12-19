@@ -363,6 +363,7 @@ impl WorkspacePreview {
             Response::Archive(plan) => self.confirm_archive(*plan, window, cx),
             Response::Ask(plan, settings) => self.ask_vault(plan, settings, false, window, cx),
             Response::Open(opened) => {
+                self.mcp = None;
                 self.board = None;
                 self.git = None;
                 self.ops = None;

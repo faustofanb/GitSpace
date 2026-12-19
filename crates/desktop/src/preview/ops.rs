@@ -199,6 +199,7 @@ impl WorkspacePreview {
                 self.desk = None;
                 self.git = None;
                 self.console.bind(&ops, w, cx);
+                self.mcp = None;
                 self.ops = Some(ops);
                 w.focus(&self.focus, cx);
             }
