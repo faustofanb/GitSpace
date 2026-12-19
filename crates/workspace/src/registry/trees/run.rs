@@ -8,7 +8,7 @@ use std::{
 };
 
 /// macOS 资源压力未知时也不发起新步骤。
-fn resources() -> io::Result<()> {
+pub(crate) fn resources() -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         let status = Command::new("/usr/sbin/sysctl")
@@ -22,15 +22,11 @@ fn resources() -> io::Result<()> {
 }
 
 /// 只从用户已有的绝对程序目录定位。不会因 PATH 中有当前目录而执行同名仓内程序。
-pub(super) fn execute(cwd: &Path, workspace: &Path, args: &[String]) -> io::Result<()> {
+pub(crate) fn command(cwd: &Path, workspace: &Path, args: &[String]) -> io::Result<Command> {
     let (name, rest) = args
         .split_first()
         .ok_or_else(|| io::Error::other("缺少初始化程序"))?;
-    if matches!(
-        name.as_str(),
-        "sh" | "zsh" | "bash" | "cmd" | "powershell" | "env" | "sudo"
-    ) || name.contains(['/', '\\'])
-    {
+    if !gitspace_domain::jobs::command(args) {
         return Err(io::Error::other("初始化只接受独立程序和分项参数"));
     }
     let original = env::var_os("PATH").ok_or_else(|| io::Error::other("未配置程序搜索路径"))?;
@@ -62,29 +58,167 @@ pub(super) fn execute(cwd: &Path, workspace: &Path, args: &[String]) -> io::Resu
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let start = Instant::now();
-    let mut child = cmd.spawn()?;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(io::Error::other(format!(
-                    "程序 {name} 失败 · {status}，检查现场后可单步重试"
-                )))
-            };
+    Ok(cmd)
+}
+
+use gitspace_application::jobs::Location;
+use gitspace_domain::jobs::State;
+use std::{
+    io::Read,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// 原始字节只驻留内存，持久化仅允许结构化诊断。
+pub(crate) struct Output {
+    /// 命令级别结果。
+    pub state: State,
+    /// 仓内可核对的位置。
+    pub locations: Vec<Location>,
+    /// 当前窗口可读的截断日志。
+    pub lines: Vec<String>,
+}
+
+/// 即使已截断也要继续排空管道，避免子进程阻塞。子孙进程滞留时不能无限等待。
+fn drain(mut stream: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let result = bytes.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0; 8192];
+        while let Ok(count) = stream.read(&mut chunk) {
+            if count == 0 {
+                break;
+            }
+            if let Ok(mut buf) = bytes.lock() {
+                let excess = (buf.len() + count).saturating_sub(65536);
+                buf.drain(..excess);
+                buf.extend_from_slice(&chunk[..count]);
+            }
         }
-        let guard = resources();
-        if guard.is_err() || start.elapsed() > Duration::from_secs(900) {
-            #[cfg(unix)]
-            let _ = Command::new("/bin/kill")
-                .args(["-TERM", "--", &format!("-{}", child.id())])
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
-            guard?;
-            return Err(io::Error::other("初始化超时，请核对实际结果"));
-        }
-        std::thread::sleep(Duration::from_millis(650));
+    });
+    result
+}
+
+/// 过滤终端控制符和可能含认证信息的行。程序输出不是凭据来源。
+pub(crate) fn safe_line(s: &str) -> Option<String> {
+    let line = s.trim();
+    let lower = line.to_ascii_lowercase();
+    if line.is_empty()
+        || line.len() > 512
+        || line.chars().any(char::is_control)
+        || [
+            "key",
+            "auth",
+            "passwd",
+            "password",
+            "secret",
+            "cookie",
+            "token",
+            "bearer",
+            "credential",
+            "http:",
+            "https:",
+            "@",
+            "ghp_",
+            "github_pat_",
+            "private",
+            "session",
+            "access_",
+            "ssh-",
+        ]
+        .iter()
+        .any(|p| lower.contains(p))
+        || line.split_whitespace().any(|v| {
+            v.len() > 40
+                && v.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-+/=".contains(&c))
+        })
+    {
+        return None;
     }
+    Some(line.into())
+}
+
+/// 只终止本次创建且尚未回收的进程组，不使用端口猜测归属。
+pub(crate) fn terminate(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(None)) {
+        #[cfg(unix)]
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", "--", &format!("-{}", child.id())])
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// 安装器、编译和测试共用受控运行器，取消或压力异常均回收本次进程。
+pub(crate) fn execute(
+    cwd: &Path,
+    workspace: &Path,
+    args: &[String],
+    cancel: &AtomicBool,
+) -> io::Result<Output> {
+    let mut cmd = command(cwd, workspace, args)?;
+    let start = Instant::now();
+    if cancel.load(Ordering::Acquire) {
+        return Err(io::Error::other("用户已中止"));
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let streams = [
+        child.stdout.take().map(drain),
+        child.stderr.take().map(drain),
+    ];
+    let state = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                break if status.success() {
+                    State::Passed
+                } else {
+                    State::Failed(status.to_string())
+                };
+            }
+            Err(e) => {
+                terminate(&mut child);
+                break State::Unknown(e.to_string());
+            }
+            _ => {}
+        }
+        let stop = if cancel.load(Ordering::Acquire) {
+            Some(State::Cancelled)
+        } else if start.elapsed() > Duration::from_secs(900) {
+            Some(State::Unknown("执行超时，请核对现场".into()))
+        } else {
+            resources().err().map(|e| State::Unknown(e.to_string()))
+        };
+        if let Some(s) = stop {
+            terminate(&mut child);
+            break s;
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    };
+    for _ in 0..10 {
+        if streams.iter().flatten().all(|s| Arc::strong_count(s) == 1) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut lines = vec![];
+    for stream in streams.into_iter().flatten() {
+        if let Ok(buf) = stream.lock() {
+            lines.extend(String::from_utf8_lossy(&buf).lines().filter_map(safe_line))
+        }
+    }
+    lines.drain(..lines.len().saturating_sub(140));
+    let locations = lines
+        .iter()
+        .filter_map(|s| Location::parse(s))
+        .take(24)
+        .collect();
+    Ok(Output {
+        state,
+        locations,
+        lines,
+    })
 }

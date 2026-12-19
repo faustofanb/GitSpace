@@ -7,7 +7,7 @@ tags: [GitSpace, engineering]
 
 GitSpace 是面向个人的原生多仓研发工作台。以需求为首页，开发者在同一页完成选仓、审阅、返工、验收和逐目标优选。外部 AI 客户端负责发起任务，GitSpace 通过 MCP 提供上下文、工具和审批。
 
-**M1.1–M1.5 已实现工作区登记、切换、策略预览、独立文档库和需求立项，待真实多仓和人工验收。** 在需求首页选择客户目录，预览根和非隐藏直属子目录的 Git 实况、工具候选、规则来源与工作树占用。勾选并确认后，应用只写本机新版登记。下次启动恢复最近使用的工作区及其勾选。当前可确认只读调查结案。M2.1 已接入单仓 Git 只读浏览与操作预览。M2.2 已接入需求内受控建树和逐步初始化。M2.3 已接入跨树审阅、暂存和返工复审。M2.4 已接入验收、分轨提交、本地优选和逐仓清理。M2.5 已接入同区关系、完成轮次冻结和研发重开。M3.1 已接入受管源码分屏、可恢复编辑、冲突合并和知识归档。服务与 MCP 尚未开放。
+**M1.1–M1.5 已实现工作区登记、切换、策略预览、独立文档库和需求立项，待真实多仓和人工验收。** 在需求首页选择客户目录，预览根和非隐藏直属子目录的 Git 实况、工具候选、规则来源与工作树占用。勾选并确认后，应用只写本机新版登记。下次启动恢复最近使用的工作区及其勾选。当前可确认只读调查结案。M2.1 已接入单仓 Git 只读浏览与操作预览。M2.2 已接入需求内受控建树和逐步初始化。M2.3 已接入跨树审阅、暂存和返工复审。M2.4 已接入验收、分轨提交、本地优选和逐仓清理。M2.5 已接入同区关系、完成轮次冻结和研发重开。M3.1 已接入受管源码分屏、可恢复编辑、冲突合并和知识归档。M3.2 已接入运维任务图、人工验收保护与日志定位。服务与 MCP 尚未开放。
 
 ## 从这里开始
 
@@ -98,6 +98,12 @@ macOS 默认根为 `~/Library/Application Support/GitSpace-Native-v1/`，由系�
 
 业务扩展可另立需求，在新记录点「关联本区需求」选择关联、前置或重开自。动作只改来源文档，反向入口由本区关系索引提供。参阅 [[02-架构与交互设计#4.3 当前版本的重开与关系|重开边界]]。
 
+### 本地运维
+
+1. 从「配置预览」按 [[02-架构与交互设计#6.1 本地任务图|任务定义]] 设置所需任务。未配置的命令不会自动推断。任务授权只覆盖本次核准的命令及依赖。
+2. 点「运维」，选择本区或具体研发需求。点任务行核对工作树、参数、前置和来源，预览执行范围。确认时须信任工具和当前代码，脚本可改文件和访问网络。中止后核对当前状态，未知结果先人工对账。
+3. 选择运行结果查看统计与诊断。点行列位置只读打开原树源码，关闭返回任务。人工验收前打开本区「开始验收保护」，结束后手动解除。测试命令退出和需求验收分开记录。
+
 ### 本区文档
 
 1. 已登记工作区后，点左侧「文档」。首次进入先核对将要创建的路径、目录、属性和来源。取消不会创建目录。默认位置为当前客户根下的 `.gitspace-v2/vault`。它位于客户根内，若根本身是 Git 仓，新增文件可能显示为未跟踪。可以在确认前按 [[02-架构与交互设计#2.4 当前版本的文档实现|文档设置]] 选择独立的新位置。
@@ -110,16 +116,16 @@ macOS 默认根为 `~/Library/Application Support/GitSpace-Native-v1/`，由系�
 
 |包|现有职责|下一步|
 |---|---|---|
-|[gitspace-domain](crates/domain/src/lib.rs)|身份、预览、占用与[发现规则](crates/domain/src/discovery.rs)、[模板与同步策略](crates/domain/src/policy.rs)、[文档身份与布局](crates/domain/src/documents.rs)、[分工与调查](crates/domain/src/documents/work.rs)、[提交图与操作意图](crates/domain/src/history.rs)、[任务树和基线](crates/domain/src/trees.rs)、[行选择与锚点](crates/domain/src/review.rs)、[交付矩阵](crates/domain/src/delivery.rs)、[轮次与关系](crates/domain/src/documents/rounds.rs)、[文本合并](crates/domain/src/editor.rs)|任务图|
-|[gitspace-application](crates/application/src/lib.rs)|`WorkspaceReader`、`preview_workspace`、候选对账、确认登记、切换恢复及[策略复核](crates/application/src/policy.rs)、[文档条件保存](crates/application/src/documents.rs)、[需求用例](crates/application/src/work.rs)、[单仓复核](crates/application/src/history.rs)、[任务树计划](crates/application/src/trees.rs)、[审阅与批注](crates/application/src/review.rs)、[交付门禁](crates/application/src/delivery/gate.rs)、[重开计划](crates/application/src/rounds.rs)、[编辑上下文](crates/application/src/editor.rs)|任务调度|
+|[gitspace-domain](crates/domain/src/lib.rs)|身份、预览、占用与[发现规则](crates/domain/src/discovery.rs)、[模板与同步策略](crates/domain/src/policy.rs)、[文档身份与布局](crates/domain/src/documents.rs)、[分工与调查](crates/domain/src/documents/work.rs)、[提交图与操作意图](crates/domain/src/history.rs)、[任务树和基线](crates/domain/src/trees.rs)、[行选择与锚点](crates/domain/src/review.rs)、[交付矩阵](crates/domain/src/delivery.rs)、[轮次与关系](crates/domain/src/documents/rounds.rs)、[文本合并](crates/domain/src/editor.rs)、[任务图](crates/domain/src/jobs.rs)|服务规则|
+|[gitspace-application](crates/application/src/lib.rs)|`WorkspaceReader`、`preview_workspace`、候选对账、确认登记、切换恢复及[策略复核](crates/application/src/policy.rs)、[文档条件保存](crates/application/src/documents.rs)、[需求用例](crates/application/src/work.rs)、[单仓复核](crates/application/src/history.rs)、[任务树计划](crates/application/src/trees.rs)、[审阅与批注](crates/application/src/review.rs)、[交付门禁](crates/application/src/delivery/gate.rs)、[重开计划](crates/application/src/rounds.rs)、[编辑上下文](crates/application/src/editor.rs)、[任务调度](crates/application/src/jobs.rs)|服务计划|
 |[gitspace-git](crates/git/src/lib.rs)|本地 HEAD、公共目录、远端名称和工作树注册、[历史和补丁](crates/git/src/history.rs)、[受控建树和同步](crates/git/src/trees.rs)、[候选索引](crates/git/src/review.rs)、[提交与优选](crates/git/src/delivery.rs)|复用现有历史与对象核对|
-|[gitspace-workspace](crates/workspace/src/lib.rs)|`LocalWorkspace`、证据白名单、[新版登记](crates/workspace/src/registry.rs)和[配置版本与审计](crates/workspace/src/registry/policy.rs)、[独立文档根与索引](crates/workspace/src/registry/documents.rs)、[草稿与收据](crates/workspace/src/registry/documents/work.rs)、[检出身份复核](crates/workspace/src/history.rs)、[树绑定与逐步收据](crates/workspace/src/registry/trees.rs)、[审阅锁与前像](crates/workspace/src/registry/review.rs)、[交付收据](crates/workspace/src/registry/delivery.rs)、[原件冻结](crates/workspace/src/registry/rounds.rs)、[源码保存与知识归档](crates/workspace/src/registry/editor.rs)|执行适配器|
-|[gitspace-desktop](crates/desktop/src/main.rs)|[窗口与会话](crates/desktop/src/preview.rs)、[共享控件](crates/desktop/src/shell.rs)、[候选与详情](crates/desktop/src/repositories.rs)、[配置预览](crates/desktop/src/preview/policy.rs)、[文档与反链](crates/desktop/src/preview/documents.rs)、[需求首页](crates/desktop/src/preview/work.rs)、[单仓 Git](crates/desktop/src/preview/git.rs)、[逐仓建树](crates/desktop/src/preview/work/trees.rs)、[跨树审阅](crates/desktop/src/preview/work/changes.rs)、[验收与交付](crates/desktop/src/preview/work/delivery.rs)、[轮次与关系](crates/desktop/src/preview/work/rounds.rs)、[编辑分屏](crates/desktop/src/preview/documents/code.rs)|运维视图|
+|[gitspace-workspace](crates/workspace/src/lib.rs)|`LocalWorkspace`、证据白名单、[新版登记](crates/workspace/src/registry.rs)和[配置版本与审计](crates/workspace/src/registry/policy.rs)、[独立文档根与索引](crates/workspace/src/registry/documents.rs)、[草稿与收据](crates/workspace/src/registry/documents/work.rs)、[检出身份复核](crates/workspace/src/history.rs)、[树绑定与逐步收据](crates/workspace/src/registry/trees.rs)、[审阅锁与前像](crates/workspace/src/registry/review.rs)、[交付收据](crates/workspace/src/registry/delivery.rs)、[原件冻结](crates/workspace/src/registry/rounds.rs)、[源码保存与知识归档](crates/workspace/src/registry/editor.rs)、[任务运行](crates/workspace/src/registry/jobs.rs)|进程归属|
+|[gitspace-desktop](crates/desktop/src/main.rs)|[窗口与会话](crates/desktop/src/preview.rs)、[共享控件](crates/desktop/src/shell.rs)、[候选与详情](crates/desktop/src/repositories.rs)、[配置预览](crates/desktop/src/preview/policy.rs)、[文档与反链](crates/desktop/src/preview/documents.rs)、[需求首页](crates/desktop/src/preview/work.rs)、[单仓 Git](crates/desktop/src/preview/git.rs)、[逐仓建树](crates/desktop/src/preview/work/trees.rs)、[跨树审阅](crates/desktop/src/preview/work/changes.rs)、[验收与交付](crates/desktop/src/preview/work/delivery.rs)、[轮次与关系](crates/desktop/src/preview/work/rounds.rs)、[编辑分屏](crates/desktop/src/preview/documents/code.rs)、[运维视图](crates/desktop/src/preview/ops.rs)|服务和终端|
 
 仅登记直属独立主仓。已核实仓的 Git 注册提供挂载、锁定和疑似失效证据。单独的 `.git` 文件无法证明归属，只显示间接标记。子目录软链、隐藏目录、裸仓、深层仓及无法无损表示的登记路径不在当前支持范围。扫描不会沿指针探测旧树业务文件、接管、修剪、安装或运行脚本。
 
 ## 接下来的目标
 
-**M3.2** 接入配置驱动的任务依赖、互斥执行、日志与证据。真实多仓与文档集成、A22 的集成部分与 A26 人工验收仍待验证。
+**M3.3** 接入服务归属、端口、探针、范围停止和 PTY。真实多仓与文档集成、A22 的集成部分与 A26 人工验收仍待验证。
 
 真正的需求单页八步、并行任务上下文隔离与逐目标核对分别由 A23、A24、A25 验证。设计文档包括后续工作包，请以实施记录核对已交付范围。

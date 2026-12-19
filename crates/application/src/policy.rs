@@ -14,7 +14,15 @@ use std::{collections::BTreeMap, io, path::PathBuf, time::SystemTime};
 use uuid::Uuid;
 
 /// 此入口仅规划受限动作。变基不在桌面默认上限中，所有参数仍缺执行授权。
-const LIMIT: &[Operation] = &[Operation::Mount, Operation::Sync, Operation::Install];
+const LIMIT: &[Operation] = &[
+    Operation::Mount,
+    Operation::Sync,
+    Operation::Install,
+    Operation::Compile,
+    Operation::Check,
+    Operation::Test,
+    Operation::Package,
+];
 
 /// 严格分开已生效版本、本地草稿与上一版。回退也必须重新预览。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

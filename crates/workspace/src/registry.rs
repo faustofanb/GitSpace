@@ -3,6 +3,7 @@
 mod delivery;
 pub(crate) mod documents;
 mod editor;
+mod jobs;
 mod policy;
 pub(crate) mod review;
 mod rounds;

@@ -333,6 +333,7 @@ impl WorkspacePreview {
         match index {
             0 => self.cancel(w, cx),
             1 => self.pick_checkout(w, cx),
+            2 => self.open_ops(w, cx),
             3 => self.switch_view(w, cx),
             _ => {}
         }
@@ -498,6 +499,7 @@ impl WorkspacePreview {
                 page.filter(cx);
                 self.board = None;
                 self.desk = None;
+                self.ops = None;
                 self.git = Some(page);
                 w.focus(&self.focus, cx);
             }

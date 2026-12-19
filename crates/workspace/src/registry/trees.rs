@@ -1,7 +1,7 @@
 //! 受管工作树的文件系统证据、锁和原子步骤记录。不会导入任何旧树。
 
 mod files;
-mod run;
+pub(super) mod run;
 use super::{LocalRegistry, read_json, read_regular, write_json};
 use crate::{LocalWorkspace, VaultStatus, identity};
 use gitspace_application::{
@@ -281,7 +281,14 @@ impl LocalWorkspace {
                 let tree = task_tree()?;
                 let cwd = self.checkout_root(&tree.checkout)?;
                 let before = git::resolve(&root, &tree.branch)?;
-                run::execute(&cwd, &data.root, args)?;
+                if self.registry.manual(data.task.key.workspace)? {
+                    return Err(io::Error::other("人工验收中，初始化与安装已暂停"));
+                }
+                let _resource = self.registry.heavy()?;
+                let result = run::execute(&cwd, &data.root, args, &self.cancelled)?;
+                if !result.state.passed() {
+                    return Err(io::Error::other(result.state.label()));
+                }
                 self.checkout_root(&tree.checkout)?;
                 if git::resolve(&root, &tree.branch)? != before {
                     return Err(io::Error::other("命令修改了分支，暂停续作"));

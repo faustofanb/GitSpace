@@ -307,7 +307,7 @@ impl Board {
     }
 
     /// 原文只从本次单区集合取得。
-    fn page(&self) -> Option<&Arc<Page>> {
+    pub(super) fn page(&self) -> Option<&Arc<Page>> {
         let Focus::Page(id, round) = self.current.as_ref()? else {
             return None;
         };

@@ -146,8 +146,24 @@ impl Effective {
                         | "delivery.targets"
                         | "delivery.tests"
                         | "delivery.private"
-                ) || r.values.len() == 1)
+                ) || key.starts_with("job.")
+                    || key.starts_with("needs.")
+                    || r.values.len() == 1)
                 && match key.as_str() {
+                    _ if key.starts_with("job.") => {
+                        key != "job.install"
+                            && crate::jobs::Kind::parse(value).is_some()
+                            && crate::jobs::command(&r.values[1..])
+                    }
+                    _ if key.starts_with("needs.") => {
+                        key != "needs.install"
+                            && r.values.iter().all(|dep| {
+                                dep.split_once("::").map_or_else(
+                                    || valid_id(dep),
+                                    |(repo, id)| !repo.is_empty() && valid_id(id),
+                                )
+                            })
+                    }
                     "delivery.targets" => {
                         r.values.iter().all(|s| branch_name(s))
                             && r.values

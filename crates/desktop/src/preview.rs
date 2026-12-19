@@ -2,6 +2,7 @@
 
 mod documents;
 mod git;
+mod ops;
 mod policy;
 mod work;
 use gitspace_application::policy::{Audit, PolicyPlan, Source};
@@ -62,6 +63,7 @@ pub(super) fn register_actions(cx: &mut App) {
 
 /// 后台任务只能返回对应的会话、预览或待确认计划。
 enum Outcome {
+    Ops(Box<ops::Reply>),
     Git(Box<git::Response>),
     Work(Box<work::Response>),
     Documents(Box<documents::Response>),
@@ -84,6 +86,7 @@ pub(super) struct WorkspacePreview {
     registry: Result<LocalRegistry, String>,
     session: Session,
     board: Option<work::Board>,
+    ops: Option<ops::Ops>,
     desk: Option<documents::Desk>,
     git: Option<git::GitPage>,
     policy: Option<policy::PolicyPage>,
@@ -106,6 +109,7 @@ impl WorkspacePreview {
             registry: LocalRegistry::for_user().map_err(|e| e.to_string()),
             session: Session::default(),
             board: None,
+            ops: None,
             desk: None,
             git: None,
             policy: None,
@@ -122,7 +126,10 @@ impl WorkspacePreview {
         window.on_window_should_close(cx, move |window, cx| {
             owner
                 .update(cx, |view, cx| {
-                    if view.busy() && view.board.as_ref().is_some_and(|b| b.review.is_some()) {
+                    if view.busy()
+                        && (view.board.as_ref().is_some_and(|b| b.review.is_some())
+                            || view.ops.as_ref().is_some_and(|p| p.running.is_some()))
+                    {
                         view.error = Some("正在复核操作结果，请稍候再关闭".into());
                         cx.notify();
                         return false;
@@ -183,7 +190,11 @@ impl WorkspacePreview {
                         return;
                     }
                     view.busy = None;
+                    if let Some(p) = &mut view.ops {
+                        p.running = None;
+                    }
                     match result {
+                        Ok(Outcome::Ops(response)) => view.show_ops(*response, window, cx),
                         Ok(Outcome::Git(response)) => view.show_git(*response, window, cx),
                         Ok(Outcome::Work(response)) => view.show_work(*response, window, cx),
                         Ok(Outcome::Documents(response)) => {
@@ -191,6 +202,7 @@ impl WorkspacePreview {
                         }
                         Ok(Outcome::Active(session)) => {
                             view.git = None;
+                            view.ops = None;
                             view.desk = None;
                             view.board = None;
                             view.loaded = true;
@@ -203,6 +215,7 @@ impl WorkspacePreview {
                         }
                         Ok(Outcome::Preview(snapshot, previous)) => {
                             view.git = None;
+                            view.ops = None;
                             view.desk = None;
                             view.policy = None;
                             view.selection = Some(Selection::new(snapshot, previous, window, cx));
@@ -346,7 +359,9 @@ impl WorkspacePreview {
         if self.busy.is_some() || self.editing_work() || window.has_active_dialog(cx) {
             return;
         }
-        if let Some(page) = &self.git {
+        if self.ops.is_some() {
+            self.open_ops(window, cx)
+        } else if let Some(page) = &self.git {
             self.open_git(page.query.clone(), window, cx);
         } else if self.desk.is_some() {
             self.refresh_documents(true, false, window, cx);
@@ -494,7 +509,8 @@ impl WorkspacePreview {
         if self.editing() {
             return;
         }
-        let return_home = self.git.is_some()
+        let return_home = self.ops.is_some()
+            || self.git.is_some()
             || self.desk.is_some()
             || (self.selection.is_some() && self.board.is_none());
         if let Some(pending) = &self.busy {
@@ -505,6 +521,7 @@ impl WorkspacePreview {
             self.selection = None;
             self.desk = None;
             self.git = None;
+            self.ops = None;
             self.policy = None;
             self.pinned = None;
         }
@@ -617,6 +634,7 @@ impl WorkspacePreview {
                     self.selection
                         .as_ref()
                         .map(|s| format!("仓库登记   ·   {}", s.snapshot.root.path.display()))
+                        .or_else(|| self.ops.as_ref().map(|_| "运维".into()))
                         .or_else(|| self.git.as_ref().map(|page| page.title()))
                         .or_else(|| self.desk.as_ref().map(|_| "文档".into()))
                         .or_else(|| self.policy.as_ref().map(|_| "需求   /   策略预览".into()))
@@ -852,6 +870,9 @@ impl WorkspacePreview {
         if let Some(page) = &self.git {
             return page.status();
         }
+        if let Some(ops) = &self.ops {
+            return ops.status();
+        }
         if let Some(desk) = &self.desk {
             return desk.status();
         }
@@ -895,7 +916,9 @@ impl Render for WorkspacePreview {
     /// 原生壳层统一分配导航、工作区、详情和底部状态。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.weak_entity();
-        let body = if let Some(page) = &self.git {
+        let body = if let Some(ops) = &self.ops {
+            self.ops_body(ops, window, cx)
+        } else if let Some(page) = &self.git {
             self.git_body(page, window, cx)
         } else if let Some(desk) = &self.desk {
             self.document_body(desk, window, cx)
@@ -962,7 +985,9 @@ impl Render for WorkspacePreview {
                     .pt_1()
                     .pr_2()
                     .child(shell::rail(
-                        if self.git.is_some() {
+                        if self.ops.is_some() {
+                            2
+                        } else if self.git.is_some() {
                             1
                         } else if self.desk.is_some() {
                             3

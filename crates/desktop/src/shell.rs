@@ -40,7 +40,7 @@ pub fn rail(
     .enumerate()
     {
         let selected = i == current;
-        let implemented = matches!(i, 0 | 1 | 3);
+        let implemented = i <= 3;
         let enabled = implemented && !selected && available;
         let switch = switch.clone();
         rail = rail.child(

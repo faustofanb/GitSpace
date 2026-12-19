@@ -365,6 +365,7 @@ impl WorkspacePreview {
             Response::Open(opened) => {
                 self.board = None;
                 self.git = None;
+                self.ops = None;
                 let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索本区全文"));
                 let events = cx.subscribe(&search, |view, source, event: &InputEvent, cx| {
                     if let Some(desk) = &mut view.desk

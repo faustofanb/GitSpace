@@ -88,6 +88,14 @@ pub enum Operation {
     Rebase,
     /// 安装器。
     Install,
+    /// 已配置的最小编译。
+    Compile,
+    /// 静态检查。
+    Check,
+    /// 显式测试。
+    Test,
+    /// 产物打包。
+    Package,
 }
 
 impl Operation {
@@ -98,6 +106,10 @@ impl Operation {
             Self::Sync => "sync",
             Self::Rebase => "rebase",
             Self::Install => "install",
+            Self::Compile => "compile",
+            Self::Check => "check",
+            Self::Test => "test",
+            Self::Package => "package",
         }
     }
 }
@@ -182,6 +194,8 @@ fn field_supported(key: &str) -> bool {
     ) || key
         .strip_prefix("role.")
         .or_else(|| key.strip_prefix("base."))
+        .or_else(|| key.strip_prefix("job."))
+        .or_else(|| key.strip_prefix("needs."))
         .is_some_and(valid_id)
 }
 

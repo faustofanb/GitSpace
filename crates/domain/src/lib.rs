@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod documents;
 pub mod editor;
 pub mod history;
+pub mod jobs;
 pub mod policy;
 pub mod review;
 pub mod trees;
