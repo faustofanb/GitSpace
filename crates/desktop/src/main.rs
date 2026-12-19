@@ -1,4 +1,4 @@
-//! GitSpace 原生启动入口。仅恢复新版登记，工作区扫描由用户发起。
+//! GitSpace 原生启动入口。恢复新版登记及本区需求，Git 扫描由用户发起。
 
 mod preview;
 mod repositories;

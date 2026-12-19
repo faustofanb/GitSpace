@@ -1,6 +1,8 @@
 //! Markdown 主记录的格式、身份和条件编辑。只处理传入的文本，不访问文件系统。
 
 mod frontmatter;
+mod work;
+pub use work::{Assignment, Closure, Project, Workflow};
 #[cfg(test)]
 mod tests;
 
@@ -85,6 +87,10 @@ impl Layout {
             "round",
             "acceptance",
             "relations",
+            "workflow",
+            "repositories",
+            "opened_by",
+            "closure",
         ];
         let mut seen = BTreeSet::new();
         if !safe_name(&self.requirements)
@@ -165,6 +171,8 @@ pub struct Reference {
 /// 只把可安全读取的内容转换成可索引字段。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
+    /// 正式建项后才有工作流。仅有 Markdown 的需求仍可在首页继续立项。
+    pub project: Option<Project>,
     /// 工作区和 ID。
     pub key: DocKey,
     /// 类型由本区相对路径确定。

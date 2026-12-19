@@ -2,6 +2,7 @@
 
 pub mod documents;
 pub mod policy;
+pub mod work;
 
 use gitspace_domain::discovery::{RULE_FILES, RuleSource};
 use gitspace_domain::{

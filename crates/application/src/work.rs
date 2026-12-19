@@ -1,0 +1,518 @@
+//! 首页和后续命令共用的立项、调查结案与单区草稿契约。预览不发布主记录。
+
+use crate::{
+    Catalog, WorkspaceReader,
+    documents::{DocumentStore, Library, Page, SaveError, WritePlan},
+    invalid,
+    policy::{Fingerprint, PolicyPlan, PolicyStore, preview_scoped_policy},
+};
+use gitspace_domain::{
+    CheckoutIdentity, WorkspaceKey,
+    discovery::Layer,
+    documents::{Assignment, Closure, Draft, Kind, Project, Workflow},
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io, sync::Arc, time::SystemTime};
+use uuid::Uuid;
+
+/// 必须区分无原文、待立项原文与明确的结案行为，不能通过空仓列表猜测。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// 由原始诉求生成主记录。
+    Create,
+    /// 采用本区已有的未立项文档。
+    Adopt,
+    /// 完成只读调查。
+    Conclude,
+}
+
+impl Action {
+    /// 同一名称用于确认窗口和审计说明。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Create | Self::Adopt => "立项",
+            Self::Conclude => "调查结案",
+        }
+    }
+}
+
+/// 保留输入框原文，差量 JSON 尚未写完也允许先保存草稿。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInput {
+    /// 勾选时的完整检出身份摘要，路径复用时拒绝自动重绑。
+    pub checkout: Fingerprint,
+    /// 分工。
+    pub item: String,
+    /// 仅本需求的配置差量。
+    pub overrides: String,
+}
+
+impl TaskInput {
+    /// 依据登记身份开始填写单仓分工。
+    pub fn for_checkout(checkout: &CheckoutIdentity) -> io::Result<Self> {
+        Ok(Self {
+            checkout: Fingerprint::of(checkout)?,
+            item: String::new(),
+            overrides: String::new(),
+        })
+    }
+}
+
+/// 草稿只驻留在已登记工作区的用户数据目录，ID 在提交立项前可编辑。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proposal {
+    /// 与业务编号无关的草稿标识。
+    pub token: Uuid,
+    /// 所属工作区。
+    pub workspace: WorkspaceKey,
+    /// 本次明确的操作。
+    pub action: Action,
+    /// 现有主记录的原文字节版本。
+    pub base: Option<Fingerprint>,
+    /// 业务编号。
+    pub id: String,
+    /// 文档标题。
+    pub title: String,
+    /// 原始诉求，用户无需手工创建标题或 YAML。
+    pub body: String,
+    /// 工作流。
+    pub workflow: Workflow,
+    /// 本区相对仓路径到分工。
+    pub tasks: BTreeMap<String, TaskInput>,
+    /// 调查结论。
+    pub conclusion: String,
+    /// 结论证据。
+    pub evidence: String,
+    /// 明确的未核实事项。
+    pub remaining: String,
+}
+
+impl Proposal {
+    /// 新需求零预选，禁止擅自纳入全部登记仓。
+    pub fn new(workspace: WorkspaceKey) -> Self {
+        Self {
+            token: Uuid::new_v4(),
+            workspace,
+            action: Action::Create,
+            base: None,
+            id: Draft::suggested_id(),
+            title: String::new(),
+            body: String::new(),
+            workflow: Workflow::default(),
+            tasks: BTreeMap::new(),
+            conclusion: String::new(),
+            evidence: String::new(),
+            remaining: String::new(),
+        }
+    }
+
+    /// 现有原文只做绑定，不在草稿内复制正文或用旧版覆盖它。
+    pub fn from_page(page: &Page) -> io::Result<Self> {
+        let doc = &page.document;
+        if doc.kind != Kind::Requirement {
+            return Err(invalid("知识文档不可立项"));
+        }
+        let mut draft = Self::new(doc.key.workspace);
+        draft.id = doc.key.id.clone();
+        draft.title = doc.title.clone();
+        draft.base = Some(page.version.clone());
+        if let Some(work) = &doc.project {
+            if work.workflow != Workflow::Investigation
+                || work.closure.is_some()
+                || !matches!(doc.state.as_deref(), Some("new" | "active"))
+            {
+                return Err(invalid("当前需求不可按只读流程结案"));
+            }
+            draft.workflow = work.workflow;
+            draft.action = Action::Conclude;
+        } else {
+            if doc.state.as_deref() != Some("new") || doc.round != Some(1) {
+                return Err(invalid("只能采用未立项的初始需求文档"));
+            }
+            draft.action = Action::Adopt;
+        }
+        Ok(draft)
+    }
+
+    /// 按当前工作区与打开版确定写入对象。立项不得覆盖同 ID 的其他文档。
+    fn original(&self, library: &Library) -> io::Result<Option<Arc<Page>>> {
+        if self.workspace != library.workspace {
+            return Err(invalid("草稿与当前工作区不符"));
+        }
+        let page = library.pages.get(&self.id);
+        if self.action == Action::Create {
+            if self.base.is_some() || page.is_some() {
+                return Err(invalid("文档 ID 已占用或草稿类型不符"));
+            }
+            return Ok(None);
+        }
+        let page = page.ok_or_else(|| invalid("原文已移动、删除或无法唯一定位"))?;
+        if Some(&page.version) != self.base.as_ref() || Self::from_page(page)?.action != self.action
+        {
+            return Err(invalid("原文或流程已变化，保留草稿，请重新核对当前版本"));
+        }
+        Ok(Some(page.clone()))
+    }
+
+    /// 将非空差量解释为第四层，保留显式清空、禁用和恢复继承。
+    fn project(&self, operation: Uuid) -> io::Result<Project> {
+        let mut repositories = vec![];
+        for (repo, task) in &self.tasks {
+            let overrides = if task.overrides.trim().is_empty() {
+                Layer::new()
+            } else {
+                serde_json::from_str(&task.overrides).map_err(|e| {
+                    invalid(format!(
+                        "{repo} 的需求差量格式有误 · 第 {} 行 {} 列",
+                        e.line(),
+                        e.column()
+                    ))
+                })?
+            };
+            repositories.push(Assignment {
+                repo: repo.clone(),
+                item: task.item.trim().into(),
+                checkout: task.checkout.0.clone(),
+                overrides,
+            });
+        }
+        let work = Project {
+            opened_by: operation,
+            workflow: self.workflow,
+            repositories,
+            closure: None,
+        };
+        work.validate().map_err(invalid)?;
+        Ok(work)
+    }
+}
+
+/// 只恢复同一需求轮次或本区的独立草稿。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Focus {
+    /// 需求 ID 及当前轮次。
+    Page(String, u64),
+    /// 草稿独立 ID。
+    Draft(Uuid),
+}
+
+/// 可丢弃的浏览位置和不可静默覆盖的编辑草稿共用一个条件版本。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notebook {
+    /// 数据版本。
+    pub schema_version: u32,
+    /// 本区唯一身份。
+    pub workspace: WorkspaceKey,
+    /// 最近一次保存的版本。
+    pub revision: Option<Uuid>,
+    /// 上次选择的对象。
+    pub selected: Option<Focus>,
+    /// 独立草稿。
+    pub drafts: BTreeMap<Uuid, Proposal>,
+}
+
+impl Notebook {
+    /// 首次进入首页不创建空偏好文件。
+    pub fn empty(workspace: WorkspaceKey) -> Self {
+        Self {
+            schema_version: 1,
+            workspace,
+            revision: None,
+            selected: None,
+            drafts: BTreeMap::new(),
+        }
+    }
+
+    /// 任一跨区条目都会使整个文件失去写入资格。
+    pub fn check(&self, workspace: WorkspaceKey) -> io::Result<()> {
+        if self.schema_version != 1
+            || self.workspace != workspace
+            || self
+                .drafts
+                .iter()
+                .any(|(key, d)| key != &d.token || d.workspace != workspace)
+            || matches!(self.selected,Some(Focus::Draft(key)) if !self.drafts.contains_key(&key))
+        {
+            return Err(invalid("草稿文件版本、归属或当前选择异常，已保留原文件"));
+        }
+        Ok(())
+    }
+
+    /// 只覆盖同一份草稿，并定位回它。
+    pub fn keep(&mut self, draft: Proposal) {
+        self.selected = Some(Focus::Draft(draft.token));
+        self.drafts.insert(draft.token, draft);
+    }
+}
+
+/// 单次人工确认的独立记录。只含摘要和版本，无正文、仓路径、分支或审批凭据。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decision {
+    /// 格式版本。
+    pub schema_version: u32,
+    /// 确认操作 ID。
+    pub operation: Uuid,
+    /// 当前区。
+    pub workspace: WorkspaceKey,
+    /// 确认时登记版本。
+    pub registration: Uuid,
+    /// 启用的策略版本。
+    pub policy: Option<Uuid>,
+    /// 明确的状态变化。
+    pub action: Action,
+    /// 本次计划摘要。
+    pub plan: Fingerprint,
+    /// 初始内容版本。
+    pub before: Option<Fingerprint>,
+    /// 核对后的原文内容版本。
+    pub after: Fingerprint,
+    /// 已核准的工作流字段。
+    pub scope: Fingerprint,
+    /// 人工确认时间。
+    pub at: SystemTime,
+}
+
+impl Decision {
+    /// 正文编辑不改变已确认分工，结案后变更则须重新核实证据。
+    pub fn matches(&self, page: &Page) -> io::Result<bool> {
+        let Some(project) = &page.document.project else {
+            return Ok(false);
+        };
+        let closed = project.closure.is_some();
+        let operation = project
+            .closure
+            .as_ref()
+            .map(|c| c.operation)
+            .unwrap_or(project.opened_by);
+        Ok(self.schema_version == 1
+            && self.workspace == page.document.key.workspace
+            && self.operation == operation
+            && (self.action == Action::Conclude) == closed
+            && (!closed || self.after == page.version)
+            && self.scope == scope(page)?)
+    }
+}
+
+/// 有业务影响的字段均纳入审计关联。手工改 YAML 不能伪造已核准的状态。
+fn scope(page: &Page) -> io::Result<Fingerprint> {
+    let d = &page.document;
+    Fingerprint::of(&(&d.key, &page.path, d.round, &d.state, &d.project))
+}
+
+/// 在本区绑定上核实独立的决策收据。
+pub trait WorkStore: DocumentStore {
+    /// 旧版纯文档及失去收据的声明不解释为核准。
+    fn approved(&self, page: &Page) -> io::Result<bool>;
+}
+
+/// 不可变预览。确认前再次读取登记、策略、仓和原文。
+#[derive(Debug)]
+pub struct WorkPlan {
+    draft: Proposal,
+    operation: Uuid,
+    original: Option<Arc<Page>>,
+    result: Arc<Page>,
+    policy: PolicyPlan,
+    digest: Fingerprint,
+}
+
+impl WorkPlan {
+    /// 逐仓查看工作区值与本需求实际生效值。
+    pub fn policy(&self) -> &PolicyPlan {
+        &self.policy
+    }
+    /// 拟发布的完整主记录。
+    pub fn result(&self) -> &Arc<Page> {
+        &self.result
+    }
+    /// 预览绑定的草稿。
+    pub fn draft(&self) -> &Proposal {
+        &self.draft
+    }
+    /// 暂停无法求值或试图扩权的确认。保留来源以便修改。
+    pub fn allowed(&self) -> bool {
+        !self
+            .policy
+            .repositories()
+            .iter()
+            .any(|r| r.proposed.conflicted())
+    }
+}
+
+/// 对已批准或待立项的仓使用统一第四层，路径相同也必须核实实际 checkout 身份。
+pub fn project_policy(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    catalog: &Catalog,
+    project: &Project,
+) -> io::Result<PolicyPlan> {
+    project.validate().map_err(invalid)?;
+    let layers = project
+        .repositories
+        .iter()
+        .map(|item| (item.repo.clone(), item.overrides.clone()))
+        .collect();
+    let policy = preview_scoped_policy(db, reader, catalog, &layers)?;
+    for item in &project.repositories {
+        let row = policy
+            .repositories()
+            .iter()
+            .find(|r| r.checkout.relative_path.to_str() == Some(&item.repo))
+            .ok_or_else(|| invalid("分工仓不在本区登记内"))?;
+        if item.checkout != Fingerprint::of(&row.checkout)?.0 {
+            return Err(invalid(format!(
+                "{} 的检出身份已改变，请核对登记，禁止按同名仓重绑",
+                item.repo
+            )));
+        }
+    }
+    Ok(policy)
+}
+
+/// 构造计划不落盘。确认时使用原操作号再求值，避免因随机 ID 导致预览失效。
+pub fn prepare_work(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    store: &impl WorkStore,
+    catalog: &Catalog,
+    library: &Library,
+    draft: Proposal,
+) -> io::Result<WorkPlan> {
+    prepare(db, reader, store, catalog, library, draft, Uuid::new_v4())
+}
+
+/// 处理已有文档和新文件共用同样的条件保存前置检查。
+fn prepare(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    store: &impl WorkStore,
+    catalog: &Catalog,
+    library: &Library,
+    draft: Proposal,
+    operation: Uuid,
+) -> io::Result<WorkPlan> {
+    let key = store.workspace();
+    if catalog.active != Some(key) || draft.workspace != key || !library.issues.is_empty() {
+        return Err(invalid("工作区不符或文档待核对，请先在文档页处理"));
+    }
+    let layout = store.layout();
+    let original = draft.original(library)?;
+    let (path, raw) = if draft.action == Action::Conclude {
+        let page = original.as_ref().ok_or_else(|| invalid("缺少调查原文"))?;
+        let work = page
+            .document
+            .project
+            .as_ref()
+            .ok_or_else(|| invalid("未立项"))?;
+        if !store.approved(page)? {
+            return Err(invalid("声明与立项证据不符，禁止结案"));
+        }
+        let closure = Closure {
+            operation,
+            conclusion: draft.conclusion.trim().into(),
+            evidence: draft.evidence.trim().into(),
+            remaining: draft.remaining.trim().into(),
+        };
+        (
+            page.path.clone(),
+            work.conclude(
+                &page.raw,
+                layout,
+                page.document.state.as_deref().unwrap_or_default(),
+                &closure,
+            )
+            .map_err(invalid)?,
+        )
+    } else {
+        let project = draft.project(operation)?;
+        let (path, raw) = if let Some(page) = &original {
+            (page.path.clone(), page.raw.to_string())
+        } else {
+            if draft.body.trim().is_empty() {
+                return Err(invalid("请填写原始诉求"));
+            }
+            Draft {
+                id: draft.id.clone(),
+                kind: Kind::Requirement,
+                title: draft.title.clone(),
+                body: format!("# {}\n\n{}\n", draft.title.trim(), draft.body.trim_end()),
+            }
+            .render(key, layout, store.year())
+            .map_err(invalid)?
+        };
+        (path, project.initiate(&raw, layout).map_err(invalid)?)
+    };
+    let result = Arc::new(Page::parse(key, layout, path, raw.into()).map_err(invalid)?);
+    let project = result
+        .document
+        .project
+        .as_ref()
+        .ok_or_else(|| invalid("未形成有效需求"))?;
+    let policy = project_policy(db, reader, catalog, project)?;
+    let digest = Fingerprint::of(&(
+        operation,
+        &draft,
+        policy.digest(),
+        &result.version,
+        &result.path,
+    ))?;
+    Ok(WorkPlan {
+        draft,
+        operation,
+        original,
+        result,
+        policy,
+        digest,
+    })
+}
+
+/// 单次确认消费整份计划。版本、仓或规则变化必须重新预览，绝不执行 Git 写入。
+pub fn confirm_work(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    store: &impl WorkStore,
+    catalog: &Catalog,
+    library: &Library,
+    plan: WorkPlan,
+) -> Result<Arc<Page>, SaveError> {
+    if !plan.allowed() {
+        return Err(invalid("配置冲突，已停止提交主记录").into());
+    }
+    let current = prepare(
+        db,
+        reader,
+        store,
+        catalog,
+        library,
+        plan.draft.clone(),
+        plan.operation,
+    )?;
+    if current.digest != plan.digest || current.policy != plan.policy {
+        return Err(invalid("登记、策略、原文或 Git 证据发生变化，请重新预览").into());
+    }
+    let decision = Decision {
+        schema_version: 1,
+        operation: current.operation,
+        workspace: store.workspace(),
+        registration: catalog.find(store.workspace())?.version,
+        policy: current.policy.version(),
+        action: current.draft.action,
+        plan: current.digest,
+        before: current.original.as_ref().map(|p| p.version.clone()),
+        after: current.result.version.clone(),
+        scope: scope(&current.result)?,
+        at: SystemTime::now(),
+    };
+    store.publish_document(WritePlan {
+        before: current.original,
+        after: current.result.clone(),
+        decision: Some(decision),
+    })?;
+    Ok(current.result)
+}

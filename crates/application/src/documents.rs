@@ -274,11 +274,16 @@ impl From<io::Error> for SaveError {
 
 /// 只有完成单区校验的变更能交给写适配器。
 pub struct WritePlan {
-    before: Option<Arc<Page>>,
-    after: Arc<Page>,
+    pub(crate) before: Option<Arc<Page>>,
+    pub(crate) after: Arc<Page>,
+    pub(crate) decision: Option<crate::work::Decision>,
 }
 
 impl WritePlan {
+    /// 受控流转的复核信息与脱敏凭据，普通编辑没有这部分。
+    pub fn decision(&self) -> Option<&crate::work::Decision> {
+        self.decision.as_ref()
+    }
     /// 打开时的原文。新建没有旧版。
     pub fn original(&self) -> Option<&Page> {
         self.before.as_deref()
@@ -330,6 +335,7 @@ pub fn create_document(store: &impl DocumentStore, draft: &Draft) -> Result<Arc<
     let (path, raw) = draft.render(key, layout, store.year()).map_err(invalid)?;
     let after = Arc::new(Page::parse(key, layout, path, raw.into()).map_err(invalid)?);
     store.publish_document(WritePlan {
+        decision: None,
         before: None,
         after: after.clone(),
     })?;
@@ -355,6 +361,7 @@ pub fn save_document(
         return Err(invalid("文档身份已变更").into());
     }
     store.publish_document(WritePlan {
+        decision: None,
         before: Some(before),
         after: after.clone(),
     })?;

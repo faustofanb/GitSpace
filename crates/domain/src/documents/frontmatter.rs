@@ -44,7 +44,7 @@ pub(super) fn split(text: &str) -> Result<(&str, usize), String> {
 }
 
 /// 禁止展开别名。默认解析器遇到重复键报错，不回显用户正文。
-fn properties(yaml: &str) -> Result<Map<String, Value>, String> {
+pub(super) fn properties(yaml: &str) -> Result<Map<String, Value>, String> {
     let options = serde_saphyr::options! {
         alias_limits: serde_saphyr::alias_limits!{max_total_replayed_events:0,max_alias_expansions_per_anchor:0},
     };
@@ -260,6 +260,7 @@ impl Document {
             return Err("文档不能关联自身".into());
         }
         Ok(Self {
+            project: super::Project::parse(&props, layout, kind)?,
             key: DocKey {
                 workspace,
                 id: id.into(),

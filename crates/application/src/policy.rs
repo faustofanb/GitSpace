@@ -5,11 +5,12 @@ use super::{
 };
 use gitspace_domain::{
     CheckoutIdentity, Head, Preview, Repository, RepositoryState, WorkspaceKey,
+    discovery::Layer,
     policy::{Effective, Operation, Pack, Placement, Policy},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{io, path::PathBuf, time::SystemTime};
+use std::{collections::BTreeMap, io, path::PathBuf, time::SystemTime};
 use uuid::Uuid;
 
 /// 此入口仅规划受限动作。变基不在桌面默认上限中，所有参数仍缺执行授权。
@@ -235,6 +236,27 @@ pub fn preview_policy(
     before: &Catalog,
     source: Source,
 ) -> io::Result<PolicyPlan> {
+    resolve_plan(db, reader, before, source, None)
+}
+
+/// 已选仓才参与需求层预览。配置和真实仓证据沿用工作区求值入口，不允许在这里激活策略。
+pub fn preview_scoped_policy(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    before: &Catalog,
+    layers: &BTreeMap<String, Layer>,
+) -> io::Result<PolicyPlan> {
+    resolve_plan(db, reader, before, Source::Active, Some(layers))
+}
+
+/// 依据同一快照比较工作区及本需求生效值。
+fn resolve_plan(
+    db: &impl PolicyStore,
+    reader: &impl WorkspaceReader,
+    before: &Catalog,
+    source: Source,
+    layers: Option<&BTreeMap<String, Layer>>,
+) -> io::Result<PolicyPlan> {
     before.validate()?;
     if db.load()? != *before {
         return Err(invalid("工作区已变化，请重新加载登记"));
@@ -257,8 +279,18 @@ pub fn preview_policy(
             "配置指向未登记的仓，请核对 repositories 中的相对路径",
         ));
     }
-    let snapshot = preview_workspace(reader, &entry.root.path)?;
-    if snapshot.root != entry.root {
+    if layers.is_some_and(|selected| {
+        selected
+            .keys()
+            .any(|name| !paths.iter().any(|p| p.to_str() == Some(name)))
+    }) {
+        return Err(invalid("所选仓尚未在本区登记"));
+    }
+    // 纯说明和无仓调查只核对登记及策略版本，不因无关仓离线阻断。
+    let snapshot = (!layers.is_some_and(BTreeMap::is_empty))
+        .then(|| preview_workspace(reader, &entry.root.path))
+        .transpose()?;
+    if snapshot.as_ref().is_some_and(|s| s.root != entry.root) {
         return Err(invalid("工作区根身份已改变，请核对登记"));
     }
     let mut plans = Vec::new();
@@ -267,6 +299,11 @@ pub fn preview_policy(
             .relative_path
             .to_str()
             .ok_or_else(|| invalid("仓库相对路径不能无损表示"))?;
+        let patch = layers.and_then(|selected| selected.get(name));
+        if layers.is_some() && patch.is_none() {
+            continue;
+        }
+        let snapshot = snapshot.as_ref().ok_or_else(|| invalid("仓库快照缺失"))?;
         let repo = snapshot
             .entries
             .iter()
@@ -274,18 +311,18 @@ pub fn preview_policy(
             .and_then(|e| e.repository())
             .filter(|r| r.common == checkout.repo.common && r.git_dir == checkout.git_dir)
             .ok_or_else(|| invalid(format!("{name} 已离线、被排除或仓身份变化，请核对登记")))?;
-        let resolve = |policy: &Policy| -> io::Result<Effective> {
+        let resolve = |policy: &Policy, layer: Option<&Layer>| -> io::Result<Effective> {
             let mut result = policy
-                .resolve(name, &repo.evidence, None, LIMIT)
+                .resolve(name, &repo.evidence, layer, LIMIT)
                 .map_err(invalid)?;
-            check_occupancy(&snapshot, repo, &mut result);
+            check_occupancy(snapshot, repo, &mut result);
             Ok(result)
         };
-        let active = resolve(&inputs.active)?;
-        let proposed = if inputs.active == inputs.candidate {
+        let active = resolve(&inputs.active, None)?;
+        let proposed = if inputs.active == inputs.candidate && patch.is_none() {
             active.clone()
         } else {
-            resolve(&inputs.candidate)?
+            resolve(&inputs.candidate, patch)?
         };
         plans.push(PlanSnapshot {
             checkout: checkout.clone(),
@@ -298,7 +335,9 @@ pub fn preview_policy(
         });
     }
     // 同一路径不能分配给两个仓。跨仓冲突只标记涉及的仓，保留其他预览。
-    check_destinations(&snapshot, &mut plans)?;
+    if let Some(snapshot) = &snapshot {
+        check_destinations(snapshot, &mut plans)?;
+    }
     let hashes = plans
         .iter()
         .map(|p| (&p.inputs, &p.config))

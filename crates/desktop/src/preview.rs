@@ -2,6 +2,7 @@
 
 mod documents;
 mod policy;
+mod work;
 use gitspace_application::policy::{Audit, PolicyPlan, Source};
 use gitspace_application::{
     RegistrationPlan, Session, confirm_registration, prepare_registration, preview_rule,
@@ -60,6 +61,7 @@ pub(super) fn register_actions(cx: &mut App) {
 
 /// 后台任务只能返回对应的会话、预览或待确认计划。
 enum Outcome {
+    Work(Box<work::Response>),
     Documents(Box<documents::Response>),
     Active(Session),
     Policy(Box<PolicyPlan>),
@@ -79,6 +81,7 @@ struct Pending {
 pub(super) struct WorkspacePreview {
     registry: Result<LocalRegistry, String>,
     session: Session,
+    board: Option<work::Board>,
     desk: Option<documents::Desk>,
     policy: Option<policy::PolicyPage>,
     receipt: Option<String>,
@@ -92,13 +95,14 @@ pub(super) struct WorkspacePreview {
 }
 
 impl WorkspacePreview {
-    /// 启动时只恢复当前登记，不自动触碰用户仓库。
+    /// 启动时恢复当前登记和已绑定的本区资料，不自动触碰 Git。
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut view = Self {
             registry: LocalRegistry::for_user().map_err(|e| e.to_string()),
             session: Session::default(),
+            board: None,
             desk: None,
             policy: None,
             receipt: None,
@@ -111,10 +115,16 @@ impl WorkspacePreview {
             loaded: false,
         };
         let owner = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             owner
                 .update(cx, |view, cx| {
-                    if view.editing() {
+                    if view.editing_work() && view.board.as_ref().is_some_and(|b| b.has_form()) {
+                        if !view.busy() && !window.has_active_dialog(cx) {
+                            view.save_work_draft(true, window, cx);
+                        }
+                        return false;
+                    }
+                    if view.desk.is_some() && view.editing() {
                         view.error = Some("请保存或放弃文档草稿后再关闭窗口".into());
                         cx.notify();
                         return false;
@@ -164,17 +174,20 @@ impl WorkspacePreview {
                     }
                     view.busy = None;
                     match result {
+                        Ok(Outcome::Work(response)) => view.show_work(*response, window, cx),
                         Ok(Outcome::Documents(response)) => {
                             view.show_documents(*response, window, cx)
                         }
                         Ok(Outcome::Active(session)) => {
                             view.desk = None;
+                            view.board = None;
                             view.loaded = true;
                             view.session = session;
                             view.selection = None;
                             view.policy = None;
                             view.pinned = None;
                             window.focus(&view.focus, cx);
+                            view.read_work(false, window, cx);
                         }
                         Ok(Outcome::Preview(snapshot, previous)) => {
                             view.desk = None;
@@ -314,7 +327,7 @@ impl WorkspacePreview {
 
     /// 同一命令既用于首页核对登记，也用于重新取得失败后的新快照。
     pub(super) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_some() || window.has_active_dialog(cx) {
+        if self.busy.is_some() || self.editing_work() || window.has_active_dialog(cx) {
             return;
         }
         if self.desk.is_some() {
@@ -323,6 +336,8 @@ impl WorkspacePreview {
             self.load_policy(page.plan.source(), window, cx);
         } else if let Some(selection) = &self.selection {
             self.scan(selection.snapshot.root.path.clone(), window, cx);
+        } else if self.board.is_some() {
+            self.read_work(false, window, cx);
         } else if let Some(profile) = &self.session.profile {
             self.scan(profile.workspace.root.path.clone(), window, cx);
         } else {
@@ -449,9 +464,17 @@ impl WorkspacePreview {
 
     /// 取消扫描会使旧请求失效，退出预览会释放该区的搜索、详情和选项。
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_none()
+            && let Some(board) = &mut self.board
+            && board.review.take().is_some()
+        {
+            cx.notify();
+            return;
+        }
         if self.editing() {
             return;
         }
+        let return_home = self.desk.is_some() || (self.selection.is_some() && self.board.is_none());
         if let Some(pending) = &self.busy {
             let Some(reader) = &pending.scan else { return };
             reader.cancel();
@@ -465,6 +488,9 @@ impl WorkspacePreview {
         self.ticket += 1;
         self.error = None;
         window.focus(&self.focus, cx);
+        if return_home {
+            self.read_work(false, window, cx);
+        }
         cx.notify();
     }
 
@@ -620,7 +646,7 @@ impl WorkspacePreview {
         )
     }
 
-    /// 仅展示本区真实登记。建项用例尚未接入，不提供空的新建操作。
+    /// 未登记时引导选区，已登记时只显示本区真实需求及草稿。
     fn home(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let Some(profile) = &self.session.profile else {
             let mut empty = if !self.loaded {
@@ -660,6 +686,9 @@ impl WorkspacePreview {
                 .child(empty)
                 .into_any_element();
         };
+        if let Some(board) = &self.board {
+            return self.work_body(board, window, cx);
+        }
         let root = &profile.workspace.root.path;
         let count = profile.repositories.len();
         let mut body = h_flex()
@@ -672,16 +701,26 @@ impl WorkspacePreview {
                     .w(px(232.))
                     .flex_shrink_0()
                     .child(
-                        shell::toolbar(cx)
-                            .child(shell::title("需求"))
-                            .child(div().text_color(cx.theme().muted_foreground).child("0")),
+                        shell::toolbar(cx).child(shell::title("需求")).child(
+                            Button::new("first-work")
+                                .small()
+                                .primary()
+                                .label("新建")
+                                .disabled(self.busy())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.read_work(true, window, cx)
+                                })),
+                        ),
                     )
-                    .child(
-                        div()
-                            .p_3()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("暂无需求"),
-                    ),
+                    .child(div().p_3().text_color(cx.theme().muted_foreground).child(
+                        if self.busy() {
+                            "正在核对本区需求…"
+                        } else if self.error.is_some() {
+                            "请核对底部提示"
+                        } else {
+                            "尚未启用本区文档"
+                        },
+                    )),
             )
             .child(
                 shell::panel(cx)
@@ -715,8 +754,8 @@ impl WorkspacePreview {
                     )
                     .child(shell::empty(
                         "inbox",
-                        "尚无需求",
-                        "当前工作区未创建需求。可在「核对登记」查看实时仓库与规则。",
+                        "需求工作流",
+                        "从左侧新建立项。首次使用前将核对本区文档根。",
                         cx,
                     )),
             );
@@ -795,6 +834,9 @@ impl WorkspacePreview {
         if let Some(selection) = &self.selection {
             return selection.status();
         }
+        if let Some(board) = &self.board {
+            return board.status();
+        }
         self.session
             .profile
             .as_ref()
@@ -848,6 +890,11 @@ impl Render for WorkspacePreview {
             .on_action(cx.listener(|view, _: &FindRepository, window, cx| {
                 if let Some(desk) = &view.desk {
                     desk.focus_search(window, cx);
+                } else if let Some(board) = &view.board
+                    && view.selection.is_none()
+                    && view.policy.is_none()
+                {
+                    board.focus_search(window, cx);
                 } else {
                     view.focus_search(window, cx);
                 }
@@ -860,6 +907,11 @@ impl Render for WorkspacePreview {
                     view.navigate_documents(&event.keystroke.key, window, cx);
                 } else if view.focus.is_focused(window) && view.policy.is_some() {
                     view.navigate_policy(&event.keystroke.key, window, cx);
+                } else if view.focus.is_focused(window)
+                    && view.board.is_some()
+                    && view.selection.is_none()
+                {
+                    view.navigate_work(&event.keystroke.key, window, cx);
                 } else if view.focus.is_focused(window) {
                     view.navigate(&event.keystroke.key, window, cx);
                 }

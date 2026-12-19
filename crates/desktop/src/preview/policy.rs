@@ -216,7 +216,7 @@ impl WorkspacePreview {
                         "策略来源   ·   {}",
                         row.checkout.relative_path.display()
                     ))))
-                    .child(details(page, row, cx)),
+                    .child(details(&page.plan, page.selected, row, cx)),
             );
         }
         body.into_any_element()
@@ -334,7 +334,7 @@ impl WorkspacePreview {
 }
 
 /// 摘要直接读取参数。提醒和逐次决定不是立即同步。
-fn summary(row: &PlanSnapshot) -> String {
+pub(super) fn summary(row: &PlanSnapshot) -> String {
     let placement = match row.proposed.template.as_ref().map(|t| &t.placement) {
         Some(Placement::RefOnly) => "仅引用",
         Some(Placement::FixedTree(_)) => "固定树",
@@ -378,8 +378,12 @@ fn value(field: &Resolution) -> String {
 }
 
 /// 逐项展示原值、候选、提供方退让及权限来源。
-fn details(page: &PolicyPage, row: &PlanSnapshot, cx: &App) -> impl IntoElement {
-    let plan = &page.plan;
+pub(super) fn details(
+    plan: &PolicyPlan,
+    selected: usize,
+    row: &PlanSnapshot,
+    cx: &App,
+) -> impl IntoElement {
     let mut fields = vec![
         (
             "当前版本".to_owned(),
@@ -434,7 +438,7 @@ fn details(page: &PolicyPage, row: &PlanSnapshot, cx: &App) -> impl IntoElement 
     fields.push(("本仓配置摘要".into(), row.config.0.clone()));
     fields.push(("计划摘要".into(), plan.digest().0.clone()));
     v_flex()
-        .id(("policy-details", page.selected))
+        .id(("policy-details", selected))
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()

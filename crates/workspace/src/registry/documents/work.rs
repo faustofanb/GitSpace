@@ -1,0 +1,114 @@
+//! 工作区草稿与确认收据。两者均独立于可删除的 SQLite 查询投影。
+
+use super::{
+    DocumentStore, LocalVault, Page, Uuid, io, private_directory, read_json, require_directory,
+    write_json,
+};
+use gitspace_application::{
+    policy::{PolicyStore, Source},
+    work::{Decision, Notebook, WorkStore},
+};
+use std::path::PathBuf;
+
+impl LocalVault {
+    /// 恢复只读取本区的用户文件，不创建文件或重放历史操作。
+    pub fn notebook(&self) -> io::Result<Notebook> {
+        self.check()?;
+        let book: Notebook = match read_json(&self.data().join("work-drafts.json")) {
+            Ok(value) => value,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Notebook::empty(self.workspace()));
+            }
+            Err(e) => return Err(e),
+        };
+        book.check(self.workspace())?;
+        if book.revision.is_none() {
+            return Err(io::Error::other("草稿缺少条件版本"));
+        }
+        Ok(book)
+    }
+
+    /// 只有版本一致才整批保存本区草稿和选择。写失败保留界面输入。
+    pub fn save_notebook(&self, mut book: Notebook) -> io::Result<Notebook> {
+        let _guard = self.registry.lock_registry()?;
+        book.check(self.workspace())?;
+        let current = self.notebook()?;
+        if book.revision != current.revision {
+            return Err(io::Error::other("其他窗口已改变草稿，请保留输入并重新加载"));
+        }
+        if book == current {
+            return Ok(book);
+        }
+        book.revision = Some(Uuid::new_v4());
+        write_json(
+            &self.data().join("work-drafts.json"),
+            &book,
+            current.revision.is_some(),
+        )?;
+        if self.notebook()? != book {
+            return Err(io::Error::other("保存后草稿版本变化，请重新核对"));
+        }
+        Ok(book)
+    }
+
+    /// 收据文件名只使用类型化的操作 ID。
+    fn receipt(&self, operation: Uuid) -> PathBuf {
+        self.data()
+            .join("decisions")
+            .join(format!("{operation}.json"))
+    }
+
+    /// 调用方持有登记锁。临近发布再次核实区、登记及激活的策略版本。
+    pub(super) fn record_decision(&self, decision: &Decision, page: &Page) -> io::Result<()> {
+        if !decision.matches(page)?
+            || decision.workspace != self.workspace()
+            || decision.after != page.version
+            || decision.registration != self.entry.version
+            || self
+                .registry
+                .inputs(self.workspace(), Source::Active)?
+                .version
+                != decision.policy
+        {
+            return Err(io::Error::other("立项或结案的身份、原文或策略版本发生变化"));
+        }
+        let folder = self.data().join("decisions");
+        match private_directory(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => require_directory(&folder)?,
+            result => result?,
+        }
+        let path = self.receipt(decision.operation);
+        write_json(&path, decision, false)?;
+        if &read_json::<Decision>(&path)? != decision {
+            return Err(io::Error::other("确认凭据回读不一致"));
+        }
+        Ok(())
+    }
+}
+
+impl WorkStore for LocalVault {
+    /// 仅把当前工作区且业务字段与原决定一致的主记录视为可信。
+    fn approved(&self, page: &Page) -> io::Result<bool> {
+        let Some(project) = &page.document.project else {
+            return Ok(false);
+        };
+        self.check()?;
+        if page.document.key.workspace != self.workspace() {
+            return Ok(false);
+        }
+        let operation = project
+            .closure
+            .as_ref()
+            .map(|c| c.operation)
+            .unwrap_or(project.opened_by);
+        let load = || -> io::Result<Decision> {
+            require_directory(&self.data().join("decisions"))?;
+            read_json(&self.receipt(operation))
+        };
+        match load() {
+            Ok(receipt) => receipt.matches(page),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+}

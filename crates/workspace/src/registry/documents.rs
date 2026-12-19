@@ -4,6 +4,7 @@ mod index;
 #[cfg(test)]
 mod tests;
 mod watch;
+mod work;
 
 use super::{
     LocalRegistry, Registry, WorkspaceRef, private_directory, read_json, read_regular,
@@ -570,6 +571,12 @@ impl DocumentStore for LocalVault {
         }
         self.check()?;
         compare()?;
+        if let Some(decision) = plan.decision() {
+            // 独立收据必须先落盘。只有目标文档反向引用该操作且作用域一致才生效。
+            self.record_decision(decision, page)?;
+            self.check()?;
+            compare()?;
+        }
         if plan.original().is_some() {
             temp.persist(&dest)
         } else {

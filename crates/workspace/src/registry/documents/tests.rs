@@ -1,5 +1,6 @@
 //! 仅在临时目录中单测文档适配器和进程内查询投影。没有真实 Git 操作或用户数据。
 
+mod work;
 use super::super::tests::synthetic;
 use super::*;
 use gitspace_application::documents::{create_document, save_document};

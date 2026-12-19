@@ -353,7 +353,7 @@ mod tests {
     }
 
     /// 仅提交内存中已有的登记证据，适配器单测不调用 Git。
-    struct EvidenceReader(Registration);
+    pub(super) struct EvidenceReader(pub(super) Registration);
 
     impl WorkspaceReader for EvidenceReader {
         /// 确保每次复核都请求同一区的根。

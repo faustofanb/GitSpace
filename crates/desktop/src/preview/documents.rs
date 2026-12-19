@@ -176,7 +176,7 @@ impl Desk {
 impl WorkspacePreview {
     /// 拦截切区、刷新、关闭等可能丢失草稿的入口。
     pub(super) fn editing(&self) -> bool {
-        self.desk.as_ref().is_some_and(|d| d.editor.is_some())
+        self.desk.as_ref().is_some_and(|d| d.editor.is_some()) || self.editing_work()
     }
 
     /// 登记、策略预览和保存各自独占窗口。
@@ -209,10 +209,11 @@ impl WorkspacePreview {
     }
 
     /// 只向用户展示已核对的新路径、布局与配置入口，回车不能确认写入。
-    fn ask_vault(
+    pub(super) fn ask_vault(
         &self,
         plan: VaultPlan,
         settings: PathBuf,
+        new_work: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -256,7 +257,12 @@ impl WorkspacePreview {
                     let _ = owner.update(cx, |view, cx| {
                         if view.ticket == ticket && view.may_switch_view() {
                             view.run("启用本区文档", None, window, cx, move |db| {
-                                Response::open(db.enable_vault(plan)?)
+                                let vault = db.enable_vault(plan)?;
+                                if new_work {
+                                    work::load(vault, true)
+                                } else {
+                                    Response::open(vault)
+                                }
                             });
                         }
                     });
@@ -328,8 +334,9 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         match response {
-            Response::Ask(plan, settings) => self.ask_vault(plan, settings, window, cx),
+            Response::Ask(plan, settings) => self.ask_vault(plan, settings, false, window, cx),
             Response::Open(opened) => {
+                self.board = None;
                 let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索本区全文"));
                 let events = cx.subscribe(&search, |view, source, event: &InputEvent, cx| {
                     if let Some(desk) = &mut view.desk
