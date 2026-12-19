@@ -51,7 +51,7 @@ fn perform(mut cmd: Command) -> io::Result<()> {
 }
 
 /// 写文件前再次排除用户配置的外部过滤器、合并驱动、自动签名与维护程序。
-fn safe_command(root: &Path, args: &[&str]) -> io::Result<Command> {
+pub(crate) fn safe_command(root: &Path, args: &[&str]) -> io::Result<Command> {
     check_filters(root)?;
     let flags = query(
         root,

@@ -85,7 +85,7 @@ pub(crate) fn working(root: &Path, path: &Path) -> io::Result<(Vec<u8>, bool)> {
 }
 
 /// 指纹还包括文件权限和是否缺失，空文件与删除不能共享审批。
-fn work_stamp(root: &Path, changes: &[Change]) -> io::Result<Fingerprint> {
+pub(super) fn work_stamp(root: &Path, changes: &[Change]) -> io::Result<Fingerprint> {
     let mut stamps = vec![];
     let files = changes
         .iter()
@@ -149,7 +149,7 @@ impl LocalWorkspace {
     }
 
     /// 文件名以工作区、轮次、立项号和物理仓摘要隔离。
-    fn review_path(&self, task: &Task) -> io::Result<PathBuf> {
+    pub(super) fn review_path(&self, task: &Task) -> io::Result<PathBuf> {
         Ok(self
             .registry
             .folder(task.key.workspace)
@@ -157,7 +157,7 @@ impl LocalWorkspace {
     }
 
     /// 重用文档根的布局和身份校验。
-    fn review_vault(&self, page: &Page) -> io::Result<LocalVault> {
+    pub(super) fn review_vault(&self, page: &Page) -> io::Result<LocalVault> {
         let entry = self.catalog.find(page.document.key.workspace)?;
         match self.registry.inspect_vault(entry)? {
             VaultStatus::Ready(vault) => Ok(vault),

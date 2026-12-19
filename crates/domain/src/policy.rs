@@ -170,6 +170,15 @@ fn field_supported(key: &str) -> bool {
             | "init.link"
             | "init.command"
             | "review.snapshot_bytes"
+            | "delivery.targets"
+            | "delivery.tests"
+            | "delivery.private"
+            | "delivery.test_type"
+            | "delivery.test_body"
+            | "delivery.business"
+            | "delivery.validation"
+            | "delivery.cleanup"
+            | "delivery.commit"
     ) || key
         .strip_prefix("role.")
         .or_else(|| key.strip_prefix("base."))

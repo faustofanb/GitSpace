@@ -94,6 +94,7 @@ impl Layout {
             "repositories",
             "opened_by",
             "closure",
+            "delivery",
         ];
         let mut seen = BTreeSet::new();
         if !safe_name(&self.requirements)
@@ -187,6 +188,8 @@ pub struct Document {
     pub title: String,
     /// 工作流声明不构成验收或执行凭证。
     pub state: Option<String>,
+    /// 仅在有相同版本交付收据时展示验收结论。
+    pub acceptance: Option<String>,
     /// 需求轮次，知识文档没有轮次。
     pub round: Option<u64>,
     /// YAML 和正文中的引用。

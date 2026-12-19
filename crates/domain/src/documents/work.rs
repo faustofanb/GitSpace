@@ -81,6 +81,9 @@ pub struct Project {
     pub repositories: Vec<Assignment>,
     /// 人工确认的只读结论。
     pub closure: Option<Closure>,
+    /// 研发流转与逐目标凭据。无流转时保留旧立项收据的序列化范围。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::delivery::Flow>,
 }
 
 impl Project {
@@ -94,11 +97,20 @@ impl Project {
         if kind != Kind::Requirement || !props.contains_key(layout.field("opened_by")) {
             return Ok(None);
         }
-        let work: Self = serde_json::from_value(json!({
+        let mut work: Self = serde_json::from_value(json!({
             "opened_by":get("opened_by"),"workflow":get("workflow"),
             "repositories":get("repositories"),"closure":get("closure")
         }))
         .map_err(|_| "立项记录或结案字段无效，请核对原文")?;
+        if let Some(value) = props.get(layout.field("delivery")) {
+            work.delivery = Some(
+                serde_json::from_str(value.as_str().ok_or("交付记录应为已确认的序列")?)
+                    .map_err(|_| "交付记录损坏")?,
+            );
+            if work.workflow != Workflow::Development {
+                return Err("调查需求不能附带研发交付".into());
+            }
+        }
         work.validate()?;
         Ok(Some(work))
     }
@@ -133,7 +145,7 @@ impl Project {
     /// 立项只增加本流程拥有的字段，不改原文中的标题、简称、未知字段和正文。
     pub fn initiate(&self, source: &str, layout: &Layout) -> Result<String, String> {
         self.validate()?;
-        if self.closure.is_some() {
+        if self.closure.is_some() || self.delivery.is_some() {
             return Err("立项不能附带结案".into());
         }
         append_fields(
@@ -145,6 +157,41 @@ impl Project {
                 ("repositories", json!(self.repositories)),
             ],
         )
+    }
+
+    /// 主记录的受管属性与状态同次更新，不触碰正文、未知属性或批注文档。
+    pub fn deliver(
+        &self,
+        source: &str,
+        layout: &Layout,
+        state: &str,
+        flow: &crate::delivery::Flow,
+        passed: bool,
+    ) -> Result<String, String> {
+        if self.workflow != Workflow::Development || flow.operation.is_nil() {
+            return Err("研发交付缺少有效操作".into());
+        }
+        let next = Document::replace_property(source, layout, Property::State, state)?;
+        let next = frontmatter::replace(
+            &next,
+            layout.field("acceptance"),
+            if passed { "passed" } else { "pending" },
+        )?;
+        let value = serde_json::to_string(flow).map_err(|_| "交付记录无法序列化")?;
+        if self.delivery.is_some() {
+            frontmatter::replace(&next, layout.field("delivery"), &value)
+        } else {
+            append_fields(&next, layout, &[("delivery", json!(value))])
+        }
+    }
+
+    /// 决策以最后一次人工确认的独立操作号复核。
+    pub fn decision(&self) -> Uuid {
+        self.delivery
+            .as_ref()
+            .map(|d| d.operation)
+            .or_else(|| self.closure.as_ref().map(|c| c.operation))
+            .unwrap_or(self.opened_by)
     }
 
     /// 只读结案必须显式选择该流程并有完整人工结论，状态不可回退或重放。
@@ -188,4 +235,60 @@ fn append_fields(
     let mut next = source.to_owned();
     next.insert_str(end, &text);
     Ok(next)
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use crate::{
+        WorkspaceKey,
+        delivery::{Flow, Ledger},
+        documents::Draft,
+    };
+
+    /// 交付受管字段可反复无损更新，JSON 内的多行内容、引号和井号不破坏 YAML 或正文。
+    #[test]
+    fn delivery_round_trip_preserves_markdown_and_unknown_properties() -> Result<(), String> {
+        let key = WorkspaceKey(Uuid::new_v4());
+        let layout = Layout::default();
+        let (path, original) = Draft {
+            id: "sample".into(),
+            kind: Kind::Requirement,
+            title: "交付".into(),
+            body: "# 交付\n\n正文\n".into(),
+        }
+        .render(key, &layout, 2026)?;
+        let p = Project {
+            opened_by: Uuid::new_v4(),
+            workflow: Workflow::Development,
+            repositories: vec![Assignment {
+                repo: "service".into(),
+                checkout: "a".repeat(64),
+                item: "交付".into(),
+                overrides: Layer::default(),
+            }],
+            closure: None,
+            delivery: None,
+        };
+        let mut raw = p.initiate(
+            &original.replacen("---\n", "---\ncustom: value # keep\n", 1),
+            &layout,
+        )?;
+        let mut flow = Flow::default();
+        flow.repos.insert("service".into(), Ledger::default());
+        for state in ["active", "review", "active", "review", "done"] {
+            let project = Document::parse(key, &layout, &path, &raw)?
+                .project
+                .ok_or("缺少立项")?;
+            flow.operation = Uuid::new_v4();
+            flow.log.push("范围 # 信号\n\"记录\"".into());
+            raw = project.deliver(&raw, &layout, state, &flow, state == "done")?;
+            let d = Document::parse(key, &layout, &path, &raw)?;
+            assert_eq!(d.state.as_deref(), Some(state));
+            assert_eq!(d.project.and_then(|p| p.delivery).as_ref(), Some(&flow));
+            assert!(raw.contains("custom: value # keep\n"));
+            assert_eq!(&raw[d.body_start..], "# 交付\n\n正文\n");
+        }
+        Ok(())
+    }
 }

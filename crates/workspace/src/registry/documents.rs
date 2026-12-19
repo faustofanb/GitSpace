@@ -524,6 +524,12 @@ impl DocumentStore for LocalVault {
     /// 同卷临时写，保存旧版后再次对账。编辑冲突交回用户，不执行自动覆盖。
     fn publish_document(&self, plan: WritePlan) -> Result<(), SaveError> {
         let _lock = self.registry.lock_registry()?;
+        self.publish_locked(plan)
+    }
+}
+impl LocalVault {
+    /// 交付时持有登记和仓锁，复用相同的条件写入，不二次获取不可重入的文件锁。
+    pub(crate) fn publish_locked(&self, plan: WritePlan) -> Result<(), SaveError> {
         self.check()?;
         let page = plan.proposed();
         if page.document.key.workspace != self.workspace() || page.raw.len() as u64 > LIMIT {

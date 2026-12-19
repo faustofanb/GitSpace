@@ -14,6 +14,12 @@ pub(super) fn providers() -> Vec<Provider> {
         ("merge", "sync.method", "merge", 0),
         ("source", "base.template", "upstream", 0),
         ("review-text", "review.snapshot_bytes", "524288", 0),
+        ("test-title", "delivery.test_type", "test", 0),
+        ("test-proof", "delivery.test_body", "测试代码", 0),
+        ("business-title", "delivery.business", "{id} {summary}", 0),
+        ("validation", "delivery.validation", "both", 0),
+        ("cleanup", "delivery.cleanup", "retain_or_remove", 0),
+        ("human-commit", "delivery.commit", "human", 0),
         (
             "task-location",
             "task.path",
@@ -28,6 +34,37 @@ pub(super) fn providers() -> Vec<Provider> {
             values: vec![value.into()],
             requires: vec![],
             priority,
+        });
+    }
+    for (id, field, patterns) in [
+        (
+            "test-paths",
+            "delivery.tests",
+            &[
+                "test",
+                "tests",
+                "__tests__",
+                "*.test.*",
+                "*.spec.*",
+                "*Test.java",
+                "*_test.rs",
+                "*_test.go",
+            ][..],
+        ),
+        (
+            "private-paths",
+            "delivery.private",
+            &[
+                ".env", ".env.*", "*.pem", "*.p12", "*.key", "*.local", ".npmrc",
+            ][..],
+        ),
+    ] {
+        defaults.push(Provider {
+            id: id.into(),
+            field: field.into(),
+            values: patterns.iter().map(|s| s.to_string()).collect(),
+            requires: vec![],
+            priority: 0,
         });
     }
     // 只有明确识别包管理器才生成参数。注册表中没有 shell 脚本。

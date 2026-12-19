@@ -391,18 +391,52 @@ impl WorkspacePreview {
                     }
                 } else if work.workflow == Workflow::Investigation {
                     action = Some("填写结论")
-                } else if let Some(first) = work.repositories.first() {
+                } else if doc.state.as_deref() != Some("done")
+                    && let Some(first) = work.repositories.first()
+                {
                     let repo = first.repo.clone();
-                    bar = bar.child(
-                        Button::new("task-tree")
-                            .primary()
-                            .small()
-                            .label("工作树")
-                            .disabled(self.busy())
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.plan_tree(repo.clone(), false, None, w, cx)
-                            })),
-                    );
+                    let release = repo.clone();
+                    let new = doc.state.as_deref() == Some("new");
+                    bar = bar
+                        .child(
+                            Button::new("task-tree")
+                                .when(new, |b| b.primary())
+                                .small()
+                                .label("工作树")
+                                .disabled(self.busy())
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.plan_tree(repo.clone(), false, None, w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("workflow-delivery")
+                                .small()
+                                .when(!new, |b| b.primary())
+                                .label("验收与交付")
+                                .disabled(self.busy())
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.open_delivery(release.clone(), w, cx)
+                                })),
+                        );
+                }
+                if let Some(flow) = &work.delivery {
+                    for note in flow.log.iter().rev().take(12) {
+                        body = body.child(div().text_xs().child(note.clone()))
+                    }
+                    for (repo, data) in &flow.repos {
+                        if let Some(done) = &data.finish {
+                            body = body.child(field(
+                                "交付保留点",
+                                div().child(format!(
+                                    "{repo} · {} · {} · {}",
+                                    done.branch,
+                                    done.head.as_str(),
+                                    done.reason
+                                )),
+                                cx,
+                            ))
+                        }
+                    }
                 }
                 for item in &work.repositories {
                     body = body.child(field(
@@ -456,6 +490,7 @@ impl WorkspacePreview {
     /// 确认前显示目标、原文和实际仓策略。任何冲突都会使唯一写按钮失效。
     fn work_review(&self, b: &Board, review: &Review, window: &Window, cx: &Context<Self>) -> Div {
         let plan = match review {
+            Review::Delivery(page) => return self.delivery_body(page, cx),
             Review::Trees(page) => return self.trees_body(b, page, window, cx),
             Review::Inspect(plan) => plan,
             Review::Decide(plan) => plan.policy(),
@@ -577,6 +612,9 @@ impl WorkspacePreview {
     ) -> AnyElement {
         if let Some(p) = &b.changes {
             return self.changes_body(b, p, window, cx).into_any_element();
+        }
+        if let Some(Review::Delivery(p)) = &b.review {
+            return self.delivery_body(p, cx).into_any_element();
         }
         let mut body = h_flex()
             .flex_1()

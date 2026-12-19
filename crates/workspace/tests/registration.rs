@@ -419,6 +419,17 @@ fn single_checkout_history_does_not_change_git() -> io::Result<()> {
 /// A06 / A07 实际读写演练，只有另行获准才运行。任何树和数据都位于当前项目的临时夹具内。
 #[test]
 fn resume_registered_tree_without_repeating_creation() -> io::Result<()> {
+    with_tree(false)
+}
+
+/// A10、A11 与 A25 的隔离演练。只有额外授权后才在相同的临时仓内分轨提交并优选。
+#[test]
+fn delivery_tracks_and_independent_targets() -> io::Result<()> {
+    with_tree(true)
+}
+
+/// 共用真实登记、立项和单步建树路径，避免两套造数逐渐偏离。
+fn with_tree(deliver: bool) -> io::Result<()> {
     use gitspace_application::{
         trees::{Step, confirm_tree, preview_tree},
         work::{Proposal, TaskInput, confirm_work, prepare_work},
@@ -502,6 +513,9 @@ fn resume_registered_tree_without_repeating_creation() -> io::Result<()> {
             .step,
         Step::Ready
     );
+    if deliver {
+        return delivery_fixture(&base, &repo, &target, &restarted, page);
+    }
     review_fixture(&base, &target, &restarted, page.clone())?;
     fs::write(target.join(".local"), "local edit\n")?;
     assert!(preview_tree(&restarted, page, "service", false).is_err());
@@ -587,5 +601,107 @@ fn review_fixture(
     let pending = load(Some(work), Some(id))?;
     assert!(confirm(reader, &pending, Edit::Resolve(id)).is_err());
     assert!(!pending.blockers().is_empty());
+    Ok(())
+}
+
+/// 对照两个本地目标独立核验，任何一个未完成时都不能进入清理。
+fn delivery_fixture(
+    base: &Path,
+    repo: &Path,
+    root: &Path,
+    port: &LocalWorkspace,
+    mut page: std::sync::Arc<gitspace_application::documents::Page>,
+) -> io::Result<()> {
+    use gitspace_application::{
+        delivery::{self, DeliveryPort, Event},
+        review::{self, Edit},
+    };
+    use gitspace_domain::{
+        delivery::{ResultKind, Status, Track},
+        history::Side,
+        review::Selection,
+    };
+    let step = |page: std::sync::Arc<gitspace_application::documents::Page>, event| {
+        let board = delivery::inspect(port, page.clone())?;
+        let plan = delivery::prepare(port, page, &board, "service", event)?;
+        port.deliver(&plan)
+    };
+    setup(base, repo, &["config", "user.name", "Fixture"])?;
+    setup(base, repo, &["config", "user.email", "fixture@localhost"])?;
+    page = step(page, Event::Start)?;
+    let board = delivery::inspect(port, page.clone())?;
+    let baseline = board.rows["service"].tree.base.clone();
+    fs::create_dir(root.join("tests"))?;
+    for name in ["entry.txt", "tests/case.txt"] {
+        fs::write(root.join(name), format!("{name}\n"))?;
+        let view = review::open(port, page.clone(), "service", None, None)?;
+        if view.stale() {
+            review::confirm(port, &view, Edit::Recheck)?
+        }
+        let view = review::open(port, page.clone(), "service", None, None)?;
+        let file = view
+            .facts
+            .changes
+            .iter()
+            .find(|c| c.path == Path::new(name) && c.side == Side::New)
+            .ok_or_else(|| io::Error::other("缺少新增文件"))?;
+        let view = review::open(port, page.clone(), "service", Some(file), None)?;
+        review::confirm(port, &view, Edit::Stage(Selection::File))?;
+    }
+    let view = review::open(port, page.clone(), "service", None, None)?;
+    for c in &view.facts.changes {
+        let selected = review::open(port, page.clone(), "service", Some(c), None)?;
+        review::confirm(port, &selected, Edit::Accept)?;
+    }
+    page = step(page, Event::Submit)?;
+    page = step(page, Event::Record(ResultKind::Tests(0), "zero".into()))?;
+    page = step(
+        page,
+        Event::Record(ResultKind::Human, "fixture only".into()),
+    )?;
+    let business = Event::Commit(Track::Business, "entry".into(), "fixture".into());
+    assert!(step(page.clone(), business.clone()).is_err());
+    page = step(
+        page,
+        Event::Record(ResultKind::Tests(2), "two fixture assertions".into()),
+    )?;
+    page = step(page, business)?;
+    assert!(
+        step(
+            page.clone(),
+            Event::Commit(Track::Tests, "tests".into(), "incomplete".into())
+        )
+        .is_err()
+    );
+    page = step(
+        page,
+        Event::Commit(Track::Tests, "tests".into(), "测试代码".into()),
+    )?;
+    page = step(page, Event::Target("source".into(), None))?;
+    page = step(page, Event::Target("second".into(), Some(baseline)))?;
+    let view = delivery::inspect(port, page.clone())?;
+    let row = &view.rows["service"];
+    let [first, test] = row.actual.sources.as_slice() else {
+        return Err(io::Error::other("预期独立双轨提交"));
+    };
+    assert_eq!(row.status("source", &test.oid), Status::Excluded);
+    page = step(page, Event::Pick("source".into(), first.oid.clone()))?;
+    let view = delivery::inspect(port, page.clone())?;
+    assert_eq!(
+        view.rows["service"].status("source", &first.oid),
+        Status::Applied
+    );
+    assert_eq!(
+        view.rows["service"].status("second", &first.oid),
+        Status::Pending
+    );
+    assert!(!repo.join("tests/case.txt").exists());
+    let finish = Event::Finish(false, "保留本地材料".into());
+    assert!(step(page.clone(), finish.clone()).is_err());
+    setup(base, repo, &["switch", "second"])?;
+    page = step(page, Event::Pick("second".into(), first.oid.clone()))?;
+    page = step(page, finish)?;
+    assert_eq!(page.document.state.as_deref(), Some("done"));
+    assert!(root.join("tests/case.txt").is_file());
     Ok(())
 }

@@ -25,6 +25,8 @@ pub enum Action {
     Adopt,
     /// 完成只读调查。
     Conclude,
+    /// 仅来自研发交付门禁，不能作为立项草稿。
+    Advance,
 }
 
 impl Action {
@@ -33,6 +35,7 @@ impl Action {
         match self {
             Self::Create | Self::Adopt => "立项",
             Self::Conclude => "调查结案",
+            Self::Advance => "研发流转",
         }
     }
 }
@@ -184,6 +187,7 @@ impl Proposal {
             workflow: self.workflow,
             repositories,
             closure: None,
+            delivery: None,
         };
         work.validate().map_err(invalid)?;
         Ok(work)
@@ -285,23 +289,31 @@ impl Decision {
             return Ok(false);
         };
         let closed = project.closure.is_some();
-        let operation = project
-            .closure
-            .as_ref()
-            .map(|c| c.operation)
-            .unwrap_or(project.opened_by);
+        let operation = project.decision();
         Ok(self.schema_version == 1
             && self.workspace == page.document.key.workspace
             && self.operation == operation
             && (self.action == Action::Conclude) == closed
-            && (!closed || self.after == page.version)
+            && (self.action == Action::Advance) == project.delivery.is_some()
+            && (!(closed || page.document.state.as_deref() == Some("done"))
+                || self.after == page.version)
             && self.scope == scope(page)?)
     }
 }
 
 /// 有业务影响的字段均纳入审计关联。手工改 YAML 不能伪造已核准的状态。
-fn scope(page: &Page) -> io::Result<Fingerprint> {
+pub(crate) fn scope(page: &Page) -> io::Result<Fingerprint> {
     let d = &page.document;
+    if d.project.as_ref().is_some_and(|p| p.delivery.is_some()) {
+        return Fingerprint::of(&(
+            &d.key,
+            &page.path,
+            d.round,
+            &d.state,
+            &d.project,
+            &d.acceptance,
+        ));
+    }
     Fingerprint::of(&(&d.key, &page.path, d.round, &d.state, &d.project))
 }
 
@@ -398,7 +410,11 @@ fn prepare(
     operation: Uuid,
 ) -> io::Result<WorkPlan> {
     let key = store.workspace();
-    if catalog.active != Some(key) || draft.workspace != key || !library.issues.is_empty() {
+    if draft.action == Action::Advance
+        || catalog.active != Some(key)
+        || draft.workspace != key
+        || !library.issues.is_empty()
+    {
         return Err(invalid("工作区不符或文档待核对，请先在文档页处理"));
     }
     let layout = store.layout();

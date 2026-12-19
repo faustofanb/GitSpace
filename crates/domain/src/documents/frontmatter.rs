@@ -268,6 +268,9 @@ impl Document {
             kind,
             title,
             state,
+            acceptance: field("acceptance")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             round,
             references,
             body_start,

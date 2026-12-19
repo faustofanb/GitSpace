@@ -1,0 +1,315 @@
+//! 需求内的验收和本地交付。确认前显示实际文件、版本、目标与审批风险。
+mod view;
+use super::*;
+use gitspace_application::{
+    delivery::{self as flow, DeliveryPort, Event, Plan},
+    review::Uuid,
+};
+use gitspace_domain::{
+    delivery::{Choice, ResultKind, Status, Track},
+    history::Oid,
+};
+use gpui_kit::component::input::{Input, Textarea};
+
+/// 本区主记录没有完成补写时，不开放后续计划。
+enum Data {
+    Ready(Arc<flow::Board>),
+    Resume(Uuid),
+}
+
+/// 小屏和宽屏使用同一行选择和目标筛选。
+pub(in crate::preview) struct Panel {
+    data: Data,
+    repo: String,
+    tab: Tab,
+    filter: Option<(String, Status)>,
+}
+
+/// 只提供已经有真实用例的三个区域。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Validation,
+    Commit,
+    Targets,
+}
+
+impl Panel {
+    /// 先检查上次核销结果，删树后也可以恢复未落盘的主记录。
+    fn read(port: &LocalWorkspace, page: Arc<Page>, repo: String, tab: Tab) -> io::Result<Self> {
+        let data = match port.pending_delivery(&page)? {
+            Some(id) => Data::Resume(id),
+            None => Data::Ready(Arc::new(flow::inspect(port, page)?)),
+        };
+        Ok(Self {
+            data,
+            repo,
+            tab,
+            filter: None,
+        })
+    }
+    /// 提醒用户本地交付与远端状态的边界。
+    pub(super) fn status(&self) -> String {
+        match &self.data {
+            Data::Resume(id) => format!("待补写 · {id} · 不会重做 Git 动作"),
+            Data::Ready(b) => format!(
+                "{} · {} · {} 仓 · 仅核对本地交付，未推送、构建或部署",
+                b.key.id,
+                self.repo,
+                b.rows.len()
+            ),
+        }
+    }
+}
+
+/// 最小必要输入，提交正文与归属依据分开收集。
+#[derive(Clone)]
+enum Prompt {
+    Evidence(ResultKind),
+    Commit(Track),
+    Account(Oid, Track),
+    Target(bool),
+    Verify(String, Oid),
+    Local,
+    Finish(bool),
+}
+impl Prompt {
+    /// 标题、可选单行参数和说明。
+    fn labels(&self) -> (&'static str, Option<&'static str>, &'static str) {
+        match self {
+            Self::Evidence(ResultKind::Tests(_)) => (
+                "记录实际通过用例数",
+                Some("通过数量 · 0 仅记录，不放行"),
+                "验证范围、命令、证据和未验项",
+            ),
+            Self::Evidence(ResultKind::Failed) => ("打回实施", None, "失败依据、影响和返工范围"),
+            Self::Evidence(ResultKind::Human) => {
+                ("人工验收通过", None, "人工验收范围、结果、证据和未覆盖项")
+            }
+            Self::Evidence(_) => ("记录未完成验证", None, "未运行原因或编译范围"),
+            Self::Commit(Track::Tests) => (
+                "提交纯测试",
+                Some("单行测试摘要"),
+                "多行正文，须包含本仓规定的测试说明",
+            ),
+            Self::Commit(_) => ("提交业务", Some("单行业务摘要"), "变更说明、验证结果与限制"),
+            Self::Account(_, Track::Tests) => {
+                ("确认外部纯测试", None, "核对来源、纯测试依据及排除理由")
+            }
+            Self::Account(_, Track::Foreign) => {
+                ("确认非本轮提交", None, "请说明来源、排除依据和依赖核对结果")
+            }
+            Self::Account(..) => ("确认外部业务提交", None, "请说明本轮归属依据"),
+            Self::Target(false) => ("增加已有目标", None, "本地目标分支短名"),
+            Self::Target(true) => (
+                "从干净起点建发布线",
+                Some("新分支短名"),
+                "已核实的完整起点 OID，须属于原基线历史",
+            ),
+            Self::Verify(..) => ("确认目标现有内容", None, "请输入核对依据，确认结果未被回退"),
+            Self::Local => ("仅本地交付", None, "请说明本轮不需要任何目标线的原因"),
+            Self::Finish(false) => ("保留工作树", None, "分支与材料保留安排，服务和终端处置结果"),
+            Self::Finish(true) => (
+                "移除干净任务树，保留本地分支",
+                None,
+                "请确认服务、终端均已停止，本地材料已妥善处置",
+            ),
+        }
+    }
+    /// 所有输入都转换为类型化的交付意图，随后仍须预览。
+    fn event(&self, arg: &str, text: &str) -> Result<Event, &'static str> {
+        let value = text.trim().to_owned();
+        if value.is_empty() && !matches!(self, Self::Commit(_)) {
+            return Err("请填写必要依据或参数");
+        }
+        Ok(match self {
+            Self::Evidence(ResultKind::Tests(_)) => Event::Record(
+                ResultKind::Tests(arg.trim().parse().map_err(|_| "请填非负整数")?),
+                value,
+            ),
+            Self::Evidence(kind) => Event::Record(*kind, value),
+            Self::Commit(track) => Event::Commit(*track, arg.trim().to_string(), value),
+            Self::Account(id, track) => Event::Account(id.clone(), *track, value),
+            Self::Target(false) => Event::Target(value, None),
+            Self::Target(true) => Event::Target(
+                arg.trim().into(),
+                Some(Oid::parse(&value).ok_or("请填完整起点 OID")?),
+            ),
+            Self::Verify(name, id) => Event::Verify(name.clone(), id.clone(), value),
+            Self::Local => Event::Local(value),
+            Self::Finish(remove) => Event::Finish(*remove, value),
+        })
+    }
+}
+
+/// 执行与补写互斥，单个按钮不可能触发两条写入链路。
+enum Apply {
+    Approved(Box<Plan>),
+    Resume(Uuid),
+}
+
+impl WorkspacePreview {
+    /// 重入时从需求原文装配，过滤器只存在于本次打开的仓。
+    pub(super) fn open_delivery(&mut self, repo: String, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.board else { return };
+        let Some(page) = b.page().cloned() else {
+            return;
+        };
+        let tab = match &b.review {
+            Some(Review::Delivery(p)) => p.tab,
+            _ => Tab::Validation,
+        };
+        let catalog = self.session.catalog.clone();
+        self.run("核对验收与交付", None, w, cx, move |db| {
+            let port = LocalWorkspace::new(db, catalog);
+            let p = Panel::read(&port, page, repo, tab)?;
+            Ok(Response::Review(Review::Delivery(Box::new(p))).outcome())
+        })
+    }
+    /// 从正在显示的板面而非活动窗口全局仓号准备计划。
+    fn plan_delivery(&mut self, event: Event, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.board else { return };
+        let (Some(page), Some(Review::Delivery(p))) = (b.page().cloned(), &b.review) else {
+            return;
+        };
+        let Data::Ready(shown) = &p.data else { return };
+        let shown = shown.clone();
+        let repo = p.repo.clone();
+        let catalog = self.session.catalog.clone();
+        self.run("复核交付门禁", None, w, cx, move |db| {
+            let port = LocalWorkspace::new(db, catalog);
+            let plan = flow::prepare(&port, page, &shown, &repo, event)?;
+            Ok(Response::DeliveryPlan(Box::new(plan)).outcome())
+        })
+    }
+    /// 用户确认后执行同一计划。交付已落盘但刷新失败时清空原审批，不自动再试。
+    fn apply_delivery(&mut self, action: Apply, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.board else { return };
+        let (Some(page), Some(Review::Delivery(p))) = (b.page().cloned(), &b.review) else {
+            return;
+        };
+        let repo = p.repo.clone();
+        let tab = p.tab;
+        let vault = b.data.vault.clone();
+        let catalog = self.session.catalog.clone();
+        self.run("回读交付结果", None, w, cx, move |db| {
+            let port = LocalWorkspace::new(db, catalog);
+            let next = match action {
+                Apply::Approved(plan) => port.deliver(&plan)?,
+                Apply::Resume(id) => port.resume_delivery(page, id)?,
+            };
+            let done = next.document.state.as_deref() == Some("done");
+            let data = match snapshot(vault) {
+                Ok(data) => data,
+                Err(e) => {
+                    return Ok(Response::Published(
+                        next.document.key.id.clone(),
+                        Some(e.to_string()),
+                    )
+                    .outcome());
+                }
+            };
+            let (panel, message) = if done {
+                (None, "本轮已完成，已保留分支和交付证据".into())
+            } else {
+                match Panel::read(&port, next, repo, tab) {
+                    Ok(p) => (
+                        Some(Box::new(p)),
+                        "主记录和本次操作已回读，请核对各目标结果".into(),
+                    ),
+                    Err(e) => (None, format!("记录已保存，视图刷新失败 · {e}")),
+                }
+            };
+            Ok(Response::Delivered(data, panel, message).outcome())
+        })
+    }
+
+    /// 输入弹窗只有预览按钮，确认 Git 副作用需要独立的下一次点击。
+    fn prompt_delivery(&mut self, prompt: Prompt, w: &mut Window, cx: &mut Context<Self>) {
+        let (title, hint, label) = prompt.labels();
+        let arg = hint.map(|v| cx.new(|cx| InputState::new(w, cx).placeholder(v)));
+        let text = cx.new(|cx| TextareaState::new(w, cx).rows(4));
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        w.open_alert_dialog(cx, move |d, _, _| {
+            let owner = owner.clone();
+            let body = text.clone();
+            let arg = arg.clone();
+            let prompt = prompt.clone();
+            let mut d = d.title(title).width(px(520.));
+            if let Some(a) = &arg {
+                d = d.child(Input::new(a).small())
+            }
+            let preview = Button::new("delivery-preview")
+                .small()
+                .primary()
+                .label("核对计划")
+                .on_click(move |_, w, cx| {
+                    let arg = arg
+                        .as_ref()
+                        .map_or_else(String::new, |f| f.read(cx).value().to_string());
+                    let value = body.read(cx).value().to_string();
+                    let event = prompt.event(&arg, &value);
+                    w.close_dialog(cx);
+                    let _ = owner.update(cx, |v, cx| {
+                        if v.ticket != ticket || v.busy() {
+                            return;
+                        }
+                        match event {
+                            Ok(event) => v.plan_delivery(event, w, cx),
+                            Err(e) => {
+                                v.error = Some(e.into());
+                                cx.notify()
+                            }
+                        }
+                    });
+                });
+            d.child(div().text_sm().child(label))
+                .child(Textarea::new(&text).h(px(126.)))
+                .footer(DialogFooter::new().child(cancel()).child(preview))
+        });
+    }
+
+    /// 单次确认使用原始计划。关窗、切区或其他命令改变序号后不可重用。
+    pub(super) fn confirm_delivery(&self, plan: Plan, w: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        let details = plan.summary();
+        let plan = Arc::new(plan);
+        w.open_alert_dialog(cx, move |d, _, _| {
+            let view = owner.clone();
+            let action = plan.clone();
+            let label = action.event().label();
+            let btn = Button::new("confirm-delivery")
+                .small()
+                .primary()
+                .label(format!("确认{label}"))
+                .on_click(move |_, w, cx| {
+                    w.close_dialog(cx);
+                    let _ = view.update(cx, |v, cx| {
+                        if v.ticket == ticket && !v.busy() {
+                            v.apply_delivery(Apply::Approved(Box::new((*action).clone())), w, cx)
+                        }
+                    });
+                });
+            d.width(px(630.))
+                .title(label)
+                .child(
+                    div()
+                        .id("approval-text")
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .text_sm()
+                        .child(details.clone()),
+                )
+                .footer(DialogFooter::new().child(cancel()).child(btn))
+        });
+    }
+}
+
+/// 两种弹窗都允许不执行而返回。
+fn cancel() -> Button {
+    Button::new("cancel-delivery")
+        .small()
+        .label("返回")
+        .on_click(|_, w, cx| w.close_dialog(cx))
+}

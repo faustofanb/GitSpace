@@ -281,6 +281,9 @@ pub fn task_for(
     use gitspace_domain::documents::Workflow;
     port.verify_page(page)?;
     let doc = &page.document;
+    if doc.state.as_deref() == Some("done") {
+        return Err(invalid("已完成的轮次已冻结，请先重开"));
+    }
     let work = doc
         .project
         .as_ref()

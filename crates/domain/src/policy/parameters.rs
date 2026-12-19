@@ -139,9 +139,34 @@ impl Effective {
                 .all(|v| !v.is_empty() && !v.chars().any(char::is_control))
                 && (matches!(
                     key.as_str(),
-                    "installer" | "init.command" | "init.copy" | "init.link"
+                    "installer"
+                        | "init.command"
+                        | "init.copy"
+                        | "init.link"
+                        | "delivery.targets"
+                        | "delivery.tests"
+                        | "delivery.private"
                 ) || r.values.len() == 1)
                 && match key.as_str() {
+                    "delivery.targets" => {
+                        r.values.iter().all(|s| branch_name(s))
+                            && r.values
+                                .iter()
+                                .collect::<std::collections::BTreeSet<_>>()
+                                .len()
+                                == r.values.len()
+                    }
+                    "delivery.tests" | "delivery.private" => r
+                        .values
+                        .iter()
+                        .all(|s| s.len() <= 180 && !s.contains(['/', '\\'])),
+                    "delivery.business" => value.contains("{summary}") && value.len() <= 240,
+                    "delivery.test_body" => !value.trim().is_empty() && value.len() <= 120,
+                    "delivery.validation" => matches!(value.as_str(), "human" | "tests" | "both"),
+                    "delivery.cleanup" => {
+                        matches!(value.as_str(), "retain" | "remove" | "retain_or_remove")
+                    }
+                    "delivery.commit" => value == "human",
                     "sync.when" => timing(value).is_some(),
                     "review.snapshot_bytes" => {
                         value.parse::<usize>().is_ok_and(|n| n <= 1024 * 1024)

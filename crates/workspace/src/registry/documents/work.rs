@@ -78,6 +78,14 @@ impl LocalVault {
             result => result?,
         }
         let path = self.receipt(decision.operation);
+        // Git 已回读而文档替换曾中断时，重复提交同一个决定只能补写原文。
+        if let Ok(existing) = read_json::<Decision>(&path) {
+            return if existing == *decision {
+                Ok(())
+            } else {
+                Err(io::Error::other("操作号已用于其他决定"))
+            };
+        }
         write_json(&path, decision, false)?;
         if &read_json::<Decision>(&path)? != decision {
             return Err(io::Error::other("确认凭据回读不一致"));
@@ -96,11 +104,7 @@ impl WorkStore for LocalVault {
         if page.document.key.workspace != self.workspace() {
             return Ok(false);
         }
-        let operation = project
-            .closure
-            .as_ref()
-            .map(|c| c.operation)
-            .unwrap_or(project.opened_by);
+        let operation = project.decision();
         let load = || -> io::Result<Decision> {
             require_directory(&self.data().join("decisions"))?;
             read_json(&self.receipt(operation))

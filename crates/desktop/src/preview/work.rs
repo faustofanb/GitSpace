@@ -1,6 +1,7 @@
 //! 需求首页。编辑、预览、确认和恢复都在当前工作区内完成，切区不携带输入实体。
 
 mod changes;
+mod delivery;
 mod trees;
 mod view;
 use super::*;
@@ -26,6 +27,11 @@ pub(super) struct Snapshot {
 
 /// 首页只读取已绑定的主记录。通过独立凭据核实已声明状态，无需访问 Git。
 pub(super) fn load(vault: LocalVault, new: bool) -> io::Result<Outcome> {
+    Ok(Response::Loaded(snapshot(vault)?, new).outcome())
+}
+
+/// 流转后同一窗口重新核准主记录与立项凭据，再恢复需求选择。
+fn snapshot(vault: LocalVault) -> io::Result<Snapshot> {
     let book = vault.notebook()?;
     let shelf = Arc::new(vault.refresh(None, false)?);
     let mut approved = BTreeSet::new();
@@ -34,16 +40,12 @@ pub(super) fn load(vault: LocalVault, new: bool) -> io::Result<Outcome> {
             approved.insert(id.clone());
         }
     }
-    Ok(Response::Loaded(
-        Snapshot {
-            vault,
-            shelf,
-            approved,
-            book,
-        },
-        new,
-    )
-    .outcome())
+    Ok(Snapshot {
+        vault,
+        shelf,
+        approved,
+        book,
+    })
 }
 
 /// 应用结果须先通过窗口序号核对。已写入后的刷新失败不能当作可重复提交的失败。
@@ -54,6 +56,8 @@ pub(super) enum Response {
     Changed(Notebook, bool),
     Review(Review),
     Changes(Box<changes::Loaded>),
+    DeliveryPlan(Box<gitspace_application::delivery::Plan>),
+    Delivered(Snapshot, Option<Box<delivery::Panel>>, String),
     Published(String, Option<String>),
 }
 
@@ -69,6 +73,7 @@ pub(super) enum Review {
     Inspect(Box<PolicyPlan>),
     Decide(Box<WorkPlan>),
     Trees(Box<trees::Panel>),
+    Delivery(Box<delivery::Panel>),
 }
 
 /// 同一仓被取消再勾选时恢复分工输入；身份失效的旧仓保留提示供显式移出。
@@ -334,6 +339,9 @@ impl Board {
         if let Some(Review::Trees(page)) = &self.review {
             return page.status();
         }
+        if let Some(Review::Delivery(page)) = &self.review {
+            return page.status();
+        }
         if let Some(Review::Decide(plan)) = &self.review {
             return if plan.allowed() {
                 "待确认 · 仅更新本区主记录及收据，不执行 Git 或安装".into()
@@ -457,6 +465,19 @@ impl WorkspacePreview {
                 } else {
                     window.focus(&self.focus, cx)
                 }
+            }
+            Response::DeliveryPlan(plan) => self.confirm_delivery(*plan, window, cx),
+            Response::Delivered(snapshot, panel, message) => {
+                if let Some(b) = &mut self.board {
+                    if b.data.book.workspace != snapshot.book.workspace {
+                        return;
+                    }
+                    b.data = snapshot;
+                    b.review = panel.map(Review::Delivery);
+                    b.update(cx);
+                }
+                self.receipt = Some(message);
+                window.focus(&self.focus, cx)
             }
             Response::Changes(result) => {
                 if let Some(b) = &mut self.board {
