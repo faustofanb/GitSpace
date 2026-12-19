@@ -13,6 +13,7 @@ pub(super) fn providers() -> Vec<Provider> {
         ("before", "sync.when", "before_create", 0),
         ("merge", "sync.method", "merge", 0),
         ("source", "base.template", "upstream", 0),
+        ("review-text", "review.snapshot_bytes", "524288", 0),
         (
             "task-location",
             "task.path",

@@ -238,7 +238,19 @@ impl WorkspacePreview {
             }
             Ok(plan) => {
                 let data = plan.data();
-                if data.step != Step::Ready {
+                if data.step == Step::Ready {
+                    let repo = p.repo.clone();
+                    top = top.child(
+                        Button::new("review-tree")
+                            .small()
+                            .primary()
+                            .disabled(busy)
+                            .label("审阅")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_changes(repo.clone(), None, None, w, cx)
+                            })),
+                    );
+                } else {
                     top = top.child(
                         Button::new("ask-tree")
                             .small()

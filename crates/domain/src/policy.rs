@@ -169,6 +169,7 @@ fn field_supported(key: &str) -> bool {
             | "init.copy"
             | "init.link"
             | "init.command"
+            | "review.snapshot_bytes"
     ) || key
         .strip_prefix("role.")
         .or_else(|| key.strip_prefix("base."))

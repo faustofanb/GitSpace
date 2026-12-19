@@ -575,6 +575,9 @@ impl WorkspacePreview {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if let Some(p) = &b.changes {
+            return self.changes_body(b, p, window, cx).into_any_element();
+        }
         let mut body = h_flex()
             .flex_1()
             .min_w_0()

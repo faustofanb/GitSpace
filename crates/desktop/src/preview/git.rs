@@ -10,6 +10,7 @@ use gitspace_domain::{
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use std::sync::Arc;
+pub(super) use view::change_text;
 
 /// 同一提交可由多条引用指向。刷新时同时校验来源和对象。
 #[derive(Clone, Debug, PartialEq, Eq)]

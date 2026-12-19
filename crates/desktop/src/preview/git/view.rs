@@ -41,7 +41,7 @@ fn graph(lane: Lane) -> impl IntoElement {
 }
 
 /// 同一行同时保留新旧路径，避免把重命名误读为新增。
-fn change_text(change: &Change) -> String {
+pub(in crate::preview) fn change_text(change: &Change) -> String {
     let path = change.path.display();
     match &change.previous {
         Some(p) => format!("{} → {path}", p.display()),

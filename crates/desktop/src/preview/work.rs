@@ -1,5 +1,6 @@
 //! 需求首页。编辑、预览、确认和恢复都在当前工作区内完成，切区不携带输入实体。
 
+mod changes;
 mod trees;
 mod view;
 use super::*;
@@ -52,6 +53,7 @@ pub(super) enum Response {
     Loaded(Snapshot, bool),
     Changed(Notebook, bool),
     Review(Review),
+    Changes(Box<changes::Loaded>),
     Published(String, Option<String>),
 }
 
@@ -215,6 +217,7 @@ pub(super) struct Board {
     current: Option<Focus>,
     form: Option<Form>,
     pub(super) review: Option<Review>,
+    pub(super) changes: Option<changes::Panel>,
     repo: usize,
 }
 
@@ -318,13 +321,16 @@ impl Board {
 
     /// 首页搜索不抢占正在输入的正文。
     pub(super) fn focus_search(&self, window: &mut Window, cx: &mut App) {
-        if self.form.is_none() && self.review.is_none() {
+        if self.form.is_none() && self.review.is_none() && self.changes.is_none() {
             self.search.read(cx).focus_handle(cx).focus(window, cx)
         }
     }
 
     /// 底部明确区分草稿、计划和已确认的需求。
     pub(super) fn status(&self) -> String {
+        if let Some(p) = &self.changes {
+            return p.status();
+        }
         if let Some(Review::Trees(page)) = &self.review {
             return page.status();
         }
@@ -355,7 +361,7 @@ impl WorkspacePreview {
     pub(super) fn editing_work(&self) -> bool {
         self.board
             .as_ref()
-            .is_some_and(|b| b.form.is_some() || b.review.is_some())
+            .is_some_and(|b| b.form.is_some() || b.review.is_some() || b.changes.is_some())
     }
 
     /// 已有绑定恢复真实需求，无绑定只在点击新建时复用文档根确认窗口。
@@ -422,6 +428,7 @@ impl WorkspacePreview {
                         entries: vec![],
                         form: None,
                         review: None,
+                        changes: None,
                         repo: 0,
                     }
                 };
@@ -450,6 +457,12 @@ impl WorkspacePreview {
                 } else {
                     window.focus(&self.focus, cx)
                 }
+            }
+            Response::Changes(result) => {
+                if let Some(b) = &mut self.board {
+                    b.changes = Some(changes::Panel::new(*result, window, cx));
+                }
+                window.focus(&self.focus, cx);
             }
             Response::Review(plan) => {
                 if let Some(b) = &mut self.board {
@@ -578,6 +591,9 @@ impl WorkspacePreview {
 
     /// 方向键同鼠标选行，回车仅进入编辑，不能发布。
     pub(super) fn navigate_work(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.change_panel().is_some() && !self.busy() && !window.has_active_dialog(cx) {
+            return self.navigate_changes(key, window, cx);
+        }
         if self.busy() || self.editing_work() {
             return;
         }

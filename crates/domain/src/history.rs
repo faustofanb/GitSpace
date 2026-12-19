@@ -39,7 +39,7 @@ pub fn work_path(path: &Path) -> bool {
 }
 
 /// 文件对比的左右端。暂存与工作区不能相互覆盖。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum Side {
     /// HEAD 到索引。
     Index,
@@ -72,7 +72,7 @@ impl Side {
 }
 
 /// 重命名必须保留原路径。双区同时修改以两行独立呈现。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Change {
     /// 对比范围。
     pub side: Side,

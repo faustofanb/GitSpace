@@ -143,6 +143,9 @@ impl Effective {
                 ) || r.values.len() == 1)
                 && match key.as_str() {
                     "sync.when" => timing(value).is_some(),
+                    "review.snapshot_bytes" => {
+                        value.parse::<usize>().is_ok_and(|n| n <= 1024 * 1024)
+                    }
                     "sync.method" => method(value).is_some(),
                     "template.path" => fixed_path(value, repo).is_some(),
                     "template.placement" => matches!(

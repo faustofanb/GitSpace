@@ -1,4 +1,4 @@
-//! A01 / A02 / A04 / A05 / A22 隔离集成。仅在单独获准后执行，test-core 不包含此目标。
+//! A01 / A02 / A04 / A05 / A08 / A09 / A22 隔离集成。仅在单独获准后执行，test-core 不包含此目标。
 
 use gitspace_application::{
     Registry, confirm_registration,
@@ -502,8 +502,90 @@ fn resume_registered_tree_without_repeating_creation() -> io::Result<()> {
             .step,
         Step::Ready
     );
+    review_fixture(&base, &target, &restarted, page.clone())?;
     fs::write(target.join(".local"), "local edit\n")?;
     assert!(preview_tree(&restarted, page, "service", false).is_err());
     assert_eq!(fs::read_to_string(target.join(".local"))?, "local edit\n");
+    Ok(())
+}
+
+/// A08、A09 共用隔离任务树。仅模拟用户在外部 Git 中暂存与改名，绝不接触登记之外的路径。
+fn review_fixture(
+    base: &Path,
+    root: &Path,
+    reader: &LocalWorkspace,
+    page: std::sync::Arc<gitspace_application::documents::Page>,
+) -> io::Result<()> {
+    use gitspace_application::review::{Edit, confirm, open, respond};
+    use gitspace_domain::{
+        history::Side,
+        review::{NoteState, Position, Selection},
+    };
+    let path = root.join("sample.txt");
+    let load = |file, note| open(reader, page.clone(), "service", file, note);
+    let need = || io::Error::other("缺少预期差异或批注");
+    fs::write(&path, "original\nleft\ntarget\nright\nend\n")?;
+    setup(base, root, &["add", "--", "sample.txt"])?;
+    fs::write(
+        &path,
+        "original\nleft\ntarget\nright\nend\nchosen\nremaining\n",
+    )?;
+    let first = load(None, None)?;
+    let c = first
+        .facts
+        .changes
+        .iter()
+        .find(|c| c.side == Side::Working)
+        .ok_or_else(need)?;
+    let mixed = load(Some(c), None)?;
+    assert!(mixed.staging(&Selection::File).is_err());
+    confirm(reader, &mixed, Edit::Stage(Selection::Lines([5].into())))?;
+    let now = load(None, None)?;
+    let index = now
+        .facts
+        .changes
+        .iter()
+        .find(|c| c.side == Side::Index)
+        .ok_or_else(need)?;
+    let staged = load(Some(index), None)?;
+    let lines = &staged.lines.as_ref().ok_or_else(need)?.0;
+    assert_eq!(
+        lines.iter().map(|l| l.text.as_str()).collect::<String>(),
+        "original\nleft\ntarget\nright\nend\nchosen\n"
+    );
+    confirm(reader, &staged, Edit::Reject(2, "复查此行".into()))?;
+    let marked = load(Some(index), None)?;
+    let id = marked.comments().next().ok_or_else(need)?.id;
+    setup(base, root, &["mv", "sample.txt", "new.txt"])?;
+    fs::write(
+        root.join("new.txt"),
+        "original\nleft\nfixed\nright\nleft\nfixed\nright\n",
+    )?;
+    assert!(confirm(reader, &marked, Edit::Accept).is_err());
+    let changed = load(None, None)?;
+    assert!(changed.stale());
+    let work = changed
+        .facts
+        .changes
+        .iter()
+        .find(|c| c.side == Side::Working)
+        .ok_or_else(need)?;
+    let ambiguous = load(Some(work), Some(id))?;
+    assert_eq!(
+        ambiguous.rework.as_ref().ok_or_else(need)?.position,
+        Position::Ambiguous
+    );
+    assert!(ambiguous.rework.as_ref().is_some_and(|r| r.delta.is_some()));
+    respond(reader, &ambiguous, id, "已调整，待复查".into())?;
+    let pending = load(Some(work), Some(id))?;
+    assert!(pending.stale());
+    assert_eq!(
+        pending.comments().next().ok_or_else(need)?.state,
+        NoteState::Answered
+    );
+    confirm(reader, &pending, Edit::Recheck)?;
+    let pending = load(Some(work), Some(id))?;
+    assert!(confirm(reader, &pending, Edit::Resolve(id)).is_err());
+    assert!(!pending.blockers().is_empty());
     Ok(())
 }

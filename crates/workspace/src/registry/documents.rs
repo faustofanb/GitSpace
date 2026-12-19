@@ -117,6 +117,7 @@ impl VaultPlan {
             (self.settings.root.is_some(), "文档根"),
             (layout.requirements != default.requirements, "需求目录"),
             (layout.primary != default.primary, "主文件名"),
+            (layout.review != default.review, "批注文件名"),
             (layout.knowledge != default.knowledge, "知识目录"),
             (!layout.fields.is_empty(), "属性映射"),
         ]
@@ -318,7 +319,7 @@ impl LocalVault {
     }
 
     /// 本地投影所在的独立命名空间。
-    fn data(&self) -> PathBuf {
+    pub(super) fn data(&self) -> PathBuf {
         self.registry.folder(self.entry.key)
     }
 
@@ -343,7 +344,7 @@ impl LocalVault {
     }
 
     /// 从受管根逐段核对，绝不通过软链或父目录组件读写。
-    fn location(&self, relative: &Path, create: bool) -> io::Result<PathBuf> {
+    pub(super) fn location(&self, relative: &Path, create: bool) -> io::Result<PathBuf> {
         if self.layout().kind(relative).is_none() {
             return Err(io::Error::other("路径不属于文档布局"));
         }

@@ -1,6 +1,7 @@
 //! 系统 Git 只读适配器。每次调用固定目标目录，禁止向父仓回溯。
 
 pub mod history;
+pub mod review;
 pub mod trees;
 use std::io;
 use std::path::{Path, PathBuf};

@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod documents;
 pub mod history;
 pub mod policy;
+pub mod review;
 pub mod trees;
 
 use discovery::{DiscoveryConfig, Evidence};

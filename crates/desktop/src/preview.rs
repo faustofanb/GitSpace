@@ -339,6 +339,9 @@ impl WorkspacePreview {
 
     /// 同一命令既用于首页核对登记，也用于重新取得失败后的新快照。
     pub(super) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy() && !window.has_active_dialog(cx) && self.change_panel().is_some() {
+            return self.reload_changes(window, cx);
+        }
         if self.busy.is_some() || self.editing_work() || window.has_active_dialog(cx) {
             return;
         }
@@ -480,8 +483,10 @@ impl WorkspacePreview {
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_none()
             && let Some(board) = &mut self.board
-            && board.review.take().is_some()
+            && (board.changes.take().is_some() || board.review.take().is_some())
         {
+            self.error = None;
+            window.focus(&self.focus, cx);
             cx.notify();
             return;
         }

@@ -17,12 +17,27 @@ fn malformed() -> io::Error {
 }
 
 /// 逐文件路径以独立的原生参数传入。子进程输出有限，超限只停止本次查询。
-fn run(root: &Path, args: &[&str], paths: &[&Path], no_index: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn run(
+    root: &Path,
+    args: &[&str],
+    paths: &[&Path],
+    no_index: bool,
+) -> io::Result<Vec<u8>> {
     if paths.iter().any(|p| !work_path(p)) {
         return Err(io::Error::other("Git 文件路径越界"));
     }
     let mut cmd = command(root, args);
-    cmd.args(paths).stderr(Stdio::null()).stdout(Stdio::piped());
+    cmd.args(paths);
+    capture(cmd, args.first().copied().unwrap_or(""), no_index)
+}
+
+/// 共用输出上限和错误脱敏，临时索引命令也不得产生无界输出。
+pub(crate) fn capture(
+    mut cmd: std::process::Command,
+    name: &str,
+    no_index: bool,
+) -> io::Result<Vec<u8>> {
+    cmd.stderr(Stdio::null()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
     let mut out = vec![];
     let result = child
@@ -41,7 +56,7 @@ fn run(root: &Path, args: &[&str], paths: &[&Path], no_index: bool) -> io::Resul
     if !(status.success() || no_index && status.code() == Some(1)) {
         return Err(io::Error::other(format!(
             "Git {} 查询失败，请核对本地对象和权限",
-            args.first().unwrap_or(&"")
+            name
         )));
     }
     Ok(out)
@@ -410,6 +425,14 @@ fn pair(commit: &Commit, parent: usize) -> io::Result<Side> {
 /// 与父提交对比，初始提交使用 Git 的空树语义。
 pub fn changed(root: &Path, commit: &Commit, parent: usize) -> io::Result<Vec<Change>> {
     let side = pair(commit, parent)?;
+    range(root, side)
+}
+
+/// 初始基线到任务 HEAD 的文件列表沿用同一套 Git 路径与重命名解析。
+pub fn range(root: &Path, side: Side) -> io::Result<Vec<Change>> {
+    let Side::Commit { parent, oid } = &side else {
+        return Err(malformed());
+    };
     let mut args = vec![
         "diff-tree",
         "--root",
@@ -421,10 +444,10 @@ pub fn changed(root: &Path, commit: &Commit, parent: usize) -> io::Result<Vec<Ch
         "-z",
         "--find-renames",
     ];
-    if let Some(previous) = commit.parents.get(parent) {
+    if let Some(previous) = parent {
         args.push(previous.as_str())
     }
-    args.extend([commit.oid.as_str(), "--"]);
+    args.extend([oid.as_str(), "--"]);
     let data = run(root, &args, &[], false)?;
     let mut fields = records(&data)?.into_iter();
     let mut rows = vec![];

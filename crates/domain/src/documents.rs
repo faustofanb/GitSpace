@@ -23,6 +23,8 @@ pub struct Layout {
     pub knowledge: String,
     /// 需求主文件名。
     pub primary: String,
+    /// 按需建立的批注文档名。
+    pub review: String,
     /// 逻辑属性到物理键名的单项覆盖。
     pub fields: BTreeMap<String, String>,
 }
@@ -34,6 +36,7 @@ impl Default for Layout {
             requirements: "需求".into(),
             knowledge: "知识".into(),
             primary: "需求.md".into(),
+            review: "review-notes.md".into(),
             fields: BTreeMap::new(),
         }
     }
@@ -96,6 +99,9 @@ impl Layout {
         if !safe_name(&self.requirements)
             || !safe_name(&self.knowledge)
             || !safe_name(&self.primary)
+            || !safe_name(&self.review)
+            || !self.review.ends_with(".md")
+            || crate::trees::folded(&self.primary) == crate::trees::folded(&self.review)
             || self.requirements.to_lowercase() == self.knowledge.to_lowercase()
             || !self.primary.ends_with(".md")
             || self.fields.keys().any(|k| !KEYS.contains(&k.as_str()))

@@ -224,6 +224,8 @@ pub struct TreeData {
     pub previous: Vec<Receipt>,
     /// 所查位置的修改数量。
     pub changes: usize,
+    /// 本仓本轮允许保存文本前像的字节数，零表示禁用。
+    pub snapshot_limit: usize,
 }
 
 impl TreePlan {
@@ -350,6 +352,14 @@ pub fn preview_tree(
         state: row.inputs.clone(),
         previous,
         changes: 0,
+        snapshot_limit: row
+            .proposed
+            .fields
+            .get("review.snapshot_bytes")
+            .filter(|v| !v.disabled && v.conflict.is_none())
+            .and_then(|v| v.values.first())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
     };
     if let Some(b) = &data.tree {
         if b.branch != data.layout.branch || b.checkout.relative_path != data.layout.path {
