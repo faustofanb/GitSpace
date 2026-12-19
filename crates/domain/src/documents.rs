@@ -1,6 +1,8 @@
 //! Markdown 主记录的格式、身份和条件编辑。只处理传入的文本，不访问文件系统。
 
 mod frontmatter;
+mod rounds;
+pub use rounds::{Frozen, Origin};
 mod work;
 pub use work::{Assignment, Closure, Project, Workflow};
 #[cfg(test)]
@@ -95,6 +97,7 @@ impl Layout {
             "opened_by",
             "closure",
             "delivery",
+            "history",
         ];
         let mut seen = BTreeSet::new();
         if !safe_name(&self.requirements)

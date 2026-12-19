@@ -130,6 +130,38 @@ pub(super) fn replace(source: &str, key: &str, value: &str) -> Result<String, St
     Err(format!("未找到独立的属性 {key}"))
 }
 
+/// 仅替换单行数字或 JSON 序列，保留行尾注释。复杂 YAML 保留原文并要求外部核对。
+pub(super) fn update_value(source: &str, key: &str, value: Value) -> Result<String, String> {
+    let (yaml, body) = split(source)?;
+    let mut expected = properties(yaml)?;
+    let before = expected
+        .insert(key.into(), value.clone())
+        .ok_or("缺少待更新属性")?;
+    let mut offset = source.len() - source.trim_start_matches('\u{feff}').len();
+    offset += source[offset..].find('\n').ok_or("缺少起始行")? + 1;
+    for line in yaml.split_inclusive('\n') {
+        if let Some((k, raw)) = line.split_once(':')
+            && k.trim_end() == key
+        {
+            let content = raw.trim_start_matches([' ', '\t']);
+            let start = offset + line.len() - content.len();
+            let mut stream = serde_json::Deserializer::from_str(content).into_iter::<Value>();
+            if stream.next().and_then(Result::ok).as_ref() != Some(&before) {
+                return Err("多行或非受管格式，请在文档页核对后再试".into());
+            }
+            let mut out = source.to_string();
+            out.replace_range(start..start + stream.byte_offset(), &value.to_string());
+            let (head, at) = split(&out)?;
+            if out[at..] == source[body..] && properties(head)? == expected {
+                return Ok(out);
+            }
+            return Err("属性更新会影响其他值，保留原文".into());
+        }
+        offset += line.len()
+    }
+    Err("没有独立的顶层属性".into())
+}
+
 /// 仅采集正文文本节点。围栏、行内代码与示例中的双链不参与业务关系。
 fn wiki_links(
     body: &str,

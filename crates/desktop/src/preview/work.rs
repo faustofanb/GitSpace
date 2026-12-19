@@ -2,6 +2,7 @@
 
 mod changes;
 mod delivery;
+mod rounds;
 mod trees;
 mod view;
 use super::*;
@@ -57,6 +58,8 @@ pub(super) enum Response {
     Review(Review),
     Changes(Box<changes::Loaded>),
     DeliveryPlan(Box<gitspace_application::delivery::Plan>),
+    Reopen(Box<gitspace_application::rounds::Reopen>),
+    Prior(Arc<Page>),
     Delivered(Snapshot, Option<Box<delivery::Panel>>, String),
     Published(String, Option<String>),
 }
@@ -400,6 +403,8 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         match response {
+            Response::Reopen(plan) => self.confirm_round(*plan, window, cx),
+            Response::Prior(page) => self.prior_detail(&page, window, cx),
             Response::NoVault => self.board = None,
             Response::Ask(plan, path) => self.ask_vault(plan, path, true, window, cx),
             Response::Loaded(data, new) => {

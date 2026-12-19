@@ -703,5 +703,36 @@ fn delivery_fixture(
     page = step(page, finish)?;
     assert_eq!(page.document.state.as_deref(), Some("done"));
     assert!(root.join("tests/case.txt").is_file());
+    // A13 先临时改名模拟缺失，再恢复保留点。准备失败不得改变旧轮次。
+    use gitspace_application::{
+        rounds,
+        trees::{Step, confirm_tree, preview_reopen},
+    };
+    let retained = &row.tree.branch;
+    setup(base, root, &["branch", "-m", "moved-away"])?;
+    assert!(preview_reopen(port, page.clone(), "service", false).is_err());
+    assert_eq!(page.document.round, Some(1));
+    setup(base, root, &["branch", "-m", retained])?;
+    let preview = || preview_reopen(port, page.clone(), "service", false);
+    let create = preview()?;
+    assert_eq!(create.data().step, Step::Create);
+    assert_eq!(create.data().task.round, 2);
+    confirm_tree(port, &create)?;
+    assert!(rounds::prepare(port, page.clone()).is_err());
+    let init = preview()?;
+    assert!(matches!(init.data().step, Step::Seed(..)));
+    confirm_tree(port, &init)?;
+    let ready = rounds::prepare(port, page.clone())?;
+    assert_eq!(ready.prior().origins["service"].carried.len(), 1);
+    let next = port.reopen(&ready)?;
+    assert_eq!(next.document.round, Some(2));
+    assert_eq!(next.document.state.as_deref(), Some("active"));
+    assert!(
+        delivery::inspect(port, next)?.rows["service"]
+            .actual
+            .sources
+            .is_empty()
+    );
+    assert!(port.reopen(&ready).is_err());
     Ok(())
 }

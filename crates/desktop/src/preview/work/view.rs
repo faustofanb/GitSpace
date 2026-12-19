@@ -419,6 +419,35 @@ impl WorkspacePreview {
                                 })),
                         );
                 }
+                if doc.state.as_deref() == Some("done")
+                    && work.delivery.is_some()
+                    && let Some(first) = work.repositories.first()
+                {
+                    let repo = first.repo.clone();
+                    bar = bar.child(
+                        Button::new("preview-round")
+                            .small()
+                            .primary()
+                            .label("预览重开")
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.plan_tree(repo.clone(), false, None, w, cx)
+                            })),
+                    );
+                }
+                for (i, round) in work.history.iter().enumerate() {
+                    let record = round.clone();
+                    body = body.child(
+                        Button::new(("previous-round", i))
+                            .small()
+                            .outline()
+                            .disabled(self.busy())
+                            .label(format!("第 {} 轮 · 查看冻结原文与交付结果", record.round))
+                            .on_click(
+                                cx.listener(move |v, _, w, cx| v.open_prior(record.clone(), w, cx)),
+                            ),
+                    );
+                }
                 if let Some(flow) = &work.delivery {
                     for note in flow.log.iter().rev().take(12) {
                         body = body.child(div().text_xs().child(note.clone()))
@@ -457,6 +486,7 @@ impl WorkspacePreview {
                         .child("声明与证据不符 · 请核对主记录及确认收据"),
                 );
             }
+            body = body.child(self.relations(b, page, cx));
             body = body.child(
                 div()
                     .border_t_1()

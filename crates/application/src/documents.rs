@@ -351,6 +351,9 @@ pub fn save_document(
     if store.workspace() != before.document.key.workspace {
         return Err(invalid("工作区已切换，拒绝跨区写入").into());
     }
+    if before.document.project.is_some() && before.document.state.as_deref() == Some("done") {
+        return Err(invalid("完成轮次已冻结，不能用通用文档编辑覆盖").into());
+    }
     let layout = store.layout();
     let text = Document::edit(&before.raw, layout, changes).map_err(invalid)?;
     let after = Arc::new(

@@ -90,7 +90,12 @@ impl WorkspacePreview {
                     .map(|r| format!("{} 已核实 · {}", p.data().step.label(), r.operation))
                     .map_err(|e| e.to_string())
             });
-            let plan = preview_tree(&reader, page, &repo, sync).map_err(|e| e.to_string());
+            let plan = if page.document.state.as_deref() == Some("done") {
+                gitspace_application::trees::preview_reopen(&reader, page, &repo, sync)
+            } else {
+                preview_tree(&reader, page, &repo, sync)
+            }
+            .map_err(|e| e.to_string());
             Ok(Response::Review(Review::Trees(Box::new(Panel {
                 repo,
                 sync,
@@ -238,7 +243,65 @@ impl WorkspacePreview {
             }
             Ok(plan) => {
                 let data = plan.data();
-                if data.step == Step::Ready {
+                if let Some(origin) = &data.origin {
+                    body = body
+                        .child(shell::field(31, "原基线", origin.base.as_str().into(), cx))
+                        .child(shell::field(
+                            32,
+                            "原保留分支",
+                            format!("{} · {}", origin.branch, origin.tip.as_str()),
+                            cx,
+                        ))
+                        .child(shell::field(
+                            33,
+                            "当前配置候选",
+                            data.alternative.as_ref().map_or_else(
+                                || "无可用候选".into(),
+                                |v| format!("{} · {}", v.name, v.oid.as_str()),
+                            ),
+                            cx,
+                        ))
+                        .child(shell::field(
+                            34,
+                            "新轮测试来源",
+                            format!(
+                                "新起点可追溯 {} / {} 笔，仅说明历史可达，仍需重新验证。",
+                                origin.carried.len(),
+                                origin.tests.len()
+                            ),
+                            cx,
+                        ));
+                    if data.tree.is_none() {
+                        let mut choices = h_flex().gap_2().px_3();
+                        for (id, label, configured) in [
+                            ("reuse-tip", "沿用保留点", false),
+                            ("use-config", "改用当前配置", true),
+                        ] {
+                            let name = p.repo.clone();
+                            choices = choices.child(
+                                shell::pill(id, label.into(), configured == sync)
+                                    .disabled(
+                                        busy || configured == sync
+                                            || configured && data.alternative.is_none(),
+                                    )
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.plan_tree(name.clone(), configured, None, w, cx)
+                                    })),
+                            );
+                        }
+                        body = body.child(choices);
+                    }
+                }
+                if data.step == Step::Ready && data.origin.is_some() {
+                    top = top.child(
+                        Button::new("round-check")
+                            .small()
+                            .primary()
+                            .disabled(busy)
+                            .label("核对各仓并重开")
+                            .on_click(cx.listener(|v, _, w, cx| v.plan_round(w, cx))),
+                    );
+                } else if data.step == Step::Ready {
                     let repo = p.repo.clone();
                     top = top.child(
                         Button::new("review-tree")
@@ -270,7 +333,7 @@ impl WorkspacePreview {
                     ))
                     .child(shell::field(2, "任务分支", data.layout.branch.clone(), cx));
                 if let Some(base) = &data.base {
-                    if base.optional {
+                    if base.optional && data.origin.is_none() {
                         let mut opts = h_flex().px_3().gap_2();
                         for (id, label, choice) in [
                             ("reuse-base", "沿用原基线", false),

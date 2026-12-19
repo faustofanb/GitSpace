@@ -1,0 +1,319 @@
+//! 需求页的同区关系和已完成轮次。关联只修改当前来源，重开必须再次确认。
+use super::*;
+use gitspace_application::rounds::{self, Reopen};
+use gitspace_domain::documents::{Frozen, Relation};
+
+impl WorkspacePreview {
+    /// 每次尝试重开都核对所有必选仓，准备中的新树不代表旧轮已经变更。
+    pub(super) fn plan_round(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.board.as_ref().and_then(Board::page).cloned() else {
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        self.run("核对各仓保留点", None, w, cx, move |db| {
+            let plan = rounds::prepare(&LocalWorkspace::new(db, catalog), page)?;
+            Ok(Response::Reopen(Box::new(plan)).outcome())
+        })
+    }
+
+    /// 所有起点、测试来源和独立确认动作集中在最后一步。
+    pub(super) fn confirm_round(&self, plan: Reopen, w: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        let old = plan.prior();
+        let title = format!(
+            "{} · 重开为第 {} 轮",
+            plan.page().document.key.id,
+            old.round + 1
+        );
+        let rows = old
+            .origins
+            .iter()
+            .map(|(repo, o)| {
+                format!(
+                    "{repo} · {} → {} · 可追溯测试 {} / {}",
+                    o.tip.short(),
+                    o.next.short(),
+                    o.carried.len(),
+                    o.tests.len()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        w.open_alert_dialog(cx, move |d, _, _| {
+            let owner = owner.clone();
+            let plan = plan.clone();
+            let save = Button::new("confirm-reopen")
+                .small()
+                .primary()
+                .label("确认重开")
+                .on_click(move |_, w, cx| {
+                    w.close_dialog(cx);
+                    let _ = owner.update(cx, |v, cx| {
+                        if v.ticket != ticket || v.busy() {
+                            return;
+                        }
+                        let Some(b) = &v.board else { return };
+                        let mut book = b.data.book.clone();
+                        let vault = b.data.vault.clone();
+                        let plan = plan.clone();
+                        let catalog = v.session.catalog.clone();
+                        v.run("冻结原件并启用新轮", None, w, cx, move |db| {
+                            let after = LocalWorkspace::new(db, catalog).reopen(&plan)?;
+                            let id = after.document.key.id.clone();
+                            book.selected = Some(Focus::Page(
+                                id.clone(),
+                                after.document.round.unwrap_or_default(),
+                            ));
+                            let warning = vault.save_notebook(book).err().map(|e| e.to_string());
+                            Ok(Response::Published(id, warning).outcome())
+                        })
+                    });
+                });
+            d.width(px(630.))
+                .title(title.clone())
+                .description(
+                    "保留上轮原文、测试与保留分支。新轮重新核验，只交付从新起点产生的改动。",
+                )
+                .child(
+                    div()
+                        .id("round-bases")
+                        .max_h(px(250.))
+                        .overflow_y_scroll()
+                        .text_sm()
+                        .child(rows.clone()),
+                )
+                .footer(DialogFooter::new().child(back()).child(save))
+        });
+    }
+
+    /// 通过经核对的历史引用回读，不把历史当成当前可编辑需求。
+    pub(super) fn open_prior(&mut self, record: Frozen, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.board else { return };
+        let Some(page) = b.page().cloned() else {
+            return;
+        };
+        let vault = b.data.vault.clone();
+        self.run("核对历史原文", None, w, cx, move |_| {
+            Ok(Response::Prior(vault.archived(&page, &record)?).outcome())
+        })
+    }
+
+    /// 从历史原文展示上轮证据，不向当前轮写回状态。
+    pub(super) fn prior_detail(&self, page: &Page, w: &mut Window, cx: &mut Context<Self>) {
+        let title = format!(
+            "{} · 第 {} 轮 · 冻结原文",
+            page.document.key.id,
+            page.document.round.unwrap_or_default()
+        );
+        let mut details = vec![page.body().into()];
+        if let Some(flow) = page
+            .document
+            .project
+            .as_ref()
+            .and_then(|p| p.delivery.as_ref())
+        {
+            for (repo, l) in &flow.repos {
+                details.push(repo.clone());
+                if let Some(done) = &l.finish {
+                    details.push(format!(
+                        "{} · {} · {}",
+                        done.branch,
+                        done.head.as_str(),
+                        done.reason
+                    ))
+                }
+                for e in &l.evidence {
+                    details.push(format!("{} · {} · {}", e.kind.label(), e.detail, e.input))
+                }
+                for s in &l.sources {
+                    details.push(format!(
+                        "{} · {} · {}",
+                        s.track.label(),
+                        s.oid.as_str(),
+                        s.reason
+                    ))
+                }
+                for (name, t) in &l.targets {
+                    for m in &t.results {
+                        details.push(format!(
+                            "{name} · {} → {} · {}",
+                            m.source.short(),
+                            m.checked.short(),
+                            m.reason
+                        ))
+                    }
+                }
+            }
+            details.extend(flow.log.iter().cloned())
+        }
+        let text = details.join("\n");
+        w.open_alert_dialog(cx, move |d, _, _| {
+            d.width(px(680.))
+                .title(title.clone())
+                .child(
+                    div()
+                        .id("previous")
+                        .max_h(px(420.))
+                        .overflow_y_scroll()
+                        .text_sm()
+                        .child(text.clone()),
+                )
+                .footer(DialogFooter::new().child(back()))
+        });
+    }
+
+    /// 已有关系按正向和反向显示。切换目标仍使用原来的需求选择和偏好持久化入口。
+    pub(super) fn relations(&self, b: &Board, page: &Page, cx: &Context<Self>) -> Div {
+        let library = &b.data.shelf.library;
+        let active = &page.document.key.id;
+        let mut body = v_flex().gap_1();
+        if page.document.state.as_deref() != Some("done")
+            && library
+                .pages
+                .values()
+                .any(|p| p.document.kind == Kind::Requirement && &p.document.key.id != active)
+        {
+            body = body.child(
+                Button::new("relate")
+                    .small()
+                    .outline()
+                    .label("关联本区需求")
+                    .disabled(self.busy())
+                    .on_click(cx.listener(|v, _, w, cx| v.link_dialog(w, cx))),
+            );
+        }
+        for (i, edge) in library.edges.iter().enumerate() {
+            let (target, reverse) = if &edge.from == active {
+                (&edge.to, false)
+            } else if &edge.to == active {
+                (&edge.from, true)
+            } else {
+                continue;
+            };
+            let Some(p) = library
+                .pages
+                .get(target)
+                .filter(|p| p.document.kind == Kind::Requirement)
+            else {
+                continue;
+            };
+            let label = match (edge.kind, reverse) {
+                (Relation::Requires, false) => "前置需求",
+                (Relation::Requires, true) => "后续需求",
+                (Relation::Reopens, false) => "重开自",
+                (Relation::Reopens, true) => "由此重开",
+                (Relation::Related, _) => "关联",
+                _ => continue,
+            };
+            let key = Focus::Page(target.clone(), p.document.round.unwrap_or_default());
+            body = body.child(
+                shell::row(("work-link", i), false, false, cx)
+                    .child(shell::text(
+                        ("work-target", i),
+                        format!("{label} · {target} · {}", p.document.title),
+                    ))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if let Some(b) = &mut v.board {
+                            b.filter = Filter::All;
+                            b.search.update(cx, |s, cx| s.set_value("", w, cx));
+                        }
+                        v.pick_work(key.clone(), w, cx)
+                    })),
+            );
+        }
+        body
+    }
+
+    /// 显式显示来源和候选，选择关系即确认只在当前主记录追加。环和重复由库与用例拒绝。
+    fn link_dialog(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = &self.board else { return };
+        let Some(page) = b.page().cloned() else {
+            return;
+        };
+        let library = b.data.shelf.clone();
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        w.open_alert_dialog(cx, move |d, _, _| {
+            let mut list = v_flex()
+                .id("relation-choices")
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .gap_1();
+            for (i, other) in library.library.pages.values().enumerate() {
+                if other.document.kind != Kind::Requirement
+                    || other.document.key == page.document.key
+                {
+                    continue;
+                }
+                let mut row = h_flex().gap_1().flex_shrink_0().child(shell::text(
+                    ("target-requirement", i),
+                    format!("{} · {}", other.document.key.id, other.document.title),
+                ));
+                for (j, (label, kind)) in [
+                    ("关联", Relation::Related),
+                    ("设为前置", Relation::Requires),
+                    ("重开自", Relation::Reopens),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let view = owner.clone();
+                    let page = page.clone();
+                    let target = other.clone();
+                    row = row.child(
+                        Button::new(("relation", i * 3 + j))
+                            .small()
+                            .outline()
+                            .label(label)
+                            .on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                let _ = view.update(cx, |v, cx| {
+                                    if v.ticket != ticket || v.busy() {
+                                        return;
+                                    }
+                                    let Some(b) = &v.board else { return };
+                                    let vault = b.data.vault.clone();
+                                    let page = page.clone();
+                                    let target = target.clone();
+                                    v.run("核对并保存同区关系", None, w, cx, move |_| {
+                                        let latest = vault.refresh(None, false)?;
+                                        rounds::relate(
+                                            &vault,
+                                            &latest.library,
+                                            page,
+                                            &target,
+                                            kind,
+                                        )
+                                        .map_err(|e| {
+                                            match e {
+                                                SaveError::Refused(e) => e,
+                                                SaveError::Conflict(_) => {
+                                                    io::Error::other("关系原文已变化，请重读")
+                                                }
+                                            }
+                                        })?;
+                                        load(vault, false)
+                                    });
+                                });
+                            }),
+                    );
+                }
+                list = list.child(row);
+            }
+            d.width(px(650.))
+                .title(format!("{} · 添加关系", page.document.key.id))
+                .description("点击右侧关系即写入本需求。对方状态和轮次保持不变。")
+                .child(list)
+                .footer(DialogFooter::new().child(back()))
+        });
+    }
+}
+
+/// 关闭只读预览，不消耗确认计划。
+fn back() -> Button {
+    Button::new("round-back")
+        .small()
+        .label("返回")
+        .on_click(|_, w, cx| w.close_dialog(cx))
+}

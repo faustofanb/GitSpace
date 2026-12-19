@@ -84,6 +84,9 @@ pub struct Project {
     /// 研发流转与逐目标凭据。无流转时保留旧立项收据的序列化范围。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<crate::delivery::Flow>,
+    /// 没有历史字段时保持原作用域摘要不变。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<super::Frozen>,
 }
 
 impl Project {
@@ -109,6 +112,18 @@ impl Project {
             );
             if work.workflow != Workflow::Development {
                 return Err("调查需求不能附带研发交付".into());
+            }
+        }
+        if let Some(value) = props.get(layout.field("history")) {
+            work.history = serde_json::from_str(value.as_str().ok_or("轮次历史不是受管序列")?)
+                .map_err(|_| "轮次历史无效")?;
+            if work.history.iter().enumerate().any(|(i, h)| {
+                h.round != i as u64 + 1
+                    || h.version.len() != 64
+                    || !h.version.bytes().all(|b| b.is_ascii_hexdigit())
+            }) || get("round").as_u64() != Some(work.history.len() as u64 + 1)
+            {
+                return Err("轮次不连续或缺失历史原文摘要".into());
             }
         }
         work.validate()?;
@@ -145,7 +160,7 @@ impl Project {
     /// 立项只增加本流程拥有的字段，不改原文中的标题、简称、未知字段和正文。
     pub fn initiate(&self, source: &str, layout: &Layout) -> Result<String, String> {
         self.validate()?;
-        if self.closure.is_some() || self.delivery.is_some() {
+        if self.closure.is_some() || self.delivery.is_some() || !self.history.is_empty() {
             return Err("立项不能附带结案".into());
         }
         append_fields(
@@ -215,7 +230,7 @@ impl Project {
 }
 
 /// JSON 行内值属于 YAML 支持的流式语法。仅新增，不覆盖同名键或注释。
-fn append_fields(
+pub(super) fn append_fields(
     source: &str,
     layout: &Layout,
     fields: &[(&str, Value)],
@@ -269,6 +284,7 @@ mod delivery_tests {
             }],
             closure: None,
             delivery: None,
+            history: vec![],
         };
         let mut raw = p.initiate(
             &original.replacen("---\n", "---\ncustom: value # keep\n", 1),

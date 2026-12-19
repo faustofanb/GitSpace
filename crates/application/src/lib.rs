@@ -5,6 +5,7 @@ pub mod documents;
 pub mod history;
 pub mod policy;
 pub mod review;
+pub mod rounds;
 pub mod trees;
 pub mod work;
 

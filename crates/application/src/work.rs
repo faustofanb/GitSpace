@@ -188,6 +188,7 @@ impl Proposal {
             repositories,
             closure: None,
             delivery: None,
+            history: vec![],
         };
         work.validate().map_err(invalid)?;
         Ok(work)

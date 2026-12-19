@@ -194,6 +194,7 @@ impl Step {
 #[derive(Debug, Clone)]
 pub struct TreePlan {
     page: Arc<Page>,
+    reopen: Option<bool>,
     sync: bool,
     created: SystemTime,
     request: Uuid,
@@ -204,6 +205,10 @@ pub struct TreePlan {
 /// 可供页面和协议取用的说明，不含授权。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TreeData {
+    /// 重开时同时保留原基线、已交付的尖端与新树实际起点。
+    pub origin: Option<gitspace_domain::documents::Origin>,
+    /// 当前模板或上游的候选起点，供重开时比较。
+    pub alternative: Option<Baseline>,
     /// 需求轮次和物理仓。
     pub task: Task,
     /// 本区位置。
@@ -278,10 +283,20 @@ pub fn task_for(
     page: &Page,
     repo: &str,
 ) -> io::Result<(Task, crate::policy::PolicyPlan)> {
+    scoped_task(port, page, repo, false)
+}
+
+/// 只允许明确的重开预览读取已冻结的分工，普通审阅和交付不得改写旧轮。
+fn scoped_task(
+    port: &impl TreePort,
+    page: &Page,
+    repo: &str,
+    reopen: bool,
+) -> io::Result<(Task, crate::policy::PolicyPlan)> {
     use gitspace_domain::documents::Workflow;
     port.verify_page(page)?;
     let doc = &page.document;
-    if doc.state.as_deref() == Some("done") {
+    if (doc.state.as_deref() == Some("done")) != reopen {
         return Err(invalid("已完成的轮次已冻结，请先重开"));
     }
     let work = doc
@@ -326,10 +341,54 @@ pub fn preview_tree(
     repo: &str,
     sync: bool,
 ) -> io::Result<TreePlan> {
-    let (task, policy) = task_for(port, &page, repo)?;
+    preview_scope(port, page, repo, sync, None)
+}
+
+/// 重开按上轮保留点或当前配置预览。所有真实步骤仍复用原建树和初始化端口。
+pub fn preview_reopen(
+    port: &impl TreePort,
+    page: Arc<Page>,
+    repo: &str,
+    configured: bool,
+) -> io::Result<TreePlan> {
+    preview_scope(port, page, repo, false, Some(configured))
+}
+
+/// 两种入口共用物理身份、策略、步骤收据及落盘前重检。
+fn preview_scope(
+    port: &impl TreePort,
+    page: Arc<Page>,
+    repo: &str,
+    sync: bool,
+    reopen: Option<bool>,
+) -> io::Result<TreePlan> {
+    let (mut task, policy) = scoped_task(port, &page, repo, reopen.is_some())?;
     let row = &policy.repositories()[0];
-    let layout = Layout::resolve(&task, &row.proposed).map_err(invalid)?;
     let journal = port.journal(&task.primary)?;
+    let (origin, alternative) = if let Some(configured) = reopen {
+        let old = journal
+            .task(&task)?
+            .ok_or_else(|| invalid("未找到上一轮的本区受管绑定"))?;
+        let history = port.history(&task.primary, None, 1)?;
+        let base = Baseline::resolve(&history, &row.proposed, false).ok();
+        let origin = crate::rounds::verify_origin(
+            port,
+            &page,
+            repo,
+            old,
+            &history,
+            base.as_ref(),
+            configured,
+        )?;
+        task.round = task
+            .round
+            .checked_add(1)
+            .ok_or_else(|| invalid("轮次溢出"))?;
+        (Some(origin), base)
+    } else {
+        (None, None)
+    };
+    let layout = Layout::resolve(&task, &row.proposed).map_err(invalid)?;
     let scope = Fingerprint::of(&task)?;
     let previous = journal
         .steps
@@ -345,6 +404,8 @@ pub fn preview_tree(
     let root = port.catalog().find(task.key.workspace)?.root.path.clone();
     let tree = journal.task(&task)?.cloned();
     let mut data = TreeData {
+        origin,
+        alternative,
         task,
         layout,
         base: None,
@@ -369,6 +430,13 @@ pub fn preview_tree(
             return Err(invalid("现有任务绑定与当前目录或分支规则不符，未自动改绑"));
         }
         let h = port.history(&b.checkout, None, 1)?;
+        if let Some(o) = &mut data.origin {
+            if h.oid.as_ref() != Some(&b.base) || h.status.operation.is_some() {
+                return Err(invalid("准备中的新轮分支已移动或有其他操作"));
+            }
+            o.next = b.base.clone();
+            crate::rounds::check_tests(port, &data.task.primary, o)?;
+        }
         data.changes = h.status.changes.len();
         data.state = Fingerprint::of(&h)?;
         data.step = next_init(port, &data, &journal, &scope)?;
@@ -389,7 +457,22 @@ pub fn preview_tree(
             .iter()
             .map(|(path, link)| port.seed_input(&data.task, None, path, *link, false))
             .collect::<io::Result<Vec<_>>>()?;
-        let mut base = Baseline::resolve(&h, &row.proposed, sync).map_err(invalid)?;
+        let mut base = if let Some(origin) = &data.origin
+            && reopen == Some(false)
+        {
+            Baseline {
+                name: origin.branch.clone(),
+                oid: origin.tip.clone(),
+                upstream: origin.branch.clone(),
+                source: origin.tip.clone(),
+                placement: Placement::Upstream,
+                method: None,
+                optional: false,
+                suggested: false,
+            }
+        } else {
+            Baseline::resolve(&h, &row.proposed, sync).map_err(invalid)?
+        };
         let (step, extra) = next_mount(port, &data, &h, &mut base, &journal, &scope)?;
         if let Some(action) = match step {
             Step::Fetch(_) => Some(GitAction::Fetch),
@@ -407,6 +490,7 @@ pub fn preview_tree(
     }
     let digest = Fingerprint::of(&(&data, &page.version, policy.digest(), &journal))?;
     Ok(TreePlan {
+        reopen,
         data,
         page,
         sync,
@@ -576,7 +660,7 @@ impl ApprovedTree<'_> {
             .relative_path
             .to_str()
             .ok_or_else(|| invalid("仓名无法表示"))?;
-        let current = preview_tree(port, p.page.clone(), repo, p.sync)?;
+        let current = preview_scope(port, p.page.clone(), repo, p.sync, p.reopen)?;
         if p.digest != current.digest || p.data != current.data {
             return Err(invalid("仓、上游、目录、原文或配置已变，请重新预览"));
         }
