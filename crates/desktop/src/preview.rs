@@ -87,6 +87,7 @@ pub(super) struct WorkspacePreview {
     session: Session,
     board: Option<work::Board>,
     ops: Option<ops::Ops>,
+    console: ops::services::Console,
     desk: Option<documents::Desk>,
     git: Option<git::GitPage>,
     policy: Option<policy::PolicyPage>,
@@ -110,6 +111,7 @@ impl WorkspacePreview {
             session: Session::default(),
             board: None,
             ops: None,
+            console: Default::default(),
             desk: None,
             git: None,
             policy: None,
@@ -128,7 +130,7 @@ impl WorkspacePreview {
                 .update(cx, |view, cx| {
                     if view.busy()
                         && (view.board.as_ref().is_some_and(|b| b.review.is_some())
-                            || view.ops.as_ref().is_some_and(|p| p.running.is_some()))
+                            || view.ops.is_some())
                     {
                         view.error = Some("正在复核操作结果，请稍候再关闭".into());
                         cx.notify();

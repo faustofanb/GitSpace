@@ -101,6 +101,8 @@ pub struct Record {
 /// 已核对的仓和命令输入。
 #[derive(Clone, Debug, Serialize)]
 pub struct Root {
+    /// 该仓依条件装配的进程声明。
+    pub services: Vec<gitspace_domain::services::Spec>,
     /// 原检出绑定。
     pub binding: Binding,
     /// 实际工作目录。
@@ -149,6 +151,7 @@ pub fn inspect(
     let cwd = data.root.join(&tree.checkout.relative_path);
     Ok((
         Root {
+            services: gitspace_domain::services::specs(repo, &row.proposed).map_err(invalid)?,
             binding: tree,
             cwd,
             input,

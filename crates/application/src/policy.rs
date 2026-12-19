@@ -22,6 +22,8 @@ const LIMIT: &[Operation] = &[
     Operation::Check,
     Operation::Test,
     Operation::Package,
+    Operation::Service,
+    Operation::Terminal,
 ];
 
 /// 严格分开已生效版本、本地草稿与上一版。回退也必须重新预览。

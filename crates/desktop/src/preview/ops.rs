@@ -1,4 +1,5 @@
 //! 运维视图按本区已确认研发需求分组。预览、执行和日志定位都保留原任务树身份。
+pub(super) mod services;
 use super::*;
 use gitspace_application::{
     editor::{self, EditorPort},
@@ -20,6 +21,8 @@ struct Group {
 
 /// 本区任务和当前选择。展开日志不影响左侧筛选。
 pub(super) struct Ops {
+    live: Vec<gitspace_application::services::View>,
+    show_services: bool,
     key: WorkspaceKey,
     groups: Vec<Group>,
     manual: bool,
@@ -31,6 +34,9 @@ pub(super) struct Ops {
 
 /// 定位返回只读文本，关闭浮层即可回到原筛选与滚动位置。
 pub(super) enum Reply {
+    Preview(Box<gitspace_application::services::Launch>),
+    Sent(String),
+
     Loaded(Ops),
     Finished(usize, Report),
     Reload,
@@ -85,6 +91,8 @@ impl Ops {
             .unwrap_or_default();
         Ok(Reply::Loaded(Ops {
             key,
+            live: db.services(key)?,
+            show_services: false,
             groups,
             manual,
             current,
@@ -134,10 +142,15 @@ impl WorkspacePreview {
     /// 运行期间禁止跨区提交，取消仍等到后台回收子进程后再开放操作。
     pub(super) fn show_ops(&mut self, response: Reply, w: &mut Window, cx: &mut Context<Self>) {
         match response {
+            Reply::Preview(plan) => self.confirm_launch(*plan, w, cx),
+            Reply::Sent(id) => {
+                self.console.clear(&id, w, cx);
+            }
             Reply::Loaded(mut ops) => {
                 if let Some(old) = &self.ops
                     && old.key == ops.key
                 {
+                    ops.show_services = old.show_services;
                     ops.selected = old.selected.clone().filter(|(i, id)| {
                         ops.groups.get(*i).is_some_and(|g| {
                             g.board.graph.contains_key(id)
@@ -150,6 +163,7 @@ impl WorkspacePreview {
                 self.board = None;
                 self.desk = None;
                 self.git = None;
+                self.console.bind(&ops, w, cx);
                 self.ops = Some(ops);
                 w.focus(&self.focus, cx);
             }
@@ -436,7 +450,27 @@ impl WorkspacePreview {
             .flex_1()
             .child(
                 shell::toolbar(cx)
-                    .child(shell::title("任务"))
+                    .child(
+                        shell::pill("jobs-mode", "任务".into(), !ops.show_services)
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(p) = &mut v.ops {
+                                    p.show_services = false;
+                                    cx.notify()
+                                }
+                            })),
+                    )
+                    .child(
+                        shell::pill("services-mode", "服务与终端".into(), ops.show_services)
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(p) = &mut v.ops {
+                                    p.show_services = true;
+                                    cx.notify()
+                                }
+                            })),
+                    )
+                    .child(div().flex_1())
                     .when(ops.running.is_some(), |bar| {
                         bar.child(
                             Button::new("stop-job")
@@ -485,6 +519,9 @@ impl WorkspacePreview {
                     ),
             )
             .child(filter);
+        if ops.show_services {
+            return self.service_body(ops, main, cx);
+        }
         main = if ops.groups.is_empty() {
             main.child(shell::empty(
                 "server",

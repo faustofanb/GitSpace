@@ -8,6 +8,7 @@ pub mod jobs;
 pub mod policy;
 pub mod review;
 pub mod rounds;
+pub mod services;
 pub mod trees;
 pub mod work;
 

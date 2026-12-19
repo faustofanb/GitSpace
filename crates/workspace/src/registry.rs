@@ -7,6 +7,7 @@ mod jobs;
 mod policy;
 pub(crate) mod review;
 mod rounds;
+mod services;
 pub(crate) mod trees;
 
 use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef};

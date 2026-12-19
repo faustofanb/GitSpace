@@ -8,6 +8,7 @@ pub mod history;
 pub mod jobs;
 pub mod policy;
 pub mod review;
+pub mod services;
 pub mod trees;
 
 use discovery::{DiscoveryConfig, Evidence};

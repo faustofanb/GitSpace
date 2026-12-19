@@ -148,6 +148,11 @@ impl Effective {
                         | "delivery.private"
                 ) || key.starts_with("job.")
                     || key.starts_with("needs.")
+                    || key.starts_with("service.")
+                    || key.starts_with("terminal.")
+                    || key.starts_with("port.")
+                    || key.starts_with("probe.")
+                    || key.starts_with("endpoint.")
                     || r.values.len() == 1)
                 && match key.as_str() {
                     _ if key.starts_with("job.") => {
@@ -164,6 +169,20 @@ impl Effective {
                                 )
                             })
                     }
+                    _ if key.starts_with("service.") || key.starts_with("terminal.") => {
+                        crate::jobs::command(&r.values)
+                    }
+                    _ if key.starts_with("port.") => {
+                        r.values.len() == 1
+                            && (value == "auto" || value.parse::<u16>().is_ok_and(|v| v >= 1024))
+                    }
+                    _ if key.starts_with("probe.") => {
+                        r.values.len() == 1 && crate::services::probe(value)
+                    }
+                    _ if key.starts_with("endpoint.") => r
+                        .values
+                        .iter()
+                        .all(|s| crate::services::endpoint(s).is_some()),
                     "delivery.targets" => {
                         r.values.iter().all(|s| branch_name(s))
                             && r.values

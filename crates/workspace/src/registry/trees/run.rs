@@ -82,7 +82,7 @@ pub(crate) struct Output {
 }
 
 /// 即使已截断也要继续排空管道，避免子进程阻塞。子孙进程滞留时不能无限等待。
-fn drain(mut stream: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+pub(crate) fn drain(mut stream: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let result = bytes.clone();
     std::thread::spawn(move || {

@@ -152,6 +152,7 @@ impl LocalWorkspace {
                 targets.insert(name.clone());
             }
             Command::Remove => {
+                self.registry.idle(tree)?;
                 git::remove(&root, &work, &tree.branch, &row.actual.head)?;
                 return p.completed(None);
             }

@@ -96,6 +96,10 @@ pub enum Operation {
     Test,
     /// 产物打包。
     Package,
+    /// 受管本地服务。
+    Service,
+    /// 本人交互终端。
+    Terminal,
 }
 
 impl Operation {
@@ -110,6 +114,8 @@ impl Operation {
             Self::Check => "check",
             Self::Test => "test",
             Self::Package => "package",
+            Self::Service => "service",
+            Self::Terminal => "terminal",
         }
     }
 }
@@ -196,6 +202,11 @@ fn field_supported(key: &str) -> bool {
         .or_else(|| key.strip_prefix("base."))
         .or_else(|| key.strip_prefix("job."))
         .or_else(|| key.strip_prefix("needs."))
+        .or_else(|| key.strip_prefix("service."))
+        .or_else(|| key.strip_prefix("terminal."))
+        .or_else(|| key.strip_prefix("port."))
+        .or_else(|| key.strip_prefix("probe."))
+        .or_else(|| key.strip_prefix("endpoint."))
         .is_some_and(valid_id)
 }
 
