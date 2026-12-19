@@ -1,5 +1,6 @@
 //! 需求首页。编辑、预览、确认和恢复都在当前工作区内完成，切区不携带输入实体。
 
+mod trees;
 mod view;
 use super::*;
 use gitspace_application::{
@@ -65,16 +66,7 @@ impl Response {
 pub(super) enum Review {
     Inspect(Box<PolicyPlan>),
     Decide(Box<WorkPlan>),
-}
-
-impl Review {
-    /// 共用 M1.3 的逐仓来源与差量展示。
-    fn policy(&self) -> &PolicyPlan {
-        match self {
-            Self::Inspect(plan) => plan,
-            Self::Decide(plan) => plan.policy(),
-        }
-    }
+    Trees(Box<trees::Panel>),
 }
 
 /// 同一仓被取消再勾选时恢复分工输入；身份失效的旧仓保留提示供显式移出。
@@ -333,6 +325,9 @@ impl Board {
 
     /// 底部明确区分草稿、计划和已确认的需求。
     pub(super) fn status(&self) -> String {
+        if let Some(Review::Trees(page)) = &self.review {
+            return page.status();
+        }
         if let Some(Review::Decide(plan)) = &self.review {
             return if plan.allowed() {
                 "待确认 · 仅更新本区主记录及收据，不执行 Git 或安装".into()

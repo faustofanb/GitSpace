@@ -164,6 +164,11 @@ fn field_supported(key: &str) -> bool {
             | "installer"
             | "permissions"
             | "git.actions"
+            | "task.path"
+            | "task.branch"
+            | "init.copy"
+            | "init.link"
+            | "init.command"
     ) || key
         .strip_prefix("role.")
         .or_else(|| key.strip_prefix("base."))

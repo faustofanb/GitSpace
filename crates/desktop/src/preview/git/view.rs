@@ -492,11 +492,12 @@ impl WorkspacePreview {
         let docked = self.docked(w);
         let refs = !docked || w.viewport_size().width >= px(1160.);
         let mut bar = shell::toolbar(cx);
-        if self
-            .session
-            .profile
-            .as_ref()
-            .is_some_and(|r| r.repositories.len() > 1)
+        if !p.snapshot.occupied.is_empty()
+            || self
+                .session
+                .profile
+                .as_ref()
+                .is_some_and(|r| r.repositories.len() > 1)
         {
             bar = bar.child(
                 Button::new("checkout")
@@ -539,10 +540,10 @@ impl WorkspacePreview {
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.refresh(w, cx))),
             );
-        let mut center = shell::panel(cx)
-            .flex_1()
-            .child(bar)
-            .child(self.git_actions(p, cx));
+        let mut center = shell::panel(cx).flex_1().child(bar).when(
+            p.query.checkout.git_dir == p.query.checkout.repo.common.path,
+            |e| e.child(self.git_actions(p, cx)),
+        );
         if !p.snapshot.commits.is_empty() {
             center = center.child(
                 h_flex().p_2().gap_2().child(

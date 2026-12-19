@@ -137,7 +137,10 @@ impl Effective {
                 .values
                 .iter()
                 .all(|v| !v.is_empty() && !v.chars().any(char::is_control))
-                && (key == "installer" || r.values.len() == 1)
+                && (matches!(
+                    key.as_str(),
+                    "installer" | "init.command" | "init.copy" | "init.link"
+                ) || r.values.len() == 1)
                 && match key.as_str() {
                     "sync.when" => timing(value).is_some(),
                     "sync.method" => method(value).is_some(),
@@ -146,7 +149,13 @@ impl Effective {
                         value.as_str(),
                         "ref_only" | "main_checkout" | "fixed_tree" | "upstream"
                     ),
-                    "installer" => valid_id(value) && !value.starts_with(['.', '-']),
+                    "installer" | "init.command" => {
+                        valid_id(value) && !value.starts_with(['.', '-'])
+                    }
+                    "init.copy" | "init.link" => {
+                        r.values.iter().all(|s| crate::trees::safe_relative(s))
+                    }
+                    "task.path" | "task.branch" => crate::trees::pattern(key, value).is_ok(),
                     _ if key.starts_with("role.") => branch_name(value),
                     _ => valid_id(value),
                 };

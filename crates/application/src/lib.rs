@@ -3,6 +3,7 @@
 pub mod documents;
 pub mod history;
 pub mod policy;
+pub mod trees;
 pub mod work;
 
 use gitspace_domain::discovery::{RULE_FILES, RuleSource};
@@ -62,6 +63,15 @@ pub fn preview_rule(
 pub trait WorkspaceReader {
     /// 返回当前根的候选和证据。
     fn inspect(&self, root: &Path) -> io::Result<Preview>;
+    /// 没有本版创建记录的适配器不能把占用当作可复用模板。
+    fn owns_template(
+        &self,
+        _primary: &CheckoutIdentity,
+        _path: &Path,
+        _branch: &str,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// 获取预览。先稳定排序再核对占用，避免目录枚举顺序决定所有权。

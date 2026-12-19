@@ -309,6 +309,7 @@ impl GitPage {
 
 /// 只接受窗口原请求的结果，不在 GUI 线程执行 Git。
 pub(super) enum Response {
+    Choices(Vec<CheckoutIdentity>),
     Loaded(Query, Arc<History>, Vec<Lane>, Vec<TreeRow>, Details, bool),
     Details(Details, bool),
     Patch(usize, Patch),
@@ -341,11 +342,32 @@ impl WorkspacePreview {
         let Some(profile) = &self.session.profile else {
             return;
         };
-        if let [only] = profile.repositories.as_slice() {
+        let primaries = profile.repositories.clone();
+        let catalog = self.session.catalog.clone();
+        self.run("核对受管检出", None, w, cx, move |db| {
+            let reader = LocalWorkspace::new(db, catalog);
+            let mut items = vec![];
+            for primary in primaries {
+                items.push(primary.clone());
+                if let Ok(scope) = reader.managed(&primary) {
+                    items.extend(scope.into_iter().map(|b| b.checkout))
+                }
+            }
+            Ok(Response::Choices(items).outcome())
+        })
+    }
+
+    /// 选择范围限原窗口内可用的登记和受管挂载。
+    fn show_choices(
+        &mut self,
+        checkouts: Vec<CheckoutIdentity>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let [only] = checkouts.as_slice() {
             self.open_git(Query::new(only.clone()), w, cx);
             return;
         }
-        let checkouts = profile.repositories.clone();
         let owner = cx.weak_entity();
         let ticket = self.ticket;
         w.open_dialog(cx, move |dialog, _, cx| {
@@ -428,6 +450,7 @@ impl WorkspacePreview {
     /// 将提交图及补丁原子替换，避免异步查询期间对错文件。
     pub(super) fn show_git(&mut self, response: Response, w: &mut Window, cx: &mut Context<Self>) {
         match response {
+            Response::Choices(items) => self.show_choices(items, w, cx),
             Response::Loaded(query, snapshot, graph, tree, detail, history) => {
                 let same = self.git.take().filter(|p| {
                     p.query.checkout == query.checkout && p.query.anchor == query.anchor

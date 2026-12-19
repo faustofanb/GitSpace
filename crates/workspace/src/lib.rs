@@ -54,6 +54,15 @@ impl LocalWorkspace {
 }
 
 impl WorkspaceReader for LocalWorkspace {
+    /// 固定模板只按当前登记、创建凭据与物理身份复用。
+    fn owns_template(
+        &self,
+        primary: &gitspace_domain::CheckoutIdentity,
+        path: &Path,
+        branch: &str,
+    ) -> io::Result<bool> {
+        self.fixed_template(primary, path, branch)
+    }
     /// 根有独立仓也要继续找子仓；根是旧挂载时只报标记，不进入其业务目录。
     fn inspect(&self, root: &Path) -> io::Result<Preview> {
         self.check_cancelled()?;

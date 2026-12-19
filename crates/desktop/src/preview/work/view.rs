@@ -391,6 +391,18 @@ impl WorkspacePreview {
                     }
                 } else if work.workflow == Workflow::Investigation {
                     action = Some("填写结论")
+                } else if let Some(first) = work.repositories.first() {
+                    let repo = first.repo.clone();
+                    bar = bar.child(
+                        Button::new("task-tree")
+                            .primary()
+                            .small()
+                            .label("工作树")
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.plan_tree(repo.clone(), false, None, w, cx)
+                            })),
+                    );
                 }
                 for item in &work.repositories {
                     body = body.child(field(
@@ -443,7 +455,11 @@ impl WorkspacePreview {
 
     /// 确认前显示目标、原文和实际仓策略。任何冲突都会使唯一写按钮失效。
     fn work_review(&self, b: &Board, review: &Review, window: &Window, cx: &Context<Self>) -> Div {
-        let plan = review.policy();
+        let plan = match review {
+            Review::Trees(page) => return self.trees_body(b, page, window, cx),
+            Review::Inspect(plan) => plan,
+            Review::Decide(plan) => plan.policy(),
+        };
         let mut bar = shell::toolbar(cx)
             .child(shell::title("本需求生效策略"))
             .child(

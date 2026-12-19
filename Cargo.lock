@@ -1928,6 +1928,7 @@ dependencies = [
 name = "gitspace-domain"
 version = "0.1.0"
 dependencies = [
+ "icu_normalizer",
  "markdown",
  "serde",
  "serde-saphyr",

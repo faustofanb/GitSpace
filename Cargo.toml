@@ -21,6 +21,7 @@ gitspace-application = { path = "crates/application" }
 gitspace-git = { path = "crates/git" }
 gitspace-workspace = { path = "crates/workspace" }
 gpui-kit = "=1.0.0"
+icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 dirs = "=6.0.0"
 libc = "=0.2.191"
 serde = { version = "=1.0.230", features = ["derive"] }

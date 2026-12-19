@@ -13,6 +13,13 @@ pub(super) fn providers() -> Vec<Provider> {
         ("before", "sync.when", "before_create", 0),
         ("merge", "sync.method", "merge", 0),
         ("source", "base.template", "upstream", 0),
+        (
+            "task-location",
+            "task.path",
+            ".worktree/{id}--{round}/{repo}",
+            0,
+        ),
+        ("task-name", "task.branch", "task/{id}--{round}", 0),
     ] {
         defaults.push(Provider {
             id: id.into(),

@@ -438,7 +438,7 @@ impl LocalVault {
     }
 
     /// 监听按路径合并。确认写入、首次打开、溢出与手动重建时核对全体原文。
-    fn collect(
+    pub(super) fn collect(
         &self,
         previous: Option<&Shelf>,
         changed: Option<&BTreeSet<PathBuf>>,

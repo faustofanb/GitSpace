@@ -18,10 +18,17 @@ impl LocalWorkspace {
             return Err(io::Error::other("工作区已变化，请重新加载登记"));
         }
         let entry = self.catalog.find(key)?;
-        if !self.registry.read(entry)?.repositories.contains(checkout)
-            || identity(&entry.root.path)? != entry.root
-        {
+        let profile = self.registry.read(entry)?;
+        if identity(&entry.root.path)? != entry.root {
             return Err(io::Error::other("当前检出位置未在本区登记"));
+        }
+        if !profile.repositories.contains(checkout) {
+            let primary = profile
+                .repositories
+                .iter()
+                .find(|r| r.repo == checkout.repo)
+                .ok_or_else(|| io::Error::other("当前检出位置未在本区登记"))?;
+            return self.bound_root(primary, checkout);
         }
         let path = entry.root.path.join(&checkout.relative_path);
         let root = path.canonicalize()?;

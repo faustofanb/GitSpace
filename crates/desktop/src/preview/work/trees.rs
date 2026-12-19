@@ -1,0 +1,381 @@
+//! 需求页内按分工仓预览下一步。只有再点明确动作才提交当前操作号。
+
+use super::*;
+use gitspace_application::trees::{ResultState, Step, TreePlan, confirm_tree, preview_tree};
+
+/// 当前仓的预览或局部阻因。另一仓仍可独立打开。
+pub(in crate::preview) struct Panel {
+    repo: String,
+    sync: bool,
+    plan: Result<TreePlan, String>,
+    notice: Option<Result<String, String>>,
+}
+
+impl Panel {
+    /// 状态文字区分上一步已执行和下一步待批准。
+    pub(super) fn status(&self) -> String {
+        match &self.plan {
+            Ok(p) if p.data().step == Step::Ready => {
+                format!("{} · 已核对工作树和初始化记录", self.repo)
+            }
+            Ok(p) => format!(
+                "{} · 待确认「{}」 · 仅当前仓当前步骤",
+                self.repo,
+                p.data().step.label()
+            ),
+            Err(_) => format!("{} · 请核对本仓阻因，其他仓可独立续作", self.repo),
+        }
+    }
+}
+
+/// 说明命令的结构化参数和风险，审批不包含白名单原文、地址或环境值。
+fn effect(plan: &TreePlan) -> String {
+    let data = plan.data();
+    match &data.step {
+        Step::Fixed(path) => format!(
+            "将在 {} 检出现有模板，保留原分支和主目录。",
+            data.root.join(path).display()
+        ),
+        Step::Fetch(track) => format!(
+            "将访问 {} 的 {}，更新本地跟踪引用。下一步重新核对基线。",
+            track.remote, track.branch
+        ),
+        Step::Advance => "将按原引用值核对后快进本地模板，保留全部历史。".into(),
+        Step::Synchronize(checkout, method) => format!(
+            "将在 {} 按 {method:?} 合流。可能生成合并提交或保留冲突。",
+            data.root.join(&checkout.relative_path).display()
+        ),
+        Step::Create => format!(
+            "将建立本地分支 {} 并检出。不会自动复制文件、安装或删除其他树。",
+            data.layout.branch
+        ),
+        Step::Seed(path, false, _) => format!(
+            "从主仓复制 {} 至任务树同路径，不覆盖已有文件。",
+            path.display()
+        ),
+        Step::Seed(path, true, _) => format!(
+            "将 {} 链接到主仓同路径。通过软链写入也会影响主仓。",
+            path.display()
+        ),
+        Step::Initialize(args) | Step::Install(args) => {
+            format!("将在任务树运行 {args:?}，可能执行仓内脚本、联网及改写文件，失败保留现场。")
+        }
+        Step::Ready => "原绑定、分支和初始化记录已核对。重新预览不会重复执行。".into(),
+    }
+}
+
+impl WorkspacePreview {
+    /// 完成一步后在同仓重新生成计划。刷新失败与已验证的副作用分别反馈。
+    pub(super) fn plan_tree(
+        &mut self,
+        repo: String,
+        sync: bool,
+        approved: Option<TreePlan>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = self.board.as_ref().and_then(Board::page).cloned() else {
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        let message = if approved.is_some() {
+            "复核并执行本仓一步"
+        } else {
+            "核对任务树"
+        };
+        self.run(message, None, w, cx, move |db| {
+            let reader = LocalWorkspace::new(db, catalog);
+            let notice = approved.map(|p| {
+                confirm_tree(&reader, &p)
+                    .map(|r| format!("{} 已核实 · {}", p.data().step.label(), r.operation))
+                    .map_err(|e| e.to_string())
+            });
+            let plan = preview_tree(&reader, page, &repo, sync).map_err(|e| e.to_string());
+            Ok(Response::Review(Review::Trees(Box::new(Panel {
+                repo,
+                sync,
+                plan,
+                notice,
+            })))
+            .outcome())
+        });
+    }
+
+    /// 具体确认按钮不绑定回车。弹窗保存旧计划的副本，不能从页面拼装任意执行参数。
+    fn ask_tree(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Review::Trees(panel)) = self.board.as_ref().and_then(|b| b.review.as_ref()) else {
+            return;
+        };
+        let Ok(plan) = panel.plan.clone() else { return };
+        let repo = panel.repo.clone();
+        let sync = panel.sync;
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        let title = format!("确认{}", plan.data().step.label());
+        let scope = format!(
+            "{} · 第 {} 轮 · {}",
+            plan.data().task.key.id,
+            plan.data().task.round,
+            repo
+        );
+        let path = plan
+            .data()
+            .root
+            .join(&plan.data().layout.path)
+            .display()
+            .to_string();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let view = owner.clone();
+            let approved = plan.clone();
+            let repo = repo.clone();
+            let cancel = Button::new("tree-check")
+                .small()
+                .label("返回核对")
+                .on_click(|_, w, cx| w.close_dialog(cx));
+            let run = Button::new("tree-accept")
+                .primary()
+                .small()
+                .label(title.clone())
+                .on_click(move |_, w, cx| {
+                    w.close_dialog(cx);
+                    let _ = view.update(cx, |v, cx| {
+                        if !v.busy() && v.ticket == ticket {
+                            v.plan_tree(repo.clone(), sync, Some(approved.clone()), w, cx)
+                        }
+                    });
+                });
+            dialog
+                .width(px(620.))
+                .title(title.clone())
+                .description(scope.clone())
+                .child(div().text_sm().child(effect(&plan)))
+                .child(shell::field(0, "任务树", path.clone(), cx))
+                .child(shell::field(1, "计划摘要", plan.digest().0.clone(), cx))
+                .footer(DialogFooter::new().child(cancel).child(run))
+        });
+    }
+
+    /// 分工表与单仓详情联动。更换同步选项总会撤销旧预览。
+    pub(super) fn trees_body(&self, b: &Board, p: &Panel, w: &Window, cx: &Context<Self>) -> Div {
+        let busy = self.busy();
+        let mut list = v_flex()
+            .id("tree-choices")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1();
+        if let Some(page) = b.page()
+            && let Some(work) = &page.document.project
+        {
+            for (i, r) in work.repositories.iter().enumerate() {
+                let name = r.repo.clone();
+                let selected = p.repo == name;
+                list = list.child(
+                    shell::row(("tree-repo", i), selected, false, cx)
+                        .flex_shrink_0()
+                        .child(shell::text(
+                            ("scope", i),
+                            format!("{}   ·   {}", name, r.item),
+                        ))
+                        .when(!busy && !selected, |r| {
+                            r.on_click(cx.listener(move |v, _, w, cx| {
+                                v.plan_tree(name.clone(), false, None, w, cx)
+                            }))
+                        }),
+                );
+            }
+        }
+        let repo = p.repo.clone();
+        let sync = p.sync;
+        let mut top =
+            shell::toolbar(cx)
+                .child(shell::title(format!("工作树   /   {}", p.repo)))
+                .child(
+                    shell::tool("refresh-tree", "refresh-cw", "重新核对当前仓")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.plan_tree(repo.clone(), sync, None, w, cx)
+                        })),
+                )
+                .child(
+                    Button::new("close-trees")
+                        .small()
+                        .ghost()
+                        .label("返回")
+                        .disabled(busy)
+                        .on_click(cx.listener(|v, _, w, cx| v.cancel(w, cx))),
+                );
+        let mut body = v_flex()
+            .id("tree-data")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_1()
+            .p_2();
+        if let Some(result) = &p.notice {
+            let (label, value) = match result {
+                Ok(s) => ("上次执行", s),
+                Err(s) => ("上次执行未通过", s),
+            };
+            body = body.child(shell::field(0, label, value.clone(), cx))
+        }
+        match &p.plan {
+            Err(e) => {
+                body = body.child(shell::field(1, "本仓暂停", e.clone(), cx));
+                if sync {
+                    let name = p.repo.clone();
+                    body = body.child(
+                        Button::new("reset-option")
+                            .small()
+                            .outline()
+                            .label("重新核对默认同步选项")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.plan_tree(name.clone(), false, None, w, cx)
+                            })),
+                    )
+                }
+            }
+            Ok(plan) => {
+                let data = plan.data();
+                if data.step != Step::Ready {
+                    top = top.child(
+                        Button::new("ask-tree")
+                            .small()
+                            .primary()
+                            .disabled(busy)
+                            .label(data.step.label())
+                            .on_click(cx.listener(|v, _, w, cx| v.ask_tree(w, cx))),
+                    );
+                }
+                body = body
+                    .child(div().px_3().py_1().child(effect(plan)))
+                    .child(shell::field(
+                        1,
+                        "任务树",
+                        data.root.join(&data.layout.path).display().to_string(),
+                        cx,
+                    ))
+                    .child(shell::field(2, "任务分支", data.layout.branch.clone(), cx));
+                if let Some(base) = &data.base {
+                    if base.optional {
+                        let mut opts = h_flex().px_3().gap_2();
+                        for (id, label, choice) in [
+                            ("reuse-base", "沿用原基线", false),
+                            ("update-base", "本次同步", true),
+                        ] {
+                            let name = p.repo.clone();
+                            opts = opts.child(
+                                shell::pill(id, label.into(), choice == sync)
+                                    .disabled(busy || choice == sync)
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.plan_tree(name.clone(), choice, None, w, cx)
+                                    })),
+                            );
+                        }
+                        body = body.child(opts)
+                    }
+                    body = body
+                        .child(shell::field(
+                            3,
+                            if base.suggested {
+                                "建议基线 · 当前已提交的本地分支"
+                            } else {
+                                "已核实基线"
+                            },
+                            format!("{}   {}", base.name, base.oid.as_str()),
+                            cx,
+                        ))
+                        .child(shell::field(
+                            4,
+                            "上游来源",
+                            format!("{}   {}", base.upstream, base.source.as_str()),
+                            cx,
+                        ))
+                        .child(shell::field(
+                            5,
+                            "位置与本次同步",
+                            format!(
+                                "{:?}   ·   {}",
+                                base.placement,
+                                base.method
+                                    .map_or_else(|| "不执行合流".into(), |m| format!("{m:?}"))
+                            ),
+                            cx,
+                        ));
+                } else if let Some(tree) = &data.tree {
+                    body = body.child(shell::field(3, "初始基线", tree.base.as_str().into(), cx));
+                }
+                body = body.child(shell::field(
+                    6,
+                    if data.tree.is_some() {
+                        "任务树变更"
+                    } else {
+                        "主目录变更"
+                    },
+                    format!("{} 条", data.changes),
+                    cx,
+                ));
+                for (i, (path, link)) in data.layout.files.iter().enumerate() {
+                    body = body.child(shell::field(
+                        100 + i,
+                        if *link {
+                            "软链 · 写入影响主仓"
+                        } else {
+                            "仅复制"
+                        },
+                        path.display().to_string(),
+                        cx,
+                    ))
+                }
+                for (i, (label, args)) in [
+                    ("初始化", &data.layout.initialize),
+                    ("安装", &data.layout.installer),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if let Some(args) = args {
+                        body = body.child(shell::field(7 + i, label, format!("{args:?}"), cx))
+                    }
+                }
+                body = body.child(shell::field(9, "本仓配置摘要", data.config.0.clone(), cx));
+                for r in &data.previous {
+                    let state = match r.state {
+                        ResultState::Started => "待核实",
+                        ResultState::Failed => "失败",
+                        ResultState::Verified => "已核实",
+                    };
+                    body = body.child(
+                        div()
+                            .px_3()
+                            .text_xs()
+                            .child(format!("{}   ·   {state}   ·   {}", r.step, r.operation)),
+                    )
+                }
+            }
+        }
+        let wide = self.docked(w) && w.viewport_size().width >= px(1140.);
+        let repos = shell::panel(cx)
+            .child(shell::toolbar(cx).child(shell::title("分工仓")))
+            .child(list);
+        let info = shell::panel(cx).flex_1().child(top).child(body);
+        if wide {
+            h_flex()
+                .h_full()
+                .min_w_0()
+                .flex_1()
+                .gap_2()
+                .child(repos.w(px(200.)))
+                .child(info)
+        } else {
+            v_flex()
+                .h_full()
+                .min_w_0()
+                .flex_1()
+                .gap_2()
+                .child(repos.h(px(118.)))
+                .child(info)
+        }
+    }
+}

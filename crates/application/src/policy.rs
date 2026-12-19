@@ -195,10 +195,14 @@ impl Activation<'_> {
 }
 
 /// 模板路径须避开其他仓的挂载。分支占用只在同一个物理仓内比较。
-fn check_occupancy(snapshot: &Preview, repo: &Repository, effective: &mut Effective) {
+fn check_occupancy(snapshot: &Preview, repo: &Repository, effective: &mut Effective, owned: bool) {
     let Some(template) = &effective.template else {
         return;
     };
+    // 同名基线只派生新任务分支，不另行挂载或同步。
+    if template.branch.is_some() && template.branch == template.upstream {
+        return;
+    }
     let fixed = match &template.placement {
         Placement::FixedTree(path) => Some(snapshot.root.path.join(path)),
         _ => None,
@@ -207,19 +211,22 @@ fn check_occupancy(snapshot: &Preview, repo: &Repository, effective: &mut Effect
         matches!((head,&template.branch),
         (Head::Branch(name),Some(wanted)) if name==wanted.name())
     };
-    let occupied = repo
-        .occupied
-        .iter()
-        .any(|tree| tree.head.as_ref().is_some_and(matches_branch))
-        || fixed.as_ref().is_some_and(|path| {
-            matches_branch(&repo.head)
-                || snapshot
-                    .entries
-                    .iter()
-                    .filter_map(|entry| entry.repository())
-                    .flat_map(|repo| &repo.occupied)
-                    .any(|tree| path.starts_with(&tree.path) || tree.path.starts_with(path))
-        });
+    let occupied = repo.occupied.iter().any(|tree| {
+        tree.head.as_ref().is_some_and(matches_branch)
+            && !(owned && fixed.as_ref() == Some(&tree.path))
+    }) || fixed.as_ref().is_some_and(|path| {
+        matches_branch(&repo.head)
+            || snapshot
+                .entries
+                .iter()
+                .filter_map(|entry| entry.repository())
+                .any(|other| {
+                    other.occupied.iter().any(|tree| {
+                        !(owned && repo.common == other.common && tree.path == *path)
+                            && (path.starts_with(&tree.path) || tree.path.starts_with(path))
+                    })
+                })
+    });
     if occupied {
         effective
             .pending
@@ -315,7 +322,17 @@ fn resolve_plan(
             let mut result = policy
                 .resolve(name, &repo.evidence, layer, LIMIT)
                 .map_err(invalid)?;
-            check_occupancy(snapshot, repo, &mut result);
+            let owned = match result.template.as_ref() {
+                Some(t) if matches!(t.placement, Placement::FixedTree(_)) && t.branch.is_some() => {
+                    if let (Placement::FixedTree(path), Some(branch)) = (&t.placement, &t.branch) {
+                        reader.owns_template(checkout, path, branch.name())?
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            check_occupancy(snapshot, repo, &mut result, owned);
             Ok(result)
         };
         let active = resolve(&inputs.active, None)?;

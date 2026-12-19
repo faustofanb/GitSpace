@@ -1,6 +1,7 @@
 //! 系统 Git 只读适配器。每次调用固定目标目录，禁止向父仓回溯。
 
 pub mod history;
+pub mod trees;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -25,6 +26,11 @@ pub struct GitSnapshot {
 
 /// 固定主检出位置后核对分支与注册，拒绝探测过程中发生的引用错位。
 pub fn inspect(root: &Path) -> io::Result<GitSnapshot> {
+    inspect_checkout(root, true)
+}
+
+/// 已有可信绑定时才允许选择同一 common dir 下的其他检出位置。
+fn inspect_checkout(root: &Path, primary_only: bool) -> io::Result<GitSnapshot> {
     let common = query(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -40,10 +46,15 @@ pub fn inspect(root: &Path) -> io::Result<GitSnapshot> {
             "无法列出 Git 工作树，请核对本机 Git 版本和访问权限",
         ));
     }
-    let mut registrations = parse_worktrees(&trees.stdout)?.into_iter();
-    let (primary, oid) = registrations
-        .next()
-        .ok_or_else(|| io::Error::other("缺少 Git 主检出记录"))?;
+    let mut registrations = parse_worktrees(&trees.stdout)?;
+    let selected = registrations
+        .iter()
+        .position(|(t, _)| t.path == root)
+        .ok_or_else(|| io::Error::other("检出位置不在 Git 注册内"))?;
+    if primary_only && selected != 0 {
+        return Err(io::Error::other("非主检出位置"));
+    }
+    let (primary, oid) = registrations.remove(selected);
     if primary.head.as_ref() != Some(&head) {
         return Err(io::Error::other("HEAD 与主检出注册不一致，请重新扫描"));
     }
@@ -70,7 +81,7 @@ pub fn inspect(root: &Path) -> io::Result<GitSnapshot> {
         head,
         oid,
         remotes,
-        occupied: registrations.map(|(tree, _)| tree).collect(),
+        occupied: registrations.into_iter().map(|(tree, _)| tree).collect(),
     })
 }
 

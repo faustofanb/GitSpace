@@ -415,3 +415,95 @@ fn single_checkout_history_does_not_change_git() -> io::Result<()> {
     assert!(!dir.join("unexpected").exists());
     Ok(())
 }
+
+/// A06 / A07 实际读写演练，只有另行获准才运行。任何树和数据都位于当前项目的临时夹具内。
+#[test]
+fn resume_registered_tree_without_repeating_creation() -> io::Result<()> {
+    use gitspace_application::{
+        trees::{Step, confirm_tree, preview_tree},
+        work::{Proposal, TaskInput, confirm_work, prepare_work},
+    };
+    let temp = isolated_directory()?;
+    let base = temp.path().canonicalize()?;
+    let root = base.join("customer");
+    let repo = root.join("service");
+    fs::create_dir_all(&repo)?;
+    setup(&base, &repo, &["init", "--template=", "-b", "source"])?;
+    fs::write(repo.join(".gitignore"), ".local\n")?;
+    fs::write(repo.join(".local"), "local-only\n")?;
+    setup(&base, &repo, &["add", ".gitignore"])?;
+    let commit = |subject: &str| {
+        setup(
+            &base,
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@localhost",
+                "commit",
+                "--allow-empty",
+                "-m",
+                subject,
+            ],
+        )
+    };
+    commit("base")?;
+    let db = LocalRegistry::at(base.join("data"));
+    let catalog = db.load()?;
+    let reader = LocalWorkspace::new(db.clone(), catalog.clone());
+    let mut snapshot = preview_workspace(&reader, &root)?;
+    reconcile_candidates(&db, &catalog, &mut snapshot)?;
+    let plan = prepare_registration(&db, &catalog, &snapshot, &[PathBuf::from("service")].into())?;
+    let session = confirm_registration(&db, &reader, plan)?;
+    let profile = session
+        .profile
+        .ok_or_else(|| io::Error::other("登记缺失"))?;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&profile.workspace)? else {
+        return Err(io::Error::other("应为新文档根"));
+    };
+    let vault = db.enable_vault(plan)?;
+    let library = vault.refresh(None, false)?.library;
+    let reader = LocalWorkspace::new(db.clone(), session.catalog.clone());
+    let mut draft = Proposal::new(profile.workspace.key);
+    draft.workflow = gitspace_domain::documents::Workflow::Development;
+    draft.title = "建树续作".into();
+    draft.body = "仓内单步核对".into();
+    let mut item = TaskInput::for_checkout(&profile.repositories[0])?;
+    item.item = "初始化服务".into();
+    item.overrides = r#"{"init.copy":{"set":[".local"]}}"#.into();
+    draft.tasks.insert("service".into(), item);
+    let proposal = prepare_work(&db, &reader, &vault, &session.catalog, &library, draft)?;
+    let page = confirm_work(&db, &reader, &vault, &session.catalog, &library, proposal)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let preview = || preview_tree(&reader, page.clone(), "service", false);
+    let stale = preview()?;
+    let target = root.join(&stale.data().layout.path);
+    assert!(!target.exists());
+    commit("move")?;
+    assert!(confirm_tree(&reader, &stale).is_err());
+    assert!(!target.exists());
+    let current = preview()?;
+    assert_eq!(current.data().step, Step::Create);
+    let receipt = confirm_tree(&reader, &current)?;
+    assert_eq!(confirm_tree(&reader, &current)?, receipt);
+    assert!(!target.join(".local").exists());
+    let next = preview()?;
+    assert!(matches!(next.data().step, Step::Seed(_, false, _)));
+    confirm_tree(&reader, &next)?;
+    assert_eq!(
+        fs::read(target.join(".local"))?,
+        fs::read(repo.join(".local"))?
+    );
+    let restarted = LocalWorkspace::new(db.clone(), db.load()?);
+    assert_eq!(
+        preview_tree(&restarted, page.clone(), "service", false)?
+            .data()
+            .step,
+        Step::Ready
+    );
+    fs::write(target.join(".local"), "local edit\n")?;
+    assert!(preview_tree(&restarted, page, "service", false).is_err());
+    assert_eq!(fs::read_to_string(target.join(".local"))?, "local edit\n");
+    Ok(())
+}

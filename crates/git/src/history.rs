@@ -1,6 +1,6 @@
 //! 本地 Git 浏览。只执行固定只读命令，不调用分页器、网络、仓库过滤器或外部差异驱动。
 
-use super::{command, decode_path, inspect, query};
+use super::{command, decode_path, inspect_checkout, query};
 use gitspace_domain::{CheckoutIdentity, history::*};
 use std::{
     io::{self, Read},
@@ -293,7 +293,7 @@ pub fn read(
     start: Option<&Oid>,
     limit: usize,
 ) -> io::Result<History> {
-    let before = inspect(root)?;
+    let before = inspect_checkout(root, checkout.git_dir == checkout.repo.common.path)?;
     let state = read_status(root, &checkout.git_dir)?;
     let refs = references(&run(
         root,
@@ -369,7 +369,7 @@ pub fn read(
         };
     let has_more = history.len() > limit;
     history.truncate(limit);
-    let after = inspect(root)?;
+    let after = inspect_checkout(root, checkout.git_dir == checkout.repo.common.path)?;
     if before.oid != after.oid
         || before.head != after.head
         || before.common_dir != after.common_dir

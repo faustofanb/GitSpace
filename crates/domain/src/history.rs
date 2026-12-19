@@ -7,6 +7,13 @@ use std::path::{Component, Path, PathBuf};
 /// 只接受完整 SHA-1 或 SHA-256 对象标识，不接受修订表达式和全零占位。
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Oid(String);
+impl<'de> serde::Deserialize<'de> for Oid {
+    /// 恢复日志时仍只接受完整对象，阻止注入修订表达式。
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(de)?)
+            .ok_or_else(|| serde::de::Error::custom("无效 Git 对象"))
+    }
+}
 impl Oid {
     /// 对象被作为独立参数传给 Git，拒绝选项及引用表达式。
     pub fn parse(text: &str) -> Option<Self> {

@@ -122,6 +122,11 @@ impl WorkspacePreview {
         window.on_window_should_close(cx, move |window, cx| {
             owner
                 .update(cx, |view, cx| {
+                    if view.busy() && view.board.as_ref().is_some_and(|b| b.review.is_some()) {
+                        view.error = Some("正在复核操作结果，请稍候再关闭".into());
+                        cx.notify();
+                        return false;
+                    }
                     if view.editing_work() && view.board.as_ref().is_some_and(|b| b.has_form()) {
                         if !view.busy() && !window.has_active_dialog(cx) {
                             view.save_work_draft(true, window, cx);

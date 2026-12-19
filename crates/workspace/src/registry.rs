@@ -2,6 +2,7 @@
 
 pub(crate) mod documents;
 mod policy;
+pub(crate) mod trees;
 
 use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef};
 use gitspace_domain::{WorkspaceKey, discovery::DiscoveryConfig};
@@ -94,6 +95,11 @@ impl LocalRegistry {
     fn lock_registry(&self) -> io::Result<File> {
         require_directory(&self.directory)?;
         let lock_path = self.directory.join("registry.lock");
+        Self::exclusive(&lock_path)
+    }
+
+    /// 物理仓和资源门禁保留独立锁文件，不以文件存在与否推断进程存活。
+    fn exclusive(lock_path: &Path) -> io::Result<File> {
         if let Ok(meta) = lock_path.symlink_metadata()
             && !meta.is_file()
         {
@@ -110,7 +116,7 @@ impl LocalRegistry {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&lock_path)?;
+            .open(lock_path)?;
         lock.try_lock()
             .map_err(|_| io::Error::other("登记表正在写入，请稍后重试"))?;
         Ok(lock)
