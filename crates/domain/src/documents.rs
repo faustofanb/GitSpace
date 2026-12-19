@@ -285,6 +285,39 @@ pub enum Property {
 }
 
 impl Document {
+    /// YAML 允许直接编辑标题、正文及自定义属性，禁止绕过应用改写受管工作流或身份。
+    pub fn check_edit(original: &str, local: &str, layout: &Layout) -> Result<(), String> {
+        let props = |raw: &str| frontmatter::properties(frontmatter::split(raw)?.0);
+        let a = props(original)?;
+        let b = props(local)?;
+        for field in [
+            "schema_version",
+            "workspace",
+            "id",
+            "slug",
+            "state",
+            "round",
+            "acceptance",
+            "relations",
+            "workflow",
+            "repositories",
+            "opened_by",
+            "closure",
+            "delivery",
+            "history",
+            "review",
+        ] {
+            let k = layout.field(field);
+            if a.get(k) != b.get(k) {
+                return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
+            }
+        }
+        if crate::editor::unresolved(local) {
+            return Err("尚有未处理的合并标记".into());
+        }
+        Ok(())
+    }
+
     /// 在原有格式上仅替换标题或状态标量。复杂 YAML 不做推测性更新。
     pub fn replace_property(
         source: &str,

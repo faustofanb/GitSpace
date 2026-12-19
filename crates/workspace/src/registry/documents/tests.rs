@@ -322,3 +322,111 @@ fn settings_version_binds_the_exact_preview() -> io::Result<()> {
     assert!(!entry.root.path.join(".gitspace-v2").exists());
     Ok(())
 }
+
+/// 归档须依据最新需求，创建一次后可通过反链回查，不可重复覆盖。
+#[test]
+fn knowledge_requires_original_and_unique_destination() -> io::Result<()> {
+    use gitspace_application::editor::archive;
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let p = create_document(&vault, &draft("R1", Kind::Requirement, "正文")).map_err(failed)?;
+    let make = |id: &str| {
+        archive(
+            &vault,
+            p.clone(),
+            id.into(),
+            "定位方法".into(),
+            "复用结论".into(),
+        )
+    };
+    let first = make("K1")?;
+    assert!(!vault.root().join(&first.proposed.path).exists());
+    vault.archive_knowledge(&first).map_err(failed)?;
+    assert!(vault.archive_knowledge(&first).is_err());
+    let shelf = vault.refresh(None, false)?;
+    assert!(
+        shelf
+            .library
+            .edges
+            .iter()
+            .any(|e| e.from == "K1" && e.to == "R1")
+    );
+    let changed = make("K2")?;
+    fs::write(vault.root().join(&p.path), format!("{}\n变更", p.raw))?;
+    assert!(vault.archive_knowledge(&changed).is_err());
+    assert!(!vault.root().join(&changed.proposed.path).exists());
+    Ok(())
+}
+
+/// 原文编辑可增加自定义项，不能改身份、轮次或声明验收成功。
+#[test]
+fn raw_edit_preserves_custom_fields_and_protects_workflow() -> io::Result<()> {
+    use gitspace_application::documents::save_raw;
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let p = create_document(&vault, &draft("R1", Kind::Requirement, "正文")).map_err(failed)?;
+    let raw = p.raw.replacen("---\n", "---\ncustom: true # 留存\n", 1);
+    let page = save_raw(&vault, p, raw.clone()).map_err(failed)?;
+    assert_eq!(page.raw.as_ref(), raw);
+    for prop in ["acceptance: passed", "delivery: {}", "history: []"] {
+        let bad = raw.replacen("---\n", &format!("---\n{prop}\n"), 1);
+        assert!(save_raw(&vault, page.clone(), bad).is_err());
+    }
+    let edited = save_document(
+        &vault,
+        page,
+        &Changes {
+            body: Some("# 新正文\n".into()),
+            title: None,
+        },
+    )
+    .map_err(failed)?;
+    assert!(edited.raw.contains("custom: true # 留存"));
+    Ok(())
+}
+
+/// 选区必须是合法 UTF-8 边界。跨区、旧窗口和敏感草稿都不能覆盖原会话。
+#[test]
+fn editor_session_compare_and_swap_and_selection_guards() -> io::Result<()> {
+    use gitspace_application::editor::{Buffer, SourceDraft};
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let vault = setup(a.path())?;
+    let other = setup(b.path())?;
+    let mut drafts = vault.editor_drafts()?;
+    let before = drafts.clone();
+    drafts.source = Some(SourceDraft {
+        key: gitspace_domain::documents::DocKey {
+            workspace: vault.workspace(),
+            id: "R1".into(),
+        },
+        round: 1,
+        repo: "a".into(),
+        receipt: Uuid::new_v4(),
+        filter: "src".into(),
+        current: 0,
+        tabs: vec![Buffer {
+            path: "src/demo.rs".into(),
+            opened: "初".into(),
+            local: "新文".into(),
+            selections: vec![(0..3, true)],
+            scroll: -32,
+        }],
+    });
+    assert!(other.keep_editor(drafts.clone()).is_err());
+    let saved = vault.keep_editor(drafts)?;
+    assert_eq!(vault.editor_drafts()?, saved);
+    assert!(vault.keep_editor(before).is_err());
+    let mut bad = saved.clone();
+    if let Some(source) = bad.source.as_mut() {
+        source.tabs[0].selections[0].0 = 0..2;
+    }
+    assert!(vault.keep_editor(bad).is_err());
+    let mut sensitive = saved.clone();
+    if let Some(source) = sensitive.source.as_mut() {
+        source.tabs[0].path = "src/.env".into()
+    }
+    assert!(vault.keep_editor(sensitive).is_err());
+    assert_eq!(vault.editor_drafts()?, saved);
+    Ok(())
+}

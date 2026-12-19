@@ -138,7 +138,7 @@ pub enum VaultStatus {
 /// 每次访问都核对当前登记、卷和文档目录身份。
 #[derive(Clone, Debug)]
 pub struct LocalVault {
-    registry: LocalRegistry,
+    pub(super) registry: LocalRegistry,
     entry: WorkspaceRef,
     binding: Binding,
 }
@@ -324,7 +324,7 @@ impl LocalVault {
     }
 
     /// 目录断开、被换成软链或绑定改变时，停止对账，保留旧投影。
-    fn check(&self) -> io::Result<()> {
+    pub(super) fn check(&self) -> io::Result<()> {
         self.registry.check_entry(&self.entry)?;
         let current: Binding = read_json(&self.data().join("vault.json"))?;
         if current != self.binding

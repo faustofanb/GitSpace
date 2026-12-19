@@ -74,6 +74,34 @@ pub fn unconverted(root: &Path, path: &Path) -> io::Result<bool> {
     Ok(raw == normalized)
 }
 
+/// 文件树限定已跟踪和未忽略文件，按原生路径去重，不遍历用户自定义挂载。
+pub fn files(root: &Path) -> io::Result<std::collections::BTreeSet<std::path::PathBuf>> {
+    let bytes = run(
+        root,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ],
+        &[],
+        false,
+    )?;
+    let mut paths = std::collections::BTreeSet::new();
+    for raw in bytes.split(|b| *b == 0).filter(|v| !v.is_empty()) {
+        let path = decode_path(raw)?;
+        if work_path(&path) {
+            paths.insert(path);
+        }
+        if paths.len() > 100_000 {
+            return Err(io::Error::other("文件超过十万项，请缩小仓范围"));
+        }
+    }
+    Ok(paths)
+}
+
 /// 语义索引指纹只使用模式、完整对象、阶段和原始路径，不依赖 stat 缓存。
 pub fn entries(root: &Path, index: Option<&Path>) -> io::Result<Vec<u8>> {
     let mut cmd = command(root, &["ls-files", "--stage", "-z", "--"]);

@@ -134,8 +134,9 @@ impl WorkspacePreview {
                         return false;
                     }
                     if view.desk.is_some() && view.editing() {
-                        view.error = Some("请保存或放弃文档草稿后再关闭窗口".into());
-                        cx.notify();
+                        if !view.busy() && !window.has_active_dialog(cx) {
+                            view.keep_drafts(true, window, cx);
+                        }
                         return false;
                     }
                     true

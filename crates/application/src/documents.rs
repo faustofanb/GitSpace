@@ -356,6 +356,22 @@ pub fn save_document(
     }
     let layout = store.layout();
     let text = Document::edit(&before.raw, layout, changes).map_err(invalid)?;
+    save_raw(store, before, text)
+}
+
+/// 原文与表单共用同一份受管字段比较和条件写入协议。
+pub fn save_raw(
+    store: &impl DocumentStore,
+    before: Arc<Page>,
+    text: String,
+) -> Result<Arc<Page>, SaveError> {
+    if store.workspace() != before.document.key.workspace
+        || before.document.project.is_some() && before.document.state.as_deref() == Some("done")
+    {
+        return Err(invalid("文档已冻结或当前工作区已变化").into());
+    }
+    let layout = store.layout();
+    Document::check_edit(&before.raw, &text, layout).map_err(invalid)?;
     let after = Arc::new(
         Page::parse(store.workspace(), layout, before.path.clone(), text.into())
             .map_err(invalid)?,

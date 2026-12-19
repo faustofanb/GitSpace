@@ -3,6 +3,7 @@
 pub mod delivery;
 pub mod discovery;
 pub mod documents;
+pub mod editor;
 pub mod history;
 pub mod policy;
 pub mod review;

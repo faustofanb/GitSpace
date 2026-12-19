@@ -110,6 +110,9 @@ impl WorkspacePreview {
                         .prefix(shell::icon("search")),
                 ),
             );
+        if desk.editor.is_some() || desk.opened.drafts.present() {
+            list = list.child(self.draft_bar(cx));
+        }
         if !issues.is_empty() {
             let mut problems = v_flex()
                 .id("issues")
@@ -226,7 +229,34 @@ impl WorkspacePreview {
             .flex_1()
             .child(
                 shell::toolbar(cx)
-                    .child(shell::title(format!("{verb}{}文档", label(editor.kind))))
+                    .child(shell::title(format!("{verb}{}", label(editor.kind))))
+                    .when(!new, |bar| {
+                        bar.child(
+                            Button::new("raw-toggle")
+                                .small()
+                                .outline()
+                                .label(if editor.yaml { "表单" } else { "YAML" })
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|view, _, w, cx| view.change_markup(false, w, cx)),
+                                ),
+                        )
+                    })
+                    .when(
+                        editor.conflict.as_ref().is_some_and(|c| c.disk.is_some()),
+                        |bar| {
+                            bar.child(
+                                Button::new("combine")
+                                    .small()
+                                    .outline()
+                                    .label("合并建议")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|view, _, w, cx| {
+                                        view.change_markup(true, w, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .when(editor.conflict.is_some(), |bar| {
                         bar.child(
                             Button::new("conflict")
@@ -259,37 +289,47 @@ impl WorkspacePreview {
                             ),
                     ),
             )
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .flex_1()
-                    .min_h_0()
-                    .when(new, |form| {
-                        form.child(
-                            h_flex().gap_2().child("文档 ID").child(
+            .when(editor.yaml, |panel| {
+                panel.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(CodeEditor::new(&editor.raw).h(relative(1.)).disabled(busy)),
+                )
+            })
+            .when(!editor.yaml, |panel| {
+                panel.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .flex_1()
+                        .min_h_0()
+                        .when(new, |form| {
+                            form.child(
+                                h_flex().gap_2().child("文档 ID").child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&editor.id).small().disabled(busy)),
+                                ),
+                            )
+                        })
+                        .child(
+                            h_flex().gap_2().child("标题").child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&editor.id).small().disabled(busy)),
+                                    .child(Input::new(&editor.title).small().disabled(busy)),
                             ),
                         )
-                    })
-                    .child(
-                        h_flex().gap_2().child("标题").child(
+                        .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&editor.title).small().disabled(busy)),
+                                .min_h_0()
+                                .child(Textarea::new(&editor.body).h(relative(1.)).disabled(busy)),
                         ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .child(Textarea::new(&editor.body).h(relative(1.)).disabled(busy)),
-                    ),
-            )
+                )
+            })
     }
 
     /// 阅读原文时可检查完整属性头，正文不解释为可执行内容。
@@ -320,16 +360,63 @@ impl WorkspacePreview {
                                 Self::show_raw(name.clone(), raw.clone(), window, cx)
                             }),
                     )
+                    .when(
+                        page.document.kind == Kind::Requirement && desk.code.is_none(),
+                        |bar| {
+                            bar.child(
+                                Button::new("archive")
+                                    .small()
+                                    .ghost()
+                                    .label("归档知识")
+                                    .disabled(self.busy() || desk.frozen.is_some())
+                                    .on_click(cx.listener(|v, _, w, cx| v.begin_archive(w, cx))),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("edit-document")
                             .small()
                             .outline()
                             .label("编辑")
-                            .disabled(self.busy() || desk.frozen.is_some())
+                            .disabled(
+                                self.busy()
+                                    || desk.frozen.is_some()
+                                    || page.document.state.as_deref() == Some("done"),
+                            )
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.start_editor(None, window, cx)
                             })),
                     ),
+            )
+            .when_some(
+                page.document.project.as_ref().filter(|p| {
+                    p.workflow == gitspace_domain::documents::Workflow::Development
+                        && desk.code.is_none()
+                        && page.document.state.as_deref() != Some("done")
+                }),
+                |panel, project| {
+                    let mut bar = h_flex()
+                        .id("assigned-code")
+                        .p_1()
+                        .gap_1()
+                        .overflow_x_scroll()
+                        .flex_shrink_0();
+                    for (i, a) in project.repositories.iter().enumerate() {
+                        let repo = a.repo.clone();
+                        bar =
+                            bar.child(
+                                Button::new(("open-code", i))
+                                    .small()
+                                    .outline()
+                                    .label(format!("源码 · {repo}"))
+                                    .disabled(self.busy() || desk.frozen.is_some())
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_code(repo.clone(), w, cx)
+                                    })),
+                            );
+                    }
+                    panel.child(bar)
+                },
             )
             .child(
                 div()
@@ -433,6 +520,17 @@ impl WorkspacePreview {
             Some(editor) => self.editor_panel(editor, cx),
             None => self.reader_panel(desk, cx),
         };
+        if let Some(p) = &desk.code {
+            return h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .gap_2()
+                .child(self.code_tree(p, cx))
+                .child(self.code_panel(p, cx))
+                .when(self.docked(window), |body| body.child(center))
+                .into_any_element();
+        }
         h_flex()
             .flex_1()
             .min_w_0()
@@ -482,6 +580,11 @@ impl WorkspacePreview {
         else {
             return;
         };
+        Self::show_versions(conflict, window, cx);
+    }
+
+    /// 源码与文档共用三版查看器。
+    pub(super) fn show_versions(conflict: &Conflict, window: &mut Window, cx: &mut App) {
         let versions = [
             (
                 "打开版",

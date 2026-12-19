@@ -2,6 +2,7 @@
 
 pub mod delivery;
 pub mod documents;
+pub mod editor;
 pub mod history;
 pub mod policy;
 pub mod review;

@@ -1,12 +1,20 @@
 //! 本区文档会话。监听、检索和编辑器与视图同寿命，所有磁盘操作都在后台。
 
+mod code;
+mod drafts;
+mod markup;
 mod view;
 
 use super::*;
-use gitspace_application::documents::{Conflict, Page, SaveError, create_document, save_document};
+use gitspace_application::{
+    documents::{Conflict, DocumentStore, Page, SaveError, create_document, save_raw},
+    editor::{self as editing, Drafts},
+};
 use gitspace_domain::documents::{Changes, Draft, Kind};
 use gitspace_workspace::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::input::{
+    Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState,
+};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -14,6 +22,7 @@ use std::{
 
 /// 只有已确认的新文档根能启动监听。监听不可用时保留定时校对和明确的提示。
 pub(super) struct Opened {
+    drafts: Box<Drafts>,
     vault: LocalVault,
     shelf: Arc<Shelf>,
     watcher: Option<Arc<DocumentWatch>>,
@@ -22,6 +31,9 @@ pub(super) struct Opened {
 
 /// 后台只返回磁盘事实。保存成功后刷新失败也要区分，避免用户重复建立文档。
 pub(super) enum Response {
+    Code(Box<code::Reply>),
+    Draft(Box<drafts::Reply>),
+    Archive(Box<editing::Archive>),
     Ask(VaultPlan, PathBuf),
     Open(Opened),
     Updated(io::Result<Arc<Shelf>>, Option<String>),
@@ -43,6 +55,7 @@ impl Response {
         };
         let shelf = Arc::new(vault.refresh(None, false)?);
         Ok(Self::Open(Opened {
+            drafts: Box::new(vault.editor_drafts()?),
             vault,
             shelf,
             watcher,
@@ -52,18 +65,21 @@ impl Response {
     }
 }
 
-/// 编辑时锁住打开版。输入只进内存，保存前不写原文，也不自动合并磁盘版。
+/// 编辑时锁住打开版。表单和 YAML 共享一份原文，草稿不覆盖磁盘。
 struct Editor {
     before: Option<Arc<Page>>,
     kind: Kind,
     id: Entity<InputState>,
     title: Entity<InputState>,
     body: Entity<TextareaState>,
+    raw: Entity<EditorState>,
+    yaml: bool,
     conflict: Option<Conflict>,
 }
 
 /// 每个文档视图独占搜索、后台任务与停靠选择。
 pub(super) struct Desk {
+    code: Option<code::Pane>,
     opened: Opened,
     search: Entity<InputState>,
     visible: Vec<String>,
@@ -85,19 +101,24 @@ impl Desk {
 
     /// 由共享查找命令聚焦，编辑期间保留编辑器焦点。
     pub(super) fn focus_search(&self, window: &mut Window, cx: &mut App) {
-        if self.editor.is_none() {
+        if let Some(p) = &self.code {
+            p.focus(window, cx)
+        } else if self.editor.is_none() {
             self.search.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
 
     /// 失联与索引降级不会显示成成功。
     pub(super) fn status(&self) -> String {
+        if let Some(code) = &self.code {
+            return code.status();
+        }
         if let Some(e) = &self.frozen {
             return format!("已冻结上次快照 · {e} · ⌘R 重新核对");
         }
         if let Some(editor) = &self.editor {
             return if editor.conflict.is_some() {
-                "磁盘内容已改变 · 请复制需要的版本，放弃草稿后重新读取".into()
+                "磁盘内容已改变 · 可核对三版并载入合并建议，原文尚未替换".into()
             } else {
                 "本地草稿 · 正文需有一个一级标题 · 保存时重新核对磁盘版".into()
             };
@@ -176,7 +197,10 @@ impl Desk {
 impl WorkspacePreview {
     /// 拦截切区、刷新、关闭等可能丢失草稿的入口。
     pub(super) fn editing(&self) -> bool {
-        self.desk.as_ref().is_some_and(|d| d.editor.is_some()) || self.editing_work()
+        self.desk
+            .as_ref()
+            .is_some_and(|d| d.editor.is_some() || d.code.is_some())
+            || self.editing_work()
     }
 
     /// 登记、策略预览和保存各自独占窗口。
@@ -334,6 +358,9 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         match response {
+            Response::Code(reply) => self.show_code(*reply, window, cx),
+            Response::Draft(reply) => self.show_draft(*reply, window, cx),
+            Response::Archive(plan) => self.confirm_archive(*plan, window, cx),
             Response::Ask(plan, settings) => self.ask_vault(plan, settings, false, window, cx),
             Response::Open(opened) => {
                 self.board = None;
@@ -348,6 +375,7 @@ impl WorkspacePreview {
                     }
                 });
                 let mut desk = Desk {
+                    code: None,
                     opened,
                     search,
                     visible: vec![],
@@ -377,6 +405,15 @@ impl WorkspacePreview {
                 match result {
                     Ok(shelf) => {
                         desk.opened.shelf = shelf;
+                        if let Some(code) = &mut desk.code
+                            && let Some(page) = desk
+                                .opened
+                                .shelf
+                                .library
+                                .find(&code.scope.page.document.key)
+                        {
+                            code.scope.page = page.clone();
+                        }
                         desk.frozen = None;
                         desk.filter(cx);
                         if let Some(row) = desk
@@ -431,7 +468,12 @@ impl WorkspacePreview {
 
     /// 新文档用户可填业务 ID，已有文档锁定 ID、工作区和状态。
     fn start_editor(&mut self, new: Option<Kind>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() || self.editing() {
+        if self.busy()
+            || self
+                .desk
+                .as_ref()
+                .is_some_and(|d| d.editor.is_some() || d.code.is_some() && new.is_some())
+        {
             return;
         }
         let Some(desk) = &mut self.desk else { return };
@@ -455,6 +497,18 @@ impl WorkspacePreview {
             .map(|p| p.body().replace("\r\n", "\n"))
             .unwrap_or_default();
         let editor = Editor {
+            raw: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .line_number(true)
+                    .searchable(true)
+                    .default_value(
+                        before
+                            .as_ref()
+                            .map(|p| p.raw.to_string())
+                            .unwrap_or_default(),
+                    )
+            }),
+            yaml: false,
             before,
             kind,
             id: cx.new(|cx| {
@@ -486,6 +540,18 @@ impl WorkspacePreview {
         let Some(desk) = &self.desk else { return };
         let Some(editor) = &desk.editor else { return };
         let before = editor.before.clone();
+        let text = if before.is_some() {
+            match editor.local(desk, cx) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    self.error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let draft = Draft {
             id: editor.id.read(cx).value().trim().into(),
             title: editor.title.read(cx).value().to_string(),
@@ -496,13 +562,11 @@ impl WorkspacePreview {
         let shelf = desk.opened.shelf.clone();
         self.run("保存文档", None, window, cx, move |_| {
             let result = match before {
-                Some(before) => {
-                    let changes = Changes {
-                        title: (draft.title != before.document.title).then_some(draft.title),
-                        body: Some(draft.body),
-                    };
-                    save_document(&vault, before, &changes)
-                }
+                Some(before) => save_raw(
+                    &vault,
+                    before,
+                    text.ok_or_else(|| io::Error::other("编辑原文缺失"))?,
+                ),
                 None => create_document(&vault, &draft),
             };
             let response = match result {
