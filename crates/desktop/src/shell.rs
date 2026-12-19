@@ -20,11 +20,11 @@ pub fn icon(name: &'static str) -> Icon {
         .size(px(18.))
 }
 
-/// 仅在已登记且无待处理操作时允许需求与文档互切，其余位置保留静态标识。
+/// 已实现的视图共用导航和草稿保护，其余位置仅保留静态标识。
 pub fn rail(
-    documents: bool,
+    current: usize,
     available: bool,
-    switch: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    switch: impl Fn(usize, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
     let switch = std::rc::Rc::new(switch);
@@ -39,8 +39,8 @@ pub fn rail(
     .into_iter()
     .enumerate()
     {
-        let selected = i == if documents { 3 } else { 0 };
-        let implemented = matches!(i, 0 | 3);
+        let selected = i == current;
+        let implemented = matches!(i, 0 | 1 | 3);
         let enabled = implemented && !selected && available;
         let switch = switch.clone();
         rail = rail.child(
@@ -61,7 +61,7 @@ pub fn rail(
                 .when(enabled, |e| {
                     e.cursor_pointer()
                         .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(move |event, window, cx| switch(event, window, cx))
+                        .on_click(move |_, window, cx| switch(i, window, cx))
                 })
                 .when(!selected && !enabled, |e| e.opacity(0.65))
                 .tooltip(move |window, cx| {

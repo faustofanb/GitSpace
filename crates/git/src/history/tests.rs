@@ -1,0 +1,86 @@
+//! 机器输出协议用合成字节验证，不创建或调用外部 Git 仓库。
+
+use super::*;
+
+/// 双区修改保留两行，空格与换行不破坏 NUL 文件名；重命名原路径独立。
+#[test]
+fn two_sides_rename_and_conflict_are_distinct() -> io::Result<()> {
+    let data = concat!(
+        "# branch.upstream upstream/topic\0# branch.ab +2 -3\0",
+        "1 MM N... 100644 100644 100644 aa bb 路径 带空格\n文件\0",
+        "2 R. N... 100644 100644 100644 aa bb R100 新文件\0原文件\0",
+        "u UU N... 100644 100644 100644 100644 aa bb cc 冲突\0? 未跟踪\0"
+    );
+    let s = status(data.as_bytes())?;
+    assert_eq!(s.ahead_behind, Some((2, 3)));
+    assert_eq!(s.changes.len(), 5);
+    assert_eq!(s.changes[0].side, Side::Index);
+    assert_eq!(s.changes[1].side, Side::Working);
+    assert_eq!(s.changes[1].path, Path::new("路径 带空格\n文件"));
+    assert_eq!(s.changes[2].previous.as_deref(), Some(Path::new("原文件")));
+    assert_eq!(s.changes[3].side, Side::Conflict);
+    assert_eq!(s.changes[4].side, Side::New);
+    Ok(())
+}
+
+/// 不完整协议与越界路径不得退回损失式文件读取。
+#[test]
+fn incomplete_or_escaping_output_fails_closed() {
+    for data in [
+        "? ../bad\0",
+        "? .git/config\0",
+        "? /tmp/out\0",
+        "? missing",
+        "2 R. N... x x x x x R100 new\0",
+        "u UU\0",
+    ] {
+        assert!(status(data.as_bytes()).is_err());
+    }
+    assert!(commits(b"missing\0").is_err());
+    assert!(Oid::parse("-x").is_none());
+    assert!(Oid::parse(&"0".repeat(40)).is_none());
+    assert!(Oid::parse(&"a".repeat(64)).is_some());
+}
+
+/// 标签对象和提交对象分开。分支名多段，日志使用真实对象 ID。
+#[test]
+fn annotated_tags_and_log_targets() -> io::Result<()> {
+    let a = "a".repeat(40);
+    let b = "b".repeat(40);
+    let data = format!(
+        "refs/heads/team/main\0{a}\0commit\0\0\0refs/remotes/team/main\0\nrefs/tags/v1\0{b}\0tag\0{a}\0commit\0\0\n"
+    );
+    let refs = references(data.as_bytes())?;
+    assert_eq!(refs[0].short(), "team/main");
+    assert_eq!(refs[1].commit, Oid::parse(&a));
+    assert_eq!(refs[1].oid.as_str(), b);
+    let log = log_entries(format!("{b}\0stash@{{0}}\0time\0工作说明\0").as_bytes())?;
+    assert_eq!(log[0].selector, "stash@{0}");
+    assert_eq!(log[0].oid.as_str(), b);
+    Ok(())
+}
+
+/// 两父节点的提交图先分叉，祖先重合时归并，初始提交没有伪造的父对象。
+#[test]
+fn commit_graph_connects_shared_parents() -> io::Result<()> {
+    let a = "a".repeat(40);
+    let b = "b".repeat(40);
+    let c = "c".repeat(40);
+    let data = format!(
+        "{a}\0{b} {c}\0作者\0time\0merge\0{b}\0{c}\0作者\0time\0second\0{c}\0\0作者\0time\0first\0"
+    );
+    let commits = commits(data.as_bytes())?;
+    let graph = lanes(&commits);
+    assert_eq!(graph[0].parents, [0, 1]);
+    assert_eq!(graph[1].continuing, [(1, 0)]);
+    assert!(graph[2].parents.is_empty());
+    assert_eq!(
+        pair(&commits[0], 1)?,
+        Side::Commit {
+            parent: Some(commits[2].oid.clone()),
+            oid: commits[0].oid.clone()
+        }
+    );
+    assert!(pair(&commits[0], 2).is_err());
+    Ok(())
+}

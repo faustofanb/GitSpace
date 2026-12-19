@@ -1,5 +1,6 @@
 //! 系统 Git 只读适配器。每次调用固定目标目录，禁止向父仓回溯。
 
+pub mod history;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -91,7 +92,7 @@ fn remote_names(bytes: &[u8]) -> io::Result<Vec<String>> {
 }
 
 /// Unix 保留换行和非 UTF-8 字节，其他平台对无法解码的路径明确报错。
-fn parse_path(bytes: &[u8]) -> io::Result<PathBuf> {
+fn decode_path(bytes: &[u8]) -> io::Result<PathBuf> {
     #[cfg(unix)]
     let path = {
         use std::os::unix::ffi::OsStrExt;
@@ -99,6 +100,12 @@ fn parse_path(bytes: &[u8]) -> io::Result<PathBuf> {
     };
     #[cfg(not(unix))]
     let path = PathBuf::from(std::str::from_utf8(bytes).map_err(io::Error::other)?);
+    Ok(path)
+}
+
+/// 工作树清单须给出绝对位置，不能依赖调用进程的当前目录。
+fn parse_path(bytes: &[u8]) -> io::Result<PathBuf> {
+    let path = decode_path(bytes)?;
     if !path.is_absolute() {
         return Err(io::Error::other("Git 未返回绝对路径"));
     }
@@ -193,9 +200,16 @@ fn command(root: &Path, args: &[&str]) -> Command {
             if cfg!(windows) { "NUL" } else { "/dev/null" },
         )
         .env("GIT_ALLOW_PROTOCOL", "")
+        .env("LC_ALL", "C")
         .args([
             "--no-pager",
+            "--no-replace-objects",
+            "--literal-pathspecs",
             "--no-optional-locks",
+            "-c",
+            "log.showSignature=false",
+            "-c",
+            "core.quotePath=false",
             "-c",
             "core.fsmonitor=false",
             "-c",

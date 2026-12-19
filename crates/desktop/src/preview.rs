@@ -1,6 +1,7 @@
 //! 原有工作区窗口。选择、预览、确认、恢复和切换共用一个带请求序号的后台入口。
 
 mod documents;
+mod git;
 mod policy;
 mod work;
 use gitspace_application::policy::{Audit, PolicyPlan, Source};
@@ -61,6 +62,7 @@ pub(super) fn register_actions(cx: &mut App) {
 
 /// 后台任务只能返回对应的会话、预览或待确认计划。
 enum Outcome {
+    Git(Box<git::Response>),
     Work(Box<work::Response>),
     Documents(Box<documents::Response>),
     Active(Session),
@@ -83,6 +85,7 @@ pub(super) struct WorkspacePreview {
     session: Session,
     board: Option<work::Board>,
     desk: Option<documents::Desk>,
+    git: Option<git::GitPage>,
     policy: Option<policy::PolicyPage>,
     receipt: Option<String>,
     pub(super) selection: Option<Selection>,
@@ -104,6 +107,7 @@ impl WorkspacePreview {
             session: Session::default(),
             board: None,
             desk: None,
+            git: None,
             policy: None,
             receipt: None,
             selection: None,
@@ -174,11 +178,13 @@ impl WorkspacePreview {
                     }
                     view.busy = None;
                     match result {
+                        Ok(Outcome::Git(response)) => view.show_git(*response, window, cx),
                         Ok(Outcome::Work(response)) => view.show_work(*response, window, cx),
                         Ok(Outcome::Documents(response)) => {
                             view.show_documents(*response, window, cx)
                         }
                         Ok(Outcome::Active(session)) => {
+                            view.git = None;
                             view.desk = None;
                             view.board = None;
                             view.loaded = true;
@@ -190,6 +196,7 @@ impl WorkspacePreview {
                             view.read_work(false, window, cx);
                         }
                         Ok(Outcome::Preview(snapshot, previous)) => {
+                            view.git = None;
                             view.desk = None;
                             view.policy = None;
                             view.selection = Some(Selection::new(snapshot, previous, window, cx));
@@ -330,7 +337,9 @@ impl WorkspacePreview {
         if self.busy.is_some() || self.editing_work() || window.has_active_dialog(cx) {
             return;
         }
-        if self.desk.is_some() {
+        if let Some(page) = &self.git {
+            self.open_git(page.query.clone(), window, cx);
+        } else if self.desk.is_some() {
             self.refresh_documents(true, false, window, cx);
         } else if let Some(page) = &self.policy {
             self.load_policy(page.plan.source(), window, cx);
@@ -474,7 +483,9 @@ impl WorkspacePreview {
         if self.editing() {
             return;
         }
-        let return_home = self.desk.is_some() || (self.selection.is_some() && self.board.is_none());
+        let return_home = self.git.is_some()
+            || self.desk.is_some()
+            || (self.selection.is_some() && self.board.is_none());
         if let Some(pending) = &self.busy {
             let Some(reader) = &pending.scan else { return };
             reader.cancel();
@@ -482,6 +493,7 @@ impl WorkspacePreview {
         } else {
             self.selection = None;
             self.desk = None;
+            self.git = None;
             self.policy = None;
             self.pinned = None;
         }
@@ -594,6 +606,7 @@ impl WorkspacePreview {
                     self.selection
                         .as_ref()
                         .map(|s| format!("仓库登记   ·   {}", s.snapshot.root.path.display()))
+                        .or_else(|| self.git.as_ref().map(|page| page.title()))
                         .or_else(|| self.desk.as_ref().map(|_| "文档".into()))
                         .or_else(|| self.policy.as_ref().map(|_| "需求   /   策略预览".into()))
                         .unwrap_or_else(|| "需求".into()),
@@ -825,6 +838,9 @@ impl WorkspacePreview {
         if let Some(receipt) = &self.receipt {
             return receipt.clone();
         }
+        if let Some(page) = &self.git {
+            return page.status();
+        }
         if let Some(desk) = &self.desk {
             return desk.status();
         }
@@ -867,7 +883,10 @@ fn short_name(path: &Path) -> String {
 impl Render for WorkspacePreview {
     /// 原生壳层统一分配导航、工作区、详情和底部状态。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = if let Some(desk) = &self.desk {
+        let owner = cx.weak_entity();
+        let body = if let Some(page) = &self.git {
+            self.git_body(page, window, cx)
+        } else if let Some(desk) = &self.desk {
             self.document_body(desk, window, cx)
         } else if let Some(page) = &self.policy {
             self.policy_body(page, window, cx)
@@ -888,7 +907,9 @@ impl Render for WorkspacePreview {
                 cx.listener(|view, _: &ToggleDetails, window, cx| view.toggle_panel(window, cx)),
             )
             .on_action(cx.listener(|view, _: &FindRepository, window, cx| {
-                if let Some(desk) = &view.desk {
+                if let Some(page) = &view.git {
+                    page.focus_search(window, cx);
+                } else if let Some(desk) = &view.desk {
                     desk.focus_search(window, cx);
                 } else if let Some(board) = &view.board
                     && view.selection.is_none()
@@ -903,6 +924,8 @@ impl Render for WorkspacePreview {
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
                     view.cancel(window, cx);
+                } else if view.focus.is_focused(window) && view.git.is_some() {
+                    view.navigate_git(&event.keystroke.key, window, cx);
                 } else if view.focus.is_focused(window) && view.desk.is_some() {
                     view.navigate_documents(&event.keystroke.key, window, cx);
                 } else if view.focus.is_focused(window) && view.policy.is_some() {
@@ -928,9 +951,18 @@ impl Render for WorkspacePreview {
                     .pt_1()
                     .pr_2()
                     .child(shell::rail(
-                        self.desk.is_some(),
+                        if self.git.is_some() {
+                            1
+                        } else if self.desk.is_some() {
+                            3
+                        } else {
+                            0
+                        },
                         self.may_switch_view(),
-                        cx.listener(|view, _, window, cx| view.switch_view(window, cx)),
+                        move |index, window, cx| {
+                            let _ =
+                                owner.update(cx, |view, cx| view.navigate_view(index, window, cx));
+                        },
                         cx,
                     ))
                     .child(body),

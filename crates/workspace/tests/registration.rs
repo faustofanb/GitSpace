@@ -19,7 +19,7 @@ use std::{
     process::Command,
 };
 
-/// 测试只允许在自己创建的临时目录内初始化无提交仓和孤立挂载。
+/// 测试只允许在自己创建的临时目录内准备仓、合成提交和孤立挂载。
 fn setup(temp: &Path, dir: &Path, args: &[&str]) -> io::Result<()> {
     if !dir.canonicalize()?.starts_with(temp) {
         return Err(io::Error::other("目录超出隔离区域"));
@@ -319,5 +319,99 @@ fn documents_watch_conflict_and_rebuild() -> io::Result<()> {
     assert!(again.refresh(Some(&fresh), true).is_err());
     assert_eq!(fs::read(again.cache_path())?, cache);
     fs::rename(offline, again.root())?;
+    Ok(())
+}
+
+/// A20 本地只读部分。用隔离提交比较索引、工作区、初始提交和引用，检查脚本哨兵。
+#[test]
+fn single_checkout_history_does_not_change_git() -> io::Result<()> {
+    use gitspace_application::history::{HistoryReader, preview_git};
+    use gitspace_domain::history::{GitAction, Intent, Side};
+    let temp = isolated_directory()?;
+    let base = temp.path().canonicalize()?;
+    let registry = LocalRegistry::at(base.join("data"));
+    let root = base.join("customer");
+    let dir = root.join("repo");
+    fs::create_dir_all(&dir)?;
+    let git = |args: &[&str]| setup(&base, &dir, args);
+    git(&["init", "--template=", "-b", "topic"])?;
+    let file = dir.join("example file");
+    fs::write(&file, "before\n")?;
+    git(&["add", "--", "example file"])?;
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@localhost",
+        "commit",
+        "-m",
+        "initial",
+    ])?;
+    git(&["tag", "begin"])?;
+    fs::write(&file, "staged\n")?;
+    git(&["add", "--", "example file"])?;
+    fs::write(&file, "after\n")?;
+    fs::write(dir.join(":(literal)new"), "created\n")?;
+    let catalog = registry.load()?;
+    let reader = LocalWorkspace::new(registry.clone(), catalog.clone());
+    let mut snapshot = preview_workspace(&reader, &root)?;
+    reconcile_candidates(&registry, &catalog, &mut snapshot)?;
+    let plan = prepare_registration(
+        &registry,
+        &catalog,
+        &snapshot,
+        &[PathBuf::from("repo")].into(),
+    )?;
+    let session = confirm_registration(&registry, &reader, plan)?;
+    let checkout = session
+        .profile
+        .as_ref()
+        .and_then(|p| p.repositories.first())
+        .ok_or_else(|| io::Error::other("缺少登记"))?;
+    let reader = LocalWorkspace::new(registry.clone(), session.catalog.clone());
+    let before = fs::read(dir.join(".git/index"))?;
+    let head = fs::read(dir.join(".git/HEAD"))?;
+    let h = reader.history(checkout, None, 10)?;
+    assert_eq!(h.status.changes.len(), 3);
+    assert_eq!(h.commits.len(), 1);
+    assert!(!h.reflog.is_empty());
+    assert!(h.refs.iter().any(|r| r.name == "refs/tags/begin"));
+    for (side, needle) in [
+        (Side::Working, "+after"),
+        (Side::Index, "+staged"),
+        (Side::New, "+created"),
+    ] {
+        let c = h
+            .status
+            .changes
+            .iter()
+            .find(|c| c.side == side)
+            .ok_or_else(|| io::Error::other("缺少状态"))?;
+        assert!(String::from_utf8_lossy(&reader.diff(checkout, c)?).contains(needle));
+    }
+    let paths = reader.changed(checkout, &h.commits[0], 0)?;
+    assert_eq!(paths.len(), 1);
+    assert!(String::from_utf8_lossy(&reader.diff(checkout, &paths[0])?).contains("+before"));
+    let check = preview_git(
+        &registry,
+        &reader,
+        &session.catalog,
+        &h,
+        None,
+        10,
+        Intent {
+            action: GitAction::ResetHard,
+            parameter: String::new(),
+            commit: h.oid.clone(),
+        },
+    )?;
+    assert!(!check.reasons.is_empty());
+    assert_eq!(before, fs::read(dir.join(".git/index"))?);
+    assert_eq!(head, fs::read(dir.join(".git/HEAD"))?);
+    assert_eq!(fs::read_to_string(file)?, "after\n");
+    git(&["config", "filter.guard.clean", "touch unexpected"])?;
+    fs::write(dir.join(".gitattributes"), "* filter=guard\n")?;
+    assert!(reader.history(checkout, None, 10).is_err());
+    assert!(!dir.join("unexpected").exists());
     Ok(())
 }

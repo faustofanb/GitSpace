@@ -428,7 +428,7 @@ fn kind(row: &Observation) -> &'static str {
 }
 
 /// 游离引用明确展示完整对象名，截断只发生在布局层。
-fn head(value: &Head) -> String {
+pub(crate) fn head(value: &Head) -> String {
     match value {
         Head::Branch(name) => name.clone(),
         Head::Detached(oid) => format!("游离 · {oid}"),

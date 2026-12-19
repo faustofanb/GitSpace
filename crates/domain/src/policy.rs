@@ -9,7 +9,7 @@ mod tests;
 use crate::discovery::{
     DiscoveryConfig, Evidence, Layer, NODE_MANAGERS, Override, Provider, Resolution, resolve_field,
 };
-pub use parameters::{Branch, Method, Placement, Sync, Template, Timing};
+pub use parameters::{Branch, Method, Placement, Sync, Template, Timing, branch_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -163,6 +163,7 @@ fn field_supported(key: &str) -> bool {
             | "sync.method"
             | "installer"
             | "permissions"
+            | "git.actions"
     ) || key
         .strip_prefix("role.")
         .or_else(|| key.strip_prefix("base."))
@@ -180,7 +181,7 @@ impl Policy {
             if !valid_id(&p.id)
                 || !ids.insert(p.id.clone())
                 || !field_supported(&p.field)
-                || p.field == "permissions"
+                || matches!(p.field.as_str(), "permissions" | "git.actions")
                 || p.values.is_empty()
             {
                 return Err("策略提供方 ID 重复、字段越界或值为空，请核对 providers".into());
@@ -192,7 +193,10 @@ impl Policy {
                     .depends_on
                     .iter()
                     .chain(&deps.conflicts_with)
-                    .any(|key| !field_supported(key) || key == "permissions")
+                    .any(|key| {
+                        !field_supported(key)
+                            || matches!(key.as_str(), "permissions" | "git.actions")
+                    })
             {
                 return Err("依赖声明引用了未知提供方或越界能力".into());
             }
@@ -253,12 +257,13 @@ impl Policy {
         }
         let mut result = Effective::default();
         for key in keys {
-            if key != "permissions" {
+            if !matches!(key, "permissions" | "git.actions") {
                 let r = resolve_field(key, &defaults, &self.providers, &facts, &layers);
                 result.fields.insert(key.into(), r);
             }
         }
         result.permissions(ceiling, &layers);
+        result.git_actions(&layers);
         if result.value("installer").is_some()
             && (raw.is_some_and(|r| r.conflict.is_some())
                 || tool.is_some_and(|r| r.conflict.is_some())
@@ -281,6 +286,41 @@ impl Policy {
 }
 
 impl Effective {
+    /// 单仓操作只允许逐层收窄。进入预览范围仍然需要执行权限和一次性批准。
+    fn git_actions(&mut self, layers: &[(&str, Option<&Layer>)]) {
+        let mut field = Resolution {
+            values: crate::history::GitAction::ALL
+                .iter()
+                .map(|action| action.key().to_owned())
+                .collect(),
+            ..Default::default()
+        };
+        field
+            .trace
+            .push("通用预设 · 仅允许核对影响，执行需单独批准".into());
+        for &(label, layer) in layers {
+            let Some(item) = layer.and_then(|l| l.get("git.actions")) else {
+                continue;
+            };
+            field.trace.push(format!("{label} · {item:?}"));
+            match item {
+                Override::Inherit => (),
+                Override::Set(values) => {
+                    if values.iter().any(|v| !field.values.contains(v)) {
+                        field.conflict = Some(format!("{label} 的 Git 操作未知或超出上层限制"))
+                    }
+                    field.values.retain(|v| values.contains(v));
+                }
+                Override::Clear | Override::Disable => {
+                    field.values.clear();
+                    field.disabled |= *item == Override::Disable
+                }
+                Override::Use(_) => field.conflict = Some("授权不能由提供方赋予".into()),
+            }
+        }
+        self.fields.insert("git.actions".into(), field);
+    }
+
     /// 逐层求交集。权限不是普通覆盖字段，越权请求即使被后层遮住也不可发布。
     fn permissions(&mut self, ceiling: &[Operation], layers: &[(&str, Option<&Layer>)]) {
         self.allowed = ceiling.iter().copied().collect();

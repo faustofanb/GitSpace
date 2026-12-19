@@ -251,3 +251,45 @@ fn unknown_manager_never_selects_installer_from_lock() -> Result<(), String> {
     assert!(!disabled.conflicted() && disabled.installer.is_none());
     Ok(())
 }
+
+/// 预览权限逐层求交集，恢复继承不能撤销上级禁令。
+#[test]
+fn git_actions_cannot_expand_the_upper_bound() -> Result<(), String> {
+    let mut policy = Policy::default();
+    let key = "git.actions";
+    policy
+        .preset
+        .insert(key.into(), set(&["fetch", "branch.switch", "push"]));
+    policy
+        .workspace
+        .insert(key.into(), set(&["fetch", "branch.switch"]));
+    policy
+        .repositories
+        .insert("web".into(), [(key.into(), set(&["fetch"]))].into());
+    let inherited = policy.resolve(
+        "web",
+        &web(),
+        Some(&[(key.into(), Override::Inherit)].into()),
+        LIMIT,
+    )?;
+    assert_eq!(inherited.fields[key].values, ["fetch"]);
+    assert_eq!(inherited.fields[key].trace.len(), 5);
+    for value in [
+        set(&["push"]),
+        set(&["unknown"]),
+        Override::Use("custom".into()),
+    ] {
+        let rules = policy.resolve("web", &web(), Some(&[(key.into(), value)].into()), LIMIT)?;
+        assert!(rules.fields[key].conflict.is_some());
+        assert!(!rules.fields[key].values.contains(&"push".to_owned()));
+    }
+    for value in [Override::Disable, Override::Clear] {
+        let rules = policy.resolve("web", &web(), Some(&[(key.into(), value)].into()), LIMIT)?;
+        assert!(rules.fields[key].values.is_empty());
+    }
+    let mut provider = installer("grant");
+    provider.field = key.into();
+    policy.providers.push(provider);
+    assert!(policy.validate().is_err());
+    Ok(())
+}

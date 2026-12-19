@@ -1,5 +1,6 @@
 //! 本地只读扫描与新版登记。业务目录仅用于检查直属候选和白名单证据。
 
+mod history;
 mod registry;
 use gitspace_application::RuleReader;
 use gitspace_application::{Catalog, WorkspaceReader};

@@ -108,8 +108,9 @@ fn fixed_path(pattern: &str, repo: &str) -> Option<PathBuf> {
 }
 
 /// 只接收明确的分支短名。拒绝参数、表达式和缩写引用，真实存在性由 Git 复核。
-fn branch_name(name: &str) -> bool {
+pub fn branch_name(name: &str) -> bool {
     !name.is_empty()
+        && !name.chars().any(char::is_control)
         && !name.starts_with('-')
         && !name.starts_with("refs/")
         && !matches!(name, "@" | "HEAD")
@@ -126,7 +127,7 @@ impl Effective {
     /// 按字段校验基数和值域。失败保留用户原值，便于显示具体阻因。
     pub(super) fn validate_values(&mut self, repo: &str) {
         for (key, r) in &mut self.fields {
-            if r.conflict.is_some() || key == "permissions" {
+            if r.conflict.is_some() || matches!(key.as_str(), "permissions" | "git.actions") {
                 continue;
             }
             let Some(value) = r.values.first() else {
