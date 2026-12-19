@@ -9,11 +9,13 @@ pub(super) struct Panel {
     selected: Option<Target>,
     replies: bool,
     issue: Option<String>,
+    coverage: Option<String>,
 }
 /// 新建监听和刷新列表均从同一后台调度返回。
 pub(super) enum Reply {
     List(WorkspaceKey, io::Result<Vec<Target>>),
     Started(Server),
+    Coverage(Target, String),
 }
 
 impl WorkspacePreview {
@@ -45,6 +47,7 @@ impl WorkspacePreview {
                     list,
                     replies: false,
                     issue,
+                    coverage: None,
                 });
                 self.board = None;
                 self.ops = None;
@@ -54,6 +57,13 @@ impl WorkspacePreview {
             }
             Reply::Started(s) if self.session.catalog.active == Some(s.scope().workspace) => {
                 self.servers.push(s)
+            }
+            Reply::Coverage(t, s) => {
+                if let Some(p) = &mut self.mcp
+                    && p.selected.as_ref() == Some(&t)
+                {
+                    p.coverage = Some(s)
+                }
             }
             _ => {}
         }
@@ -216,6 +226,42 @@ impl WorkspacePreview {
                     ),
             );
         }
+        if let Some(target) = &p.selected {
+            let target = target.clone();
+            list = list.child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .child(
+                        Button::new("graph-coverage")
+                            .small()
+                            .ghost()
+                            .label("核对独立索引")
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                let Some(profile) = &v.session.profile else {
+                                    return;
+                                };
+                                let entry = profile.workspace.clone();
+                                let target = target.clone();
+                                if let Some(p) = &mut v.mcp {
+                                    p.coverage = None
+                                }
+                                v.run("核对任务树索引", None, w, cx, move |db| {
+                                    let summary = db.coverage(&entry, &target)?;
+                                    Ok(Outcome::Mcp(Box::new(Reply::Coverage(target, summary))))
+                                })
+                            })),
+                    )
+                    .child(shell::text(
+                        "graph-current",
+                        p.coverage
+                            .clone()
+                            .unwrap_or_else(|| "仅查本树，不构建或同步索引".into()),
+                    )),
+            );
+        }
         if let Some(issue) = &p.issue {
             list = list.child(shell::feedback(issue.clone(), true, cx))
         } else if p.list.is_empty() {
@@ -237,6 +283,7 @@ impl WorkspacePreview {
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(p) = &mut v.mcp {
                             p.selected = p.list.get(i).cloned();
+                            p.coverage = None;
                             p.replies = false;
                             cx.notify()
                         }

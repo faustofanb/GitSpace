@@ -1,4 +1,5 @@
 //! 每个桌面授权只关联一仓一轮。原文、策略、审阅和写锁全部使用本机既有入口。
+mod index;
 mod transport;
 use super::LocalRegistry;
 use crate::{LocalWorkspace, VaultStatus};
@@ -124,6 +125,11 @@ impl Current {
     fn run(&self, name: &str, args: &Value, replies: bool) -> Response {
         let page = &self.page;
         let arg = |k| argument(args, k).map_err(|_| "INVALID_PARAMS");
+        if name == "codegraph" {
+            return self
+                .lookup(Some(arg("symbol")?))
+                .map_err(|_| "INDEX_OR_TREE_UNAVAILABLE");
+        }
         match name {
             "request" => {
                 return Ok(

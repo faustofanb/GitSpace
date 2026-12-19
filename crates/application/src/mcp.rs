@@ -1,4 +1,5 @@
 //! 仅处理本地 MCP 的协议和上下文。连接身份、策略上限由服务端交给本会话。
+pub mod index;
 use crate::{invalid, policy::Fingerprint};
 use gitspace_domain::WorkspaceKey;
 use serde::Serialize;
@@ -56,6 +57,13 @@ const fn tool(
 }
 
 const TOOLS: &[Tool] = &[
+    tool(
+        "codegraph",
+        "按实树检索符号、调用方与下游。索引有缺口时仅回查源码",
+        &["symbol"],
+        true,
+        false,
+    ),
     tool(
         "scope",
         "查看桌面授权的单个目标和绑定摘要",
