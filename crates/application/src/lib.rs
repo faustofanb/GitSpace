@@ -6,6 +6,7 @@ pub mod editor;
 pub mod history;
 pub mod jobs;
 pub mod policy;
+pub mod remote;
 pub mod review;
 pub mod rounds;
 pub mod services;

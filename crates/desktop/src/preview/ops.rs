@@ -1,4 +1,5 @@
 //! 运维视图按本区已确认研发需求分组。预览、执行和日志定位都保留原任务树身份。
+mod remote;
 pub(super) mod services;
 use super::*;
 use gitspace_application::{
@@ -15,14 +16,24 @@ use gpui_kit::component::input::{Editor, EditorState};
 
 /// 一条需求下的图和最近执行记录。
 struct Group {
+    pipelines: Vec<gitspace_application::remote::Row>,
+    remote_issues: Vec<String>,
     board: Board,
     result: Report,
+}
+
+/// 三个视图共用同一需求过滤与返回位置。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Jobs,
+    Services,
+    Pipelines,
 }
 
 /// 本区任务和当前选择。展开日志不影响左侧筛选。
 pub(super) struct Ops {
     live: Vec<gitspace_application::services::View>,
-    show_services: bool,
+    mode: Mode,
     key: WorkspaceKey,
     groups: Vec<Group>,
     manual: bool,
@@ -34,6 +45,7 @@ pub(super) struct Ops {
 
 /// 定位返回只读文本，关闭浮层即可回到原筛选与滚动位置。
 pub(super) enum Reply {
+    Provider(Box<gitspace_workspace::Invocation>),
     Preview(Box<gitspace_application::services::Launch>),
     Sent(String),
 
@@ -82,7 +94,29 @@ impl Ops {
                         result.records.insert(name.clone(), r);
                     }
                 }
-                groups.push(Group { board, result });
+                let mut pipelines = vec![];
+                let mut remote_issues = vec![];
+                if let Some(project) = &page.document.project {
+                    for assignment in &project.repositories {
+                        if board
+                            .roots
+                            .get(&assignment.repo)
+                            .is_some_and(|root| !root.has_pipelines)
+                        {
+                            continue;
+                        }
+                        match port.pipelines(page.clone(), &assignment.repo) {
+                            Ok(rows) => pipelines.extend(rows),
+                            Err(e) => remote_issues.push(format!("{} · {e}", assignment.repo)),
+                        }
+                    }
+                }
+                groups.push(Group {
+                    board,
+                    result,
+                    pipelines,
+                    remote_issues,
+                });
             }
         }
         let current = groups
@@ -92,7 +126,7 @@ impl Ops {
         Ok(Reply::Loaded(Ops {
             key,
             live: db.services(key)?,
-            show_services: false,
+            mode: Mode::Jobs,
             groups,
             manual,
             current,
@@ -142,6 +176,7 @@ impl WorkspacePreview {
     /// 运行期间禁止跨区提交，取消仍等到后台回收子进程后再开放操作。
     pub(super) fn show_ops(&mut self, response: Reply, w: &mut Window, cx: &mut Context<Self>) {
         match response {
+            Reply::Provider(call) => self.ask_remote(*call, w, cx),
             Reply::Preview(plan) => self.confirm_launch(*plan, w, cx),
             Reply::Sent(id) => {
                 self.console.clear(&id, w, cx);
@@ -150,7 +185,7 @@ impl WorkspacePreview {
                 if let Some(old) = &self.ops
                     && old.key == ops.key
                 {
-                    ops.show_services = old.show_services;
+                    ops.mode = old.mode;
                     ops.selected = old.selected.clone().filter(|(i, id)| {
                         ops.groups.get(*i).is_some_and(|g| {
                             g.board.graph.contains_key(id)
@@ -450,25 +485,23 @@ impl WorkspacePreview {
             .flex_1()
             .child(
                 shell::toolbar(cx)
-                    .child(
-                        shell::pill("jobs-mode", "任务".into(), !ops.show_services)
-                            .disabled(busy)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                if let Some(p) = &mut v.ops {
-                                    p.show_services = false;
-                                    cx.notify()
-                                }
-                            })),
-                    )
-                    .child(
-                        shell::pill("services-mode", "服务与终端".into(), ops.show_services)
-                            .disabled(busy)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                if let Some(p) = &mut v.ops {
-                                    p.show_services = true;
-                                    cx.notify()
-                                }
-                            })),
+                    .children(
+                        [
+                            ("jobs-mode", "任务", Mode::Jobs),
+                            ("services-mode", "服务与终端", Mode::Services),
+                            ("remote-mode", "流水线", Mode::Pipelines),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, mode)| {
+                            shell::pill(id, label.into(), ops.mode == mode)
+                                .disabled(busy)
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if let Some(p) = &mut v.ops {
+                                        p.mode = mode;
+                                        cx.notify()
+                                    }
+                                }))
+                        }),
                     )
                     .child(div().flex_1())
                     .when(ops.running.is_some(), |bar| {
@@ -519,7 +552,10 @@ impl WorkspacePreview {
                     ),
             )
             .child(filter);
-        if ops.show_services {
+        if ops.mode == Mode::Pipelines {
+            return self.pipeline_body(ops, main, cx);
+        }
+        if ops.mode == Mode::Services {
             return self.service_body(ops, main, cx);
         }
         main = if ops.groups.is_empty() {

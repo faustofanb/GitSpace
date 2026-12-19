@@ -148,6 +148,7 @@ impl Effective {
                         | "delivery.private"
                 ) || key.starts_with("job.")
                     || key.starts_with("needs.")
+                    || key.starts_with("pipeline.")
                     || key.starts_with("service.")
                     || key.starts_with("terminal.")
                     || key.starts_with("port.")
@@ -183,6 +184,7 @@ impl Effective {
                         .values
                         .iter()
                         .all(|s| crate::services::endpoint(s).is_some()),
+                    _ if key.starts_with("pipeline.") => crate::remote::valid(&r.values),
                     "delivery.targets" => {
                         r.values.iter().all(|s| branch_name(s))
                             && r.values

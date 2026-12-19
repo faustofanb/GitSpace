@@ -40,7 +40,7 @@ impl Console {
                         .await;
                     let Ok(work) = owner.update(cx, |v, _| {
                         let p = v.ops.as_ref()?;
-                        if !p.show_services || v.busy() {
+                        if p.mode != Mode::Services || v.busy() {
                             return None;
                         }
                         let db = v.registry.as_ref().ok()?.clone();

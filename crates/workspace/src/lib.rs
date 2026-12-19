@@ -11,6 +11,7 @@ use gitspace_domain::{
 };
 pub use registry::LocalRegistry;
 pub use registry::documents::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
+pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
 use serde::Deserialize;
 use std::{

@@ -96,6 +96,10 @@ pub enum Operation {
     Test,
     /// 产物打包。
     Package,
+    /// 远端只读查询。
+    Pipeline,
+    /// 单次流水线触发。
+    Trigger,
     /// 受管本地服务。
     Service,
     /// 本人交互终端。
@@ -114,6 +118,8 @@ impl Operation {
             Self::Check => "check",
             Self::Test => "test",
             Self::Package => "package",
+            Self::Pipeline => "pipeline",
+            Self::Trigger => "trigger",
             Self::Service => "service",
             Self::Terminal => "terminal",
         }
@@ -202,6 +208,7 @@ fn field_supported(key: &str) -> bool {
         .or_else(|| key.strip_prefix("base."))
         .or_else(|| key.strip_prefix("job."))
         .or_else(|| key.strip_prefix("needs."))
+        .or_else(|| key.strip_prefix("pipeline."))
         .or_else(|| key.strip_prefix("service."))
         .or_else(|| key.strip_prefix("terminal."))
         .or_else(|| key.strip_prefix("port."))

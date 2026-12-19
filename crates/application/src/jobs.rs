@@ -101,6 +101,8 @@ pub struct Record {
 /// 已核对的仓和命令输入。
 #[derive(Clone, Debug, Serialize)]
 pub struct Root {
+    /// 没有远端规则时省去额外仓状态读取。
+    pub has_pipelines: bool,
     /// 该仓依条件装配的进程声明。
     pub services: Vec<gitspace_domain::services::Spec>,
     /// 原检出绑定。
@@ -151,6 +153,11 @@ pub fn inspect(
     let cwd = data.root.join(&tree.checkout.relative_path);
     Ok((
         Root {
+            has_pipelines: row
+                .proposed
+                .fields
+                .keys()
+                .any(|k| k.starts_with("pipeline.")),
             services: gitspace_domain::services::specs(repo, &row.proposed).map_err(invalid)?,
             binding: tree,
             cwd,

@@ -22,6 +22,8 @@ const LIMIT: &[Operation] = &[
     Operation::Check,
     Operation::Test,
     Operation::Package,
+    Operation::Pipeline,
+    Operation::Trigger,
     Operation::Service,
     Operation::Terminal,
 ];
