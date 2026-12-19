@@ -183,6 +183,7 @@ mod tests {
             attempt: Some(Uuid::new_v4()),
             targets: [("stable".into(), Target::default())].into(),
             evidence: vec![Evidence {
+                execution: None,
                 input: "input".into(),
                 attempt: Uuid::new_v4(),
                 kind: ResultKind::Human,

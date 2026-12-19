@@ -42,6 +42,19 @@ impl WorkspacePreview {
         let repo = p.repo.clone();
         let head = shell::toolbar(cx)
             .child(shell::title("验收与交付"))
+            .when(self.verification.is_some(), |bar| {
+                bar.child(
+                    Button::new("cancel-validation")
+                        .small()
+                        .outline()
+                        .label("中止")
+                        .on_click(cx.listener(|v, _, _, _| {
+                            if let Some(port) = &v.verification {
+                                port.cancel()
+                            }
+                        })),
+                )
+            })
             .child(
                 shell::tool("refresh-flow", "refresh-cw", "重新核对工作树和目标")
                     .disabled(busy)
@@ -127,6 +140,7 @@ impl WorkspacePreview {
                                         v.board.as_mut().and_then(|b| b.review.as_mut())
                                     {
                                         p.repo = repo.clone();
+                                        p.execution.clear();
                                         p.filter = None;
                                         cx.notify()
                                     }
@@ -193,6 +207,9 @@ impl WorkspacePreview {
                 }
                 for (i, block) in r.blockers.iter().enumerate() {
                     body = body.child(shell::field(10 + i, "阻因", block.clone(), cx))
+                }
+                if !p.execution.is_empty() {
+                    body = body.child(shell::field(45, "本次执行", p.execution.join(" · "), cx))
                 }
                 let read_only = busy || r.ledger.finish.is_some();
                 body = body.child(match p.tab {
@@ -266,8 +283,104 @@ fn validation(
         }
     };
     content = content.child(actions);
+    if !r.rules.environment.is_empty() {
+        content = content.child(shell::field(
+            112,
+            "环境标识",
+            r.rules.environment.clone(),
+            cx,
+        ));
+    }
+    for remote in [false, true] {
+        let missing = r.validation.missing(&r.rules, remote);
+        if !missing.is_empty() {
+            content = content.child(shell::field(
+                if remote { 114 } else { 113 },
+                if remote {
+                    "结案前待核实"
+                } else {
+                    "验收前待核实"
+                },
+                missing.join("、"),
+                cx,
+            ))
+        }
+    }
+    for (i, (key, check)) in r.validation.checks.iter().enumerate() {
+        let mut row = h_flex().gap_1().child(shell::text(
+            ("result", i),
+            format!("{key} · {}", check.description),
+        ));
+        if let Some(name) = key.strip_prefix("job.")
+            && board.state == "review"
+        {
+            let name = name.to_string();
+            row = row.child(
+                Button::new(("run-verify", i))
+                    .small()
+                    .outline()
+                    .label("预览运行")
+                    .disabled(locked || !r.valid())
+                    .on_click(cx.listener(move |v, _, w, cx| v.preview_verification(&name, w, cx))),
+            );
+            if let Some((id, _)) = check.execution {
+                let used = r.ledger.evidence.iter().any(|e| {
+                    e.execution
+                        .as_ref()
+                        .is_some_and(|(k, u)| k == key && *u == id)
+                });
+                row = row.child(act(
+                    ("adopt", i),
+                    if used { "已采用" } else { "采用收据" },
+                    Event::Adopt(key.clone(), id),
+                    locked || !r.valid() || used,
+                    cx,
+                ));
+            }
+        }
+        content = content.child(row);
+    }
+    for (i, suite) in r.validation.history.iter().enumerate() {
+        let files = suite
+            .paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let commits = suite
+            .tests
+            .iter()
+            .map(|oid| {
+                format!(
+                    "{} {}",
+                    oid.as_str(),
+                    if suite.carried.contains(oid) {
+                        "可达"
+                    } else {
+                        "本轮缺失"
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        content = content.child(shell::field(
+            3000 + i,
+            "历史测试 · 须重验",
+            format!(
+                "第 {} 轮 · {commits} · {files} {}",
+                suite.round,
+                suite.issue.as_deref().unwrap_or_default()
+            ),
+            cx,
+        ))
+    }
     for (i, e) in r.ledger.evidence.iter().rev().enumerate() {
-        let current = r.valid() && Some(e.attempt) == r.ledger.attempt && e.input == r.input;
+        let current = r.valid()
+            && Some(e.attempt) == r.ledger.attempt
+            && e.input == r.input
+            && e.execution
+                .as_ref()
+                .is_none_or(|(key, id)| r.validation.import(key, *id).is_ok());
         content = content.child(shell::field(
             120 + i,
             if current {

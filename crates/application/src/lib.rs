@@ -11,6 +11,7 @@ pub mod review;
 pub mod rounds;
 pub mod services;
 pub mod trees;
+pub mod validation;
 pub mod work;
 
 use gitspace_domain::discovery::{RULE_FILES, RuleSource};

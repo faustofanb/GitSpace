@@ -103,6 +103,9 @@ impl Launch {
             return Err(invalid("命令未获授权或端口规则已变化"));
         }
         let (root, _) = jobs::inspect(port, page.clone(), &spec.repo)?;
+        if root.protected && spec.terminal {
+            return Err(invalid("暂存内容受保护，禁止新开交互终端"));
+        }
         if !root.ready {
             return Err(invalid("请先完成任务树的初始化"));
         }

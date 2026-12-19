@@ -296,7 +296,17 @@ impl WorkspacePreview {
                 return;
             }
         };
-        let plan = plan.retry(&group.result.records);
+        self.confirm_jobs(Some(i), plan.retry(&group.result.records), w, cx);
+    }
+
+    /// 需求内送验与运维使用相同命令核准入口。
+    pub(super) fn confirm_jobs(
+        &self,
+        i: Option<usize>,
+        plan: Plan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let owner = cx.weak_entity();
         let board = plan.board();
         let mut lines = vec![];
@@ -335,7 +345,7 @@ impl WorkspacePreview {
                 .footer(DialogFooter::new().child(Button::new("back").small().label("取消").on_click(|_,w,cx|w.close_dialog(cx)))
                     .child(Button::new("run").small().primary().label("批准本次执行").on_click(move|_,w,cx|{
                         w.close_dialog(cx);
-                        let _=owner.update(cx,|v,cx|v.run_jobs(i,p.clone(),w,cx));
+                        let _=owner.update(cx,|v,cx|if let Some(index)=i{v.run_jobs(index,p.clone(),w,cx)}else{v.run_verification(p.clone(),w,cx)});
                     })))
         });
     }

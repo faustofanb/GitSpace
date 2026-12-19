@@ -75,6 +75,9 @@ impl Location {
 /// 收据不记录命令、环境或原始 stdout。定位另需核实输入和收据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
+    /// 已送验的内容和环境，未送验的历史命令不能借用当前批次。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<crate::validation::Proof>,
     /// 测试层的实际数量，不从退出码推定。
     #[serde(default)]
     pub tests: Option<Counts>,
@@ -101,6 +104,10 @@ pub struct Record {
 /// 已核对的仓和命令输入。
 #[derive(Clone, Debug, Serialize)]
 pub struct Root {
+    /// 已送验且当前内容仍一致时才产生可采信的批次。
+    pub proof: Option<crate::validation::Proof>,
+    /// 受保护的检出不能接受交互输入。
+    pub protected: bool,
     /// 没有远端规则时省去额外仓状态读取。
     pub has_pipelines: bool,
     /// 该仓依条件装配的进程声明。
@@ -146,13 +153,31 @@ pub fn inspect(
         return Err(invalid("配置已变化或任务已经收尾"));
     }
     let h = port.history(&tree.checkout, None, 1)?;
-    if h.status.operation.is_some() || !port.book(&task)?.protected.is_empty() {
+    let protected = !port.book(&task)?.protected.is_empty()
+        || h.status
+            .changes
+            .iter()
+            .any(|c| c.side == gitspace_domain::history::Side::Index);
+    let proof = if ready {
+        crate::validation::capture(port, page.clone(), repo, &tree, &row.config, &row.proposed)?
+    } else {
+        None
+    };
+    if h.status.operation.is_some() || protected && proof.is_none() {
         return Err(invalid("存在 Git 操作或审阅保护，禁止回写型任务"));
     }
-    let input = Fingerprint::of(&(&tree, &row.config, &h.oid, port.command_input(&tree)?))?;
+    let input = Fingerprint::of(&(
+        &tree,
+        &row.config,
+        &h.oid,
+        port.command_input(&tree)?,
+        &proof,
+    ))?;
     let cwd = data.root.join(&tree.checkout.relative_path);
     Ok((
         Root {
+            proof,
+            protected,
             has_pipelines: row
                 .proposed
                 .fields

@@ -4,8 +4,9 @@ use crate::{
     documents::{DocumentStore, Page, WritePlan},
     invalid,
     policy::Fingerprint,
-    review::{self, ReviewPort, Stamp},
+    review::{self, Stamp},
     trees::task_for,
+    validation::{self, Results, Validation},
     work::{self, Action, Decision},
 };
 use gitspace_domain::{
@@ -51,6 +52,8 @@ pub struct Observed {
 /// 每仓独立，一格冲突不阻止其他格预览。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Row {
+    /// 当前任务和远端层次化证据及历史测试来源。
+    pub validation: Validation,
     /// 任务身份。
     pub task: Task,
     /// 原始绑定，移除后保留历史。
@@ -79,7 +82,7 @@ impl Row {
     }
     /// 提交不能由仅编译或零用例结果放行。
     pub fn passed(&self) -> bool {
-        self.valid() && self.ledger.passed(&self.rules)
+        self.valid() && self.validation.accepted(&self.ledger, &self.rules)
     }
     /// 同一次核对中每个来源只在一栏出现一次。
     pub fn status(&self, name: &str, oid: &Oid) -> Status {
@@ -111,7 +114,7 @@ pub struct Board {
 }
 
 /// 跨仓读和单仓副作用共用审阅端口。
-pub trait DeliveryPort: ReviewPort {
+pub trait DeliveryPort: Results {
     /// 只读查询本轮和选定的目标。removed 只能来自旧收据。
     fn observe(
         &self,
@@ -183,14 +186,7 @@ pub fn inspect(port: &impl DeliveryPort, page: Arc<Page>) -> io::Result<Board> {
             {
                 return Err(invalid("取证期间任务发生变化，请重读"));
             }
-            let input = Fingerprint::of(&(
-                &tree,
-                &settings.config,
-                &actual.index,
-                &doc.title,
-                page.body(),
-            ))?
-            .0;
+            let input = validation::fingerprint(&page, &tree, &settings.config, &actual.index)?;
             let blockers = r.blockers();
             (
                 Some(r.facts.stamp),
@@ -207,21 +203,21 @@ pub fn inspect(port: &impl DeliveryPort, page: Arc<Page>) -> io::Result<Board> {
         {
             blockers.push("清理后保留的分支或身份发生变化".into())
         }
-        rows.insert(
-            repo.clone(),
-            Row {
-                task,
-                tree,
-                rules,
-                review,
-                approvals,
-                changes,
-                blockers,
-                input,
-                actual,
-                ledger,
-            },
-        );
+        let mut row = Row {
+            validation: Validation::default(),
+            task,
+            tree,
+            rules,
+            review,
+            approvals,
+            changes,
+            blockers,
+            input,
+            actual,
+            ledger,
+        };
+        row.validation = validation::inspect(port, &page, &row, &settings.proposed)?;
+        rows.insert(repo.clone(), row);
     }
     Ok(Board {
         key: doc.key.clone(),
@@ -241,6 +237,8 @@ pub enum Event {
     Submit,
     /// 记录通过、打回或未验证证据。
     Record(ResultKind, String),
+    /// 按真实任务 ID 和操作号采用收据。
+    Adopt(String, Uuid),
     /// 单轨提交。
     Commit(Track, String, String),
     /// 外部提交由人工核实来源。
@@ -272,6 +270,7 @@ impl Event {
             Self::Submit => "送验",
             Self::Record(ResultKind::Failed, _) => "打回实施",
             Self::Record(..) => "记录验收",
+            Self::Adopt(..) => "采用本轮任务结果",
             Self::Commit(Track::Tests, ..) => "提交测试",
             Self::Commit(..) => "提交业务",
             Self::Account(..) => "核对外部提交",
@@ -452,7 +451,17 @@ impl Plan {
                 "{cmd:?}\n将操作主目录，选边会覆盖当前冲突文件，中止会放弃本次解决结果。继续或优选可能运行钩子 {}",
                 r.actual.hooks[0].display()
             ),
-            None => format!("{:?} · 仅条件保存主记录与决定", self.event),
+            None => match &self.event {
+                Event::Adopt(key, _) => format!(
+                    "{} · 采用工具收据，仍须独立核对人工验收",
+                    r.validation
+                        .checks
+                        .get(key)
+                        .map(|c| c.description.as_str())
+                        .unwrap_or_default()
+                ),
+                _ => format!("{:?} · 仅条件保存主记录与决定", self.event),
+            },
         };
         format!("{scope}\n{detail}\n版本 {}", self.digest.0)
     }

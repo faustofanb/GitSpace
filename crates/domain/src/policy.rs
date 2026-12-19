@@ -194,6 +194,8 @@ fn field_supported(key: &str) -> bool {
             | "init.link"
             | "init.command"
             | "review.snapshot_bytes"
+            | "delivery.requires"
+            | "delivery.environment"
             | "delivery.targets"
             | "delivery.tests"
             | "delivery.private"

@@ -37,16 +37,24 @@ impl LocalRegistry {
     }
 
     /// 工作区、建树收据和图 ID 共同确定最近一次执行。
-    fn result_path(&self, root: &Root, id: &str) -> io::Result<PathBuf> {
-        let folder = self.folder(root.binding.checkout.repo.workspace);
+    fn result_path(&self, tree: &gitspace_domain::trees::Binding, id: &str) -> io::Result<PathBuf> {
+        let folder = self.folder(tree.checkout.repo.workspace);
         require_directory(&folder)?;
-        let key = Fingerprint::of(&(root.binding.receipt, id))?;
+        let key = Fingerprint::of(&(tree.receipt, id))?;
         Ok(folder.join(format!("job-{}.json", key.0)))
     }
     /// 历史收据必须仍指向同一树。输入差异由展示及门禁分别判断。
     pub fn job_record(&self, root: &Root, id: &str) -> io::Result<Option<Record>> {
-        match read_json::<Record>(&self.result_path(root, id)?) {
-            Ok(r) if r.tree == root.binding.receipt && r.id == id => Ok(Some(r)),
+        self.tree_job(&root.binding, id)
+    }
+    /// 清理后仍可按建树收据复查最后一份证据。
+    pub(super) fn tree_job(
+        &self,
+        tree: &gitspace_domain::trees::Binding,
+        id: &str,
+    ) -> io::Result<Option<Record>> {
+        match read_json::<Record>(&self.result_path(tree, id)?) {
+            Ok(r) if r.tree == tree.receipt && r.id == id => Ok(Some(r)),
             Ok(_) => Err(io::Error::other("任务收据身份不符")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -68,7 +76,11 @@ impl LocalRegistry {
         }
         let mut updated = record.clone();
         updated.state = State::Failed("人工核对后结束，未证明通过".into());
-        write_json(&self.result_path(root, &record.id)?, &updated, true)
+        write_json(
+            &self.result_path(&root.binding, &record.id)?,
+            &updated,
+            true,
+        )
     }
 }
 
@@ -150,7 +162,7 @@ impl LocalWorkspace {
             Ok(())
         };
         check()?;
-        let path = self.registry.result_path(root, id)?;
+        let path = self.registry.result_path(&root.binding, id)?;
         if self
             .registry
             .job_record(root, id)?
@@ -159,6 +171,7 @@ impl LocalWorkspace {
             return Err(io::Error::other("上一次执行结果未核对，禁止重跑"));
         }
         let mut record = Record {
+            proof: root.proof.clone(),
             tests: None,
             operation: plan.operation(),
             id: id.into(),

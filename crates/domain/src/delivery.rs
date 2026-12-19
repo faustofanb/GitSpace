@@ -62,6 +62,9 @@ impl ResultKind {
 /// 只保存操作者给出的范围、证据与验证输入的版本。日志正文不复制进主记录。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
+    /// 由工具导入时保留节点与实际执行号，旧人工记录不增加字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<(String, Uuid)>,
     /// 语义索引、绑定、配置与原文的组合。
     pub input: String,
     /// 所在送验批次。
@@ -183,6 +186,10 @@ pub struct Candidate {
 /// 由四级来源解析的业务规则。安全性校验不受预设放宽。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Rules {
+    /// 显式要求通过的本地和远端节点。
+    pub required: Vec<String>,
+    /// 仅使用脱敏环境标识。
+    pub environment: String,
     /// 配置所需目标。额外目标由操作者添加。
     pub targets: Vec<String>,
     /// 建议归测试的路径段。
@@ -241,6 +248,8 @@ impl Rules {
         };
         let scalar = |key: &str| get(key).into_iter().next().unwrap_or_default();
         Self {
+            required: get("delivery.requires"),
+            environment: scalar("delivery.environment"),
             targets: get("delivery.targets"),
             tests: get("delivery.tests"),
             private: get("delivery.private"),
@@ -627,6 +636,7 @@ mod tests {
             (ResultKind::Tests(5), true),
         ] {
             l.evidence.push(Evidence {
+                execution: None,
                 input: l.input.clone(),
                 attempt,
                 kind,
@@ -713,6 +723,51 @@ mod tests {
         assert_eq!(r.split(&[c.clone()], Track::Business)?.len(), 2);
         c.previous = Some("tests/old".into());
         assert!(r.split(&[c], Track::Business).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod validation_rules {
+    use super::*;
+    use crate::{
+        discovery::{Evidence, Override},
+        policy::Policy,
+    };
+    /// 仓级环境和需求必选项各自继承，清空只影响本需求。
+    #[test]
+    fn validation_rules_follow_layers() -> Result<(), String> {
+        let mut p = Policy::default();
+        p.workspace.insert(
+            "delivery.requires".into(),
+            Override::Set(vec!["job.unit".into(), "health.cd".into()]),
+        );
+        p.repositories.insert(
+            "a".into(),
+            [(
+                "delivery.environment".into(),
+                Override::Set(vec!["qa".into()]),
+            )]
+            .into(),
+        );
+        let cfg = p.resolve("a", &Evidence::default(), None, &[])?;
+        assert!(!cfg.conflicted());
+        let rules = Rules::resolve(&cfg);
+        assert_eq!(rules.environment, "qa");
+        assert_eq!(rules.required, ["job.unit", "health.cd"]);
+        let layer = [("delivery.requires".into(), Override::Clear)].into();
+        let cleared = Rules::resolve(&p.resolve("a", &Evidence::default(), Some(&layer), &[])?);
+        assert_eq!(cleared.environment, "qa");
+        assert!(cleared.required.is_empty());
+        let bad = [(
+            "delivery.requires".into(),
+            Override::Set(vec!["unknown.action".into()]),
+        )]
+        .into();
+        assert!(
+            p.resolve("a", &Evidence::default(), Some(&bad), &[])?
+                .conflicted()
+        );
         Ok(())
     }
 }

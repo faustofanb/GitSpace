@@ -90,17 +90,29 @@ fn invoke(mut cmd: Command, record: &Record) -> io::Result<(Option<ResultSet>, b
 
 impl LocalRegistry {
     /// 同一建树收据和规则名各有独立的未结请求，不将配置改变当成解除占用。
-    fn pipeline_path(&self, row: &Row) -> io::Result<PathBuf> {
-        let id = Fingerprint::of(&(row.tree.receipt, &row.adapter.id))?;
+    fn pipeline_path(
+        &self,
+        tree: &gitspace_domain::trees::Binding,
+        id: &str,
+    ) -> io::Result<PathBuf> {
+        let id = Fingerprint::of(&(tree.receipt, id))?;
         Ok(self
-            .folder(row.page.document.key.workspace)
+            .folder(tree.checkout.repo.workspace)
             .join(format!("pipeline-{}.json", id.0)))
     }
     /// 只读最近一次持久化结果，绝不在打开界面时隐式触发远端 CLI。
     pub fn pipeline_record(&self, row: &Row) -> io::Result<Option<Record>> {
-        match read_json::<Record>(&self.pipeline_path(row)?) {
+        self.tree_pipeline(&row.tree, &row.adapter.id)
+    }
+    /// 按原绑定读取，不主动调用 CLI。
+    pub(super) fn tree_pipeline(
+        &self,
+        tree: &gitspace_domain::trees::Binding,
+        id: &str,
+    ) -> io::Result<Option<Record>> {
+        match read_json::<Record>(&self.pipeline_path(tree, id)?) {
             Ok(r)
-                if r.tree == row.tree.receipt
+                if r.tree == tree.receipt
                     && r.result.as_ref().is_none_or(|v| v.matches(&r.input)) =>
             {
                 Ok(Some(r))
@@ -172,7 +184,7 @@ impl LocalWorkspace {
         if path != call.program || digest != call.digest {
             return Err(io::Error::other("CLI 程序已改变"));
         }
-        let latest = self.registry.pipeline_path(row)?;
+        let latest = self.registry.pipeline_path(&row.tree, &row.adapter.id)?;
         let mut record = call.plan.record().clone();
         let history = self
             .registry

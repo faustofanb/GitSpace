@@ -10,6 +10,7 @@ pub(crate) mod review;
 mod rounds;
 mod services;
 pub(crate) mod trees;
+mod validation;
 
 use gitspace_application::{Catalog, Registration, Registry, WorkspaceRef};
 use gitspace_domain::{WorkspaceKey, discovery::DiscoveryConfig};

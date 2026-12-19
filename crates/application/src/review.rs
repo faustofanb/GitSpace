@@ -289,6 +289,8 @@ impl Edit {
 
 /// 持久化和索引发布所需的最小端口。
 pub trait ReviewPort: TreePort {
+    /// 索引内容不含文件系统缓存信息，供送验和命令重检共用。
+    fn semantic_index(&self, tree: &Binding) -> io::Result<Fingerprint>;
     /// 每次都从实际任务树和基线重读。
     fn facts(&self, tree: &Binding, policy: &Fingerprint) -> io::Result<Facts>;
     /// 读取两侧，不把行号当字节偏移。

@@ -51,6 +51,7 @@ fn snapshot(vault: LocalVault) -> io::Result<Snapshot> {
 
 /// 应用结果须先通过窗口序号核对。已写入后的刷新失败不能当作可重复提交的失败。
 pub(super) enum Response {
+    Verify(Box<gitspace_application::jobs::Plan>),
     NoVault,
     Ask(VaultPlan, PathBuf),
     Loaded(Snapshot, bool),
@@ -471,6 +472,7 @@ impl WorkspacePreview {
                     window.focus(&self.focus, cx)
                 }
             }
+            Response::Verify(plan) => self.confirm_jobs(None, *plan, window, cx),
             Response::DeliveryPlan(plan) => self.confirm_delivery(*plan, window, cx),
             Response::Delivered(snapshot, panel, message) => {
                 if let Some(b) = &mut self.board {

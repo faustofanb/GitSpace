@@ -20,6 +20,7 @@ enum Data {
 /// 小屏和宽屏使用同一行选择和目标筛选。
 pub(in crate::preview) struct Panel {
     data: Data,
+    execution: Vec<String>,
     repo: String,
     tab: Tab,
     filter: Option<(String, Status)>,
@@ -42,6 +43,7 @@ impl Panel {
         };
         Ok(Self {
             data,
+            execution: vec![],
             repo,
             tab,
             filter: None,
@@ -52,7 +54,7 @@ impl Panel {
         match &self.data {
             Data::Resume(id) => format!("待补写 · {id} · 不会重做 Git 动作"),
             Data::Ready(b) => format!(
-                "{} · {} · {} 仓 · 仅核对本地交付，未推送、构建或部署",
+                "{} · {} · {} 仓 · 本地验证与远端结果分层核对",
                 b.key.id,
                 self.repo,
                 b.rows.len()
@@ -312,4 +314,71 @@ fn cancel() -> Button {
         .small()
         .label("返回")
         .on_click(|_, w, cx| w.close_dialog(cx))
+}
+
+impl WorkspacePreview {
+    /// 由当前分工和所选任务直接构建依赖闭包，不切换一级页面。
+    fn preview_verification(&mut self, name: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(board) = &self.board else { return };
+        let (Some(page), Some(Review::Delivery(panel))) = (board.page().cloned(), &board.review)
+        else {
+            return;
+        };
+        let repo = panel.repo.clone();
+        let id = format!("{repo}::{name}");
+        let catalog = self.session.catalog.clone();
+        self.run("读取本轮验证输入", None, w, cx, move |db| {
+            let port = LocalWorkspace::new(db.clone(), catalog);
+            let manual = db.manual(page.document.key.workspace)?;
+            let graph = gitspace_application::jobs::Board::load(&port, page, manual)?;
+            if graph
+                .roots
+                .get(&repo)
+                .and_then(|r| r.proof.as_ref())
+                .is_none()
+            {
+                return Err(io::Error::other("当前送验批次已失效或有审阅阻因"));
+            }
+            let plan = graph.plan(BTreeSet::from([id]))?;
+            let mut prior = BTreeMap::new();
+            for id in plan.order() {
+                let root = &graph.roots[&graph.graph[id].repo];
+                if let Some(r) = db.job_record(root, id)? {
+                    prior.insert(id.clone(), r);
+                }
+            }
+            Ok(Response::Verify(Box::new(plan.retry(&prior))).outcome())
+        });
+    }
+
+    /// 取得命令结果后重建交付面板，用户仍需明确采用本轮收据。
+    pub(in crate::preview) fn run_verification(
+        &mut self,
+        plan: gitspace_application::jobs::Plan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let (Ok(db), Some(Review::Delivery(panel))) = (
+            &self.registry,
+            self.board.as_ref().and_then(|b| b.review.as_ref()),
+        ) else {
+            return;
+        };
+        let repo = panel.repo.clone();
+        let port = LocalWorkspace::new(db.clone(), self.session.catalog.clone());
+        self.verification = Some(port.clone());
+        self.run("验证当前送验版本", None, w, cx, move |_| {
+            let result = port.execute_jobs(&plan)?;
+            let mut p = Panel::read(&port, plan.board().page.clone(), repo, Tab::Validation)?;
+            p.execution = result
+                .states
+                .iter()
+                .map(|(name, state)| format!("{name} · {}", state.label()))
+                .collect();
+            Ok(Response::Review(Review::Delivery(Box::new(p))).outcome())
+        });
+    }
 }

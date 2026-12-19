@@ -210,6 +210,11 @@ impl LocalWorkspace {
 }
 
 impl ReviewPort for LocalWorkspace {
+    /// 取得已绑定索引的规范条目，不能把缓存时间戳当作代码变动。
+    fn semantic_index(&self, tree: &Binding) -> io::Result<Fingerprint> {
+        let root = self.checkout_root(&tree.checkout)?;
+        git::entries(&root, None).map(|v| Fingerprint::bytes(&v))
+    }
     /// 只比较同一物理仓的其他受管任务，旧版或其他工作区不参与重叠提示。
     fn facts(&self, tree: &Binding, policy: &Fingerprint) -> io::Result<Facts> {
         let task = tree

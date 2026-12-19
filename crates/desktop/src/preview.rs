@@ -88,6 +88,7 @@ pub(super) struct WorkspacePreview {
     board: Option<work::Board>,
     ops: Option<ops::Ops>,
     console: ops::services::Console,
+    verification: Option<LocalWorkspace>,
     desk: Option<documents::Desk>,
     git: Option<git::GitPage>,
     policy: Option<policy::PolicyPage>,
@@ -112,6 +113,7 @@ impl WorkspacePreview {
             board: None,
             ops: None,
             console: Default::default(),
+            verification: None,
             desk: None,
             git: None,
             policy: None,
@@ -192,6 +194,7 @@ impl WorkspacePreview {
                         return;
                     }
                     view.busy = None;
+                    view.verification = None;
                     if let Some(p) = &mut view.ops {
                         p.running = None;
                     }

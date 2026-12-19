@@ -61,6 +61,13 @@ fn classified(r: &Row) -> io::Result<()> {
 fn finished(row: &Row) -> io::Result<()> {
     validated(row)?;
     classified(row)?;
+    let missing = row.validation.missing(&row.rules, true);
+    if !missing.is_empty() {
+        return Err(invalid(format!(
+            "远端交付依据不足 · {}",
+            missing.join("、")
+        )));
+    }
     if row.ledger.targets.is_empty() && row.ledger.local_only.is_none() {
         return Err(invalid("请添加交付目标或明确仅本地交付的依据"));
     }
@@ -195,6 +202,28 @@ impl Plan {
                 }
                 state = "review".into();
             }
+            ("review", Event::Adopt(key, operation)) => {
+                if !r.valid() {
+                    return Err(invalid("验收批次已变化"));
+                }
+                let attempt = ledger.attempt.ok_or_else(|| invalid("缺少送验批次"))?;
+                if ledger.evidence.iter().any(|e| {
+                    e.execution
+                        .as_ref()
+                        .is_some_and(|(k, id)| k == key && id == operation)
+                }) {
+                    return Err(invalid("已使用这份工具收据"));
+                }
+                let (kind, description) = r.validation.import(key, *operation)?;
+                ledger.evidence.push(Evidence {
+                    execution: Some((key.clone(), *operation)),
+                    kind,
+                    attempt,
+                    input: ledger.input.clone(),
+                    detail: description,
+                });
+                detail = kind.label();
+            }
             ("review", Event::Record(kind, description)) => {
                 let attempt = ledger.attempt.ok_or_else(|| invalid("缺少送验批次"))?;
                 if *kind == ResultKind::Failed {
@@ -204,6 +233,7 @@ impl Plan {
                     return Err(invalid("验证输入已变，请打回并重新送验"));
                 }
                 ledger.evidence.push(Evidence {
+                    execution: None,
                     kind: *kind,
                     attempt,
                     input: ledger.input.clone(),
@@ -427,7 +457,7 @@ impl Plan {
             && board
                 .rows
                 .iter()
-                .all(|(k, r)| r.valid() && flow.repos[k].passed(&r.rules));
+                .all(|(k, r)| r.valid() && r.validation.accepted(&flow.repos[k], &r.rules));
         let change = Update {
             flow,
             state,

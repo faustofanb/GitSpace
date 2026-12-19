@@ -143,6 +143,7 @@ impl Effective {
                         | "init.command"
                         | "init.copy"
                         | "init.link"
+                        | "delivery.requires"
                         | "delivery.targets"
                         | "delivery.tests"
                         | "delivery.private"
@@ -185,6 +186,14 @@ impl Effective {
                         .iter()
                         .all(|s| crate::services::endpoint(s).is_some()),
                     _ if key.starts_with("pipeline.") => crate::remote::valid(&r.values),
+                    "delivery.requires" => r.values.iter().all(|v| {
+                        v.split_once('.').is_some_and(|(layer, id)| {
+                            matches!(
+                                layer,
+                                "job" | "pipeline" | "artifact" | "deployment" | "health"
+                            ) && valid_id(id)
+                        })
+                    }),
                     "delivery.targets" => {
                         r.values.iter().all(|s| branch_name(s))
                             && r.values
