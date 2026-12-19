@@ -1,0 +1,470 @@
+//! 应用单测只用受控快照。记录实际提交给持久化端口的对象。
+
+use super::*;
+use crate::policy::{
+    Activation, Audit, Fingerprint, Inputs, PolicyStore, Source, confirm_policy, preview_policy,
+};
+use gitspace_domain::{DirectoryIdentity, Head, Observation, Repository, RepositoryState};
+use gitspace_domain::{
+    discovery::Override,
+    policy::{Pack, Policy},
+};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+/// 先认主仓的公共目录占用，指针本身和别名均不可重复登记。
+#[test]
+fn joint_identity_and_linked_marker() -> io::Result<()> {
+    let mut reader = customer("/甲", false);
+    let mut duplicate = reader.0.entries[2].clone();
+    duplicate.relative_path = "mirror".into();
+    reader.0.entries.push(duplicate);
+    if let RepositoryState::Independent(repo) = &mut reader.0.entries[2].state {
+        repo.occupied.push(gitspace_domain::Occupancy {
+            path: "/甲/old".into(),
+            head: Some(Head::Branch("已占用".into())),
+            locked: true,
+            prunable: false,
+        });
+    }
+    let result = preview_workspace(&reader, Path::new("/甲"))?;
+    assert_eq!(result.independent_count(), 3);
+    assert!(
+        result
+            .entries
+            .iter()
+            .any(|r| matches!(r.state, RepositoryState::Linked(_)))
+    );
+    assert!(
+        result
+            .entries
+            .iter()
+            .any(|r| matches!(r.state, RepositoryState::Duplicate(_)))
+    );
+    Ok(())
+}
+
+/// 模拟每个区独立文件与全局活动指针。
+#[derive(Default)]
+struct Memory {
+    catalog: RefCell<Catalog>,
+    profiles: RefCell<BTreeMap<WorkspaceKey, Registration>>,
+    draft: RefCell<Policy>,
+    audits: RefCell<Vec<Audit>>,
+}
+
+impl PolicyStore for Memory {
+    /// 在内存中区分写前的已生效值与候选。
+    fn inputs(&self, _: WorkspaceKey, source: Source) -> io::Result<Inputs> {
+        let active = Policy::default();
+        let candidate = if source == Source::Draft {
+            self.draft.borrow().clone()
+        } else {
+            active.clone()
+        };
+        Ok(Inputs {
+            version: None,
+            revision: Fingerprint::of(&candidate)?,
+            active,
+            candidate,
+        })
+    }
+
+    /// 记录实际通过确认门禁的调用。
+    fn activate(&self, change: Activation<'_>) -> io::Result<()> {
+        self.audits.borrow_mut().push(change.audit().clone());
+        Ok(())
+    }
+}
+
+impl Registry for Memory {
+    /// 模拟重新启动时加载的索引。
+    fn load(&self) -> io::Result<Catalog> {
+        Ok(self.catalog.borrow().clone())
+    }
+
+    /// 只能按指定登记身份取回仓库。
+    fn read(&self, entry: &WorkspaceRef) -> io::Result<Registration> {
+        self.profiles
+            .borrow()
+            .get(&entry.key)
+            .cloned()
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    /// 模拟磁盘比较并交换，过期写入不能覆盖另一窗口的选择。
+    fn publish(
+        &self,
+        before: &Catalog,
+        after: &Catalog,
+        change: Option<&Registration>,
+    ) -> io::Result<()> {
+        if *before != *self.catalog.borrow() {
+            return Err(io::Error::other("版本已变化"));
+        }
+        if let Some(profile) = change {
+            self.profiles
+                .borrow_mut()
+                .insert(profile.workspace.key, profile.clone());
+        }
+        self.catalog.replace(after.clone());
+        Ok(())
+    }
+}
+
+/// 指定测试根目录和仓，只供单元用例使用。
+#[derive(Clone)]
+struct Reader(Preview);
+impl WorkspaceReader for Reader {
+    /// 返回固定的下一次扫描，允许测试模拟外部更换路径。
+    fn inspect(&self, _: &Path) -> io::Result<Preview> {
+        Ok(self.0.clone())
+    }
+}
+
+/// 构造零脚本、零外部依赖的独立仓和指针。
+fn customer(path: &str, root_git: bool) -> Reader {
+    let dir = |path| DirectoryIdentity {
+        path,
+        inode: 1,
+        created: None,
+    };
+    let root = dir(PathBuf::from(path));
+    let mut entries = vec![Observation {
+        relative_path: "old".into(),
+        state: RepositoryState::Indirect,
+    }];
+    for name in ["web", "backend", "设备", "."] {
+        if name == "." && !root_git {
+            continue;
+        }
+        let git_dir = root.path.join(name).join(".git");
+        entries.push(Observation {
+            relative_path: name.into(),
+            state: RepositoryState::Independent(Box::new(Repository {
+                common: dir(git_dir.clone()),
+                git_dir,
+                head: Head::Branch("开发/示例".into()),
+                oid: None,
+                remotes: vec![],
+                occupied: vec![],
+                evidence: Default::default(),
+            })),
+        });
+    }
+    Reader(Preview {
+        root,
+        entries,
+        config: Default::default(),
+    })
+}
+
+/// 空输入不能隐式选当前目录，结果稳定排序。
+#[test]
+fn validates_and_orders_preview() -> io::Result<()> {
+    let reader = customer("/甲", false);
+    assert!(
+        matches!(preview_workspace(&reader,Path::new("")),Err(e) if e.kind()==io::ErrorKind::InvalidInput)
+    );
+    let result = preview_workspace(&reader, Path::new("/甲"))?;
+    assert_eq!(result.entries[0].relative_path, Path::new("backend"));
+    assert_eq!(result.independent_count(), 3);
+    Ok(())
+}
+
+/// 准备、取消、空勾选、混入挂载均不发布，登记后只保留三仓。
+#[test]
+fn requires_explicit_selection_and_confirmation() -> io::Result<()> {
+    let db = Memory::default();
+    let reader = customer("/甲", true);
+    let catalog = db.load()?;
+    let preview = preview_workspace(&reader, Path::new("/甲"))?;
+    assert_eq!(preview.independent_count(), 4);
+    for names in [vec![], vec!["backend", "old"], vec!["../backend"]] {
+        assert!(
+            prepare_registration(
+                &db,
+                &catalog,
+                &preview,
+                &names.into_iter().map(PathBuf::from).collect()
+            )
+            .is_err()
+        );
+    }
+    let choice = ["backend", "web", "设备"].map(PathBuf::from).into();
+    let plan = prepare_registration(&db, &catalog, &preview, &choice)?;
+    assert!(restore(&db)?.profile.is_none());
+    assert!(db.profiles.borrow().is_empty());
+    confirm_registration(&db, &reader, plan)?;
+    let Some(saved) = restore(&db)?.profile else {
+        return Err(io::Error::other("未登记"));
+    };
+    assert_eq!(saved.paths(), choice);
+    Ok(())
+}
+
+/// 两个工作区都有 backend，重启与切换都以工作区身份隔离。
+#[test]
+fn isolated_switch_and_restart() -> io::Result<()> {
+    let db = Memory::default();
+    let mut ids = Vec::new();
+    for (path, root_git) in [("/甲", true), ("/乙", false)] {
+        let reader = customer(path, root_git);
+        let plan = prepare_registration(&db, &db.load()?, &reader.0, &["backend".into()].into())?;
+        let session = confirm_registration(&db, &reader, plan)?;
+        ids.push(
+            session
+                .catalog
+                .active
+                .ok_or_else(|| io::Error::other("无当前区"))?,
+        );
+    }
+    assert_ne!(ids[0], ids[1]);
+    for i in [1, 0, 1] {
+        let catalog = db.load()?;
+        switch_workspace(&db, &catalog, ids[i])?;
+        let Some(saved) = restore(&db)?.profile else {
+            return Err(io::Error::other("无登记"));
+        };
+        assert_eq!(saved.repositories[0].repo.workspace, ids[i]);
+        assert_eq!(
+            saved.repositories[0].git_dir,
+            Path::new(["/甲", "/乙"][i]).join("backend/.git")
+        );
+    }
+    Ok(())
+}
+
+/// 确认前分支漂移、同路径换仓、预览被其他窗口抢先发布均拒绝。
+#[test]
+fn rejects_stale_confirmation() -> io::Result<()> {
+    let db = Memory::default();
+    let reader = customer("/甲", true);
+    let plan = || {
+        prepare_registration(
+            &db,
+            &Catalog::default(),
+            &reader.0,
+            &["backend".into()].into(),
+        )
+    };
+    let mut changed = reader.clone();
+    if let RepositoryState::Independent(repo) = &mut changed.0.entries[2].state {
+        repo.head = Head::Branch("别处".into());
+    }
+    assert!(confirm_registration(&db, &changed, plan()?).is_err());
+    changed.0.root.inode += 1;
+    assert!(confirm_registration(&db, &changed, plan()?).is_err());
+    assert!(db.profiles.borrow().is_empty());
+    let stale = plan()?;
+    confirm_registration(&db, &reader, plan()?)?;
+    assert!(confirm_registration(&db, &reader, stale).is_err());
+    Ok(())
+}
+
+/// 子仓再以另一工作区的根出现时，不能跨区共享同一物理仓。
+#[test]
+fn rejects_reusing_common_dir_in_another_workspace() -> io::Result<()> {
+    let db = Memory::default();
+    let reader = customer("/甲", false);
+    let plan = prepare_registration(&db, &db.load()?, &reader.0, &["backend".into()].into())?;
+    confirm_registration(&db, &reader, plan)?;
+    let other = customer("/甲/backend", true);
+    assert!(prepare_registration(&db, &db.load()?, &other.0, &[".".into()].into()).is_err());
+    let mut preview = other.0;
+    assert!(reconcile_candidates(&db, &db.load()?, &mut preview)?.is_empty());
+    assert!(
+        preview
+            .entries
+            .iter()
+            .any(|row| row.is_root() && matches!(row.state, RepositoryState::Unavailable(_)))
+    );
+    Ok(())
+}
+
+/// 分支变化不改变 checkout，目录被替换则不恢复勾选，错误不能抹掉历史选择。
+#[test]
+fn matches_checkout_on_rescan_and_rejects_replacements() -> io::Result<()> {
+    let db = Memory::default();
+    let mut reader = customer("/甲", true);
+    let selected = BTreeSet::from([PathBuf::from("backend")]);
+    let plan = prepare_registration(&db, &db.load()?, &reader.0, &selected)?;
+    let original = confirm_registration(&db, &reader, plan)?;
+    if let RepositoryState::Independent(repo) = &mut reader.0.entries[2].state {
+        repo.head = Head::Branch("新分支".into());
+    }
+    let previous = reconcile_candidates(&db, &original.catalog, &mut reader.0)?;
+    assert_eq!(previous, selected);
+    let plan = prepare_registration(&db, &original.catalog, &reader.0, &selected)?;
+    let updated = confirm_registration(&db, &reader, plan)?;
+    assert_eq!(original.catalog.active, updated.catalog.active);
+    assert_eq!(
+        original.profile.map(|p| p.repositories),
+        updated.profile.map(|p| p.repositories)
+    );
+    if let RepositoryState::Independent(repo) = &mut reader.0.entries[2].state {
+        repo.common.inode += 1;
+    }
+    assert!(prepare_registration(&db, &updated.catalog, &reader.0, &selected).is_err());
+    assert_eq!(
+        reconcile_candidates(&db, &updated.catalog, &mut reader.0)?,
+        selected
+    );
+    assert!(matches!(
+        reader.0.entries[2].state,
+        RepositoryState::Unavailable(_)
+    ));
+    assert_eq!(db.load()?, updated.catalog);
+    Ok(())
+}
+
+/// 预览之后配置差量改变或被选仓变为指针时，必须重新确认。
+#[test]
+fn rejects_configuration_and_marker_drift() -> io::Result<()> {
+    let db = Memory::default();
+    let reader = customer("/乙", false);
+    for change_config in [true, false] {
+        let mut changed = reader.clone();
+        if change_config {
+            changed.0.config.workspace.insert(
+                "tool.node".into(),
+                gitspace_domain::discovery::Override::Disable,
+            );
+        } else {
+            changed.0.entries[2].state = RepositoryState::Indirect;
+        }
+        let plan = prepare_registration(&db, &db.load()?, &reader.0, &["backend".into()].into())?;
+        assert!(confirm_registration(&db, &changed, plan).is_err());
+        assert!(db.profiles.borrow().is_empty());
+    }
+    Ok(())
+}
+
+/// 原登记损坏时切换失败，活动指针留在完好的工作区。
+#[test]
+fn invalid_switch_keeps_current_profile() -> io::Result<()> {
+    let db = Memory::default();
+    for name in ["/甲", "/乙"] {
+        let reader = customer(name, false);
+        let plan = prepare_registration(&db, &db.load()?, &reader.0, &["web".into()].into())?;
+        confirm_registration(&db, &reader, plan)?;
+    }
+    let catalog = db.load()?;
+    let missing = catalog.workspaces[0].key;
+    db.profiles.borrow_mut().remove(&missing);
+    assert!(switch_workspace(&db, &catalog, missing).is_err());
+    assert_eq!(restore(&db)?.catalog, catalog);
+    Ok(())
+}
+
+/// 沿用登记单测的仓和确认入口，只选两个独立仓。
+fn policy_fixture() -> io::Result<(Memory, Reader, Catalog)> {
+    let db = Memory::default();
+    let reader = customer("/甲", false);
+    let selected = ["backend", "web"].map(PathBuf::from).into();
+    let plan = prepare_registration(&db, &db.load()?, &reader.0, &selected)?;
+    let session = confirm_registration(&db, &reader, plan)?;
+    db.draft.borrow_mut().repositories.insert(
+        "web".into(),
+        [(
+            "sync.when".into(),
+            Override::Set(vec!["notify_only".into()]),
+        )]
+        .into(),
+    );
+    Ok((db, reader, session.catalog))
+}
+
+/// 同一份有效配置的两次预览稳定，只有显式接收的一个仓发生变化。
+#[test]
+fn policy_preview_is_read_only_and_local() -> io::Result<()> {
+    let (db, reader, catalog) = policy_fixture()?;
+    let current = preview_policy(&db, &reader, &catalog, Source::Active)?;
+    let preview = preview_policy(&db, &reader, &catalog, Source::Draft)?;
+    assert_eq!(
+        preview,
+        preview_policy(&db, &reader, &catalog, Source::Draft)?
+    );
+    assert_eq!(preview.affected(), 1);
+    assert_eq!(preview.repositories().len(), 2);
+    for (before, after) in current.repositories().iter().zip(preview.repositories()) {
+        assert_eq!(before.inputs, after.inputs);
+        assert_eq!(
+            before.config != after.config,
+            after.checkout.relative_path == Path::new("web")
+        );
+    }
+    assert!(!current.can_apply() && preview.can_apply());
+    assert!(confirm_policy(&db, &reader, current).is_err());
+    assert!(db.audits.borrow().is_empty());
+    let digest = preview.digest().clone();
+    let audit = confirm_policy(&db, &reader, preview)?;
+    assert_eq!(audit.plan, digest);
+    assert_eq!(*db.audits.borrow(), vec![audit]);
+    Ok(())
+}
+
+/// 草稿、活动身份、OID 及物理仓任一变化都使待确认摘要失效。
+#[test]
+fn changed_policy_inputs_cancel_activation() -> io::Result<()> {
+    for change in ["draft", "active", "oid", "checkout"] {
+        let (db, mut reader, catalog) = policy_fixture()?;
+        let preview = preview_policy(&db, &reader, &catalog, Source::Draft)?;
+        if let RepositoryState::Independent(repo) = &mut reader.0.entries[1].state {
+            match change {
+                "draft" => db.draft.borrow_mut().pack = Pack::Fixed,
+                "active" => *db.catalog.borrow_mut() = Catalog::default(),
+                "oid" => repo.oid = Some("1".repeat(40)),
+                _ => repo.common.inode += 1,
+            }
+        }
+        assert!(confirm_policy(&db, &reader, preview).is_err(), "{change}");
+        assert!(db.audits.borrow().is_empty());
+    }
+    Ok(())
+}
+
+/// 拒绝未登记目标和重复分配，外部工作树只作占用证据。
+#[test]
+fn fixed_paths_and_occupied_refs_are_not_claimed() -> io::Result<()> {
+    let (db, mut reader, catalog) = policy_fixture()?;
+    db.draft
+        .borrow_mut()
+        .repositories
+        .insert("设备".into(), Default::default());
+    assert!(preview_policy(&db, &reader, &catalog, Source::Draft).is_err());
+    {
+        let mut cfg = db.draft.borrow_mut();
+        cfg.repositories.remove("设备");
+        cfg.pack = Pack::Fixed;
+        cfg.workspace.insert(
+            "template.path".into(),
+            Override::Set(vec!["trees/same".into()]),
+        );
+    }
+    let plan = preview_policy(&db, &reader, &catalog, Source::Draft)?;
+    assert!(
+        plan.repositories()
+            .iter()
+            .all(|r| r.proposed.conflicted() && r.proposed.template.is_none())
+    );
+    assert!(confirm_policy(&db, &reader, plan).is_err());
+    assert!(db.audits.borrow().is_empty());
+    db.draft.borrow_mut().workspace.clear();
+    if let RepositoryState::Independent(repo) = &mut reader.0.entries[1].state {
+        repo.occupied.push(gitspace_domain::Occupancy {
+            path: "/甲/.worktrees/.templates/web".into(),
+            head: None,
+            locked: false,
+            prunable: true,
+        });
+    }
+    let plan = preview_policy(&db, &reader, &catalog, Source::Draft)?;
+    for row in plan.repositories() {
+        assert_eq!(
+            row.proposed.template.is_none(),
+            row.checkout.relative_path == Path::new("web")
+        );
+    }
+    Ok(())
+}

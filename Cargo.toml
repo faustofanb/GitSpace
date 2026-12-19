@@ -1,46 +1,44 @@
 [workspace]
 resolver = "3"
 members = [
-  "crates/gitspace-workspace",
-  "crates/gitspace-plugin-api",
-  "crates/gitspace-workflow",
-  "crates/gitspace-knowledge",
-  "crates/gitspace-codegraph",
-  "crates/gitspace-turns",
-  "crates/gitspace-review",
-  "crates/gitspace-mcp",
+    "crates/domain",
+    "crates/application",
+    "crates/git",
+    "crates/workspace",
+    "crates/desktop",
 ]
-exclude = [
-  "crates/gitspace-ext",
-  "crates/gitspace-app",
-  "upstream",
-]
+default-members = ["crates/desktop"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "AGPL-3.0-only"
-rust-version = "1.95.0"
+rust-version = "1.100"
+publish = false
 
 [workspace.dependencies]
-anyhow = "1"
-chrono = { version = "0.4", features = ["serde"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-tempfile = "3"
-thiserror = "2"
-toml = "0.8"
-uuid = { version = "1", features = ["v4", "serde"] }
-
-gitspace-workspace = { path = "crates/gitspace-workspace" }
-gitspace-plugin-api = { path = "crates/gitspace-plugin-api" }
-gitspace-workflow = { path = "crates/gitspace-workflow" }
-gitspace-knowledge = { path = "crates/gitspace-knowledge" }
-gitspace-codegraph = { path = "crates/gitspace-codegraph" }
-gitspace-turns = { path = "crates/gitspace-turns" }
-gitspace-review = { path = "crates/gitspace-review" }
+gitspace-domain = { path = "crates/domain" }
+gitspace-application = { path = "crates/application" }
+gitspace-git = { path = "crates/git" }
+gitspace-workspace = { path = "crates/workspace" }
+gpui-kit = "=1.0.0"
+dirs = "=6.0.0"
+libc = "=0.2.191"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.11.0"
+tempfile = "=3.27.0"
+uuid = { version = "=1.29.3", features = ["serde", "v4"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

@@ -1,130 +1,79 @@
-# GitSpace v2
+---
+title: GitSpace 项目入口
+tags: [GitSpace, engineering]
+---
 
-基于 **[GitComet](https://github.com/Auto-Explore/GitComet)（Rust + GPUI）** 构建的本地优先、双层插件化 **多仓 AI 工程工作区与 Git 客户端**，面向 **多项目 × 多仓 × 多工作树 × 海量需求分支 × AI 大代码量人工审阅 × 知识库与代码图谱** 全链路研发场景。
+# GitSpace
 
-## 代码索引与项目知识
+GitSpace 是面向个人的原生多仓研发工作台。以需求为首页，开发者在同一页完成选仓、审阅、返工、验收和逐目标优选。外部 AI 客户端负责发起任务，GitSpace 通过 MCP 提供上下文、工具和审批。
 
-当前代码索引、查调用和影响面分析统一用 **独立 CodeGraph**。使用 `codegraph` MCP 的 `codegraph_explore`，`projectPath` 指向当前工作树内的单个仓库。跨仓逐仓查询，源码复核接口与表。暂不使用 GitSpace 内置代码索引、派生系统画像或自动概览。详见 [代码索引选型](docs/代码索引选型.md)。
+**M1.1–M1.3 已实现工作区登记、切换和策略预览，待真实多仓和人工验收。** 在需求首页选择客户目录，预览根和非隐藏直属子目录的 Git 实况、工具候选、规则来源与工作树占用。勾选并确认后，应用只写本机新版登记。下次启动恢复最近使用的工作区及其勾选。需求建项、工作树写操作、服务与 MCP 尚未开放。
 
-GitSpace 管理需求、工作树、审阅和项目知识。采用 [项目文档规范](docs/项目文档规范.md)，业务行为、跨模块契约或关键决策变化时维护一篇需求说明，长期规则按业务主题复用，文档全文检索与代码索引独立。
+## 从这里开始
 
-## 核心特性
-
-### 1. AI 工作区（v2 四大核心模块，双层插件架构）
-- **需求与工作树引擎（`gitspace.workflow`，平滑替代 Praxis）**：
-  - 轻量本地 SQLite 账本（`~/.gitspace/workflow/<ws-id>-<hash>.db`），零仓库目录污染、彻底告别上百 MB 臃肿库；自动只读兼容并一键幂等导入历史 `.praxis/workspace.db`。
-  - 防冲突自动生成 `REQ-YYYYMMDD-NNN` 需求号，支持跨仓勾选子仓 → 预览目录/分支/风险 → 一键同步模板、创建隔离工作树、复制 `local_files` 并执行初始化脚本，同时支持状态机与人工验收流转。
-- **工作树与仓库终端 / 快捷命令执行**：
-  - 内置 GitComet 原生 GPU 终端（Alacritty）+ 可配置外部终端（默认自动识别 `cmux` / `Terminal`，支持路径选择）。
-  - 按子仓技术栈预置常用编译/启动命令（如 Java `mvn -B -T 4 clean install -DskipTests`、Web/UniApp `pnpm dev` / `pnpm build`），在「AI 工作区」提供内联命令执行栏与预设芯片，并在侧边栏、智能审阅、聚合工作台所有右键菜单中随时一键启动。
-- **知识库中心（`gitspace.knowledge`）** 用 SQLite FTS5 检索 `knowledge/` 和 `docs/`。支持中文搜索、分段读取、文档分页、按需求写入和关联，兼容 Obsidian 属性与双链文本。
-- **内置代码图谱（`gitspace.codegraph`）** 为实验插件，默认关闭。停用时隐藏相应 MCP 工具、提示和资源，拒绝旧客户端直接调用。原有索引保留。
-- **双层插件系统（`gitspace-plugin-api`）**：
-  - **Layer 1 内置模块化插件**：`gitspace.workflow`、`gitspace.knowledge`、`gitspace.codegraph`、`gitspace.ai-review`，均可在 UI 与配置中心按需开关。
-  - **Layer 2 第三方进程隔离插件**：自动扫描 `~/.gitspace/plugins/*/plugin.toml` 与 `<ws>/.gitspace/plugins/*/plugin.toml`，支持标准 `mcp-stdio`（按 `plugin.<id>.<tool>` 命名空间自动挂载至统一 MCP 网关）与 `hook-cli` 生命周期钩子（含 `fail_closed` 门禁），支持一键生成可运行示例插件并实时探测工具。
-
-### 2. 多仓聚合与跨仓智能审阅
-- **多仓聚合与全局快速切换**：自动发现同级聚合工作区（支持 `praxis.toml` 与普通多仓目录），标题栏、`⌥⌘W` 快捷键、底部状态栏、侧边栏与原生访达目录选择器随时 1 键切换。
-- **智能跨仓代码审阅（AI Review）**：
-  - 支持按需求项 / 工作树目录 / 分支规则聚合跨仓改动（规则可配置），左侧支持 **树形目录结构 + 压缩空目录平展显示** 与目录右键批量标记已审。
-  - 复用 GitComet 原生 `DiffPane`（Tree-sitter 语法高亮 + Difftastic 结构化对比 + 行内批注框），选中任意代码行自动展示提交人、提交时间与提交说明。
-- **Fork / IDEA 风格 Git 管理与历史条件筛选**：
-  - 仓库总览、分支置顶与条件显隐、前缀分组、工作树锁/修剪/清理、标签/远端管理、跨仓多条件提交搜索与发布状态矩阵。
-  - 原生提交历史图内置条件筛选条（时间范围、仅我提交、合并提交过滤、路径与提交信息检索）。
-- **AI 影子树轮次时间线**：基于隔离 `GIT_INDEX_FILE` + `git write-tree` 记录每轮 AI 增量 Diff 与安全单轮回滚，零污染 `HEAD` 与真实暂存区。
-
-#### 审阅同一需求下的多个仓库
-
-从「智能审阅」左上角选择仓库。文件树、审阅进度、差异和提交区跟随同一仓库，提交草稿按需求和工作树分开保存。
-
-- **未暂存**在上，显示工作区相对索引的修改。**已暂存**在下，显示索引相对 `HEAD` 的修改。部分暂存文件在两栏分别显示，审阅进度只计一次。
-- **已审暂存**成功后，按左侧可见顺序跳到本仓下一个未审文件。`J` 和 `K` 按相同顺序切换。点「清除」或在筛选框按 `Esc` 恢复筛选前的目录展开和滚动位置。
-- 遇到 `index.lock` 冲突时，单文件暂存和取消暂存会短暂重试。若仍失败，保留原审阅状态。先确认其他 Git 操作已结束，避免删除正在使用的锁。
-
-#### 提交后优选到推送分支
-
-在工作树提交后，点击智能审阅顶部或提交区的「优选到推送分支」。在 Fork 等客户端提交的内容也可点「刷新」重新读取。
-
-1. 核对各仓的任务分支、主仓当前分支、工作目录和远端跟踪分支。目标必须是项目清单中的上游模板或发布分支。未配置两类分支时，仅允许有远端跟踪的主仓分支。固定本地模板受到保护。
-2. 勾选待优选的提交，按仓点击「确认优选」。GitSpace 以任务基线或本地模板的分叉点划定范围，跳过已合入或补丁等价的提交，按原提交顺序应用。未提交改动不参与。
-3. 若目标有未提交改动、分支发生变化或存在未完成的 Git 操作，先处理再刷新。任务含合并提交时到分支管理中逐条核对。若优选中途冲突，请在对应目标工作树处理，先前成功的提交仍会保留。
-
-优选仅更新本地目标分支，推送由你另行操作。通过审阅区提交时，Git 钩子使用登录环境的命令搜索路径。钩子失败会显示错误并保留提交草稿。
-
-#### 配置和运行联调命令
-
-打开「联调命令」，用「预览各仓」核对工作树、完整命令和终端。只有点击对应的 ▶ 按钮才会执行。先在各仓完成编译安装，再按需启动服务。
-
-| 仓库 | 编译安装 | 运行 |
-| --- | --- | --- |
-| 含 `lamp-support/lamp-boot-server/pom.xml` 的 Maven 仓库 | `mvn -B -T 4 clean install -DskipTests -Dmaven.test.skip=true` | `java -jar ./lamp-support/lamp-boot-server/target/lamp-boot-server.jar` |
-| pnpm Web 或 UniApp | `pnpm install` | `pnpm dev` |
-
-点「配置」修改建议命令，或用「＋ 命令」添加自定义操作。保存后仅此工作空间的此仓库使用该预设。保留「编译安装」或「运行」名称可覆盖同名建议。目录留空时跟随当前需求工作树，相对路径从工作树根目录解析，绝对路径固定到指定目录。
-
-选中内置终端标签，点击工具栏的双向箭头将它移到独立窗口。关闭独立窗口或点击「收回」即可返回原会话。顶部仓库标签可从右键菜单移到新窗口。
-
-### 3. 本地统一 MCP 网关
-- 提供工作空间、分支治理、需求、知识库、跨仓审阅、影子树快照和提交前检查。实际工具、提示与资源清单由当前服务返回。
-- **硬安全边界**：MCP 永远不暴露 `git commit` / `push` / `reset --hard` / `discard` 等破坏性写操作，代码提交始终由人工在 GUI 确认。
-
-## 架构组成
-
-| Crate / 目录 | 职责 |
+|要做的事|入口|
 |---|---|
-| `crates/gitspace-workspace` | 解析 `praxis.toml` 与多仓配置；跨仓 `REQ` 聚合；三层分支治理；Fork/IDEA 风格仓库/分支/工作树/标签/远端管理；终端与命令预设持久化 |
-| `crates/gitspace-plugin-api` | 双层插件描述、`plugin.toml` 清单发现、进程隔离 `mcp-stdio` 代理与 `hook-cli` 生命周期钩子调度 |
-| `crates/gitspace-workflow` | 轻量 SQLite 需求与跨仓工作树契约引擎（防冲突 `REQ` ID、模板同步、工作树预览与创建、历史 Praxis 兼容与导入） |
-| `crates/gitspace-knowledge` | 工作空间 `knowledge/` & `docs/` 增量 SQLite FTS5 + 中文分词检索与 Markdown/Mermaid/SQL 预览 |
-| `crates/gitspace-codegraph` | 内置实验图谱，默认关闭。日常索引使用独立 CodeGraph |
-| `crates/gitspace-turns` | AI 每轮修改影子树快照引擎（隔离索引、增量 Diff、安全单轮回滚） |
-| `crates/gitspace-review` | 跨仓 `REQ` 聚合 Diff、风险分级与静态体检、已审指纹持久化、行间批注与 AI 交接包导出 |
-| `crates/gitspace-mcp` | 本地 MCP JSON-RPC 2.0（stdio）统一网关，按启用的插件提供工具、提示和资源 |
-| `crates/gitspace-ext` | 基于 `gitcomet-extension-api` 的编译期 GPUI 扩展（智能审阅、聚合工作台、AI 工作区、树形目录、快捷终端命令、配置中心、原创品牌资产） |
-| `crates/gitspace-app` | macOS 原生桌面可执行文件 `gitspace`（同二进制支持 `gitspace mcp` 子命令） |
-| `patches/` | 针对上游 GitComet 固定提交的精简定制补丁（全中文界面、历史图条件筛选条、选中行提交追溯条） |
+|确认产品边界、合成场景和首版范围|[需求规格](docs/01-需求规格.md)|
+|了解模块依赖、自动配置、工作流和 GeeTree 页面规范|[架构与交互设计](docs/02-架构与交互设计.md)|
+|按阶段推进并逐项验收|[实施与验收](docs/03-实施与验收.md)|
+|核对编码、数据、权限及验证约束|[项目规范](docs/04-项目规范.md) · [仓库协作约定](AGENTS.md)|
+|交给编码助手接续开发|[AI 提示词](docs/05-AI提示词.md) 中的甲组总提示词和当前工作包|
 
-## 快速开始
+## 本机使用
 
-### 1. 初始化上游 GitComet 并应用补丁
+在包含本文件与 `Cargo.toml` 的开发工作树根执行。需要 Git、rustup 和系统原生编译工具。工具链版本由 `rust-toolchain.toml` 固定，依赖由 `Cargo.lock` 固定。当前开发环境为 Apple Silicon macOS。其他平台尚未实测。首次构建需要相应工具链与依赖缓存，缺失时按本机配置下载。
 
-```bash
-chmod +x scripts/*.sh
-./scripts/setup-upstream.sh
+```sh
+cargo check-desktop
+cargo test-core
 ```
 
-### 2. 运行全量测试
+第一条命令仅检查桌面二进制和它依赖的包。第二条只运行四个非 UI 包的库单测。确认没有其他重任务后串行执行。若依赖已缓存，可在 Cargo 的子命令之前传 `--offline`。
 
-```bash
-cargo test --workspace
+**手动启动原生程序**，首次链接时间长于检查。首次启动不创建登记文件。已有登记时仅恢复所选客户的清单。点击「核对登记」或「配置预览」才重新读取 Git 实况。
+
+```sh
+cargo desktop
 ```
 
-### 3. 构建、打包与启动 macOS 桌面客户端
+若运行环境没有载入仓库级别名，等价入口为 `cargo run --locked -p gitspace-desktop --bin gitspace`。本项目不要求从旧仓复制工具链、设置个人绝对路径或运行旧版安装脚本。
 
-```bash
-./scripts/build-desktop.sh debug        # 或 release
-./scripts/package-macos-app.sh debug    # 生成 dist/GitSpace.app
-./scripts/run-desktop.sh /path/to/your/workspace
-```
+### 从选择目录到恢复登记
 
-### 4. 接入本地 MCP（DSH / Codex / Claude Code / Antigravity）
+1. 点「选择目录…」或按 `⌘O`，选择一个客户根。首次扫描不预选任何仓，根仓有 Git 时也需手动勾选。点击行查看详情，勾选框仅决定登记范围。
+2. 用 `⌘F` 搜仓名、分支或工具，用「可登记」「已选」核对范围。列表获焦后，上下键切行，空格勾选，回车展开详情。点规则文件可只读查看原文。工具候选不代表依赖已经安装。
+3. 点「登记 N」，在「确认保存工作区」核对完整根路径、登记和移出清单。点「返回核对」或按 Esc 不写盘。点「确认登记 N 仓」后重新核实所选对象。成功进入空需求首页。修改既有清单时，移出登记只改变新版本中的选择，仓及工作树原地保留。
+4. 在左上工作区菜单选「添加工作区…」登记另一客户。菜单按完整路径切换。重新启动后核对当前客户，按 `⌘R` 扫描并恢复身份相符的勾选。再次扫描会舍弃尚未保存的临时勾选。
+5. `⌘⇧D` 收放右栏，`⌘⇧L` 切换亮暗主题。导轨仅需求页已启用。查看 [[03-实施与验收#M1.1 与 M1.2 本轮记录|本轮验收记录]] 和 [人工走查](docs/03-实施与验收.md)。
 
-```json
-{
-  "mcpServers": {
-    "codegraph": { "command": "codegraph", "args": ["serve", "--mcp"] },
-    "gitspace": {
-      "command": "/path/to/GitSpace/scripts/run-mcp.sh",
-      "env": {
-        "GITSPACE_WORKSPACE_ROOT": "/path/to/your/workspaces"
-      }
-    }
-  }
-}
-```
+### 登记文件与可选配置
 
-GUI 与 MCP 默认共用 `~/Library/Application Support/GitSpace/gitspace.db`（亦可通过 `GITSPACE_DB_PATH` 指定）。
+macOS 默认根为 `~/Library/Application Support/GitSpace-Native-v1/`，由系统用户数据目录定位。全局 `index.json` 仅存切换身份、路径、快照版本及活动指针。各区的 `<workspace_uid>/<version>.json` 保存本次确认的 checkout。应用保留先前版本，新索引发布前失败的孤立版本不会自动启用。没有后台同步或旧版资料导入。
 
-## 许可协议
+每区可在其 `<workspace_uid>/discovery.json` 写入发现差量。首页右栏可复制路径，保存后点「核对登记」。未配置时使用通用预设。字段、示例和限制见 [[02-架构与交互设计#3.1.1 当前版本的发现配置|发现配置]]。索引或原身份不符时先核对路径、卷及原文件，再用「重新加载登记」。不要把未知旧目录改作新版数据目录。
 
-遵循与上游 [GitComet](https://github.com/Auto-Explore/GitComet) 一致的 **AGPL-3.0-only** 协议。
+### 预览和启用策略
+
+登记后在需求首页点「配置预览」。首次打开使用通用预设，点仓库行可查看实际分支、挂载方案、同步方式、安装器参数、权限上限和逐字段来源。未指定的引用会提示待选。预览和启用均不建树、不改 Git、不安装依赖。
+
+1. 复制列表下方的草稿路径，在本区的 `policy.json` 写入所需差量。最小示例为 `{"schema_version":1,"workspace":{"sync.when":{"set":["notify_only"]}}}`，将本区同步时机改为仅提醒。完整格式见 [[02-架构与交互设计#3.1.2 当前版本的策略配置|策略配置]] 和 [配置示例](docs/02-架构与交互设计.md)。
+2. 点「预览草稿」，检查每仓的原值、候选和受影响的计划。修正文件后按 `⌘R`。点「核对启用」再点「确认启用策略」才保存。草稿、仓身份、分支或有效版本变化都会使原计划失效。
+3. 回退时点「上一版」核对差异，再确认回退。应用会保留旧版本和草稿。要恢复通用预设也可以把草稿改为 `{"schema_version":1}` 后重新核对并启用。单独删除草稿不会改变生效版本。
+
+## 当前源码地图
+
+|包|现有职责|下一步|
+|---|---|---|
+|[gitspace-domain](crates/domain/src/lib.rs)|身份、预览、占用与[发现规则](crates/domain/src/discovery.rs)、[模板与同步策略](crates/domain/src/policy.rs)|需求与文档身份|
+|[gitspace-application](crates/application/src/lib.rs)|`WorkspaceReader`、`preview_workspace`、候选对账、确认登记、切换恢复及[策略复核](crates/application/src/policy.rs)|文档条件保存|
+|[gitspace-git](crates/git/src/lib.rs)|本地 HEAD、公共目录、远端名称和工作树注册|双向核对与分支角色|
+|[gitspace-workspace](crates/workspace/src/lib.rs)|`LocalWorkspace`、证据白名单、[新版登记](crates/workspace/src/registry.rs)和[配置版本与审计](crates/workspace/src/registry/policy.rs)|独立文档根与索引|
+|[gitspace-desktop](crates/desktop/src/main.rs)|[窗口与会话](crates/desktop/src/preview.rs)、[共享控件](crates/desktop/src/shell.rs)、[候选与详情](crates/desktop/src/repositories.rs)、[配置预览](crates/desktop/src/preview/policy.rs)|文档与需求建项|
+
+仅登记直属独立主仓。已核实仓的 Git 注册提供挂载、锁定和疑似失效证据。单独的 `.git` 文件无法证明归属，只显示间接标记。子目录软链、隐藏目录、裸仓、深层仓及无法无损表示的登记路径不在当前支持范围。应用不会沿指针探测旧树业务文件、接管、修剪、安装或运行脚本。
+
+## 接下来的目标
+
+**M1.4** 从本区独立的文档根和条件写入开始，接通同区双链、全文检索与索引重建。真实多仓集成、A22 的集成部分与 A26 人工验收仍待验证。
+
+真正的需求单页八步、并行任务上下文隔离与逐目标核对分别由 A23、A24、A25 验证。设计文档包括后续工作包，请以实施记录核对已交付范围。

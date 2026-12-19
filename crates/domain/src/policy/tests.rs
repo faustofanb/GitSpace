@@ -1,0 +1,253 @@
+//! A03 / A22。纯领域求值，不依赖文件系统或 Git。
+
+use super::*;
+const LIMIT: &[Operation] = &[Operation::Sync, Operation::Install, Operation::Mount];
+
+/// 构造一条列表差量。
+fn set(values: &[&str]) -> Override {
+    Override::Set(values.iter().map(|s| s.to_string()).collect())
+}
+
+/// 只有同时存在包清单与锁文件的仓命中预设安装器。
+fn web() -> Evidence {
+    Evidence {
+        features: ["package.json".into(), "pnpm-lock.yaml".into()].into(),
+        ..Evidence::default()
+    }
+}
+
+/// 自定义条件命中时即使优先级低也占据该能力。
+fn installer(id: &str) -> Provider {
+    Provider {
+        id: id.into(),
+        field: "installer".into(),
+        values: vec![id.into(), "--locked".into()],
+        requires: vec!["package.json".into()],
+        priority: -5,
+    }
+}
+
+/// 验证可选包、仅覆写单仓时机、替换、禁用与移除自定义实现。
+#[test]
+fn pack_and_local_installer_back_off_independently() -> Result<(), String> {
+    let mut cfg = Policy::default();
+    let plain = cfg.resolve("web", &web(), None, LIMIT)?;
+    assert_eq!(
+        plain.template.map(|t| t.placement),
+        Some(Placement::RefOnly)
+    );
+    assert_eq!(plain.installer, Some(vec!["pnpm".into(), "install".into()]));
+    cfg.pack = Pack::Fixed;
+    cfg.repositories.insert(
+        "web".into(),
+        [("sync.when".into(), set(&["notify_only"]))].into(),
+    );
+    cfg.providers.push(installer("custom"));
+    let client = cfg.resolve("web", &web(), None, LIMIT)?;
+    let other = cfg.resolve("api", &Evidence::default(), None, LIMIT)?;
+    assert_eq!(
+        client.template.map(|t| t.placement),
+        Some(Placement::FixedTree(".worktrees/.templates/web".into()))
+    );
+    assert_eq!(
+        client.sync,
+        Some(Sync {
+            when: Timing::NotifyOnly,
+            method: Method::Merge
+        })
+    );
+    assert_eq!(
+        other.sync,
+        Some(Sync {
+            when: Timing::BeforeCreate,
+            method: Method::Merge
+        })
+    );
+    assert!(other.installer.is_none());
+    assert_eq!(
+        client.installer,
+        Some(vec!["custom".into(), "--locked".into()])
+    );
+    assert!(
+        client.fields["installer"]
+            .trace
+            .iter()
+            .any(|s| s.contains("退让"))
+    );
+    for (op, disabled) in [
+        (Override::Disable, true),
+        (Override::Clear, false),
+        (set(&[]), false),
+    ] {
+        cfg.workspace.insert("installer".into(), op);
+        let result = cfg.resolve("web", &web(), None, LIMIT)?;
+        assert_eq!(result.fields["installer"].disabled, disabled);
+        assert!(result.installer.is_none());
+    }
+    cfg.workspace.clear();
+    cfg.providers.clear();
+    assert_eq!(
+        cfg.resolve("web", &web(), None, LIMIT)?.installer,
+        plain.installer
+    );
+    Ok(())
+}
+
+/// 同一角色跨四层覆盖，回退只撤销本层。需求不能重开被上层禁止的动作。
+#[test]
+fn four_levels_preserve_role_history_and_limits() -> Result<(), String> {
+    let mut cfg = Policy::default();
+    let key = "role.template";
+    cfg.preset.insert(key.into(), set(&["base"]));
+    cfg.workspace.insert(key.into(), set(&["team"]));
+    cfg.workspace.insert("permissions".into(), set(&["sync"]));
+    cfg.repositories
+        .insert("a".into(), [(key.into(), set(&["repo"]))].into());
+    for (op, expected) in [(set(&["任务/甲"]), "任务/甲"), (Override::Inherit, "repo")] {
+        let req = [
+            (key.into(), op),
+            ("permissions".into(), set(&["install", "sync"])),
+        ]
+        .into();
+        let result = cfg.resolve("a", &web(), Some(&req), LIMIT)?;
+        assert_eq!(result.fields[key].values, [expected]);
+        assert_eq!(result.fields[key].trace.len(), 4);
+        assert!(result.fields["permissions"].conflict.is_some());
+        assert_eq!(result.allowed, [Operation::Sync].into());
+        assert!(result.installer.is_none());
+    }
+    assert_eq!(
+        cfg.resolve("b", &web(), None, LIMIT)?.fields[key].values,
+        ["team"]
+    );
+    Ok(())
+}
+
+/// 平局、依赖缺失、互斥和循环只能阻断依赖项。指定实现不可缺失。
+#[test]
+fn ambiguous_and_cyclic_providers_fail_closed() -> Result<(), String> {
+    let mut cfg = Policy {
+        providers: vec![installer("one"), installer("two")],
+        ..Policy::default()
+    };
+    for _ in 0..2 {
+        let result = cfg.resolve("web", &web(), None, LIMIT)?;
+        assert!(result.conflicted() && result.installer.is_none() && result.sync.is_some());
+        cfg.providers.reverse();
+    }
+    cfg.workspace
+        .insert("installer".into(), Override::Use("one".into()));
+    assert!(cfg.resolve("web", &web(), None, LIMIT)?.installer.is_some());
+    assert!(
+        cfg.resolve("web", &Evidence::default(), None, LIMIT)?
+            .conflicted()
+    );
+    for (id, dep, conflict) in [
+        ("one", "role.missing", false),
+        ("one", "sync.when", true),
+        ("one", "installer", false),
+    ] {
+        let mut rule = Constraints::default();
+        if conflict {
+            rule.conflicts_with.insert(dep.into());
+        } else {
+            rule.depends_on.insert(dep.into());
+        }
+        cfg.constraints.insert(id.into(), rule);
+        let result = cfg.resolve("web", &web(), None, LIMIT)?;
+        assert!(result.conflicted() && result.installer.is_none());
+        assert_eq!(result.sync.is_none(), conflict);
+    }
+    cfg.constraints.clear();
+    cfg.workspace
+        .insert("base.upstream".into(), set(&["template"]));
+    let result = cfg.resolve("web", &web(), None, LIMIT)?;
+    assert!(result.fields["base.template"].conflict.is_some());
+    assert!(result.template.is_none() && result.sync.is_none() && result.installer.is_some());
+    Ok(())
+}
+
+/// 四种策略生成不同参数，不猜引用，不同步到同一分支。
+#[test]
+fn placement_and_methods_are_separate() -> Result<(), String> {
+    let mut cfg = Policy::default();
+    cfg.workspace
+        .insert("template.path".into(), set(&["trees/{repo}"]));
+    cfg.workspace
+        .insert("sync.method".into(), set(&["ff_only"]));
+    cfg.workspace.insert("sync.when".into(), set(&["per_plan"]));
+    for (id, expected) in [
+        ("primary", Placement::MainCheckout),
+        ("reference", Placement::RefOnly),
+        ("direct", Placement::Upstream),
+        ("fixed", Placement::FixedTree("trees/a".into())),
+    ] {
+        cfg.workspace
+            .insert("template.placement".into(), Override::Use(id.into()));
+        let r = cfg.resolve("a", &web(), None, LIMIT)?;
+        assert_eq!(r.template.map(|t| t.placement), Some(expected));
+        assert_eq!(
+            r.sync,
+            (id != "direct").then_some(Sync {
+                when: Timing::PerPlan,
+                method: Method::FastForward
+            })
+        );
+    }
+    cfg.workspace.insert("sync.method".into(), set(&["rebase"]));
+    assert!(cfg.resolve("a", &web(), None, LIMIT)?.sync.is_none());
+    let expanded = [Operation::Mount, Operation::Rebase, Operation::Sync];
+    assert!(cfg.resolve("a", &web(), None, &expanded)?.sync.is_some());
+    for k in ["role.template", "role.upstream"] {
+        cfg.workspace.insert(k.into(), set(&["shared"]));
+    }
+    assert!(cfg.resolve("a", &web(), None, &expanded)?.sync.is_none());
+    Ok(())
+}
+
+/// 禁止路径逃逸和危险引用，自定义实现不能掩盖原始包管理器冲突。
+#[test]
+fn invalid_inputs_cannot_supply_parameters() -> Result<(), String> {
+    let mut cfg = Policy {
+        pack: Pack::Fixed,
+        providers: vec![installer("custom")],
+        ..Policy::default()
+    };
+    let mut evidence = web();
+    evidence.features.insert("packageManager=npm".into());
+    for value in [
+        "../outside",
+        "/absolute",
+        "nested/.git/obj",
+        "a",
+        "{miss}",
+        "bad\\tree",
+    ] {
+        cfg.workspace.insert("template.path".into(), set(&[value]));
+        let r = cfg.resolve("a", &evidence, None, LIMIT)?;
+        assert!(r.template.is_none() && r.installer.is_none() && r.conflicted());
+    }
+    cfg.workspace.clear();
+    for name in ["--option", "refs/heads/exp", "a..b", "branch.lock", "@{1}"] {
+        cfg.workspace.insert("role.template".into(), set(&[name]));
+        let result = cfg.resolve("a", &web(), None, LIMIT)?;
+        assert!(result.fields["role.template"].conflict.is_some());
+        assert!(result.template.is_none() && result.sync.is_none() && result.installer.is_some());
+    }
+    Ok(())
+}
+
+/// 未知声明与已知锁同时出现时，不依赖本地化警告文本决定是否生成安装参数。
+#[test]
+fn unknown_manager_never_selects_installer_from_lock() -> Result<(), String> {
+    let mut evidence = web();
+    evidence.features.insert("packageManager=unknown".into());
+    let mut cfg = Policy::default();
+    let proposed = cfg.resolve("a", &evidence, None, LIMIT)?;
+    assert!(proposed.installer.is_none());
+    assert!(proposed.fields["installer"].conflict.is_some());
+    cfg.workspace.insert("installer".into(), Override::Disable);
+    let disabled = cfg.resolve("a", &evidence, None, LIMIT)?;
+    assert!(!disabled.conflicted() && disabled.installer.is_none());
+    Ok(())
+}

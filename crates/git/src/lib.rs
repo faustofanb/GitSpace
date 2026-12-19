@@ -1,0 +1,322 @@
+//! 系统 Git 只读适配器。每次调用固定目标目录，禁止向父仓回溯。
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use gitspace_domain::{Head, Occupancy};
+
+/// 通过独立仓读取的本地事实，无需访问远端或执行项目脚本。
+pub struct GitSnapshot {
+    /// 由 Git 报告的公共目录，交给文件适配器验证并规范化。
+    pub common_dir: PathBuf,
+    /// 主检出位置。
+    pub main: PathBuf,
+    /// 主检出的分支或游离对象。
+    pub head: Head,
+    /// 首次提交前为空。
+    pub oid: Option<String>,
+    /// 远端配置名，不含 URL。
+    pub remotes: Vec<String>,
+    /// 其余注册项只作占用展示。
+    pub occupied: Vec<Occupancy>,
+}
+
+/// 固定主检出位置后核对分支与注册，拒绝探测过程中发生的引用错位。
+pub fn inspect(root: &Path) -> io::Result<GitSnapshot> {
+    let common = query(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    if !common.status.success() {
+        return Err(io::Error::other("无法核对 Git 公共目录，请检查仓库权限"));
+    }
+    let common_dir = parse_path(common.stdout.strip_suffix(b"\n").unwrap_or(&common.stdout))?;
+    let head = read_head(root)?;
+    let trees = query(root, &["worktree", "list", "--porcelain", "-z"])?;
+    if !trees.status.success() {
+        return Err(io::Error::other(
+            "无法列出 Git 工作树，请核对本机 Git 版本和访问权限",
+        ));
+    }
+    let mut registrations = parse_worktrees(&trees.stdout)?.into_iter();
+    let (primary, oid) = registrations
+        .next()
+        .ok_or_else(|| io::Error::other("缺少 Git 主检出记录"))?;
+    if primary.head.as_ref() != Some(&head) {
+        return Err(io::Error::other("HEAD 与主检出注册不一致，请重新扫描"));
+    }
+    let names = query(
+        root,
+        &[
+            "config",
+            "--local",
+            "--no-includes",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^remote\..+\.url$",
+        ],
+    )?;
+    let remotes = match names.status.code() {
+        Some(0) => remote_names(&names.stdout)?,
+        Some(1) => vec![],
+        _ => return Err(io::Error::other("无法读取仓库的本地远端名称")),
+    };
+    Ok(GitSnapshot {
+        common_dir,
+        main: primary.path,
+        head,
+        oid,
+        remotes,
+        occupied: registrations.map(|(tree, _)| tree).collect(),
+    })
+}
+
+/// 从配置键提取名称。只接受 NUL 分隔的键，拒绝控制字符。
+fn remote_names(bytes: &[u8]) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for raw in bytes.split(|b| *b == 0).filter(|v| !v.is_empty()) {
+        let name = std::str::from_utf8(raw)
+            .ok()
+            .and_then(|k| k.strip_prefix("remote."))
+            .and_then(|k| k.strip_suffix(".url"))
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .ok_or_else(|| io::Error::other("远端名称无效"))?;
+        names.push(name.to_owned());
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// Unix 保留换行和非 UTF-8 字节，其他平台对无法解码的路径明确报错。
+fn parse_path(bytes: &[u8]) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    };
+    #[cfg(not(unix))]
+    let path = PathBuf::from(std::str::from_utf8(bytes).map_err(io::Error::other)?);
+    if !path.is_absolute() {
+        return Err(io::Error::other("Git 未返回绝对路径"));
+    }
+    Ok(path)
+}
+
+/// 按 porcelain -z 逐字段读取，绝不按空格拆路径，也不保留锁定原因等私有文本。
+fn parse_worktrees(bytes: &[u8]) -> io::Result<Vec<(Occupancy, Option<String>)>> {
+    let mut result = Vec::new();
+    let mut fields = bytes.split(|byte| *byte == 0);
+    while let Some(first) = fields.next() {
+        if first.is_empty() {
+            continue;
+        }
+        let path = parse_path(
+            first
+                .strip_prefix(b"worktree ")
+                .ok_or_else(|| io::Error::other("Git 工作树记录无路径"))?,
+        )?;
+        let mut tree = Occupancy {
+            path,
+            head: None,
+            locked: false,
+            prunable: false,
+        };
+        let mut oid = None;
+        let mut detached = false;
+        for field in fields.by_ref().take_while(|s| !s.is_empty()) {
+            if let Some(raw) = field.strip_prefix(b"HEAD ") {
+                if let Head::Detached(value) = parse_detached(raw)?
+                    && !value.bytes().all(|b| b == b'0')
+                {
+                    oid = Some(value);
+                }
+            } else if let Some(branch) = field.strip_prefix(b"branch ") {
+                tree.head = Some(parse_branch(branch)?);
+            } else if field == b"detached" {
+                detached = true;
+            } else if field == b"locked" || field.starts_with(b"locked ") {
+                tree.locked = true;
+            } else if field == b"prunable" || field.starts_with(b"prunable ") {
+                tree.prunable = true;
+            } else if field == b"bare" {
+                return Err(io::Error::other("裸仓不能用作检出目录"));
+            }
+        }
+        if detached {
+            tree.head = oid.clone().map(Head::Detached);
+        }
+        result.push((tree, oid));
+    }
+    Ok(result)
+}
+
+/// 查询已确认存在 .git 目录的候选仓。未创建首个提交时也能取得符号引用。
+pub fn read_head(root: &Path) -> io::Result<Head> {
+    let symbolic = query(root, &["symbolic-ref", "--quiet", "HEAD"])?;
+    match symbolic.status.code() {
+        Some(0) => parse_branch(&symbolic.stdout),
+        Some(1) => {
+            // symbolic-ref 的退出码 1 只表示非符号引用，仍需确认对象实际可达。
+            let detached = query(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+            if !detached.status.success() {
+                return Err(io::Error::other("无法核实游离 HEAD 对象"));
+            }
+            parse_detached(&detached.stdout)
+        }
+        _ => Err(io::Error::other("无法读取 HEAD，请核对仓库与访问权限")),
+    }
+}
+
+/// 仅允许适配器内部的固定参数。忽略调用进程注入的仓库上下文，避免读取别的客户。
+fn command(root: &Path, args: &[&str]) -> Command {
+    let mut git = Command::new("git");
+    // 不把 GUI 继承的仓库上下文或凭据传给 Git。排除相对搜索目录，不能误执行仓内同名文件。
+    git.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        let safe =
+            std::env::split_paths(&path).filter(|dir| dir.is_absolute() && !dir.starts_with(root));
+        if let Ok(path) = std::env::join_paths(safe)
+            && !path.is_empty()
+        {
+            git.env("PATH", path);
+        }
+    }
+    git.current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args([
+            "--no-pager",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            if cfg!(windows) {
+                "core.hooksPath=NUL"
+            } else {
+                "core.hooksPath=/dev/null"
+            },
+            "--git-dir=.git",
+            "--work-tree=.",
+        ])
+        .args(args)
+        .stdin(Stdio::null());
+    git
+}
+
+/// 单一进程入口。错误只显示操作说明，不透传可能含地址或私密配置的 stderr。
+fn query(root: &Path, args: &[&str]) -> io::Result<Output> {
+    command(root, args).output()
+}
+
+/// 仅剥离 Git 的行尾，不损失有效的分支层级。
+fn output_line(bytes: &[u8]) -> io::Result<&str> {
+    std::str::from_utf8(bytes)
+        .map(|line| line.trim_end_matches(['\r', '\n']))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Git 输出不是 UTF-8"))
+}
+
+/// 远端或标签引用不能作为本地分支展示。
+fn parse_branch(bytes: &[u8]) -> io::Result<Head> {
+    output_line(bytes)?
+        .strip_prefix("refs/heads/")
+        .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+        .map(|name| Head::Branch(name.to_owned()))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HEAD 未指向本地分支"))
+}
+
+/// 只接受 Git 输出的完整对象名，展示层自行决定缩写长度。
+fn parse_detached(bytes: &[u8]) -> io::Result<Head> {
+    let oid = output_line(bytes)?;
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "无效的 Git 对象名",
+        ));
+    }
+    Ok(Head::Detached(oid.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 字段中的换行不能被切成另一条注册。外部、游离和缺失占用均保留。
+    #[test]
+    fn parses_external_and_missing_worktrees() -> io::Result<()> {
+        let oid = "a".repeat(40);
+        let bytes = format!(
+            "worktree /客户/仓\0HEAD {oid}\0branch refs/heads/开发\0\0worktree /外部/旧 树\n分组\0HEAD {oid}\0detached\0locked 保留\0\0worktree /缺失\0branch refs/heads/x/y\0prunable offline\0\0"
+        );
+        let trees = parse_worktrees(bytes.as_bytes())?;
+        assert_eq!(trees.len(), 3);
+        assert_eq!(trees[0].0.head, Some(Head::Branch("开发".into())));
+        assert_eq!(trees[1].0.path, Path::new("/外部/旧 树\n分组"));
+        assert!(trees[1].0.locked && trees[2].0.prunable);
+        assert_eq!(trees[1].0.head, Some(Head::Detached(oid)));
+        assert_eq!(trees[2].0.head, Some(Head::Branch("x/y".into())));
+        Ok(())
+    }
+
+    /// 初始分支尚无提交时，不能把全零当成已存在的提交。
+    #[test]
+    fn unborn_branch_and_remote_keys() -> io::Result<()> {
+        let bytes = format!(
+            "worktree /repo\0HEAD {}\0branch refs/heads/first\0\0",
+            "0".repeat(40)
+        );
+        assert!(parse_worktrees(bytes.as_bytes())?[0].1.is_none());
+        assert_eq!(remote_names(b"remote.a.b.url\0remote.a.b.url\0")?, ["a.b"]);
+        assert!(parse_worktrees(b"worktree /repo\0bare\0\0").is_err());
+        Ok(())
+    }
+
+    /// 检查进程的只读参数和禁用懒获取设置，不启动真实 Git。
+    #[test]
+    fn disables_external_effects() {
+        let command = command(Path::new("/local"), &["symbolic-ref", "--quiet", "HEAD"]);
+        assert!(command.get_args().any(|s| s == "--no-optional-locks"));
+        assert!(command.get_args().any(|s| s == "core.fsmonitor=false"));
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == "GIT_NO_LAZY_FETCH" && v.is_some_and(|v| v == "1"))
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == "GIT_ALLOW_PROTOCOL" && v.is_some_and(|v| v.is_empty()))
+        );
+    }
+
+    /// 中文、斜杠和换行须正确区分。
+    #[test]
+    fn preserves_nested_branch_names() -> io::Result<()> {
+        assert_eq!(
+            parse_branch("refs/heads/客户/分支\r\n".as_bytes())?,
+            Head::Branch("客户/分支".into())
+        );
+        assert!(parse_branch(b"refs/tags/v1").is_err());
+        assert!(parse_branch(b"refs/heads/").is_err());
+        assert!(parse_branch(b"refs/heads/\xff").is_err());
+        Ok(())
+    }
+
+    /// 同时支持两种 Git 对象名长度，缩写不能冒充完整身份。
+    #[test]
+    fn validates_detached_output() {
+        for len in [40, 64] {
+            assert!(parse_detached("a".repeat(len).as_bytes()).is_ok());
+        }
+        assert!(parse_detached(b"abc").is_err());
+        assert!(parse_detached("x".repeat(40).as_bytes()).is_err());
+    }
+}

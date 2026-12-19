@@ -1,8 +1,10 @@
-/target
-/dist
-/.toolchains
-/.mnemon
-/upstream
+/target/
+/dist/
+/.worktrees/
+/.toolchains/
+/.mnemon/
+/upstream/
+/.gitspace/cache.db*
 *.db
 *.db-wal
 *.db-shm

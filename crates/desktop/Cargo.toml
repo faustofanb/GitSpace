@@ -1,0 +1,19 @@
+[package]
+name = "gitspace-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gitspace"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+gitspace-domain.workspace = true
+gitspace-application.workspace = true
+gitspace-workspace.workspace = true
+gpui-kit.workspace = true

@@ -1,0 +1,51 @@
+//! 版本一的声明数据。只参与参数预览，不提供执行器。
+
+use super::{Layer, Override, Pack, Provider};
+
+/// 同类挂载实现均可指定。仅引用是通用缺省，其余只在显式选择时胜出。
+pub(super) fn providers() -> Vec<Provider> {
+    let mut defaults = Vec::new();
+    for (id, field, value, priority) in [
+        ("reference", "template.placement", "ref_only", 0),
+        ("fixed", "template.placement", "fixed_tree", -1),
+        ("primary", "template.placement", "main_checkout", -1),
+        ("direct", "template.placement", "upstream", -1),
+        ("before", "sync.when", "before_create", 0),
+        ("merge", "sync.method", "merge", 0),
+        ("source", "base.template", "upstream", 0),
+    ] {
+        defaults.push(Provider {
+            id: id.into(),
+            field: field.into(),
+            values: vec![value.into()],
+            requires: vec![],
+            priority,
+        });
+    }
+    // 只有明确识别包管理器才生成参数。注册表中没有 shell 脚本。
+    for &manager in crate::discovery::NODE_MANAGERS {
+        defaults.push(Provider {
+            id: format!("install-{manager}"),
+            field: "installer".into(),
+            requires: vec!["package.json".into(), format!("manager={manager}")],
+            priority: 0,
+            values: vec![manager.into(), "install".into()],
+        });
+    }
+    defaults
+}
+
+/// 可选包只提供差量。普通预设没有客户、分支或固定目录假设。
+pub(super) fn patch(pack: Pack) -> Layer {
+    match pack {
+        Pack::General => Layer::new(),
+        Pack::Fixed => [
+            ("template.placement".into(), Override::Use("fixed".into())),
+            (
+                "template.path".into(),
+                Override::Set(vec![".worktrees/.templates/{repo}".into()]),
+            ),
+        ]
+        .into(),
+    }
+}

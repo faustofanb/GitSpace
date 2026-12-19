@@ -1,0 +1,325 @@
+//! 将版本化差量和单仓只读证据合成为参数。配置只能限制计划，不能授予执行权。
+
+mod defaults;
+mod graph;
+mod parameters;
+#[cfg(test)]
+mod tests;
+
+use crate::discovery::{
+    DiscoveryConfig, Evidence, Layer, NODE_MANAGERS, Override, Provider, Resolution, resolve_field,
+};
+pub use parameters::{Branch, Method, Placement, Sync, Template, Timing};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 预设与配置 schema 一起定版。可选包只补声明过的字段。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pack {
+    /// 只保留模板引用。
+    #[default]
+    General,
+    /// 提供固定模板目录建议。
+    Fixed,
+}
+
+/// 以选中的提供方 ID 为键，依赖及互斥指向能力字段。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Constraints {
+    /// 所有依赖都必须已装配且无冲突。
+    #[serde(default)]
+    pub depends_on: BTreeSet<String>,
+    /// 任一互斥项存在即暂停相关能力。
+    #[serde(default)]
+    pub conflicts_with: BTreeSet<String>,
+}
+
+/// 一个工作区的策略差量。需求补丁由调用者传入，不写回工作区。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    /// 未知版本拒绝启用。
+    pub schema_version: u32,
+    /// 通用预设上的可选配置包。
+    #[serde(default)]
+    pub pack: Pack,
+    /// 复用发现阶段的声明格式和优先级。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<Provider>,
+    /// 声明对其他能力的依赖，不能指定文件读取或命令执行。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constraints: BTreeMap<String, Constraints>,
+    /// 预设层的用户补丁。
+    #[serde(default, skip_serializing_if = "Layer::is_empty")]
+    pub preset: Layer,
+    /// 本区共同差量。
+    #[serde(default, skip_serializing_if = "Layer::is_empty")]
+    pub workspace: Layer,
+    /// 仅用登记的相对路径寻址。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repositories: BTreeMap<String, Layer>,
+}
+
+impl Default for Policy {
+    /// 首次使用无须写任何文件。
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            pack: Pack::General,
+            providers: vec![],
+            constraints: BTreeMap::new(),
+            preset: Layer::new(),
+            workspace: Layer::new(),
+            repositories: BTreeMap::new(),
+        }
+    }
+}
+
+/// 仅表示能够进入计划的动作。用户授权与实际 Git 预检独立于这个集合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum Operation {
+    /// 固定树或主目录挂载。
+    Mount,
+    /// 模板同步。
+    Sync,
+    /// 改写基线还须此独立能力。
+    Rebase,
+    /// 安装器。
+    Install,
+}
+
+impl Operation {
+    /// 文件中的稳定键。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Mount => "mount",
+            Self::Sync => "sync",
+            Self::Rebase => "rebase",
+            Self::Install => "install",
+        }
+    }
+}
+
+/// 逐仓解析结果。待选择与配置错误分开，未受影响的参数仍可预览。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Effective {
+    /// 字段值、来源、覆盖、退让与冲突。
+    pub fields: BTreeMap<String, Resolution>,
+    /// 项目与各层权限上限的交集。
+    pub allowed: BTreeSet<Operation>,
+    /// 模板或直取上游的参数。
+    pub template: Option<Template>,
+    /// 同步参数，受挂载与上游角色约束。
+    pub sync: Option<Sync>,
+    /// 结构化安装器预览，不拼装 shell 字符串。
+    pub installer: Option<Vec<String>>,
+    /// 缺事实、被限制及待核实的操作。
+    pub pending: Vec<String>,
+}
+
+impl Effective {
+    /// 只有冲突阻止启用差量。缺少事实阻止对应操作，不妨碍用户补齐配置。
+    pub fn conflicted(&self) -> bool {
+        self.fields.values().any(|r| r.conflict.is_some())
+    }
+
+    /// 可单独阻断一个字段，不抹去现场值与来源。
+    fn block(&mut self, field: &str, reason: impl Into<String>) {
+        self.fields
+            .entry(field.into())
+            .or_default()
+            .conflict
+            .get_or_insert_with(|| reason.into());
+    }
+
+    /// 清空、关闭及冲突项都不能生成执行参数。
+    fn value(&self, field: &str) -> Option<&str> {
+        self.fields
+            .get(field)
+            .filter(|f| f.conflict.is_none() && !f.disabled)
+            .and_then(|f| f.values.first())
+            .map(String::as_str)
+    }
+}
+
+/// 角色 ID 可扩展，作用域固定为预设、工作区、单仓与本需求内的单仓。
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// 限制未知字段，避免把拼写错误当成成功的配置。
+fn field_supported(key: &str) -> bool {
+    matches!(
+        key,
+        "template.placement"
+            | "template.path"
+            | "sync.when"
+            | "sync.method"
+            | "installer"
+            | "permissions"
+    ) || key
+        .strip_prefix("role.")
+        .or_else(|| key.strip_prefix("base."))
+        .is_some_and(valid_id)
+}
+
+impl Policy {
+    /// 拒绝歧义声明。匹配冲突留到实际仓求值，便于展示影响与修复位置。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != 1 {
+            return Err("不支持的策略版本，请保留原文件".into());
+        }
+        let mut ids: BTreeSet<_> = defaults::providers().into_iter().map(|p| p.id).collect();
+        for p in &self.providers {
+            if !valid_id(&p.id)
+                || !ids.insert(p.id.clone())
+                || !field_supported(&p.field)
+                || p.field == "permissions"
+                || p.values.is_empty()
+            {
+                return Err("策略提供方 ID 重复、字段越界或值为空，请核对 providers".into());
+            }
+        }
+        for (id, deps) in &self.constraints {
+            if !ids.contains(id)
+                || deps
+                    .depends_on
+                    .iter()
+                    .chain(&deps.conflicts_with)
+                    .any(|key| !field_supported(key) || key == "permissions")
+            {
+                return Err("依赖声明引用了未知提供方或越界能力".into());
+            }
+        }
+        for layer in [&self.preset, &self.workspace]
+            .into_iter()
+            .chain(self.repositories.values())
+        {
+            if let Some(field) = layer.keys().find(|key| !field_supported(key)) {
+                return Err(format!("未知策略字段 · {field}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// 对本次仓身份对应的相对路径求值。上限来自受信任的调用端，不从配置反推。
+    pub fn resolve(
+        &self,
+        repo: &str,
+        evidence: &Evidence,
+        requirement: Option<&Layer>,
+        ceiling: &[Operation],
+    ) -> Result<Effective, String> {
+        self.validate()?;
+        if requirement.is_some_and(|l| l.keys().any(|key| !field_supported(key))) {
+            return Err("未知需求策略字段".into());
+        }
+        let defaults = defaults::providers();
+        let patch = defaults::patch(self.pack);
+        let layers = [
+            ("预设包", Some(&patch)),
+            ("预设", Some(&self.preset)),
+            ("工作区", Some(&self.workspace)),
+            ("仓库", self.repositories.get(repo)),
+            ("需求", requirement),
+        ];
+        let mut facts = evidence.features.clone();
+        // 原始锁文件和声明的矛盾不能用自定义工具名称或安装器掩盖。
+        let detected = DiscoveryConfig::default().tools(repo, None, &facts);
+        let raw = detected.get("tool.node");
+        let tool = evidence.fields.get("tool.node").or(raw);
+        let unknown = facts
+            .iter()
+            .filter_map(|f| f.strip_prefix("packageManager="))
+            .any(|name| !NODE_MANAGERS.contains(&name));
+        if let Some(manager) = raw.and_then(|r| r.values.first())
+            && tool.is_some_and(|r| !r.disabled && !r.values.is_empty())
+        {
+            facts.insert(format!("manager={manager}"));
+        }
+        let mut keys: BTreeSet<_> = defaults
+            .iter()
+            .chain(&self.providers)
+            .map(|p| p.field.as_str())
+            .collect();
+        for layer in layers.iter().filter_map(|(_, l)| *l) {
+            keys.extend(layer.keys().map(String::as_str));
+        }
+        let mut result = Effective::default();
+        for key in keys {
+            if key != "permissions" {
+                let r = resolve_field(key, &defaults, &self.providers, &facts, &layers);
+                result.fields.insert(key.into(), r);
+            }
+        }
+        result.permissions(ceiling, &layers);
+        if result.value("installer").is_some()
+            && (raw.is_some_and(|r| r.conflict.is_some())
+                || tool.is_some_and(|r| r.conflict.is_some())
+                || unknown)
+        {
+            result.block(
+                "installer",
+                "包管理器声明、锁文件或工具候选冲突，请先核实来源",
+            );
+        } else if (unknown || raw.is_some_and(|r| r.conflict.is_some()))
+            && !result.fields["installer"].disabled
+        {
+            result.pending.push("安装暂停 · 包管理器证据冲突".into());
+        }
+        result.validate_values(repo);
+        result.check_graph(&self.constraints);
+        result.parameters(repo);
+        Ok(result)
+    }
+}
+
+impl Effective {
+    /// 逐层求交集。权限不是普通覆盖字段，越权请求即使被后层遮住也不可发布。
+    fn permissions(&mut self, ceiling: &[Operation], layers: &[(&str, Option<&Layer>)]) {
+        self.allowed = ceiling.iter().copied().collect();
+        let mut r = Resolution::default();
+        let names = |set: &BTreeSet<Operation>| {
+            set.iter().map(|op| op.key().to_owned()).collect::<Vec<_>>()
+        };
+        r.trace
+            .push(format!("项目上限 · {}", names(&self.allowed).join("、")));
+        for &(source, layer) in layers {
+            let Some(op) = layer.and_then(|l| l.get("permissions")) else {
+                continue;
+            };
+            r.trace.push(format!("{source} · {op:?}"));
+            match op {
+                Override::Inherit => continue,
+                Override::Set(keys) => {
+                    if keys
+                        .iter()
+                        .any(|key| !self.allowed.iter().any(|op| op.key() == key))
+                    {
+                        r.conflict.get_or_insert_with(|| {
+                            format!("{source} 试图放宽权限，请删除越界操作")
+                        });
+                    }
+                    self.allowed
+                        .retain(|op| keys.iter().any(|key| op.key() == key));
+                }
+                Override::Clear | Override::Disable => {
+                    self.allowed.clear();
+                    r.disabled |= *op == Override::Disable;
+                }
+                Override::Use(_) => {
+                    self.allowed.clear();
+                    r.conflict = Some("权限上限不能由提供方赋予".into());
+                }
+            }
+        }
+        r.values = names(&self.allowed);
+        self.fields.insert("permissions".into(), r);
+    }
+}

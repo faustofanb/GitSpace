@@ -1,0 +1,257 @@
+//! 从已经过条件、依赖和上限检查的字段构造受限参数。无 I/O。
+
+use super::{Effective, Operation, valid_id};
+use serde::Serialize;
+use std::path::{Component, PathBuf};
+
+/// 用户显式配置的本地分支候选。实际引用及 OID 仍须在写入前查证。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Branch(String);
+
+impl Branch {
+    /// 用于展示与后续参数传递，禁止插值为 shell 文本。
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+/// 模板存放策略。固定路径只能相对工作区解析。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum Placement {
+    /// 仅引用。
+    RefOnly,
+    /// 独立常驻树。
+    FixedTree(PathBuf),
+    /// 主目录常驻。
+    MainCheckout,
+    /// 不使用模板，直接取上游。
+    Upstream,
+}
+
+/// 即使引用待选也能解释预览。未填字段不等于当前分支。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Template {
+    /// 物理位置或直取上游策略。
+    pub placement: Placement,
+    /// 模板候选引用。
+    pub branch: Option<Branch>,
+    /// 派生来源角色对应的候选引用。
+    pub upstream: Option<Branch>,
+}
+
+/// 同步时机与方法正交。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Timing {
+    /// 建树前规划。
+    BeforeCreate,
+    /// 只作提醒。
+    NotifyOnly,
+    /// 留给本次计划选择。
+    PerPlan,
+}
+
+/// 同步方式。变基另需项目允许。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Method {
+    /// 只允许快进。
+    FastForward,
+    /// 合并上游。
+    Merge,
+    /// 变基。
+    Rebase,
+}
+
+/// 预览参数，始终不代表审批结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Sync {
+    /// 决策点。
+    pub when: Timing,
+    /// Git 合流方式。
+    pub method: Method,
+}
+
+/// 将配置中的有限值域映射到类型化参数。
+fn timing(value: &str) -> Option<Timing> {
+    match value {
+        "before_create" => Some(Timing::BeforeCreate),
+        "notify_only" => Some(Timing::NotifyOnly),
+        "per_plan" => Some(Timing::PerPlan),
+        _ => None,
+    }
+}
+
+/// 未知方法无默认回退。
+fn method(value: &str) -> Option<Method> {
+    match value {
+        "merge" => Some(Method::Merge),
+        "ff_only" => Some(Method::FastForward),
+        "rebase" => Some(Method::Rebase),
+        _ => None,
+    }
+}
+
+/// 拒绝绝对路径、配置穿越及危险的特殊目录。根仓须单独指定目录名。
+fn fixed_path(pattern: &str, repo: &str) -> Option<PathBuf> {
+    let path = pattern.replace("{repo}", repo);
+    if path.contains(['{', '}', ':', '\\'])
+        || path.chars().any(char::is_control)
+        || path
+            .split('/')
+            .any(|p| matches!(p, "" | "." | "..") || p.eq_ignore_ascii_case(".git"))
+    {
+        return None;
+    }
+    let path = PathBuf::from(path);
+    (path.components().all(|p| matches!(p, Component::Normal(_)))
+        && path != std::path::Path::new(repo))
+    .then_some(path)
+}
+
+/// 只接收明确的分支短名。拒绝参数、表达式和缩写引用，真实存在性由 Git 复核。
+fn branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.starts_with("refs/")
+        && !matches!(name, "@" | "HEAD")
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.ends_with('.')
+        && !name.contains([' ', '~', '^', ':', '?', '*', '[', '\\'])
+        && !name
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
+}
+
+impl Effective {
+    /// 按字段校验基数和值域。失败保留用户原值，便于显示具体阻因。
+    pub(super) fn validate_values(&mut self, repo: &str) {
+        for (key, r) in &mut self.fields {
+            if r.conflict.is_some() || key == "permissions" {
+                continue;
+            }
+            let Some(value) = r.values.first() else {
+                continue;
+            };
+            let valid = r
+                .values
+                .iter()
+                .all(|v| !v.is_empty() && !v.chars().any(char::is_control))
+                && (key == "installer" || r.values.len() == 1)
+                && match key.as_str() {
+                    "sync.when" => timing(value).is_some(),
+                    "sync.method" => method(value).is_some(),
+                    "template.path" => fixed_path(value, repo).is_some(),
+                    "template.placement" => matches!(
+                        value.as_str(),
+                        "ref_only" | "main_checkout" | "fixed_tree" | "upstream"
+                    ),
+                    "installer" => valid_id(value) && !value.starts_with(['.', '-']),
+                    _ if key.starts_with("role.") => branch_name(value),
+                    _ => valid_id(value),
+                };
+            if !valid {
+                r.conflict = Some(format!("{key} · 请核对取值、路径与参数个数"));
+            }
+        }
+    }
+
+    /// 策略可以包含待选项。禁止把空引用或未知路径解释为当前分支或工作目录。
+    pub(super) fn parameters(&mut self, repo: &str) {
+        if self.value("installer").is_some() {
+            if self.allowed.contains(&Operation::Install) {
+                self.installer = Some(self.fields["installer"].values.clone());
+            } else {
+                self.pending.push("安装被权限上限阻止".into());
+            }
+        }
+        let Some(kind) = self.value("template.placement") else {
+            return;
+        };
+        let placement = match kind {
+            "ref_only" => Placement::RefOnly,
+            "upstream" => Placement::Upstream,
+            "main_checkout" => Placement::MainCheckout,
+            "fixed_tree" => {
+                let Some(path) = self
+                    .value("template.path")
+                    .and_then(|p| fixed_path(p, repo))
+                else {
+                    self.pending.push("待指定固定树的工作区内相对路径".into());
+                    return;
+                };
+                Placement::FixedTree(path)
+            }
+            _ => return,
+        };
+        if matches!(placement, Placement::FixedTree(_) | Placement::MainCheckout)
+            && !self.allowed.contains(&Operation::Mount)
+        {
+            self.pending.push("挂载被权限上限阻止".into());
+            return;
+        }
+        let direct = placement == Placement::Upstream;
+        let role = if direct {
+            "upstream"
+        } else {
+            let Some(source) = self.value("base.template") else {
+                self.pending
+                    .push("模板基线不可用，请核对 base.template".into());
+                return;
+            };
+            source
+        };
+        let source_id = format!("role.{role}");
+        // 未指定的引用允许继续预览策略。明确禁用或冲突的引用不能进入依赖计划。
+        let blocked = |key: &str| {
+            self.fields
+                .get(key)
+                .is_some_and(|r| r.disabled || r.conflict.is_some())
+        };
+        if blocked(&source_id) || (!direct && blocked("role.template")) {
+            self.pending
+                .push("分支角色已禁用或有冲突，挂载与同步暂停".into());
+            return;
+        }
+        let upstream = self.value(&source_id).map(|s| Branch(s.into()));
+        let branch = if direct {
+            None
+        } else {
+            self.value("role.template").map(|s| Branch(s.into()))
+        };
+        if upstream.is_none() {
+            self.pending.push(format!("待选择上游引用 · role.{role}"));
+        }
+        if !direct && branch.is_none() {
+            self.pending.push("待选择模板引用 · role.template".into());
+        }
+        let same = upstream.is_some() && upstream == branch;
+        self.template = Some(Template {
+            placement,
+            branch,
+            upstream,
+        });
+        if direct || same {
+            self.pending.push(
+                if direct {
+                    "直取上游，跳过模板同步"
+                } else {
+                    "同分支基线，跳过自合并"
+                }
+                .into(),
+            );
+            return;
+        }
+        if let (Some(when), Some(method)) = (
+            self.value("sync.when").and_then(timing),
+            self.value("sync.method").and_then(method),
+        ) {
+            if !self.allowed.contains(&Operation::Sync)
+                || (method == Method::Rebase && !self.allowed.contains(&Operation::Rebase))
+            {
+                self.pending.push("同步方式受权限上限限制".into());
+            } else {
+                self.sync = Some(Sync { when, method });
+            }
+        }
+    }
+}
