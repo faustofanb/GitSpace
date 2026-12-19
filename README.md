@@ -7,7 +7,14 @@ tags: [GitSpace, engineering]
 
 GitSpace 是面向个人的原生多仓研发工作台。以需求为首页，开发者在同一页完成选仓、审阅、返工、验收和逐目标优选。外部 AI 客户端负责发起任务，GitSpace 通过 MCP 提供上下文、工具和审批。
 
-**M1.1–M1.5 已实现工作区登记、切换、策略预览、独立文档库和需求立项，待真实多仓和人工验收。** 在需求首页选择客户目录，预览根和非隐藏直属子目录的 Git 实况、工具候选、规则来源与工作树占用。勾选并确认后，应用只写本机新版登记。下次启动恢复最近使用的工作区及其勾选。当前可确认只读调查结案。M2.1 已接入单仓 Git 只读浏览与操作预览。M2.2 已接入需求内受控建树和逐步初始化。M2.3 已接入跨树审阅、暂存和返工复审。M2.4 已接入验收、分轨提交、本地优选和逐仓清理。M2.5 已接入同区关系、完成轮次冻结和研发重开。M3.1 已接入受管源码分屏、可恢复编辑、冲突合并和知识归档。M3.2 已接入运维任务图、人工验收保护与日志定位。M3.3 已接入受管服务与 PTY。M3.4 已接入外置 CLI 流水线协议。M3.5 已接入按轮次和版本核验的验收收据。M4.1 已接入按仓开放的本机 MCP。M4.2 已接入独立 CodeGraph 覆盖检查和源码回查。M4.3 已接入本机审批、审计、调试和单仓受控执行。供应商和外部客户端尚未实测。
+**当前代码已推进至 M4.4。** 从需求首页选择客户目录，预览根及直属子仓、分支、工具候选、规则来源和占用。只有勾选并确认，才会保存本机登记。下次启动恢复最近工作区。登记不导入旧资料。
+
+- **M1** 支持多工作区切换、策略预览、独立文档库、研发立项与只读调查结案。
+- **M2** 支持单仓 Git、逐仓建树、跨树审阅、分轨提交、多目标交付与重开。
+- **M3** 支持编辑与归档、运维任务、服务和终端、远端 CLI 对账与验收收据。
+- **M4** 支持本机 MCP、独立 CodeGraph 覆盖检查、需求内返工审批、审计与单仓操作回读。
+
+局部检查和核心单测已通过。真实多仓、供应商、外部客户端、性能和页面仍待分项验收。详见 [[03-实施与验收#M4.4 实施记录|最新验证范围]]。
 
 ## 从这里开始
 
@@ -44,7 +51,7 @@ cargo desktop
 2. 用 `⌘F` 搜仓名、分支或工具，用「可登记」「已选」核对范围。列表获焦后，上下键切行，空格勾选，回车展开详情。点规则文件可只读查看原文。工具候选不代表依赖已经安装。
 3. 点「登记 N」，在「确认保存工作区」核对完整根路径、登记和移出清单。点「返回核对」或按 Esc 不写盘。点「确认登记 N 仓」后重新核实所选对象。成功进入空需求首页。修改既有清单时，移出登记只改变新版本中的选择，仓及工作树原地保留。
 4. 在左上工作区菜单选「添加工作区…」登记另一客户。菜单按完整路径切换。重新启动后核对当前客户，点「核对登记」扫描并恢复身份相符的勾选。再次扫描会舍弃尚未保存的临时勾选。
-5. `⌘⇧D` 收放右栏，`⌘⇧L` 切换亮暗主题。登记后可从导轨切换需求、Git 和文档。查看 [[03-实施与验收#M1.1 与 M1.2 本轮记录|本轮验收记录]] 和 [人工走查](docs/03-实施与验收.md)。
+5. `⌘⇧D` 收放右栏，`⌘⇧L` 切换亮暗主题。登记后可从导轨切换需求、Git、运维、文档和 MCP。查看 [[03-实施与验收#M1.1 与 M1.2 本轮记录|本轮验收记录]] 和 [人工走查](docs/03-实施与验收.md)。
 
 ### 登记文件与可选配置
 
@@ -78,6 +85,7 @@ macOS 默认根为 `~/Library/Application Support/GitSpace-Native-v1/`，由系�
 1. 从导轨选「Git」。多个仓时先选已登记的检出位置。变更按索引、工作区、未跟踪和冲突分开。点击文件查看补丁。上游差距取自本地跟踪引用。
 2. 点「历史」或搜索作者、主题、提交号。选左栏的分支、标签、储藏或引用日志，依次选提交、父对象、文件。点「所有引用」解除分支限制。上下键切换，`⌘R` 复查，`⌘⇧D` 收放差异栏。
 3. 选择操作并按需填远端、分支、标签或储藏编号，点「核对影响」。查看目标、权限来源和阻断原因。预览不联系远端。仅已登记独立主检出且无阻断时提供本人确认，可能改写历史、运行钩子、访问远端。先按 [[02-架构与交互设计#3.1.4 单仓执行|单仓执行限制]] 核对影响。储藏保留暂存。交互式变基先选基线，核对原序，按从旧到新的编号输入完整新排列，再复核。冲突时保留现场，回到实际仓核对后刷新。
+4. 重新打开原检出，查看左侧「最近操作」。悬停查看操作号、目标和执行前后的引用、索引、工作文件摘要。遇「待核」先查实际仓和远端，避免重做。切分支、合并和快进禁止覆盖忽略文件。
 
 ### 审阅与返工
 
@@ -122,9 +130,11 @@ macOS 默认根为 `~/Library/Application Support/GitSpace-Native-v1/`，由系�
 
 从「MCP」选择一条已准备好任务树的分工，默认只读。需要协作者回应或申请改行时显式勾选「允许协作」，点击「开放所选仓」并确认。按 [[02-架构与交互设计#5.3 本机 MCP|本机协议]] 核对权限。仅向受信任的本机客户端复制配置，配置内含一小时有效的秘密，切勿提交、转发或粘贴到聊天。客户端先调用 `scope`，核对目标后用其 digest 调用 `bind`。用返回的 context_id 调用 `request`、`policy`、`review`。按审阅版本和从零开始的变更序号读取 `diff`，按批注号、版本和正文调用 `reply`。回应待人工复审。切区不移交授权。可单独关闭或关闭本区全部。
 
+有待回应的打回批注时，也可在需求的审阅栏点「开放本仓协作」。核对分工、轮次和权限后确认，复制临时配置。只在原仓处理申请，收到回应后按 `⌘R` 复查改动，人工决定是否核销。协作结束点「关闭」。如原授权为只读，先关闭再按需重开。
+
 ### 审批与调试
 
-由协作者按 [[02-架构与交互设计#5.5 单次审批与审计|单次审批协议]] 提出返工。本人在原区 MCP 页顶部核对连接、目标、原行、新行和批准摘要，选择拒绝或批准写入。任何改行都不自动暂存、核销或签验。下方审计按操作号关联，缺少结论时先核对文件及批注。
+由协作者按 [[02-架构与交互设计#5.5 单次审批与审计|单次审批协议]] 提出返工。本人在原需求审阅栏或原区 MCP 页顶部核对连接、目标、原行、新行和批准摘要，选择拒绝或批准写入。任何改行都不自动暂存、核销或签验。下方审计按操作号关联，缺少结论时先核对文件及批注。
 
 在线调试框接受工具参数，例如 `{"name":"review"}`。点对应连接的「调试」。入口自动填入独立上下文，仅显示状态和脱敏字段。它使用真实权限和处理器，调用回应或申请会产生相应记录。禁止提交测试可用 `{"name":"commit"}` 核对拒绝。真实联调前先核定独立测试范围。
 
@@ -147,13 +157,13 @@ macOS 默认根为 `~/Library/Application Support/GitSpace-Native-v1/`，由系�
 |[gitspace-domain](crates/domain/src/lib.rs)|身份、预览、占用与[发现规则](crates/domain/src/discovery.rs)、[模板与同步策略](crates/domain/src/policy.rs)、[文档身份与布局](crates/domain/src/documents.rs)、[分工与调查](crates/domain/src/documents/work.rs)、[提交图与操作意图](crates/domain/src/history.rs)、[任务树和基线](crates/domain/src/trees.rs)、[行选择与锚点](crates/domain/src/review.rs)、[交付矩阵](crates/domain/src/delivery.rs)、[轮次与关系](crates/domain/src/documents/rounds.rs)、[文本合并](crates/domain/src/editor.rs)、[任务图](crates/domain/src/jobs.rs)、[服务规则](crates/domain/src/services.rs)、[远端契约](crates/domain/src/remote.rs)|验证证据|
 |[gitspace-application](crates/application/src/lib.rs)|`WorkspaceReader`、`preview_workspace`、候选对账、确认登记、切换恢复及[策略复核](crates/application/src/policy.rs)、[文档条件保存](crates/application/src/documents.rs)、[需求用例](crates/application/src/work.rs)、[单仓复核](crates/application/src/history.rs)、[任务树计划](crates/application/src/trees.rs)、[审阅与批注](crates/application/src/review.rs)、[交付门禁](crates/application/src/delivery/gate.rs)、[重开计划](crates/application/src/rounds.rs)、[编辑上下文](crates/application/src/editor.rs)、[任务调度](crates/application/src/jobs.rs)、[服务计划](crates/application/src/services.rs)、[运行对账](crates/application/src/remote.rs)、[验收衔接](crates/application/src/validation.rs)、[工具表](crates/application/src/mcp.rs)、[索引范围](crates/application/src/mcp/index.rs)、[单次批准](crates/application/src/mcp/approval.rs)|核验与恢复|
 |[gitspace-git](crates/git/src/lib.rs)|本地 HEAD、公共目录、远端名称和工作树注册、[历史和补丁](crates/git/src/history.rs)、[受控建树和同步](crates/git/src/trees.rs)、[候选索引](crates/git/src/review.rs)、[提交与优选](crates/git/src/delivery.rs)、[单仓动作](crates/git/src/actions.rs)|复用现有历史与对象核对|
-|[gitspace-workspace](crates/workspace/src/lib.rs)|`LocalWorkspace`、证据白名单、[新版登记](crates/workspace/src/registry.rs)和[配置版本与审计](crates/workspace/src/registry/policy.rs)、[独立文档根与索引](crates/workspace/src/registry/documents.rs)、[草稿与收据](crates/workspace/src/registry/documents/work.rs)、[检出身份复核](crates/workspace/src/history.rs)、[树绑定与逐步收据](crates/workspace/src/registry/trees.rs)、[审阅锁与前像](crates/workspace/src/registry/review.rs)、[交付收据](crates/workspace/src/registry/delivery.rs)、[原件冻结](crates/workspace/src/registry/rounds.rs)、[源码保存与知识归档](crates/workspace/src/registry/editor.rs)、[任务运行](crates/workspace/src/registry/jobs.rs)、[进程归属](crates/workspace/src/registry/services.rs)、[CLI 适配器](crates/workspace/src/registry/remote.rs)、[验证收据](crates/workspace/src/registry/validation.rs)、[本机授权](crates/workspace/src/registry/mcp.rs) 与 [stdio](crates/workspace/src/registry/mcp/transport.rs)、[独立索引](crates/workspace/src/registry/mcp/index.rs)、[单仓收据](crates/workspace/src/registry/actions.rs)、[审批](crates/workspace/src/registry/mcp/approval.rs) 与 [审计](crates/workspace/src/registry/mcp/audit.rs)|隔离复演|
+|[gitspace-workspace](crates/workspace/src/lib.rs)|`LocalWorkspace`、证据白名单、[新版登记](crates/workspace/src/registry.rs)和[配置版本与审计](crates/workspace/src/registry/policy.rs)、[独立文档根与索引](crates/workspace/src/registry/documents.rs)、[草稿与收据](crates/workspace/src/registry/documents/work.rs)、[检出身份复核](crates/workspace/src/history.rs)、[树绑定与逐步收据](crates/workspace/src/registry/trees.rs)、[审阅锁与前像](crates/workspace/src/registry/review.rs)、[交付收据](crates/workspace/src/registry/delivery.rs)、[原件冻结](crates/workspace/src/registry/rounds.rs)、[源码保存与知识归档](crates/workspace/src/registry/editor.rs)、[任务运行](crates/workspace/src/registry/jobs.rs)、[进程归属](crates/workspace/src/registry/services.rs)、[CLI 适配器](crates/workspace/src/registry/remote.rs)、[验证收据](crates/workspace/src/registry/validation.rs)、[本机授权](crates/workspace/src/registry/mcp.rs) 与 [stdio](crates/workspace/src/registry/mcp/transport.rs)、[独立索引](crates/workspace/src/registry/mcp/index.rs)、[单仓收据](crates/workspace/src/registry/actions.rs)、[审批](crates/workspace/src/registry/mcp/approval.rs) 与 [审计](crates/workspace/src/registry/mcp/audit.rs)、[三仓与单仓复演](crates/workspace/tests/registration/replay.rs)|隔离验收|
 |[gitspace-desktop](crates/desktop/src/main.rs)|[窗口与会话](crates/desktop/src/preview.rs)、[共享控件](crates/desktop/src/shell.rs)、[候选与详情](crates/desktop/src/repositories.rs)、[配置预览](crates/desktop/src/preview/policy.rs)、[文档与反链](crates/desktop/src/preview/documents.rs)、[需求首页](crates/desktop/src/preview/work.rs)、[单仓 Git](crates/desktop/src/preview/git.rs)、[逐仓建树](crates/desktop/src/preview/work/trees.rs)、[跨树审阅](crates/desktop/src/preview/work/changes.rs)、[验收与交付](crates/desktop/src/preview/work/delivery.rs)、[轮次与关系](crates/desktop/src/preview/work/rounds.rs)、[编辑分屏](crates/desktop/src/preview/documents/code.rs)、[运维视图](crates/desktop/src/preview/ops.rs)、[服务与终端](crates/desktop/src/preview/ops/services.rs)、[流水线](crates/desktop/src/preview/ops/remote.rs)、[MCP](crates/desktop/src/preview/mcp.rs)、[调试与审批](crates/desktop/src/preview/mcp/approval.rs)|人工验收|
 
 仅登记直属独立主仓。已核实仓的 Git 注册提供挂载、锁定和疑似失效证据。单独的 `.git` 文件无法证明归属，只显示间接标记。子目录软链、隐藏目录、裸仓、深层仓及无法无损表示的登记路径不在当前支持范围。扫描不会沿指针探测旧树业务文件、接管、修剪、安装或运行脚本。
 
 ## 接下来的目标
 
-**M4.4** 准备跨端复演和恢复核对。真实多仓与文档集成、A22 的集成部分与 A26 人工验收仍待验证。
+先核对 A01、A02、A22 和 V01 的隔离登记与恢复，再按阶段验收其余用例。七项 [隔离集成](crates/workspace/tests/registration.rs) 仅做编译和 lint，运行、全工作区检查和性能测量均须另行授权。A26 由使用者按 [人工走查](docs/03-实施与验收.md) 核对。
 
 真正的需求单页八步、并行任务上下文隔离与逐目标核对分别由 A23、A24、A25 验证。设计文档包括后续工作包，请以实施记录核对已交付范围。

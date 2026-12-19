@@ -100,6 +100,7 @@ fn transmit(root: &Path, h: &History, i: &Intent, address: &str) -> io::Result<(
         return perform(checked_command(root, true)?.args([
             "merge",
             "--ff-only",
+            "--no-overwrite-ignore",
             "--no-edit",
             oid.as_str(),
         ]));
@@ -255,10 +256,11 @@ pub fn execute(
         Fetch | Push | Pull => return transmit(root, h, i, address.ok_or_else(denied)?),
         NewBranch => vec!["branch", "--no-track", "--", name, selected()?],
         DeleteBranch => vec!["branch", "-d", "--", name],
-        Switch => vec!["switch", "--no-guess", "--", name],
+        // 由 Git 在实际更新工作树时检查冲突，预览后新出现的本地材料同样受保护。
+        Switch => vec!["switch", "--no-guess", "--no-overwrite-ignore", "--", name],
         CreateTag => vec!["tag", "--", name, selected()?],
         DeleteTag => vec!["tag", "-d", "--", name],
-        Merge => vec!["merge", "--no-edit", selected()?],
+        Merge => vec!["merge", "--no-edit", "--no-overwrite-ignore", selected()?],
         ResetSoft => vec!["reset", "--soft", selected()?],
         ResetMixed => vec!["reset", "--mixed", selected()?],
         ResetHard => vec!["reset", "--hard", selected()?],

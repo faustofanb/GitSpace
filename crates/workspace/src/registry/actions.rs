@@ -11,7 +11,7 @@ use gitspace_domain::{
     history::{GitAction::*, History, Intent, Oid},
 };
 use gitspace_git::{actions, delivery, review};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::Path,
@@ -45,7 +45,7 @@ impl ActionPlan {
 }
 
 /// 引用、索引与工作文件分开审计。绝不保存仓文件正文或远端地址。
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Stamp {
     head: Option<Oid>,
     refs: Fingerprint,
@@ -72,18 +72,103 @@ impl Stamp {
     }
 }
 /// 先保存意图，确认后态后改写同一收据。中途退出时原操作号不可再用。
-#[derive(Serialize)]
-struct Receipt<'a> {
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    checkout: Fingerprint,
     operation: Uuid,
-    action: &'static str,
-    before: &'a Stamp,
+    action: String,
+    before: Stamp,
     after: Option<Stamp>,
-    plan: &'a Fingerprint,
-    target: Option<&'a Oid>,
+    plan: Fingerprint,
+    target: Option<Oid>,
     started: SystemTime,
-    state: &'static str,
+    state: String,
+}
+
+/// 单仓历史只显示真实后态，缺失不能推断为成功或失败。
+#[derive(Clone)]
+pub struct ActionRecord {
+    /// 固定命令名称与状态。
+    pub title: String,
+    /// 前后对象和内容摘要，绝不保存用户工作文件。
+    pub detail: String,
+    /// 中断、冲突或无法证明。
+    pub pending: bool,
+}
+impl Receipt {
+    /// 写入时处于 started 的记录即使现场无变更，也可能有未知远端副作用。
+    fn display(&self) -> ActionRecord {
+        let pending = self.state != "verified" || self.after.as_ref().is_none_or(|s| s.conflict);
+        let label = gitspace_domain::history::GitAction::ALL
+            .into_iter()
+            .find(|v| v.key() == self.action)
+            .map_or("未知操作", |v| v.label());
+        let summary = |s: &Stamp| {
+            format!(
+                "HEAD {} · 引用 {} · 索引 {} · 工作文件 {} · {} 条变更",
+                s.head.as_ref().map_or("无", Oid::as_str),
+                s.refs.0,
+                s.index.0,
+                s.work.0,
+                s.dirty
+            )
+        };
+        ActionRecord {
+            title: format!("{} · {label}", if pending { "待核" } else { "已回读" }),
+            detail: format!(
+                "{} · 目标 {}\n之前 {}\n之后 {}\n{}",
+                self.operation,
+                self.target.as_ref().map_or("无", Oid::as_str),
+                summary(&self.before),
+                self.after.as_ref().map_or_else(|| "未回读".into(), summary),
+                if pending {
+                    "先核对现场及远端，不会自动重做"
+                } else {
+                    "仅代表当时结果"
+                }
+            ),
+            pending,
+        }
+    }
 }
 impl LocalWorkspace {
+    /// 打开单仓页时读本检出的最近收据，不在启动时全量扫描其他仓。
+    pub fn action_records(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+    ) -> io::Result<Vec<ActionRecord>> {
+        self.checkout_root(co)?;
+        let key = Fingerprint::of(co)?;
+        let prefix = format!("action-{}-", key.0);
+        let mut rows = vec![];
+        for entry in std::fs::read_dir(self.registry.folder(co.repo.workspace))? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let Some(id) = file
+                .to_str()
+                .and_then(|s| s.strip_prefix(&prefix))
+                .and_then(|s| s.strip_suffix(".json"))
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            if !entry.file_type()?.is_file() {
+                return Err(io::Error::other("收据不是独立文件"));
+            }
+            rows.push((entry.metadata()?.modified()?, id, entry.path()));
+        }
+        rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
+        let mut out = vec![];
+        for (_, id, path) in rows.into_iter().take(64) {
+            let receipt: Receipt = super::read_json(&path)?;
+            if receipt.checkout != key || receipt.operation != id {
+                return Err(io::Error::other("单仓收据身份不符"));
+            }
+            out.push(receipt.display());
+        }
+        self.checkout_root(co)?;
+        Ok(out)
+    }
     /// 仅独立主目录可走单仓动作。模板、任务分工和未完成操作保留各自入口。
     pub fn prepare_action(
         &self,
@@ -143,9 +228,11 @@ impl LocalWorkspace {
                 hooks.display()
             ));
         }
-        if matches!(
+        if matches!(action, Switch | Merge | Pull) {
+            detail.push("Git 将拒绝覆盖被忽略的本地文件，冲突时请核对现场".into());
+        } else if matches!(
             action,
-            ResetHard | Switch | Merge | Rebase | Pull | Pick | Revert | ApplyStash | PopStash
+            ResetHard | Rebase | Pick | Revert | ApplyStash | PopStash
         ) && delivery::has_ignored(&root)?
         {
             preview
@@ -241,19 +328,21 @@ impl LocalWorkspace {
             ));
         }
         let root = self.checkout_root(co)?;
-        let file = self
-            .registry
-            .folder(co.repo.workspace)
-            .join(format!("action-{}.json", plan.operation));
+        let file = self.registry.folder(co.repo.workspace).join(format!(
+            "action-{}-{}.json",
+            Fingerprint::of(co)?.0,
+            plan.operation
+        ));
         let mut receipt = Receipt {
+            checkout: Fingerprint::of(co)?,
             operation: plan.operation,
-            action: old.intent.action.key(),
-            before: &plan.stamp,
+            action: old.intent.action.key().into(),
+            before: plan.stamp.clone(),
             after: None,
-            plan: &old.digest,
-            target: old.target.as_ref(),
+            plan: old.digest.clone(),
+            target: old.target.clone(),
             started: SystemTime::now(),
-            state: "started",
+            state: "started".into(),
         };
         write_json(&file, &receipt, false)?;
         let outcome = actions::execute(
@@ -279,9 +368,9 @@ impl LocalWorkspace {
         );
         receipt.after = Some(after);
         receipt.state = if verified {
-            "verified"
+            "verified".into()
         } else {
-            "check_actual_state"
+            "check_actual_state".into()
         };
         write_json(&file, &receipt, true)?;
         outcome?;
@@ -333,4 +422,42 @@ fn verify_after(root: &Path, before: &History, h: &History, p: &GitPreview) -> i
         PopStash | DropStash => same && stash(h) + 1 == stash(before),
         SaveStash => same && h.stashes.first() != before.stashes.first(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// 缺少后态或仍有冲突时，即便记录被标为 verified 也必须提示待核。
+    #[test]
+    fn recovery_requires_readback() {
+        let stamp = Stamp {
+            head: None,
+            refs: Fingerprint::bytes(b"refs"),
+            index: Fingerprint::bytes(b"index"),
+            work: Fingerprint::bytes(b"work"),
+            dirty: 0,
+            conflict: false,
+        };
+        let mut record = Receipt {
+            checkout: Fingerprint::bytes(b"checkout"),
+            operation: Uuid::new_v4(),
+            action: Fetch.key().into(),
+            before: stamp.clone(),
+            after: None,
+            plan: Fingerprint::bytes(b"plan"),
+            target: None,
+            started: SystemTime::now(),
+            state: "started".into(),
+        };
+        assert!(record.display().pending);
+        record.state = "verified".into();
+        assert!(record.display().pending);
+        record.after = Some(Stamp {
+            conflict: true,
+            ..stamp.clone()
+        });
+        assert!(record.display().pending);
+        record.after = Some(stamp);
+        assert!(!record.display().pending);
+    }
 }

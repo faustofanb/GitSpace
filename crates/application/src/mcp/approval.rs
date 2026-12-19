@@ -203,6 +203,17 @@ impl Ticket {
 #[derive(Default)]
 pub struct Queue(Vec<Ticket>);
 impl Queue {
+    /// 连接断开或重新绑定后，旧的未决请求不能继续审批。
+    pub fn revoke(&mut self, client: Uuid) {
+        self.expire();
+        for t in self
+            .0
+            .iter_mut()
+            .filter(|t| t.client == client && t.state == State::Pending)
+        {
+            t.state = State::Cancelled
+        }
+    }
     /// 每次查询或决策均使超时项失效。
     fn expire(&mut self) {
         for t in &mut self.0 {
@@ -342,6 +353,17 @@ mod tests {
         assert_eq!(replace("a\r\nb\r\n", 2, "c")?.1, "a\r\nc\r\n");
         assert!(replace("a", 2, "c").is_err());
         assert!(replace("a", 1, "b\nc").is_err());
+        Ok(())
+    }
+    /// 只撤销离线连接的请求，不影响同目标的其他人。
+    #[test]
+    fn revoke_connection() -> Result<(), &'static str> {
+        let mut q = Queue::default();
+        let a = q.push(ticket())?;
+        let b = q.push(ticket())?;
+        q.revoke(a.client);
+        assert!(q.decide(a.id, &a.digest, true).is_err());
+        assert!(q.decide(b.id, &b.digest, true).is_ok());
         Ok(())
     }
 }

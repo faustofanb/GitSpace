@@ -117,6 +117,12 @@ impl Grant {
             },
         );
         if let Some(v) = &response {
+            if command == "bind" && summary(v) == "ok" {
+                self.requests
+                    .lock()
+                    .map_err(|_| io::Error::other("审批队列不可用"))?
+                    .revoke(client);
+            }
             self.event(
                 source,
                 command,

@@ -3,7 +3,9 @@ use super::*;
 use gitspace_application::mcp::Session;
 use gitspace_application::mcp::approval::Queue;
 use std::{
+    collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
+    net::Shutdown,
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
@@ -34,10 +36,24 @@ pub(super) struct Grant {
     token: Uuid,
     created: Instant,
     enabled: AtomicBool,
+    pub(super) replied: AtomicBool,
     clients: AtomicUsize,
+    sockets: Mutex<BTreeMap<Uuid, UnixStream>>,
     pub(super) gate: Mutex<()>,
 }
 impl Grant {
+    /// 唤醒阻塞读取并撤销批准，关闭后不保留等待一小时的转发线程。
+    fn shutdown(&self) {
+        self.enabled.store(false, Ordering::SeqCst);
+        if let Ok(sockets) = self.sockets.lock() {
+            for s in sockets.values() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+        if let Ok(mut queue) = self.requests.lock() {
+            *queue = Queue::default();
+        }
+    }
     /// 到期或用户关闭后，已建立连接也不再获得调用结果。
     pub(super) fn live(&self) -> bool {
         self.enabled.load(Ordering::SeqCst) && self.created.elapsed() < Duration::from_secs(3600)
@@ -52,9 +68,17 @@ impl Grant {
         if &secret != self.token.as_bytes() || !self.live() {
             return Err(denied());
         }
+        let mut session = Session::new(self.scope.clone(), self.replies).with_edits(self.edits);
+        let connection = Connection(self, session.client());
+        self.sockets
+            .lock()
+            .map_err(|_| denied())?
+            .insert(connection.1, socket.try_clone()?);
+        if !self.live() {
+            return Err(denied());
+        }
         socket.write_all(b"1")?;
         socket.set_read_timeout(Some(Duration::from_secs(3600)))?;
-        let mut session = Session::new(self.scope.clone(), self.replies).with_edits(self.edits);
         while self.live() {
             let Some(line) = frame(&mut r, INPUT)? else {
                 break;
@@ -84,6 +108,18 @@ impl Grant {
             socket.write_all(&bytes)?;
         }
         Ok(())
+    }
+}
+/// 连接正常退出与协议错误都要撤销本连接未决审批。
+struct Connection<'a>(&'a Grant, Uuid);
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.0.sockets.lock() {
+            s.remove(&self.1);
+        }
+        if let Ok(mut q) = self.0.requests.lock() {
+            q.revoke(self.1)
+        }
     }
 }
 /// 身份或帧错误均不暴露令牌、套接字和原始消息。
@@ -134,6 +170,9 @@ impl Server {
         db.pinned = Some(entry.clone());
         let current = Current::read(&db, &entry, &target.id, &target.repo)?;
         if current.page.version != target.version
+            || target
+                .checkout
+                .is_some_and(|id| id != current.scope.checkout)
             || current.scope.round != target.round
             || replies && !current.policy.allowed.contains(&Operation::McpReply)
         {
@@ -164,7 +203,9 @@ impl Server {
             token: Uuid::new_v4(),
             created: Instant::now(),
             enabled: AtomicBool::new(true),
+            replied: AtomicBool::new(false),
             clients: AtomicUsize::new(0),
+            sockets: Mutex::default(),
             gate: Mutex::new(()),
         });
         grant.event("desktop", "enable", id, id, "requested", 0)?;
@@ -199,7 +240,7 @@ impl Server {
                         Err(_) => break,
                     }
                 }
-                state.enabled.store(false, Ordering::SeqCst);
+                state.shutdown();
                 let _ = state.event("desktop", "close", id, id, "revoked", 0);
                 if path.symlink_metadata().is_ok_and(|m| m.ino() == inode) {
                     let _ = std::fs::remove_file(path);
@@ -210,6 +251,10 @@ impl Server {
     /// 仅用于展示当前授权对象。
     pub fn scope(&self) -> &Scope {
         &self.grant.scope
+    }
+    /// 收到回应后仅通知原需求重新读取，不替换用户当前选区。
+    pub fn take_reply(&self) -> bool {
+        self.grant.replied.swap(false, Ordering::AcqRel)
     }
     /// 连接与有效期从真实监听状态读取。
     pub fn status(&self) -> String {
@@ -227,7 +272,7 @@ impl Server {
             } else {
                 "只读"
             },
-            self.grant.clients.load(Ordering::Relaxed),
+            self.grant.sockets.lock().map_or(0, |v| v.len()),
             60 - self.grant.created.elapsed().as_secs() / 60
         )
     }
@@ -241,7 +286,7 @@ impl Server {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        self.grant.enabled.store(false, Ordering::SeqCst)
+        self.grant.shutdown()
     }
 }
 
@@ -250,7 +295,24 @@ pub fn stdio(id: &str) -> io::Result<()> {
     let id = Uuid::parse_str(id).map_err(|_| denied())?;
     let secret =
         Uuid::parse_str(&std::env::var(TOKEN).map_err(|_| denied())?).map_err(|_| denied())?;
-    let mut socket = UnixStream::connect(endpoint(&LocalRegistry::for_user()?, id)?)?;
+    relay(
+        &LocalRegistry::for_user()?,
+        id,
+        secret,
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )
+}
+
+/// 使用已提供的输入输出转发，实际客户端和隔离验收共用相同的认证与消息边界。
+pub fn relay(
+    db: &LocalRegistry,
+    id: Uuid,
+    secret: Uuid,
+    mut input: impl BufRead,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let mut socket = UnixStream::connect(endpoint(db, id)?)?;
     socket.set_read_timeout(Some(Duration::from_secs(60)))?;
     socket.write_all(secret.as_bytes())?;
     let mut auth = [0];
@@ -259,8 +321,6 @@ pub fn stdio(id: &str) -> io::Result<()> {
         return Err(denied());
     }
     let mut r = BufReader::new(socket.try_clone()?);
-    let mut input = io::stdin().lock();
-    let mut out = io::stdout().lock();
     while let Some(mut line) = frame(&mut input, INPUT)? {
         line.push(b'\n');
         socket.write_all(&line)?;

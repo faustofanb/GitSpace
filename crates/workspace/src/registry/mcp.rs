@@ -23,7 +23,7 @@ use gitspace_domain::{
 };
 use serde_json::{Value, json};
 use std::{io, path::Path, sync::Arc};
-pub use transport::{Server, stdio};
+pub use transport::{Server, relay, stdio};
 use uuid::Uuid;
 
 /// 必须来自本区已批准立项。用户单独选择一条分工，不从客户端读取任意路径。
@@ -36,6 +36,20 @@ pub struct Target {
     /// 逻辑仓。
     pub repo: String,
     version: Fingerprint,
+    checkout: Option<Uuid>,
+}
+
+impl Target {
+    /// 需求审阅页已选定实际任务树，确认期间若换树须重新打开原批注。
+    pub fn reviewed(page: &Page, repo: &str, receipt: Uuid) -> Option<Self> {
+        Some(Self {
+            id: page.document.key.id.clone(),
+            round: page.document.round?,
+            repo: repo.into(),
+            version: page.version.clone(),
+            checkout: Some(receipt),
+        })
+    }
 }
 
 impl LocalRegistry {
@@ -60,6 +74,7 @@ impl LocalRegistry {
                     round,
                     repo: r.repo.clone(),
                     version: page.version.clone(),
+                    checkout: None,
                 }))
             }
         }
@@ -230,6 +245,12 @@ impl Handler for Call<'_> {
         if matches!(name, "propose" | "proposal_status" | "cancel") {
             return self.grant.proposal(c, client, name, args);
         }
-        c.run(name, args, self.grant.replies)
+        let result = c.run(name, args, self.grant.replies);
+        if name == "reply" && result.is_ok() {
+            self.grant
+                .replied
+                .store(true, std::sync::atomic::Ordering::Release)
+        }
+        result
     }
 }

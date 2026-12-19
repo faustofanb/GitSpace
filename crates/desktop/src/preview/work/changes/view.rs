@@ -328,6 +328,7 @@ impl WorkspacePreview {
         let r = &p.data.review;
         let mut list = v_flex()
             .id("review-threads")
+            .children(self.inline_collaboration(r, &p.data.repo, cx))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()

@@ -43,6 +43,15 @@ impl Panel {
                         if let Some(p) = v.change_panel()
                             && !p.dirty()
                         {
+                            if let Some(s) = v.servers.iter().find(|s| {
+                                s.scope().workspace == p.data.review.task.key.workspace
+                                    && s.scope().checkout == p.data.review.tree.receipt
+                            }) {
+                                if s.take_reply() {
+                                    v.receipt = Some("本仓批注已有外部回应 · ⌘R 复查".into())
+                                }
+                                cx.notify();
+                            }
                             return true;
                         }
                         cx.notify();

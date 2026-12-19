@@ -100,14 +100,20 @@ impl WorkspacePreview {
     }
     /// 最终开放范围写明仓、轮次与写入类型。没有默认确认键。
     fn ask_mcp(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let (Some(panel), Some(profile)) = (&self.mcp, &self.session.profile) else {
+        let Some(panel) = &self.mcp else {
             return;
         };
         let Some(target) = panel.selected.clone() else {
             return;
         };
+        self.confirm_mcp(target, panel.replies, w, cx)
+    }
+    /// 需求内的目标和集中管理页使用同一份批准提示及启动命令。
+    fn confirm_mcp(&self, target: Target, replies: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = &self.session.profile else {
+            return;
+        };
         let entry = profile.workspace.clone();
-        let replies = panel.replies;
         let desc = format!(
             "{} · 第 {} 轮 · {}\n{}\n持有配置者可读取本轮正文、规则来源、批注及允许的差异。{}有效期一小时，切换页面后仍然生效。",
             target.id,
@@ -206,10 +212,10 @@ impl WorkspacePreview {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children(self.pending_rows(p.key, cx));
+            .children(self.pending_rows(p.key, None, cx));
         for (i, s) in local {
             let q = s.scope();
-            let key = q.workspace;
+
             let op = s.operator();
             list = list.child(
                 h_flex()
@@ -237,40 +243,7 @@ impl WorkspacePreview {
                                 })
                             })),
                     )
-                    .child(
-                        Button::new(("config", i))
-                            .small()
-                            .ghost()
-                            .label("复制含凭据配置")
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                if let Some(s) =
-                                    v.servers.get(i).filter(|s| s.scope().workspace == key)
-                                {
-                                    match s.config() {
-                                        Ok(c) => {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(c));
-                                            v.receipt = Some(
-                                                "已复制临时配置，请只交给受信任的本机客户端".into(),
-                                            )
-                                        }
-                                        Err(e) => v.error = Some(e.to_string()),
-                                    }
-                                    cx.notify()
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new(("close", i))
-                            .small()
-                            .ghost()
-                            .label("关闭")
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                if v.servers.get(i).is_some_and(|s| s.scope().workspace == key) {
-                                    v.servers.remove(i);
-                                    cx.notify()
-                                }
-                            })),
-                    ),
+                    .child(self.access_buttons(i, s, cx)),
             );
         }
         if self.servers.iter().any(|s| s.scope().workspace == p.key) {
@@ -383,5 +356,92 @@ impl WorkspacePreview {
                 )
             })
             .into_any_element()
+    }
+}
+
+impl WorkspacePreview {
+    /// 按原区和建树收据寻址，关闭另一授权造成列表移动时不误操作。
+    fn access_buttons(&self, i: usize, s: &Server, cx: &Context<Self>) -> Div {
+        let key = s.scope().workspace;
+        let checkout = s.scope().checkout;
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new(("config", i))
+                    .small()
+                    .ghost()
+                    .label("复制含凭据配置")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(s) = v.servers.get(i).filter(|s| {
+                            s.scope().workspace == key && s.scope().checkout == checkout
+                        }) {
+                            match s.config() {
+                                Ok(c) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(c));
+                                    v.receipt =
+                                        Some("已复制临时配置，请只交给受信任的本机客户端".into())
+                                }
+                                Err(e) => v.error = Some(e.to_string()),
+                            }
+                            cx.notify()
+                        }
+                    })),
+            )
+            .child(
+                Button::new(("close", i))
+                    .small()
+                    .ghost()
+                    .label("关闭")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if v.servers.get(i).is_some_and(|s| {
+                            s.scope().workspace == key && s.scope().checkout == checkout
+                        }) {
+                            v.servers.remove(i);
+                            cx.notify()
+                        }
+                    })),
+            )
+    }
+    /// 从打回行直接进入原仓审批。其他需求即使仓名和文件完全相同也不展示。
+    pub(super) fn inline_collaboration(
+        &self,
+        r: &gitspace_application::review::Review,
+        repo: &str,
+        cx: &Context<Self>,
+    ) -> Vec<Div> {
+        let key = r.task.key.workspace;
+        let mut rows = self.pending_rows(key, Some(r.tree.receipt), cx);
+        if let Some((i, s)) = self
+            .servers
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.scope().workspace == key && s.scope().checkout == r.tree.receipt)
+        {
+            rows.push(
+                v_flex()
+                    .flex_shrink_0()
+                    .child(shell::text("review-mcp", s.status()))
+                    .child(self.access_buttons(i, s, cx)),
+            );
+        } else if r
+            .comments()
+            .any(|n| n.state == gitspace_domain::review::NoteState::Open)
+            && let Some(page) = self.board.as_ref().and_then(work::Board::page)
+            && let Some(t) = Target::reviewed(page, repo, r.tree.receipt)
+        {
+            rows.push(
+                h_flex().child(
+                    Button::new("review-connect")
+                        .small()
+                        .ghost()
+                        .label("开放本仓协作")
+                        .disabled(self.busy())
+                        .on_click(
+                            cx.listener(move |v, _, w, cx| v.confirm_mcp(t.clone(), true, w, cx)),
+                        ),
+                ),
+            );
+        }
+        rows
     }
 }

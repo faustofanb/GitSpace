@@ -1,5 +1,8 @@
 //! A01 / A02 / A04 / A05 / A08 / A09 / A22 隔离集成。仅在单独获准后执行，test-core 不包含此目标。
 
+#[path = "registration/replay.rs"]
+mod replay;
+
 use gitspace_application::{
     Registry, confirm_registration,
     documents::{SaveError, create_document, save_document},

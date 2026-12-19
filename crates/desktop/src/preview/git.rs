@@ -245,7 +245,7 @@ impl GitPage {
             .as_ref()
             .map_or(String::new(), |op| format!(" · {op}中"));
         format!(
-            "只读 · 本地跟踪 {up}{diff}{operation} · {} 条变更 · 已载入 {} 个提交 · 储藏与日志各限 500 条",
+            "本地跟踪 {up}{diff}{operation} · {} 条变更 · 已载入 {} 个提交 · 受管树只读",
             h.status.changes.len(),
             h.commits.len()
         )
@@ -454,7 +454,29 @@ impl WorkspacePreview {
                 Details::load(&reader, &h, index, parent)?
             };
             let graph = lanes(&h.commits);
-            let refs = tree(&h);
+            let mut refs = tree(&h);
+            let records = reader.action_records(&h.checkout)?;
+            if !records.is_empty() {
+                let pending = records.iter().filter(|r| r.pending).count();
+                let mut group = vec![TreeRow {
+                    label: format!("最近操作 {} · 待核 {pending}", records.len()),
+                    hint: String::new(),
+                    target: None,
+                    heading: true,
+                }];
+                group.extend(records.into_iter().map(|r| TreeRow {
+                    label: r.title,
+                    hint: r.detail,
+                    target: None,
+                    heading: false,
+                }));
+                if pending > 0 {
+                    group.append(&mut refs);
+                    refs = group
+                } else {
+                    refs.extend(group)
+                }
+            }
             Ok(
                 Response::Loaded(Box::new(query), Arc::new(h), graph, refs, detail, history)
                     .outcome(),

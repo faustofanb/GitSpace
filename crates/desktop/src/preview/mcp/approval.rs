@@ -117,9 +117,16 @@ impl WorkspacePreview {
         });
     }
     /// 无待审时不占据列表高度。
-    pub(super) fn pending_rows(&self, key: WorkspaceKey, cx: &Context<Self>) -> Vec<Div> {
+    pub(super) fn pending_rows(
+        &self,
+        key: WorkspaceKey,
+        checkout: Option<gitspace_application::review::Uuid>,
+        cx: &Context<Self>,
+    ) -> Vec<Div> {
         let mut rows = vec![];
-        for server in self.servers.iter().filter(|s| s.scope().workspace == key) {
+        for server in self.servers.iter().filter(|s| {
+            s.scope().workspace == key && checkout.is_none_or(|id| id == s.scope().checkout)
+        }) {
             let scope = server.scope();
             for t in server.pending() {
                 let label = format!(

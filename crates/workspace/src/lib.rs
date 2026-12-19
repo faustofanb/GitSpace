@@ -11,7 +11,7 @@ use gitspace_domain::{
 };
 pub use gitspace_git::actions::sequence_editor;
 pub use registry::LocalRegistry;
-pub use registry::actions::ActionPlan;
+pub use registry::actions::{ActionPlan, ActionRecord};
 pub use registry::documents::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
 pub use registry::mcp;
 pub use registry::remote::Invocation;
