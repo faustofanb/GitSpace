@@ -468,7 +468,7 @@ impl WorkspacePreview {
             .to_owned();
         let initial_scope_repo = existing
             .as_ref()
-            .map_or(true, |c| !c.ws_override || c.repo_override);
+            .is_none_or(|c| !c.ws_override || c.repo_override);
 
         let id_input = cx.new(|cx| {
             InputState::new(w, cx)

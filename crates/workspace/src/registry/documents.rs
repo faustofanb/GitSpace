@@ -739,8 +739,10 @@ impl LocalVault {
             } else {
                 self.root().join(&relative)
             };
-            if require_directory(&dir).is_err() || dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
-                continue;
+            if require_directory(&dir).is_err()
+                || dir.canonicalize().ok().as_deref() != Some(dir.as_path())
+            {
+                return Err(io::Error::other("文档库内目录已改变或存在符号链接，已停止索引"));
             }
             let Ok(rd) = fs::read_dir(&dir) else {
                 continue;
@@ -764,7 +766,7 @@ impl LocalVault {
                     continue;
                 };
                 if ty.is_symlink() {
-                    continue;
+                    return Err(io::Error::other("文档库内检测到符号链接，已停止索引"));
                 }
                 if ty.is_dir() {
                     if path.components().count() <= 32 {

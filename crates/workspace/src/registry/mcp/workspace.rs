@@ -60,10 +60,10 @@ impl WorkspaceMcpHandler<'_> {
             }
             return Err("存在多个已登记工作区，请先调用 workspace_list 并传入 workspace 参数".into());
         };
-        if let Ok(uuid) = Uuid::parse_str(q) {
-            if let Some(entry) = catalog.workspaces.iter().find(|w| w.key.0 == uuid) {
-                return Ok((entry.clone(), active));
-            }
+        if let Ok(uuid) = Uuid::parse_str(q)
+            && let Some(entry) = catalog.workspaces.iter().find(|w| w.key.0 == uuid)
+        {
+            return Ok((entry.clone(), active));
         }
         let q_path = Path::new(q);
         let q_canon = q_path.canonicalize().ok();

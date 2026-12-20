@@ -1318,10 +1318,10 @@ impl WorkspacePreview {
         }
         match self.active_view {
             PrimaryView::Git => {
-                if let Some(page) = &self.git {
-                    if page.in_history() {
-                        page.focus_search(window, cx);
-                    }
+                if let Some(page) = &self.git
+                    && page.in_history()
+                {
+                    page.focus_search(window, cx);
                 }
             }
             PrimaryView::Documents => {

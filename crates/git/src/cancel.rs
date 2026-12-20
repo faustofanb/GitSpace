@@ -9,11 +9,13 @@ use std::{
     },
 };
 
+type ChildSlot = Weak<Mutex<Option<Child>>>;
+
 /// 线程安全的取消令牌，可同时标记取消状态并终止正在运行的只读子进程。
 #[derive(Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
-    children: Arc<Mutex<Vec<Weak<Mutex<Option<Child>>>>>>,
+    children: Arc<Mutex<Vec<ChildSlot>>>,
 }
 
 impl CancelToken {

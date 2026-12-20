@@ -142,19 +142,26 @@ fn protected_writes() -> Result<(), String> {
             .is_empty()
         )
     }
+    // v0.1.0 起支持在关联工作树中执行暂存/提交等单仓动作，但无效目标与非法参数仍须被阻断。
     h.checkout.git_dir = "linked".into();
-    for action in GitAction::ALL {
+    for (action, parameter) in [
+        (GitAction::Stage, "missing.rs"),
+        (GitAction::CommitIndex, " "),
+        (GitAction::ResetHard, ""),
+        (GitAction::Pull, "unknown-remote"),
+    ] {
         assert!(
             !blockers(
                 &h,
                 &Intent {
                     action,
-                    parameter: "up".into(),
-                    commit: h.oid.clone()
+                    parameter: parameter.into(),
+                    commit: None,
                 }
             )
-            .is_empty()
-        )
+            .is_empty(),
+            "{action:?} should still be blocked"
+        );
     }
     Ok(())
 }
@@ -190,7 +197,8 @@ fn stage_and_commit_require_the_correct_side() -> Result<(), String> {
     assert!(!allowed(&h, Stage, "src/file"));
     assert!(allowed(&h, CommitIndex, "说明"));
     assert!(!allowed(&h, CommitIndex, " "));
-    assert!(!allowed(&h, CommitIndex, "第一行\n第二行"));
+    assert!(allowed(&h, CommitIndex, "第一行\n第二行"));
+    assert!(!allowed(&h, CommitIndex, "第一行\u{0007}第二行"));
     h.status.operation = Some("合并".into());
     assert!(!allowed(&h, CommitIndex, "说明"));
     Ok(())

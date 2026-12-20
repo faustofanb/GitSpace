@@ -84,6 +84,7 @@ impl Reply {
 }
 impl Ops {
     /// 只从已确认的本区文档读取分工，并同步扫描已登记仓库的运维命令与工作树。
+    #[allow(clippy::too_many_arguments)]
     fn load(
         db: LocalRegistry,
         catalog: gitspace_application::Catalog,

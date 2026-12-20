@@ -441,7 +441,9 @@ impl WorkspacePreview {
             ("ops", "运维与 CI/CD"),
             ("mcp", "MCP 与权限上限"),
         ];
-        let mut grouped: std::collections::BTreeMap<&'static str, Vec<(&String, Option<&Resolution>, Option<&Resolution>)>> =
+        type PolicyGroupRows<'a> =
+            Vec<(&'a String, Option<&'a Resolution>, Option<&'a Resolution>)>;
+        let mut grouped: std::collections::BTreeMap<&'static str, PolicyGroupRows<'_>> =
             std::collections::BTreeMap::new();
         let keys: BTreeSet<&String> = row
             .active

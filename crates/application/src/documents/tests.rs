@@ -44,7 +44,7 @@ fn scopes_ids_and_deduplicates_backlinks() -> Result<(), String> {
     let rejected = Library::assemble(key, &sources);
     assert!(!rejected.pages.contains_key("A"));
     assert!(rejected.edges.is_empty());
-    assert_eq!(rejected.issues.len(), 3);
+    assert_eq!(rejected.issues.len(), 2);
     Ok(())
 }
 

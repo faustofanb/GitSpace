@@ -550,7 +550,7 @@ impl WorkspacePreview {
                 while let Ok(ev) = rx.try_recv() {
                     match ev {
                         CicdEvent::Log(l) => logs_batch.push(l),
-                        CicdEvent::Target(t) => targets_batch.push(t),
+                        CicdEvent::Target(t) => targets_batch.push(*t),
                     }
                 }
                 if finished.is_none()
@@ -608,7 +608,7 @@ impl WorkspacePreview {
                         .ok()
                         .flatten();
                     if let Some((key, rec)) = alive {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let _ = owner.update(cx, |v, _| {
                                 if let Ok(db) = v.workspace_db() {
                                     let _ = db.append_cicd_run(key, rec);

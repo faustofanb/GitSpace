@@ -24,6 +24,13 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialOrd, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceKey(pub Uuid);
 
+impl WorkspaceKey {
+    /// 生成新的随机工作区键。
+    pub fn fresh() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
 /// 规范路径加文件系统身份。路径被另一个目录替代后不能沿用原登记。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -7,7 +7,7 @@ use gitspace_domain::{
 };
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -211,9 +211,9 @@ impl GitCache {
         &mut self,
         checkout: &CheckoutIdentity,
         oid: &Oid,
-        path: &PathBuf,
+        path: &Path,
     ) -> Option<Arc<Vec<LineOrigin>>> {
-        let key = (checkout.clone(), oid.clone(), path.clone());
+        let key = (checkout.clone(), oid.clone(), path.to_path_buf());
         self.origins.get(&key)
     }
 
@@ -254,7 +254,6 @@ impl GitCache {
 mod tests {
     use super::*;
     use gitspace_domain::{DirectoryIdentity, RepoKey, WorkspaceKey};
-    use uuid::Uuid;
 
     fn sample_checkout(workspace: WorkspaceKey, name: &str) -> CheckoutIdentity {
         let git_dir = PathBuf::from(format!("/{name}/.git"));
@@ -292,8 +291,8 @@ mod tests {
     #[test]
     fn rejects_mutable_sides_and_isolates_checkouts() {
         let mut cache = GitCache::default();
-        let co_a = sample_checkout(WorkspaceKey(Uuid::new_v4()), "backend");
-        let co_b = sample_checkout(WorkspaceKey(Uuid::new_v4()), "backend");
+        let co_a = sample_checkout(WorkspaceKey::fresh(), "backend");
+        let co_b = sample_checkout(WorkspaceKey::fresh(), "backend");
         let Some(oid) = sample_oid('a') else { return };
 
         for side in [Side::Working, Side::Index, Side::New, Side::Conflict] {
@@ -325,7 +324,7 @@ mod tests {
     #[test]
     fn evicts_patches_when_byte_budget_exceeded() {
         let mut cache = GitCache::default();
-        let co = sample_checkout(WorkspaceKey(Uuid::new_v4()), "backend");
+        let co = sample_checkout(WorkspaceKey::fresh(), "backend");
         let Some(oid_a) = sample_oid('a') else { return };
         let Some(oid_b) = sample_oid('b') else { return };
         let change_a = Change {
