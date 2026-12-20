@@ -71,7 +71,28 @@ impl DocNode {
         out: &mut Vec<DocTreeRow>,
     ) {
         let mut hoisted: Vec<(PathBuf, String)> = Vec::new();
-        for (name, child) in &self.dirs {
+        let is_year = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
+        let is_month = |s: &str| {
+            s.len() == 2
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && matches!(s.parse::<u8>(), Ok(1..=12))
+        };
+        let mut dir_names: Vec<&String> = self.dirs.keys().collect();
+        dir_names.sort_by(|a, b| match (is_year(a), is_year(b)) {
+            (true, true) => b.cmp(a),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => match (is_month(a), is_month(b)) {
+                (true, true) => b.cmp(a),
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (false, false) => a.cmp(b),
+            },
+        });
+        for name in dir_names {
+            let Some(child) = self.dirs.get(name) else {
+                continue;
+            };
             if child.is_hoistable_req(name, pages) {
                 hoisted.extend(child.files.iter().cloned());
                 continue;

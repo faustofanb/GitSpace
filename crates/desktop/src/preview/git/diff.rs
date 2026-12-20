@@ -343,26 +343,60 @@ impl Patch {
             } else {
                 None
             };
-            let target_oid = label.map(|origin| origin.oid.clone());
+            let prev_oid = if first {
+                line.new
+                    .and_then(|n| n.checked_sub(2))
+                    .and_then(|idx| self.origins.get(idx))
+                    .map(|o| &o.oid)
+            } else {
+                None
+            };
+            let same_run = label.is_some_and(|cur| prev_oid == Some(&cur.oid));
+            let uncommitted = label.is_some_and(LineOrigin::is_uncommitted);
+            let target_oid = label.filter(|o| !o.is_uncommitted()).map(|o| o.oid.clone());
+            let display_text = match label {
+                Some(_) if same_run => "│".to_owned(),
+                Some(origin) if origin.is_uncommitted() => "未提交 · 本地变更".to_owned(),
+                Some(origin) => {
+                    if origin.time.is_empty() {
+                        format!("{} · {}", origin.oid.short(), origin.author)
+                    } else {
+                        format!("{} · {} · {}", origin.oid.short(), origin.author, origin.time)
+                    }
+                }
+                None => String::new(),
+            };
             let hint = label.map(|origin| {
-                format!(
-                    "{}   {}\n{}\n点击定位该提交",
-                    origin.oid.as_str(),
-                    origin.author,
-                    origin.subject
-                )
+                if origin.is_uncommitted() {
+                    "尚未提交的本地修改".to_owned()
+                } else {
+                    format!(
+                        "{}\n{}   {}\n{}\n点击定位该提交",
+                        origin.oid.as_str(),
+                        origin.author,
+                        origin.time,
+                        origin.subject
+                    )
+                }
             });
             let owner = owner.clone();
             area = area.child(
                 div()
                     .id(("origin", c.index))
                     .flex_shrink_0()
-                    .w(px(94.))
-                    .pr_1()
+                    .w(px(212.))
+                    .pr_1p5()
                     .truncate()
+                    .font_family(theme.mono_font_family.clone())
                     .text_size(px(11.))
-                    .text_color(theme.link)
-                    .child(label.map(|r| r.author.clone()).unwrap_or_default())
+                    .text_color(if same_run {
+                        theme.muted_foreground.opacity(0.45)
+                    } else if uncommitted {
+                        theme.warning
+                    } else {
+                        theme.link
+                    })
+                    .child(display_text)
                     .when_some(target_oid, |e, oid| {
                         e.cursor_pointer().on_click(move |_, w, cx| {
                             cx.stop_propagation();
@@ -423,7 +457,7 @@ impl GitPage {
         let width = self.layout.diff_width(self.mode == GitMode::Changes, w, cx);
         let split = self.layout.split.unwrap_or(width >= px(548.));
         let gutter =
-            if split { 70. } else { 114. } + if self.detail.patch.annotate { 94. } else { 0. };
+            if split { 70. } else { 114. } + if self.detail.patch.annotate { 212. } else { 0. };
         let usable = f32::from(width) / if split { 2. } else { 1. };
         let cols = if self.layout.wrap {
             ((usable - gutter) / 7.7).max(8.) as usize
@@ -435,12 +469,15 @@ impl GitPage {
 }
 
 impl WorkspacePreview {
-    /// 由用户显式请求一次行来源。只对当前文件的右侧版本显示作者，优先复用缓存。
+    /// 由用户显式请求一次行来源（支持已提交、工作区、冲突与暂存区；仅缓存已提交版本）。
     fn toggle_origins(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.git else { return };
         let Some(file) = p.detail.row.and_then(|i| p.detail.files.get(i)).cloned() else {
             return;
         };
+        if file.side == Side::New || file.code == 'D' {
+            return;
+        }
         let patch = &mut p.detail.patch;
         if !patch.origins.is_empty() {
             patch.annotate = !patch.annotate;
@@ -474,15 +511,15 @@ impl WorkspacePreview {
         ));
         self.run_read(
             Lane::GitBlame,
-            "读取逐行作者",
+            "读取逐行提交信息 (Blame)",
             dedup,
             w,
             cx,
             move |db, cancel| {
                 let items = LocalWorkspace::with_cancel(db, catalog, cancel)
                     .line_origins(&h, &file)?;
-                if items.len() != count || count == 0 {
-                    return Err(io::Error::other("来源行数与右侧版本不符"));
+                if count > 0 && items.is_empty() {
+                    return Err(io::Error::other("未获取到该文件的逐行来源信息"));
                 }
                 Ok(Response::Origins {
                     checkout,
@@ -717,7 +754,7 @@ impl WorkspacePreview {
                 .text_color(cx.theme().muted_foreground)
                 .child(shell::text("diff-from", versions))
                 .when(
-                    matches!(file.side, Side::Commit { .. })
+                    file.side != Side::New
                         && file.code != 'D'
                         && patch
                             .diff
@@ -727,15 +764,31 @@ impl WorkspacePreview {
                         bar.child(
                             Button::new("annotate")
                                 .xsmall()
-                                .ghost()
+                                .when(patch.annotate, Button::primary)
+                                .when(!patch.annotate, Button::ghost)
                                 .icon(shell::icon("user-round-search"))
-                                .when(patch.annotate, |e| e.label("作者"))
-                                .tooltip("显示或隐藏新版本的逐行作者，悬停查看提交号和主题")
+                                .label("Blame")
+                                .tooltip("显示或隐藏逐行提交信息（Blame），悬停看详情、点击跳提交")
                                 .disabled(self.busy())
                                 .on_click(cx.listener(|v, _, w, cx| v.toggle_origins(w, cx))),
                         )
                     },
                 )
+                .when(file.side != Side::New, |bar| {
+                    let hist_path = file.path.clone();
+                    bar.child(
+                        Button::new("diff-file-history")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("file-clock"))
+                            .label("文件历史")
+                            .tooltip("查看此文件的完整提交历史（追踪重命名）")
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.search_file_history(&hist_path, w, cx);
+                            })),
+                    )
+                })
                 .when(
                     file.side == Side::Conflict && p.mode == GitMode::Changes,
                     |bar| {

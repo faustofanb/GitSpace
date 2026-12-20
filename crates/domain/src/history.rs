@@ -22,6 +22,10 @@ impl Oid {
             && text.bytes().any(|b| b != b'0'))
         .then(|| Self(text.to_ascii_lowercase()))
     }
+    /// 仅供 `git blame` 表示尚未提交本地变更行的全零占位对象。
+    pub fn uncommitted() -> Self {
+        Self("0".repeat(40))
+    }
     /// 完整标识供命令、复制与审计使用。
     pub fn as_str(&self) -> &str {
         &self.0
@@ -131,12 +135,21 @@ impl ConflictView {
 /// 对应目标文件中一行的原始提交。行号取该文件自身的位置，不能拿折行后的屏幕索引查询。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineOrigin {
-    /// 最后一次修改这行的完整对象名。
+    /// 最后一次修改这行的完整对象名（全 0 表示尚未提交的本地修改）。
     pub oid: Oid,
     /// 来自 Git 历史的作者。
     pub author: String,
+    /// 该笔修改的提交日期（`YYYY-MM-DD`，未提交行留空）。
+    pub time: String,
     /// 该笔修改的提交主题。
     pub subject: String,
+}
+
+impl LineOrigin {
+    /// 判断该行是否属于尚未提交的本地修改。
+    pub fn is_uncommitted(&self) -> bool {
+        self.oid.as_str().bytes().all(|b| b == b'0')
+    }
 }
 
 /// 工作区状态和已配置的本地上游跟踪差距，无网络查询。

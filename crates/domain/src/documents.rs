@@ -138,6 +138,9 @@ pub struct Layout {
     /// 索引遍历时跳过的一级或多级目录名（留空沿用内置构建缓存跳过集）。
     #[serde(default)]
     pub exclude_dirs: Vec<String>,
+    /// 新建需求是否按 `YYYY/MM/<id>__<slug>/需求.md` 按月归档（默认 `false` 保持兼容）。
+    #[serde(default)]
+    pub group_by_month: bool,
 }
 
 impl Default for Layout {
@@ -156,6 +159,7 @@ impl Default for Layout {
             knowledge_template: String::new(),
             project_dirs: Vec::new(),
             exclude_dirs: Vec::new(),
+            group_by_month: false,
         }
     }
 }
@@ -433,6 +437,17 @@ impl Draft {
         layout: &Layout,
         year: i16,
     ) -> Result<(PathBuf, String), String> {
+        self.render_at(workspace, layout, year, None)
+    }
+
+    /// 按显式年份与可选月份渲染新文档路径与正文（当 `layout.group_by_month` 为真时归入 `YYYY/MM/`）。
+    pub fn render_at(
+        &self,
+        workspace: WorkspaceKey,
+        layout: &Layout,
+        year: i16,
+        month: Option<u8>,
+    ) -> Result<(PathBuf, String), String> {
         layout.validate()?;
         let slug: String = self
             .title
@@ -461,10 +476,15 @@ impl Draft {
                 put("state", "new".into());
                 put("round", "1".into());
                 put("acceptance", "pending".into());
-                PathBuf::from(&layout.requirements)
-                    .join(year.to_string())
-                    .join(stem)
-                    .join(&layout.primary)
+                let mut dir = PathBuf::from(&layout.requirements).join(year.to_string());
+                if layout.group_by_month {
+                    let m = month.unwrap_or(1);
+                    if !(1..=12).contains(&m) {
+                        return Err("月份必须在 1..=12 之间".into());
+                    }
+                    dir = dir.join(format!("{m:02}"));
+                }
+                dir.join(stem).join(&layout.primary)
             }
             Kind::Knowledge => PathBuf::from(&layout.knowledge).join(format!("{stem}.md")),
             Kind::Project => {

@@ -569,3 +569,23 @@ fn skips_unchanged_files_by_stat_and_fast_skips_oversized_and_cancels() -> io::R
     );
     Ok(())
 }
+
+/// 非活动工作区通过 `LocalRegistry::scoped` 仍可正常访问自身文档库，而未限定句柄继续拦截跨区。
+#[test]
+fn scoped_registry_inspects_non_active_vault() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = LocalRegistry::at(temp.path().canonicalize()?.join("data"));
+    let a = register(&db, &temp.path().join("区甲"))?;
+    let VaultStatus::Proposed(plan_a) = db.inspect_vault(&a)? else {
+        return Err(io::Error::other("区甲应当先预览"));
+    };
+    let _vault_a = db.enable_vault(plan_a)?;
+    let b = register(&db, &temp.path().join("区乙"))?;
+    assert_eq!(db.load()?.active, Some(b.key));
+    assert!(db.inspect_vault(&a).is_err());
+    assert!(matches!(
+        db.scoped(a.clone()).inspect_vault(&a)?,
+        VaultStatus::Ready(_)
+    ));
+    Ok(())
+}

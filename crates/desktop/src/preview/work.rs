@@ -387,13 +387,23 @@ impl WorkNode {
     ) {
         let mut hoisted: Vec<usize> = Vec::new();
         let mut dir_names: Vec<&String> = self.dirs.keys().collect();
-        // 4 位年份目录倒序（如 2026 在 2025 前），其余目录按字典序升序。
+        // 4 位年份与 2 位月份目录倒序（如 2026 在 2025 前、12 在 11 前），其余目录按字典序升序。
         let is_year = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
+        let is_month = |s: &str| {
+            s.len() == 2
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && matches!(s.parse::<u8>(), Ok(1..=12))
+        };
         dir_names.sort_by(|a, b| match (is_year(a), is_year(b)) {
             (true, true) => b.cmp(a),
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
-            (false, false) => a.cmp(b),
+            (false, false) => match (is_month(a), is_month(b)) {
+                (true, true) => b.cmp(a),
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (false, false) => a.cmp(b),
+            },
         });
         for name in dir_names {
             let Some(child) = self.dirs.get(name) else {

@@ -14,8 +14,8 @@ use gitspace_domain::history::Side;
 use gitspace_domain::{
     CheckoutIdentity,
     history::{
-        Change, ConflictView, GitAction, History, HistorySearch, Intent, Lane as GraphLane,
-        LineOrigin, Oid, lanes,
+        Change, Commit, ConflictView, GitAction, History, HistorySearch, Intent,
+        Lane as GraphLane, LineOrigin, Oid, lanes,
     },
 };
 use gitspace_workspace::ActionPlan;
@@ -31,6 +31,15 @@ use view::Layout;
 pub(super) use view::change_text;
 
 const MAX_CACHED_REPO_TABS: usize = 6;
+
+/// 单文件完整提交历史视图状态（基于 `git log --follow`）。
+#[derive(Clone, Debug)]
+struct FileHistoryState {
+    path: PathBuf,
+    commits: Vec<Commit>,
+    selected: Option<usize>,
+    loading: bool,
+}
 
 /// 预计算的作者统计表，避免在渲染线程每次打开下拉菜单都全量扫描提交列表。
 fn compute_authors(commits: &[gitspace_domain::history::Commit]) -> Arc<Vec<(String, usize)>> {
@@ -217,6 +226,9 @@ pub(super) struct GitPage {
     repo_file_scroll: UniformListScrollHandle,
     repo_files_loaded_oid: Option<Oid>,
     repo_files_loaded: bool,
+    repo_file_origins: Vec<LineOrigin>,
+    repo_file_annotate: bool,
+    file_history: Option<FileHistoryState>,
     term_open: bool,
     term_input: Entity<InputState>,
     term_lines: Vec<String>,
@@ -534,6 +546,22 @@ pub(super) enum Response {
         oid: Option<Oid>,
         origins: Arc<Vec<LineOrigin>>,
     },
+    RepoFileOrigins {
+        checkout: CheckoutIdentity,
+        path: PathBuf,
+        oid: Option<Oid>,
+        origins: Arc<Vec<LineOrigin>>,
+    },
+    FileHistory {
+        checkout: CheckoutIdentity,
+        path: PathBuf,
+        commits: Vec<Commit>,
+    },
+    FileHistoryFiles {
+        checkout: CheckoutIdentity,
+        files: Vec<Change>,
+        target_path: PathBuf,
+    },
     Found(HistorySearch, String, BTreeSet<Oid>),
     Impact(Box<ActionPlan>),
     Executed(Result<String, String>),
@@ -820,6 +848,9 @@ impl WorkspacePreview {
                     repo_file_scroll: UniformListScrollHandle::new(),
                     repo_files_loaded_oid: None,
                     repo_files_loaded: false,
+                    repo_file_origins: vec![],
+                    repo_file_annotate: false,
+                    file_history: None,
                     term_open: false,
                     term_input: cx.new(|cx| {
                         InputState::new(w, cx)
@@ -1225,6 +1256,9 @@ impl WorkspacePreview {
                     repo_file_scroll: UniformListScrollHandle::new(),
                     repo_files_loaded_oid: None,
                     repo_files_loaded: false,
+                    repo_file_origins: vec![],
+                    repo_file_annotate: false,
+                    file_history: None,
                     term_open: false,
                     term_input: cx.new(|cx| {
                         InputState::new(w, cx)
@@ -1395,6 +1429,68 @@ impl WorkspacePreview {
                 {
                     p.detail.patch.show_origins((*origins).clone());
                     self.focus_if_active(w, cx);
+                }
+            }
+            Response::RepoFileOrigins {
+                checkout,
+                path,
+                oid,
+                origins,
+            } => {
+                if let Some(id) = oid {
+                    self.git_cache
+                        .insert_origins(checkout.clone(), id, path.clone(), origins.clone());
+                }
+                if let Some(p) = &mut self.git
+                    && p.query.checkout == checkout
+                    && p.repo_file_selected.as_ref() == Some(&path)
+                {
+                    p.repo_file_origins = (*origins).clone();
+                    p.repo_file_annotate = true;
+                }
+            }
+            Response::FileHistory {
+                checkout,
+                path,
+                commits,
+            } => {
+                let first_ready = !commits.is_empty();
+                if let Some(p) = &mut self.git
+                    && p.query.checkout == checkout
+                    && let Some(fh) = &mut p.file_history
+                    && fh.path == path
+                {
+                    fh.commits = commits;
+                    fh.loading = false;
+                    fh.selected = first_ready.then_some(0);
+                }
+                if first_ready {
+                    self.open_file_history_commit(0, w, cx);
+                }
+            }
+            Response::FileHistoryFiles {
+                checkout,
+                files,
+                target_path,
+            } => {
+                let selected_row = if files.is_empty() {
+                    None
+                } else {
+                    files
+                        .iter()
+                        .position(|c| c.path == target_path)
+                        .or(Some(0))
+                };
+                if let Some(p) = &mut self.git
+                    && p.query.checkout == checkout
+                    && p.file_history.is_some()
+                {
+                    p.detail.files = files;
+                    p.detail.row = selected_row;
+                    p.detail.patch = Patch::default();
+                }
+                if let Some(row) = selected_row {
+                    self.load_patch(row, ConflictView::default(), w, cx);
                 }
             }
             Response::RepoFiles {
@@ -1822,6 +1918,8 @@ impl WorkspacePreview {
         p.mode = GitMode::Files;
         p.repo_file_selected = Some(path.clone());
         p.repo_file_preview = None;
+        p.repo_file_origins.clear();
+        p.repo_file_annotate = false;
         let checkout = p.query.checkout.clone();
         let oid = p.repo_files_loaded_oid.clone();
         let catalog = self.session.catalog.clone();
@@ -2021,7 +2119,58 @@ impl WorkspacePreview {
         }
     }
 
-    /// 切换到历史页并按指定相对路径执行 `path:` 检索（用于文件右键「查看此文件历史」）。
+    /// 在「仓库文件」视图按需切换当前文件的逐行提交信息（Blame）。
+    pub(super) fn toggle_repo_file_origins(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.git else { return };
+        let Some(path) = p.repo_file_selected.clone() else {
+            return;
+        };
+        if !p.repo_file_origins.is_empty() {
+            p.repo_file_annotate = !p.repo_file_annotate;
+            cx.notify();
+            return;
+        }
+        let checkout = p.query.checkout.clone();
+        let oid = p.repo_files_loaded_oid.clone();
+        if let Some(id) = &oid
+            && let Some(cached) = self.git_cache.get_origins(&checkout, id, &path)
+        {
+            p.repo_file_origins = (*cached).clone();
+            p.repo_file_annotate = true;
+            cx.notify();
+            return;
+        }
+        let catalog = self.session.catalog.clone();
+        let dedup = Some(format!(
+            "rf-blame:{}:{}:{:?}",
+            checkout.git_dir.display(),
+            path.display(),
+            oid
+        ));
+        self.run_read(
+            Lane::GitBlame,
+            "读取文件逐行提交信息 (Blame)",
+            dedup,
+            w,
+            cx,
+            move |db, cancel| {
+                let items = LocalWorkspace::with_cancel(db, catalog, cancel).file_origins(
+                    &checkout,
+                    oid.as_ref(),
+                    &path,
+                )?;
+                Ok(Response::RepoFileOrigins {
+                    checkout,
+                    path,
+                    oid,
+                    origins: Arc::new(items),
+                }
+                .outcome())
+            },
+        );
+    }
+
+    /// 切换到历史页并拉取指定相对路径的完整提交历史（`git log --follow` 追踪重命名）。
     pub(super) fn search_file_history(
         &mut self,
         path: &Path,
@@ -2029,12 +2178,85 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         let Some(p) = &mut self.git else { return };
-        let value = format!("path:{}", path.display());
+        let checkout = p.query.checkout.clone();
+        let path_buf = path.to_path_buf();
         p.mode = GitMode::History;
-        p.found = None;
-        p.search.update(cx, |s, cx| s.set_value(value, w, cx));
-        p.filter(cx);
-        self.search_loaded(w, cx);
+        p.detail.files.clear();
+        p.detail.row = None;
+        p.detail.patch = Patch::default();
+        p.file_history = Some(FileHistoryState {
+            path: path_buf.clone(),
+            commits: Vec::new(),
+            selected: None,
+            loading: true,
+        });
+        let catalog = self.session.catalog.clone();
+        let dedup = Some(format!(
+            "file-hist:{}:{}",
+            checkout.git_dir.display(),
+            path_buf.display()
+        ));
+        cx.notify();
+        self.run_read(
+            Lane::GitSearch,
+            "读取文件提交历史",
+            dedup,
+            w,
+            cx,
+            move |db, cancel| {
+                let commits = LocalWorkspace::with_cancel(db, catalog, cancel)
+                    .file_history(&checkout, &path_buf, 150)?;
+                Ok(Response::FileHistory {
+                    checkout,
+                    path: path_buf,
+                    commits,
+                }
+                .outcome())
+            },
+        );
+    }
+
+    /// 在文件提交历史视图选中某笔提交并自动打开目标文件差异。
+    pub(super) fn open_file_history_commit(
+        &mut self,
+        index: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &mut self.git else { return };
+        let Some(fh) = &mut p.file_history else {
+            return;
+        };
+        let Some(commit) = fh.commits.get(index).cloned() else {
+            return;
+        };
+        fh.selected = Some(index);
+        let target_path = fh.path.clone();
+        let checkout = p.query.checkout.clone();
+        let catalog = self.session.catalog.clone();
+        let dedup = Some(format!(
+            "file-hist-commit:{}:{}",
+            checkout.git_dir.display(),
+            commit.oid.as_str()
+        ));
+        cx.notify();
+        self.run_read(
+            Lane::GitCommit,
+            "读取该提交的文件变更",
+            dedup,
+            w,
+            cx,
+            move |db, cancel| {
+                let files = LocalWorkspace::with_cancel(db, catalog, cancel)
+                    .commit_files_for(&checkout, &commit, 0)?;
+                Ok(Response::FileHistoryFiles {
+                    checkout,
+                    files,
+                    target_path,
+                }
+                .outcome())
+            },
+        );
     }
 
     /// 只传送已选对象和参数。预览核验后不隐式执行任何动作。

@@ -110,6 +110,7 @@ impl WorkspaceMcpHandler<'_> {
     fn open_vault_and_library(&self, entry: &WorkspaceRef) -> Result<(LocalVault, Library), String> {
         let vault = match self
             .db
+            .scoped(entry.clone())
             .inspect_vault(entry)
             .map_err(|e| format!("检查文档库失败 · {e}"))?
         {
@@ -139,8 +140,9 @@ impl WorkspaceMcpHandler<'_> {
         let active = catalog.active;
         let mut items = Vec::with_capacity(catalog.workspaces.len());
         for entry in &catalog.workspaces {
-            let repo_count = self.db.read(entry).map(|p| p.repositories.len()).unwrap_or(0);
-            let vault_ready = matches!(self.db.inspect_vault(entry), Ok(VaultStatus::Ready(_)));
+            let scoped = self.db.scoped(entry.clone());
+            let repo_count = scoped.read(entry).map(|p| p.repositories.len()).unwrap_or(0);
+            let vault_ready = matches!(scoped.inspect_vault(entry), Ok(VaultStatus::Ready(_)));
             let name = entry
                 .root
                 .path
@@ -186,7 +188,8 @@ impl WorkspaceMcpHandler<'_> {
                 })
             })
             .collect();
-        let (vault_ready, vault_root, req_counts, doc_counts) = match self.db.inspect_vault(&entry) {
+        let (vault_ready, vault_root, req_counts, doc_counts) =
+            match self.db.scoped(entry.clone()).inspect_vault(&entry) {
             Ok(VaultStatus::Ready(vault)) => {
                 let mut req_states: BTreeMap<String, usize> = BTreeMap::new();
                 let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -543,7 +546,7 @@ impl WorkspaceMcpHandler<'_> {
         let profile = self.read_profile(&entry)?;
         let repo_filter = opt_str(args, "repo").map(str::trim).filter(|s| !s.is_empty());
         let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
-        let port = LocalWorkspace::new(self.db.clone(), catalog);
+        let port = LocalWorkspace::new(self.db.scoped(entry.clone()), catalog);
         let mut items = Vec::new();
         for co in &profile.repositories {
             let rel = co.relative_path.display().to_string();
@@ -615,7 +618,7 @@ impl WorkspaceMcpHandler<'_> {
             }
             let target_path = ws_root.join(&rel_path);
             let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
-            let port = LocalWorkspace::new(self.db.clone(), catalog);
+            let port = LocalWorkspace::new(self.db.scoped(entry.clone()), catalog);
             let _lock = port
                 .repo_lock(primary)
                 .map_err(|e| format!("获取仓库锁失败 · {e}"))?;
@@ -734,7 +737,7 @@ impl WorkspaceMcpHandler<'_> {
                 return Err("目标路径不在当前工作区内，拒绝读取".into());
             }
             let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
-            let port = LocalWorkspace::new(self.db.clone(), catalog);
+            let port = LocalWorkspace::new(self.db.scoped(entry.clone()), catalog);
             let mut matched = None;
             for co in &profile.repositories {
                 if let Ok(opts) = port.repo_checkout_options(co)
@@ -803,7 +806,7 @@ impl WorkspaceMcpHandler<'_> {
         let (Ok(profile), Ok(catalog)) = (self.db.read(entry), self.db.load()) else {
             return vec![];
         };
-        let port = LocalWorkspace::new(self.db.clone(), catalog);
+        let port = LocalWorkspace::new(self.db.scoped(entry.clone()), catalog);
         let mut out = Vec::new();
         for co in &profile.repositories {
             let rel = co.relative_path.display().to_string();

@@ -668,6 +668,204 @@ pub fn origins_cancellable(
     parse_origins(&data)
 }
 
+/// 可取消且带有限标准输入传递的只读 Git 子进程采集（用于暂存区 `blame --contents -`）。
+fn capture_with_stdin_cancellable(
+    mut cmd: std::process::Command,
+    name: &str,
+    stdin_bytes: Vec<u8>,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<u8>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    cmd.stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(malformed)?;
+    let stdout = child.stdout.take().ok_or_else(malformed)?;
+    let holder = Arc::new(Mutex::new(Some(child)));
+    if let Some(token) = cancel {
+        token.register(&holder);
+    }
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(&stdin_bytes);
+    });
+    let mut out = vec![];
+    let result = stdout.take(MAX_OUTPUT + 1).read_to_end(&mut out);
+    let _ = writer.join();
+    let mut child = holder
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .ok_or_else(malformed)?;
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
+    }
+    if result.is_err() || out.len() as u64 > MAX_OUTPUT {
+        let _ = child.kill();
+        let _ = child.wait();
+        result?;
+        return Err(io::Error::other("单次 Git 输出超过 16 MiB，请缩小查询范围"));
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "Git {} 查询失败，请核对本地对象和权限",
+            name
+        )));
+    }
+    Ok(out)
+}
+
+/// 解析 `author-tz` 偏移（如 `+0800` / `-0500`）为秒数。
+fn parse_tz_offset(raw: &str) -> i64 {
+    let s = raw.trim();
+    if s.len() != 5 {
+        return 0;
+    }
+    let sign = match s.as_bytes()[0] {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return 0,
+    };
+    let (Ok(hh), Ok(mm)) = (s[1..3].parse::<i64>(), s[3..5].parse::<i64>()) else {
+        return 0;
+    };
+    if hh > 23 || mm > 59 {
+        return 0;
+    }
+    sign * (hh * 3600 + mm * 60)
+}
+
+/// 将 Unix 秒时间戳与时区偏移格式化为 `YYYY-MM-DD`（Howard Hinnant 公历换算算法）。
+fn format_unix_date(epoch_secs: i64, tz_offset_secs: i64) -> String {
+    let local = epoch_secs.saturating_add(tz_offset_secs);
+    let days = local.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// 查询当前工作区文件的逐行来源（包含尚未提交的本地修改行）。
+pub fn origins_working_cancellable(
+    root: &Path,
+    path: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<LineOrigin>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    check_filters(root)?;
+    let data = run_cancellable(
+        root,
+        &["blame", "--no-textconv", "--line-porcelain", "--no-progress", "--"],
+        &[path],
+        false,
+        cancel,
+    )?;
+    parse_origins(&data)
+}
+
+/// 查询暂存区文件的逐行来源：读取 `:path` 内容并对照 `HEAD` 执行 `blame --contents -`。
+pub fn origins_index_cancellable(
+    root: &Path,
+    path: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<LineOrigin>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    if !work_path(path) {
+        return Err(io::Error::other("Git 文件路径越界"));
+    }
+    check_filters(root)?;
+    let rel = path.to_str().ok_or_else(malformed)?;
+    let spec = format!(":{rel}");
+    let staged = run_cancellable(root, &["show", "--no-textconv", &spec], &[], false, cancel)?;
+    let in_head = run_cancellable(
+        root,
+        &["cat-file", "-e", &format!("HEAD:{rel}")],
+        &[],
+        false,
+        cancel,
+    )
+    .is_ok();
+    if !in_head {
+        let zero = Oid::uncommitted();
+        let text = String::from_utf8_lossy(&staged);
+        let count = text.lines().count();
+        return Ok((0..count)
+            .map(|_| LineOrigin {
+                oid: zero.clone(),
+                author: "未提交".into(),
+                time: String::new(),
+                subject: "暂存区新增文件".into(),
+            })
+            .collect());
+    }
+    let mut cmd = command(
+        root,
+        &[
+            "blame",
+            "--no-textconv",
+            "--line-porcelain",
+            "--no-progress",
+            "--contents",
+            "-",
+            "HEAD",
+            "--",
+        ],
+    );
+    cmd.arg(path);
+    let data = capture_with_stdin_cancellable(cmd, "blame", staged, cancel)?;
+    parse_origins(&data)
+}
+
+/// 读取指定相对路径的完整文件提交历史（启用 `--follow` 追踪重命名）。
+pub fn file_history_cancellable(
+    root: &Path,
+    path: &Path,
+    limit: usize,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<Commit>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    check_filters(root)?;
+    let limit = limit.clamp(1, 200);
+    let count = format!("--max-count={limit}");
+    let data = run_cancellable(
+        root,
+        &[
+            "log",
+            "--follow",
+            "--no-notes",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+            "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s",
+            &count,
+            "--",
+        ],
+        &[path],
+        false,
+        cancel,
+    )?;
+    commits(&data)
+}
+
 /// 每条记录须含完整对象、目标行号、作者与原文分隔。忽略实际代码，防止正文冒充元信息。
 fn parse_origins(data: &[u8]) -> io::Result<Vec<LineOrigin>> {
     if data.is_empty() {
@@ -680,7 +878,14 @@ fn parse_origins(data: &[u8]) -> io::Result<Vec<LineOrigin>> {
     let mut origins = vec![];
     while let Some(header) = lines.next() {
         let mut fields = header.split(|c| *c == b' ');
-        let id = oid(fields.next().ok_or_else(malformed)?)?;
+        let raw_id = text(fields.next().ok_or_else(malformed)?)?;
+        let (id, uncommitted) = if matches!(raw_id.len(), 40 | 64)
+            && raw_id.bytes().all(|b| b == b'0')
+        {
+            (Oid::uncommitted(), true)
+        } else {
+            (Oid::parse(raw_id).ok_or_else(malformed)?, false)
+        };
         let position = text(fields.nth(1).ok_or_else(malformed)?)?
             .parse::<usize>()
             .map_err(|_| malformed())?;
@@ -688,6 +893,7 @@ fn parse_origins(data: &[u8]) -> io::Result<Vec<LineOrigin>> {
             return Err(malformed());
         }
         let (mut author, mut subject) = (None, String::new());
+        let (mut author_time, mut tz_offset) = (None, 0i64);
         loop {
             let field = lines.next().ok_or_else(malformed)?;
             if field.starts_with(b"\t") {
@@ -696,13 +902,31 @@ fn parse_origins(data: &[u8]) -> io::Result<Vec<LineOrigin>> {
             if let Some(name) = field.strip_prefix(b"author ") {
                 author = Some(String::from_utf8_lossy(name).into_owned());
             }
+            if let Some(raw_t) = field.strip_prefix(b"author-time ") {
+                author_time = text(raw_t).ok().and_then(|s| s.parse::<i64>().ok());
+            }
+            if let Some(raw_tz) = field.strip_prefix(b"author-tz ") {
+                tz_offset = text(raw_tz).map(parse_tz_offset).unwrap_or(0);
+            }
             if let Some(summary) = field.strip_prefix(b"summary ") {
                 subject = String::from_utf8_lossy(summary).into_owned();
             }
         }
+        let (author, time, subject) = if uncommitted {
+            ("未提交".into(), String::new(), "尚未提交的本地变更".into())
+        } else {
+            (
+                author.ok_or_else(malformed)?,
+                author_time
+                    .map(|t| format_unix_date(t, tz_offset))
+                    .unwrap_or_default(),
+                subject,
+            )
+        };
         origins.push(LineOrigin {
             oid: id,
-            author: author.ok_or_else(malformed)?,
+            author,
+            time,
             subject,
         });
     }
