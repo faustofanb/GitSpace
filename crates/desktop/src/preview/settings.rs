@@ -338,6 +338,8 @@ fn default_display_value(key: &str, pack: Pack) -> &'static str {
             Pack::TrunkBased => "feat/{id}--{round}",
             _ => "task/{id}--{round}",
         },
+        "task.slug_style" => "doc_slug",
+        "task.slug_max_chars" => "12",
         "template.path" => match pack {
             Pack::Fixed => ".worktrees/.templates/{repo}",
             _ => "（未启用固定目录）",
@@ -1328,11 +1330,18 @@ impl WorkspacePreview {
             })
             .unwrap_or("app");
 
+        let preview_slug = if resolve_effective_raw(&page.policy, &page.scope_repo, "task.slug_style")
+            == "zh_short"
+        {
+            "中文简述"
+        } else {
+            "demo"
+        };
         let sub_tpl = |tpl: &str| {
             tpl.replace("{repo}", sample_repo)
                 .replace("{id}", "REQ-001")
                 .replace("{round}", "1")
-                .replace("{slug}", "demo")
+                .replace("{slug}", preview_slug)
                 .replace("{date}", "20261220")
                 .replace("{year}", "2026")
         };
@@ -2887,6 +2896,8 @@ impl WorkspacePreview {
         let cur_place = layer.and_then(|l| l.get("template.placement"));
         let cur_when = layer.and_then(|l| l.get("sync.when"));
         let cur_method = layer.and_then(|l| l.get("sync.method"));
+        let cur_slug_style = layer.and_then(|l| l.get("task.slug_style"));
+        let cur_slug_max = layer.and_then(|l| l.get("task.slug_max_chars"));
 
         let preset_card = card(
             "预设与模板挂载",
@@ -3051,6 +3062,100 @@ impl WorkspacePreview {
         )
         .child(self.policy_field_row(page, "task.path", "任务工作树路径", "相对工作区根的安全路径。", false, false, cx))
         .child(self.policy_field_row(page, "task.branch", "任务分支名模板", "新建需求分支的命名格式。", false, false, cx))
+        .child(card_row(
+            "需求简述风格",
+            "配置为「简短中文」时，手填英文也会拒绝并要求调用方重新生成简短中文概述。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for (val, label) in [
+                    ("doc_slug", "沿用简称"),
+                    ("zh_short", "简短中文"),
+                    ("ascii", "英文短标"),
+                ] {
+                    let active = matches!(cur_slug_style, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
+                    let u = val.to_owned();
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("wt-slug-style-{val}")),
+                            active,
+                            cx,
+                        )
+                        .child(label)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.mutate_policy(w, cx, |pol, scope| {
+                                policy_layer_mut(pol, scope)
+                                    .insert("task.slug_style".into(), Override::Set(vec![u.clone()]));
+                            });
+                        })),
+                    );
+                }
+                h_flex()
+                    .gap_1()
+                    .child(seg)
+                    .when(cur_slug_style.is_some(), |b| {
+                        b.child(
+                            Button::new("wt-slug-style-inh")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("rotate-ccw").size(px(12.)))
+                                .tooltip("恢复继承")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.mutate_policy(w, cx, |pol, scope| {
+                                        policy_layer_mut(pol, scope).remove("task.slug_style");
+                                    });
+                                })),
+                        )
+                    })
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "简述最大字数",
+            "限制工作树与分支名中 {slug} 的字数上限（policy.json 支持 4–32）。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for val in ["8", "10", "12", "16", "24"] {
+                    let active = matches!(cur_slug_max, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
+                    let u = val.to_owned();
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("wt-slug-max-{val}")),
+                            active,
+                            cx,
+                        )
+                        .child(format!("{val} 字"))
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.mutate_policy(w, cx, |pol, scope| {
+                                policy_layer_mut(pol, scope).insert(
+                                    "task.slug_max_chars".into(),
+                                    Override::Set(vec![u.clone()]),
+                                );
+                            });
+                        })),
+                    );
+                }
+                h_flex()
+                    .gap_1()
+                    .child(seg)
+                    .when(cur_slug_max.is_some(), |b| {
+                        b.child(
+                            Button::new("wt-slug-max-inh")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("rotate-ccw").size(px(12.)))
+                                .tooltip("恢复继承")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.mutate_policy(w, cx, |pol, scope| {
+                                        policy_layer_mut(pol, scope).remove("task.slug_max_chars");
+                                    });
+                                })),
+                        )
+                    })
+            },
+            false,
+            cx,
+        ))
         .child(self.policy_field_row(page, "role.upstream", "上游基准分支", "如 develop 或 main。", false, false, cx))
         .child(self.policy_field_row(page, "role.template", "模板分支角色", "如 local。", false, false, cx))
         .child(self.policy_field_row(page, "base.template", "模板派生来源", "默认为 upstream。", false, false, cx))

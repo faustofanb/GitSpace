@@ -270,6 +270,7 @@ mod delivery_tests {
             id: "sample".into(),
             kind: Kind::Requirement,
             title: "交付".into(),
+            slug: None,
             body: "# 交付\n\n正文\n".into(),
         }
         .render(key, &layout, 2026)?;

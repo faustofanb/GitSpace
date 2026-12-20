@@ -209,6 +209,8 @@ fn field_supported(key: &str) -> bool {
             | "git.actions"
             | "task.path"
             | "task.branch"
+            | "task.slug_style"
+            | "task.slug_max_chars"
             | "init.copy"
             | "init.link"
             | "init.command"

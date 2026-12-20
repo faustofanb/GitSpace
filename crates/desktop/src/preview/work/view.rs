@@ -361,6 +361,11 @@ impl WorkspacePreview {
                             ),
                     )
                     .child(field(
+                        "简短概述 · 用于目录、工作树与分支 {slug}，留空按标题推导",
+                        Input::new(&form.slug).small().disabled(busy),
+                        cx,
+                    ))
+                    .child(field(
                         "原始诉求 · 可用 Markdown，标题由上方生成",
                         Textarea::new(&form.body).h(px(114.)).disabled(busy),
                         cx,

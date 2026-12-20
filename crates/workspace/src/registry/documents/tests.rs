@@ -37,6 +37,7 @@ fn draft(id: &str, kind: Kind, content: &str) -> Draft {
         id: id.into(),
         kind,
         title: format!("示例{id}"),
+        slug: None,
         body: format!("# 示例{id}\n\n{content}\n"),
     }
 }

@@ -793,6 +793,8 @@ fn policy_field_meta(key: &str) -> (&'static str, String) {
         "sync.method" => ("branch", "模板同步方式".into()),
         "task.path" => ("branch", "任务树路径".into()),
         "task.branch" => ("branch", "任务分支模板".into()),
+        "task.slug_style" => ("branch", "需求简述风格".into()),
+        "task.slug_max_chars" => ("branch", "简述最大字数".into()),
         "init.copy" => ("branch", "初始化复制文件".into()),
         "init.link" => ("branch", "初始化软链文件".into()),
         "init.command" => ("branch", "初始化命令".into()),

@@ -11,8 +11,13 @@ use super::*;
 use gitspace_application::{
     documents::{Conflict, DocumentStore, Page, SaveError, create_document, save_raw},
     editor::{self as editing, Drafts},
+    policy::{PolicyStore, Source},
 };
-use gitspace_domain::documents::{Changes, Draft, Kind, strip_project_prefix};
+use gitspace_domain::{
+    discovery::Evidence,
+    documents::{Changes, Draft, Kind, strip_project_prefix},
+    trees::{SlugStyle, resolve_slug, slug_policy},
+};
 use gitspace_workspace::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
 use gpui_kit::component::{
     input::{Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState},
@@ -271,6 +276,7 @@ struct Editor {
     kind: Kind,
     id: Entity<InputState>,
     title: Entity<InputState>,
+    slug: Entity<InputState>,
     body: Entity<TextareaState>,
     raw: Entity<EditorState>,
     yaml: bool,
@@ -907,6 +913,10 @@ impl WorkspacePreview {
                     .placeholder("文档标题")
                     .default_value(title)
             }),
+            slug: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("可选简短需求概述（如：工作树中文简述；留空按标题推导）")
+            }),
             body: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(12)
@@ -938,12 +948,16 @@ impl WorkspacePreview {
         } else {
             None
         };
-        let draft = Draft {
+        let slug_raw = editor.slug.read(cx).value().trim().to_owned();
+        let mut draft = Draft {
             id: editor.id.read(cx).value().trim().into(),
             title: editor.title.read(cx).value().to_string(),
+            slug: (!slug_raw.is_empty()).then_some(slug_raw.clone()),
             body: editor.body.read(cx).value().to_string(),
             kind: editor.kind,
         };
+        let db = self.workspace_db().ok();
+        let ws_key = desk.opened.vault.workspace();
         let vault = desk.opened.vault.clone();
         let shelf = desk.opened.shelf.clone();
         self.run("保存文档", None, window, cx, move |_| {
@@ -953,7 +967,35 @@ impl WorkspacePreview {
                     before,
                     text.ok_or_else(|| io::Error::other("编辑原文缺失"))?,
                 ),
-                None => create_document(&vault, &draft),
+                None => {
+                    if draft.kind == Kind::Requirement
+                        && let Some(db) = db.as_ref()
+                        && let Ok(inputs) = PolicyStore::inputs(db, ws_key, Source::Active)
+                    {
+                        let effective = inputs
+                            .active
+                            .resolve(".", &Evidence::default(), None, &[])
+                            .map_err(io::Error::other)?;
+                        let (style, max_chars) = slug_policy(&effective)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                        let explicit = (!slug_raw.is_empty()).then_some(slug_raw.as_str());
+                        if style != SlugStyle::DocSlug || explicit.is_some() {
+                            match resolve_slug(
+                                explicit,
+                                None,
+                                Some(&draft.title),
+                                style,
+                                max_chars,
+                            ) {
+                                Ok(resolved) => draft.slug = Some(resolved),
+                                Err(msg) => {
+                                    return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+                                }
+                            }
+                        }
+                    }
+                    create_document(&vault, &draft)
+                }
             };
             let response = match result {
                 Ok(page) => {

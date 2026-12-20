@@ -282,6 +282,7 @@ pub fn archive(
     let draft = Draft {
         id,
         title,
+        slug: None,
         body,
         kind: Kind::Knowledge,
     };

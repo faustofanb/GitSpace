@@ -312,7 +312,7 @@ impl TreePort for LocalWorkspace {
     /// 只读扫描正文，不构建缓存或再次取得登记锁。
     fn verify_page(&self, page: &Page) -> io::Result<()> {
         let key = page.document.key.workspace;
-        if self.catalog.active != Some(key) || self.registry.load()? != self.catalog {
+        if !self.workspace_authorized(key)? {
             return Err(io::Error::other("活动区已变"));
         }
         let VaultStatus::Ready(vault) = self.registry.inspect_vault(self.catalog.find(key)?)?

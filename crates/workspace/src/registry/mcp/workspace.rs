@@ -8,14 +8,16 @@ use gitspace_application::{
     Registry, WorkspaceRef,
     documents::{Library, Page, SaveError, create_document, save_document, set_requirement_state},
     mcp::workspace::{WorkspaceHandler, WorkspaceSession},
+    policy::{PolicyStore, Source},
 };
 use gitspace_domain::{
     CheckoutIdentity, Head, WorkspaceKey,
+    discovery::{Evidence, Layer, Override},
     documents::{Changes, DocKey, Draft, Kind, Layout, is_project_path, strip_project_prefix},
     history::Side,
-    policy::branch_name,
+    policy::{Effective, Pack, Policy, branch_name},
     review::snapshot_allowed,
-    trees::safe_relative,
+    trees::{SlugStyle, expand_template, resolve_slug, safe_relative, slug_policy, today_yyyymmdd},
 };
 use serde_json::{Value, json};
 use std::{
@@ -105,6 +107,23 @@ impl WorkspaceMcpHandler<'_> {
             return Err(format!("工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"));
         }
         Err(format!("未找到已登记的工作区：{q}"))
+    }
+
+    fn load_effective_policy(
+        &self,
+        entry: &WorkspaceRef,
+        repo_rel: &str,
+    ) -> Result<(Policy, Effective), String> {
+        let policy = match PolicyStore::inputs(self.db, entry.key, Source::Active) {
+            Ok(inputs) if inputs.version.is_some() => inputs.active,
+            _ => match self.db.read_policy_draft_text(entry.key) {
+                Ok(raw) => LocalRegistry::parse_policy(&raw)
+                    .map_err(|e| format!("解析策略草稿失败 · {e}"))?,
+                Err(_) => Policy::default(),
+            },
+        };
+        let effective = policy.resolve(repo_rel, &Evidence::default(), None, &[])?;
+        Ok((policy, effective))
     }
 
     fn open_vault_and_library(&self, entry: &WorkspaceRef) -> Result<(LocalVault, Library), String> {
@@ -261,6 +280,7 @@ impl WorkspaceMcpHandler<'_> {
             items.push(json!({
                 "id": doc.key.id,
                 "title": doc.title,
+                "slug": doc.slug,
                 "state": st,
                 "round": doc.round.unwrap_or(1),
                 "managed": doc.project.is_some(),
@@ -296,6 +316,7 @@ impl WorkspaceMcpHandler<'_> {
             "workspace": entry.key.0.to_string(),
             "id": page.document.key.id,
             "title": page.document.title,
+            "slug": page.document.slug,
             "state": page.document.state.as_deref().unwrap_or("new"),
             "round": page.document.round.unwrap_or(1),
             "managed": page.document.project.is_some(),
@@ -322,6 +343,22 @@ impl WorkspaceMcpHandler<'_> {
         let res = (|| -> Result<Value, String> {
             let (vault, library) = self.open_vault_and_library(&entry)?;
             let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+            let (_, effective) = self.load_effective_policy(&entry, ".")?;
+            let (style, max_chars) = slug_policy(&effective)?;
+            let explicit_slug = opt_str(args, "slug")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let draft_slug = if style != SlugStyle::DocSlug || explicit_slug.is_some() {
+                Some(resolve_slug(
+                    explicit_slug,
+                    None,
+                    Some(title),
+                    style,
+                    max_chars,
+                )?)
+            } else {
+                None
+            };
             let id = match opt_str(args, "id").map(str::trim).filter(|s| !s.is_empty()) {
                 Some(custom) => custom.to_owned(),
                 None => next_requirement_id(&library, &layout),
@@ -331,6 +368,7 @@ impl WorkspaceMcpHandler<'_> {
                 id: id.clone(),
                 kind: Kind::Requirement,
                 title: title.to_owned(),
+                slug: draft_slug,
                 body,
             };
             let created = create_document(&vault, &draft).map_err(format_save_error)?;
@@ -343,6 +381,7 @@ impl WorkspaceMcpHandler<'_> {
                 "workspace": entry.key.0.to_string(),
                 "id": final_page.document.key.id,
                 "title": final_page.document.title,
+                "slug": final_page.document.slug,
                 "state": final_page.document.state.as_deref().unwrap_or(want_state),
                 "path": final_page.path.display().to_string(),
                 "disk_path": vault.disk_path(&final_page).display().to_string(),
@@ -518,6 +557,7 @@ impl WorkspaceMcpHandler<'_> {
                 id: id.to_owned(),
                 kind,
                 title: title.to_owned(),
+                slug: None,
                 body,
             };
             let created = create_document(&vault, &draft).map_err(format_save_error)?;
@@ -545,8 +585,9 @@ impl WorkspaceMcpHandler<'_> {
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let profile = self.read_profile(&entry)?;
         let repo_filter = opt_str(args, "repo").map(str::trim).filter(|s| !s.is_empty());
-        let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
-        let port = LocalWorkspace::new(self.db.scoped(entry.clone()), catalog);
+        let scoped = self.db.scoped(entry.clone());
+        let catalog = scoped.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let port = LocalWorkspace::new(scoped, catalog);
         let mut items = Vec::new();
         for co in &profile.repositories {
             let rel = co.relative_path.display().to_string();
@@ -596,14 +637,38 @@ impl WorkspaceMcpHandler<'_> {
                 .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
             let primary_root = ws_root.join(&primary.relative_path);
 
-            let slug = derive_worktree_slug(
-                self.db,
-                &entry,
-                req_id,
+            let (policy, effective) = self.load_effective_policy(&entry, &repo_rel)?;
+            let (style, max_chars) = slug_policy(&effective)?;
+            let (doc_slug, doc_title, round) = lookup_requirement_meta(self.db, &entry, req_id);
+            let mut slug = resolve_slug(
                 opt_str(args, "slug"),
-            );
+                doc_slug.as_deref(),
+                doc_title.as_deref(),
+                style,
+                max_chars,
+            )?;
+            if slug.is_empty() {
+                slug = "task".into();
+            }
             let folder_name = format!("{req_id}__{slug}");
-            let rel_path = if repo_rel.is_empty() || repo_rel == "." {
+            let repo_for_tpl = if repo_rel.is_empty() || repo_rel == "." {
+                "root"
+            } else {
+                &repo_rel
+            };
+            let date = today_yyyymmdd();
+            let rel_path = if has_explicit_field(&policy, &repo_rel, "task.path") {
+                let raw = effective_scalar(&effective, "task.path")?;
+                PathBuf::from(expand_template(
+                    "task.path",
+                    &raw,
+                    repo_for_tpl,
+                    req_id,
+                    round,
+                    &slug,
+                    &date,
+                )?)
+            } else if repo_rel.is_empty() || repo_rel == "." {
                 PathBuf::from(".worktrees").join(&folder_name)
             } else {
                 PathBuf::from(".worktrees").join(&folder_name).join(&repo_rel)
@@ -612,13 +677,27 @@ impl WorkspaceMcpHandler<'_> {
             if !safe_relative(&rel_str) {
                 return Err(format!("计算出的工作树路径不安全：{rel_str}"));
             }
-            let branch = format!("task/{folder_name}");
+            let branch = if has_explicit_field(&policy, &repo_rel, "task.branch") {
+                let raw = effective_scalar(&effective, "task.branch")?;
+                expand_template(
+                    "task.branch",
+                    &raw,
+                    repo_for_tpl,
+                    req_id,
+                    round,
+                    &slug,
+                    &date,
+                )?
+            } else {
+                format!("task/{folder_name}")
+            };
             if !branch_name(&branch) {
                 return Err(format!("计算出的分支名无效：{branch}"));
             }
             let target_path = ws_root.join(&rel_path);
-            let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
-            let port = LocalWorkspace::new(self.db.scoped(entry.clone()), catalog);
+            let scoped = self.db.scoped(entry.clone());
+            let catalog = scoped.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let port = LocalWorkspace::new(scoped, catalog);
             let _lock = port
                 .repo_lock(primary)
                 .map_err(|e| format!("获取仓库锁失败 · {e}"))?;
@@ -638,6 +717,7 @@ impl WorkspaceMcpHandler<'_> {
                         "workspace": entry.key.0.to_string(),
                         "repo": repo_rel,
                         "req_id": req_id,
+                        "slug": slug,
                         "branch": branch,
                         "path": opt.path.display().to_string(),
                         "reused": true,
@@ -695,6 +775,7 @@ impl WorkspaceMcpHandler<'_> {
                 "workspace": entry.key.0.to_string(),
                 "repo": repo_rel,
                 "req_id": req_id,
+                "slug": slug,
                 "branch": branch,
                 "base_branch": base_branch,
                 "base_oid": base_oid.as_str(),
@@ -736,8 +817,9 @@ impl WorkspaceMcpHandler<'_> {
             if !cand_canon.starts_with(&ws_root) {
                 return Err("目标路径不在当前工作区内，拒绝读取".into());
             }
-            let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
-            let port = LocalWorkspace::new(self.db.scoped(entry.clone()), catalog);
+            let scoped = self.db.scoped(entry.clone());
+            let catalog = scoped.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let port = LocalWorkspace::new(scoped, catalog);
             let mut matched = None;
             for co in &profile.repositories {
                 if let Ok(opts) = port.repo_checkout_options(co)
@@ -803,10 +885,11 @@ impl WorkspaceMcpHandler<'_> {
     }
 
     fn find_req_worktrees(&self, entry: &WorkspaceRef, req_id: &str) -> Vec<Value> {
-        let (Ok(profile), Ok(catalog)) = (self.db.read(entry), self.db.load()) else {
+        let scoped = self.db.scoped(entry.clone());
+        let (Ok(profile), Ok(catalog)) = (scoped.read(entry), scoped.load()) else {
             return vec![];
         };
-        let port = LocalWorkspace::new(self.db.scoped(entry.clone()), catalog);
+        let port = LocalWorkspace::new(scoped, catalog);
         let mut out = Vec::new();
         for co in &profile.repositories {
             let rel = co.relative_path.display().to_string();
@@ -914,19 +997,40 @@ fn pick_repo<'a>(
         .ok_or_else(|| format!("未找到已登记仓库：{want}"))
 }
 
-fn derive_worktree_slug(
+fn has_explicit_field(policy: &Policy, repo_rel: &str, key: &str) -> bool {
+    let explicitly_set = |layer: &Layer| {
+        layer
+            .get(key)
+            .is_some_and(|ov| !matches!(ov, Override::Inherit))
+    };
+    policy
+        .repositories
+        .get(repo_rel)
+        .is_some_and(explicitly_set)
+        || explicitly_set(&policy.workspace)
+        || explicitly_set(&policy.preset)
+        || (key == "task.branch" && policy.pack != Pack::General)
+}
+
+fn effective_scalar(effective: &Effective, key: &str) -> Result<String, String> {
+    match effective.fields.get(key) {
+        Some(f) if f.conflict.is_some() => Err(format!("{key} 配置冲突，请先核对来源")),
+        Some(f) if !f.disabled => f
+            .values
+            .first()
+            .cloned()
+            .ok_or_else(|| format!("{key} 已清空")),
+        _ => Err(format!("{key} 已禁用或缺失")),
+    }
+}
+
+fn lookup_requirement_meta(
     db: &LocalRegistry,
     entry: &WorkspaceRef,
     req_id: &str,
-    explicit: Option<&str>,
-) -> String {
-    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        let cleaned = sanitize_slug(raw);
-        if !cleaned.is_empty() {
-            return cleaned;
-        }
-    }
-    if let Ok(VaultStatus::Ready(vault)) = db.inspect_vault(entry)
+) -> (Option<String>, Option<String>, u64) {
+    let scoped = db.scoped(entry.clone());
+    if let Ok(VaultStatus::Ready(vault)) = scoped.inspect_vault(entry)
         && let Ok(sources) = vault.collect(None, None)
     {
         let lib = Library::assemble(entry.key, &sources);
@@ -934,29 +1038,24 @@ fn derive_worktree_slug(
             workspace: entry.key,
             id: req_id.to_owned(),
         }) {
-            let from_title = sanitize_slug(&page.document.title);
-            if !from_title.is_empty() {
-                return from_title;
-            }
+            return (
+                page.document.slug.clone(),
+                Some(page.document.title.clone()),
+                page.document.round.unwrap_or(1),
+            );
         }
     }
-    "task".into()
-}
-
-fn sanitize_slug(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-        .take(24)
-        .collect()
+    (None, None, 1)
 }
 
 fn extract_req_id(branch: &str, path: &Path) -> Option<String> {
     let parse = |seg: &str| -> Option<String> {
         let tail = seg
             .strip_prefix("task/")
+            .or_else(|| seg.strip_prefix("feature/"))
             .or_else(|| seg.strip_prefix("feat/"))
             .or_else(|| seg.strip_prefix("fix/"))
+            .or_else(|| seg.strip_prefix("hotfix/"))
             .unwrap_or(seg);
         let (id, _) = tail.split_once("__")?;
         if id.len() >= 4
@@ -1306,6 +1405,136 @@ mod tests {
         assert!(audit.iter().any(|e| e.command == "doc_upsert" && e.state == "ok"));
         assert!(audit.iter().any(|e| e.command == "worktree_create" && e.state == "ok"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_enforces_zh_short_slug_and_allows_non_active_workspace() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_a_dir = temp.path().join("AlphaWS");
+        let ws_b_dir = temp.path().join("BetaWS");
+        fs::create_dir_all(&ws_a_dir)?;
+        fs::create_dir_all(&ws_b_dir)?;
+        let ws_a = ws_a_dir.canonicalize()?;
+        let ws_b = ws_b_dir.canonicalize()?;
+        run_git(&ws_a, &["init", "-b", "main"])?;
+        fs::write(ws_a.join("README.md"), "# AlphaWS\n")?;
+        run_git(&ws_a, &["add", "README.md"])?;
+        run_git(&ws_a, &["commit", "-m", "init"])?;
+        run_git(&ws_b, &["init", "-b", "main"])?;
+        fs::write(ws_b.join("README.md"), "# BetaWS\n")?;
+        run_git(&ws_b, &["add", "README.md"])?;
+        run_git(&ws_b, &["commit", "-m", "init"])?;
+
+        let db = LocalRegistry::at(data_dir);
+        let key_a = WorkspaceKey(Uuid::new_v4());
+        let key_b = WorkspaceKey(Uuid::new_v4());
+        let entry_a = WorkspaceRef {
+            key: key_a,
+            root: identity(&ws_a)?,
+            version: Uuid::new_v4(),
+        };
+        let entry_b = WorkspaceRef {
+            key: key_b,
+            root: identity(&ws_b)?,
+            version: Uuid::new_v4(),
+        };
+        let co_a = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: key_a,
+                common: identity(&ws_a.join(".git"))?,
+            },
+            git_dir: ws_a.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let co_b = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: key_b,
+                common: identity(&ws_b.join(".git"))?,
+            },
+            git_dir: ws_b.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let before = db.load()?;
+        let mut next_a = before.clone();
+        next_a.active = Some(key_a);
+        next_a.workspaces.push(entry_a.clone());
+        db.publish(
+            &before,
+            &next_a,
+            Some(&Registration {
+                workspace: entry_a.clone(),
+                repositories: vec![co_a],
+            }),
+        )?;
+        let before2 = db.load()?;
+        let mut next_b = before2.clone();
+        next_b.active = Some(key_b);
+        next_b.workspaces.push(entry_b.clone());
+        db.publish(
+            &before2,
+            &next_b,
+            Some(&Registration {
+                workspace: entry_b.clone(),
+                repositories: vec![co_b],
+            }),
+        )?;
+        let VaultStatus::Proposed(plan) = db.scoped(entry_a.clone()).inspect_vault(&entry_a)? else {
+            return Err(io::Error::other("expected proposed vault"));
+        };
+        let _vault = db.scoped(entry_a.clone()).enable_vault(plan)?;
+
+        // 配置 AlphaWS 策略草稿为强制简短中文（上限 10 字）与 feature/{id}__{slug}
+        let mut pol = Policy::default();
+        pol.workspace.insert(
+            "task.slug_style".into(),
+            Override::Set(vec!["zh_short".into()]),
+        );
+        pol.workspace.insert(
+            "task.slug_max_chars".into(),
+            Override::Set(vec!["10".into()]),
+        );
+        pol.workspace.insert(
+            "task.branch".into(),
+            Override::Set(vec!["feature/{id}__{slug}".into()]),
+        );
+        pol.workspace.insert(
+            "task.path".into(),
+            Override::Set(vec![".worktrees/{id}__{slug}".into()]),
+        );
+        db.save_policy_draft_text(key_a, &LocalRegistry::format_policy(&pol))?;
+
+        let replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"workspace":"AlphaWS","id":"REQ-20261220-201","title":"工作树简述强校验，支持配置","slug":"cicd-upgrade","body":"验证"}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"workspace":"AlphaWS","id":"REQ-20261220-201","title":"工作树简述强校验，支持配置","body":"验证"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"worktree_create","arguments":{"workspace":"AlphaWS","req_id":"REQ-20261220-201","slug":"cicd-upgrade"}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"worktree_create","arguments":{"workspace":"AlphaWS","req_id":"REQ-20261220-201","slug":"超过十个字上限的中文需求简称"}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"worktree_create","arguments":{"workspace":"AlphaWS","req_id":"REQ-20261220-201"}}}),
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"worktree_list","arguments":{"workspace":"AlphaWS"}}}),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"repo_status","arguments":{"workspace":"AlphaWS","repo":"."}}}),
+            ],
+        )?;
+
+        assert_eq!(replies[1]["result"]["isError"], true);
+        assert!(replies[1]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("不含中文"));
+        let created = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(created["slug"], "工作树简述强校验");
+        assert_eq!(replies[3]["result"]["isError"], true);
+        assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("重新生成"));
+        assert_eq!(replies[4]["result"]["isError"], true);
+        assert!(replies[4]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("不超过 10 字"));
+        let wt = call_payload(&replies[5]).map_err(io::Error::other)?;
+        assert_eq!(wt["slug"], "工作树简述强校验");
+        assert_eq!(wt["branch"], "feature/REQ-20261220-201__工作树简述强校验");
+        assert_eq!(wt["reused"], false);
+        let wt_list = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(wt_list["total"], 2);
+        let status = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(status["branch"], "main");
         Ok(())
     }
 }
