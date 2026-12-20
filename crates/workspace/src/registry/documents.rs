@@ -780,7 +780,7 @@ impl LocalVault {
     }
 
     /// 监听按路径合并。项目文档异常绝不污染 `sources` / `issues` 以免冻结文档库索引。
-    pub(super) fn collect(
+    pub(crate) fn collect(
         &self,
         previous: Option<&Shelf>,
         changed: Option<&BTreeSet<PathBuf>>,

@@ -1,0 +1,1308 @@
+//! 工作区级常驻 MCP 适配器与 stdio 服务端。
+//! 复用既有 `LocalRegistry`、`LocalVault`、`LocalWorkspace`、`gitspace_git::trees` 与审计日志，
+//! 不开放自动提交、推送、强推、合并或删分支。
+
+use super::audit::record_workspace_event;
+use crate::{LocalRegistry, LocalWorkspace, VaultStatus, registry::documents::LocalVault};
+use gitspace_application::{
+    Registry, WorkspaceRef,
+    documents::{Library, Page, SaveError, create_document, save_document, set_requirement_state},
+    mcp::workspace::{WorkspaceHandler, WorkspaceSession},
+};
+use gitspace_domain::{
+    CheckoutIdentity, Head, WorkspaceKey,
+    documents::{Changes, DocKey, Draft, Kind, Layout, is_project_path, strip_project_prefix},
+    history::Side,
+    policy::branch_name,
+    review::snapshot_allowed,
+    trees::safe_relative,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+/// 单条输入 JSON-RPC 行上限（512 KiB）。
+const MAX_INPUT_LINE: u64 = 512 * 1024;
+/// 单条输出 JSON-RPC 帧上限（2 MiB）。
+const MAX_OUTPUT_LINE: usize = 2 * 1024 * 1024;
+/// 单篇文档返回正文上限（128 KiB）。
+const MAX_DOC_READ_BYTES: usize = 128 * 1024;
+/// `repo_status` 返回的最大变更条数。
+const MAX_STATUS_CHANGES: usize = 200;
+
+/// 基于 `LocalRegistry` 的工作区级工具分派实现。
+struct WorkspaceMcpHandler<'a> {
+    db: &'a LocalRegistry,
+}
+
+impl WorkspaceMcpHandler<'_> {
+    fn resolve_workspace(&self, spec: Option<&str>) -> Result<(WorkspaceRef, Option<WorkspaceKey>), String> {
+        let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        if catalog.workspaces.is_empty() {
+            return Err("当前尚未登记任何工作区，请先在 GitSpace 桌面端添加并登记工作区".into());
+        }
+        let active = catalog.active;
+        let query = spec.map(str::trim).filter(|s| !s.is_empty());
+        let Some(q) = query else {
+            if let Some(key) = active
+                && let Some(entry) = catalog.workspaces.iter().find(|w| w.key == key)
+            {
+                return Ok((entry.clone(), active));
+            }
+            if catalog.workspaces.len() == 1 {
+                return Ok((catalog.workspaces[0].clone(), active));
+            }
+            return Err("存在多个已登记工作区，请先调用 workspace_list 并传入 workspace 参数".into());
+        };
+        if let Ok(uuid) = Uuid::parse_str(q) {
+            if let Some(entry) = catalog.workspaces.iter().find(|w| w.key.0 == uuid) {
+                return Ok((entry.clone(), active));
+            }
+        }
+        let q_path = Path::new(q);
+        let q_canon = q_path.canonicalize().ok();
+        if let Some(entry) = catalog.workspaces.iter().find(|w| {
+            w.root.path == q_path
+                || q_canon
+                    .as_ref()
+                    .is_some_and(|c| w.root.path.canonicalize().ok().as_ref() == Some(c))
+        }) {
+            return Ok((entry.clone(), active));
+        }
+        let exact: Vec<&WorkspaceRef> = catalog
+            .workspaces
+            .iter()
+            .filter(|w| w.root.path.file_name().and_then(|s| s.to_str()) == Some(q))
+            .collect();
+        if exact.len() == 1 {
+            return Ok((exact[0].clone(), active));
+        }
+        if exact.len() > 1 {
+            return Err(format!("工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"));
+        }
+        let q_lower = q.to_lowercase();
+        let ci: Vec<&WorkspaceRef> = catalog
+            .workspaces
+            .iter()
+            .filter(|w| {
+                w.root
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.to_lowercase() == q_lower)
+            })
+            .collect();
+        if ci.len() == 1 {
+            return Ok((ci[0].clone(), active));
+        }
+        if ci.len() > 1 {
+            return Err(format!("工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"));
+        }
+        Err(format!("未找到已登记的工作区：{q}"))
+    }
+
+    fn open_vault_and_library(&self, entry: &WorkspaceRef) -> Result<(LocalVault, Library), String> {
+        let vault = match self
+            .db
+            .inspect_vault(entry)
+            .map_err(|e| format!("检查文档库失败 · {e}"))?
+        {
+            VaultStatus::Ready(v) => v,
+            VaultStatus::Proposed(plan) => {
+                return Err(format!(
+                    "工作区文档库尚未初始化（建议路径：{}），请先在 GitSpace 桌面端确认文档根",
+                    plan.path().display()
+                ));
+            }
+        };
+        let sources = vault
+            .collect(None, None)
+            .map_err(|e| format!("扫描文档库失败 · {e}"))?;
+        let library = Library::assemble(entry.key, &sources);
+        Ok((vault, library))
+    }
+
+    fn read_profile(&self, entry: &WorkspaceRef) -> Result<gitspace_application::Registration, String> {
+        self.db
+            .read(entry)
+            .map_err(|e| format!("读取工作区登记信息失败 · {e}"))
+    }
+
+    fn tool_workspace_list(&self) -> Result<Value, String> {
+        let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let active = catalog.active;
+        let mut items = Vec::with_capacity(catalog.workspaces.len());
+        for entry in &catalog.workspaces {
+            let repo_count = self.db.read(entry).map(|p| p.repositories.len()).unwrap_or(0);
+            let vault_ready = matches!(self.db.inspect_vault(entry), Ok(VaultStatus::Ready(_)));
+            let name = entry
+                .root
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.root.path.display().to_string());
+            items.push(json!({
+                "id": entry.key.0.to_string(),
+                "name": name,
+                "root_path": entry.root.path.display().to_string(),
+                "active": active == Some(entry.key),
+                "repo_count": repo_count,
+                "vault_ready": vault_ready,
+            }));
+        }
+        Ok(json!({ "workspaces": items, "total": items.len() }))
+    }
+
+    fn tool_workspace_overview(&self, args: &Value) -> Result<Value, String> {
+        let (entry, active) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let profile = self.read_profile(&entry)?;
+        let ws_name = entry
+            .root
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.root.path.display().to_string());
+        let repos: Vec<Value> = profile
+            .repositories
+            .iter()
+            .map(|co| {
+                let rel = co.relative_path.display().to_string();
+                let abs = entry.root.path.join(&co.relative_path);
+                let display = if rel.is_empty() || rel == "." {
+                    ws_name.clone()
+                } else {
+                    rel.clone()
+                };
+                json!({
+                    "repo": rel,
+                    "display_name": display,
+                    "path": abs.display().to_string(),
+                })
+            })
+            .collect();
+        let (vault_ready, vault_root, req_counts, doc_counts) = match self.db.inspect_vault(&entry) {
+            Ok(VaultStatus::Ready(vault)) => {
+                let mut req_states: BTreeMap<String, usize> = BTreeMap::new();
+                let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
+                if let Ok(sources) = vault.collect(None, None) {
+                    let lib = Library::assemble(entry.key, &sources);
+                    for page in lib.pages.values() {
+                        match page.document.kind {
+                            Kind::Requirement => {
+                                *kinds.entry("requirement").or_default() += 1;
+                                let st = page
+                                    .document
+                                    .state
+                                    .clone()
+                                    .unwrap_or_else(|| "new".into());
+                                *req_states.entry(st).or_default() += 1;
+                            }
+                            Kind::Knowledge => *kinds.entry("knowledge").or_default() += 1,
+                            Kind::Project => *kinds.entry("project").or_default() += 1,
+                        }
+                    }
+                }
+                (
+                    true,
+                    Some(vault.root().display().to_string()),
+                    json!(req_states),
+                    json!(kinds),
+                )
+            }
+            _ => (false, None, json!({}), json!({})),
+        };
+        Ok(json!({
+            "id": entry.key.0.to_string(),
+            "name": ws_name,
+            "root_path": entry.root.path.display().to_string(),
+            "active": active == Some(entry.key),
+            "repos": repos,
+            "vault_ready": vault_ready,
+            "vault_root": vault_root,
+            "requirement_states": req_counts,
+            "document_counts": doc_counts,
+        }))
+    }
+
+    fn tool_requirement_list(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let (_, library) = self.open_vault_and_library(&entry)?;
+        let state_filter = opt_str(args, "state").map(str::trim).filter(|s| !s.is_empty());
+        let query = opt_str(args, "query")
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let mut items = Vec::new();
+        for page in library.pages.values() {
+            let doc = &page.document;
+            if doc.kind != Kind::Requirement {
+                continue;
+            }
+            let st = doc.state.as_deref().unwrap_or("new");
+            if let Some(want) = state_filter
+                && st != want
+            {
+                continue;
+            }
+            if let Some(ref q) = query
+                && !doc.key.id.to_lowercase().contains(q)
+                && !doc.title.to_lowercase().contains(q)
+            {
+                continue;
+            }
+            items.push(json!({
+                "id": doc.key.id,
+                "title": doc.title,
+                "state": st,
+                "round": doc.round.unwrap_or(1),
+                "managed": doc.project.is_some(),
+                "path": page.path.display().to_string(),
+            }));
+        }
+        items.sort_by(|a, b| {
+            let ai = a["id"].as_str().unwrap_or("");
+            let bi = b["id"].as_str().unwrap_or("");
+            bi.cmp(ai)
+        });
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "requirements": items,
+            "total": items.len(),
+        }))
+    }
+
+    fn tool_requirement_get(&self, args: &Value) -> Result<Value, String> {
+        let id = req_str(args, "id")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let (vault, library) = self.open_vault_and_library(&entry)?;
+        let page = library
+            .find(&DocKey {
+                workspace: entry.key,
+                id: id.to_owned(),
+            })
+            .filter(|p| p.document.kind == Kind::Requirement)
+            .ok_or_else(|| format!("未找到需求：{id}"))?;
+        let linked_wts = self.find_req_worktrees(&entry, id);
+        let body = truncate_utf8(page.body(), MAX_DOC_READ_BYTES);
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "id": page.document.key.id,
+            "title": page.document.title,
+            "state": page.document.state.as_deref().unwrap_or("new"),
+            "round": page.document.round.unwrap_or(1),
+            "managed": page.document.project.is_some(),
+            "path": page.path.display().to_string(),
+            "disk_path": vault.disk_path(page).display().to_string(),
+            "worktrees": linked_wts,
+            "body": body.0,
+            "truncated": body.1,
+        }))
+    }
+
+    fn tool_requirement_create(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let title = req_str(args, "title")?;
+        let raw_body = req_str(args, "body")?;
+        let want_state = opt_str(args, "state")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("new");
+        if !matches!(want_state, "new" | "active" | "review" | "done") {
+            return Err(format!("不支持的需求状态：{want_state}"));
+        }
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, library) = self.open_vault_and_library(&entry)?;
+            let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+            let id = match opt_str(args, "id").map(str::trim).filter(|s| !s.is_empty()) {
+                Some(custom) => custom.to_owned(),
+                None => next_requirement_id(&library, &layout),
+            };
+            let body = ensure_single_h1(title, raw_body);
+            let draft = Draft {
+                id: id.clone(),
+                kind: Kind::Requirement,
+                title: title.to_owned(),
+                body,
+            };
+            let created = create_document(&vault, &draft).map_err(format_save_error)?;
+            let final_page = if want_state != "new" {
+                set_requirement_state(&vault, created, want_state).map_err(format_save_error)?
+            } else {
+                created
+            };
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "id": final_page.document.key.id,
+                "title": final_page.document.title,
+                "state": final_page.document.state.as_deref().unwrap_or(want_state),
+                "path": final_page.path.display().to_string(),
+                "disk_path": vault.disk_path(&final_page).display().to_string(),
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_create",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    fn tool_requirement_set_state(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let id = req_str(args, "id")?;
+        let next_state = req_str(args, "state")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, library) = self.open_vault_and_library(&entry)?;
+            let page = library
+                .find(&DocKey {
+                    workspace: entry.key,
+                    id: id.to_owned(),
+                })
+                .filter(|p| p.document.kind == Kind::Requirement)
+                .cloned()
+                .ok_or_else(|| format!("未找到需求：{id}"))?;
+            let prev = page.document.state.clone().unwrap_or_else(|| "new".into());
+            let updated =
+                set_requirement_state(&vault, page, next_state).map_err(format_save_error)?;
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "id": updated.document.key.id,
+                "previous_state": prev,
+                "state": updated.document.state.as_deref().unwrap_or(next_state),
+                "path": updated.path.display().to_string(),
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_set_state",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    fn tool_doc_search(&self, args: &Value) -> Result<Value, String> {
+        let query = req_str(args, "query")?;
+        let kind_filter = opt_str(args, "kind").map(str::trim).filter(|s| !s.is_empty());
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(20)
+            .clamp(1, 50);
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let (_, library) = self.open_vault_and_library(&entry)?;
+        let hits = library.search_raw(query);
+        let mut results = Vec::new();
+        for id in hits {
+            let Some(page) = library.pages.get(&id) else {
+                continue;
+            };
+            let kind_str = kind_name(page.document.kind);
+            if let Some(want) = kind_filter
+                && kind_str != want
+            {
+                continue;
+            }
+            let snippet = build_snippet(page.body(), query);
+            results.push(json!({
+                "id": page.document.key.id,
+                "kind": kind_str,
+                "title": page.document.title,
+                "path": page.path.display().to_string(),
+                "readonly": page.document.kind == Kind::Project,
+                "snippet": snippet,
+            }));
+            if results.len() >= limit {
+                break;
+            }
+        }
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "query": query,
+            "results": results,
+            "total": results.len(),
+        }))
+    }
+
+    fn tool_doc_read(&self, args: &Value) -> Result<Value, String> {
+        let target = req_str(args, "id_or_path")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let (vault, library) = self.open_vault_and_library(&entry)?;
+        let page = find_doc_page(&library, entry.key, target)
+            .ok_or_else(|| format!("未找到文档：{target}"))?;
+        let body_bytes = page.body().as_bytes();
+        if page.document.kind == Kind::Project {
+            let check_path = strip_project_prefix(&page.path).unwrap_or(&page.path);
+            if !snapshot_allowed(check_path, body_bytes, MAX_DOC_READ_BYTES) {
+                return Err("目标项目文档包含受限敏感内容或超过大小上限，拒绝返回原文".into());
+            }
+        }
+        let (body, truncated) = truncate_utf8(page.body(), MAX_DOC_READ_BYTES);
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "id": page.document.key.id,
+            "kind": kind_name(page.document.kind),
+            "title": page.document.title,
+            "state": page.document.state,
+            "path": page.path.display().to_string(),
+            "disk_path": vault.disk_path(page).display().to_string(),
+            "readonly": page.document.kind == Kind::Project,
+            "body": body,
+            "truncated": truncated,
+        }))
+    }
+
+    fn tool_doc_upsert(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let id = req_str(args, "id")?;
+        let title = req_str(args, "title")?;
+        let raw_body = req_str(args, "body")?;
+        let kind_arg = opt_str(args, "kind").map(str::trim).filter(|s| !s.is_empty());
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            if kind_arg == Some("project") || is_project_path(Path::new(id)) {
+                return Err("项目文档为只读自动识别，禁止通过 MCP 创建或覆盖".into());
+            }
+            let (vault, library) = self.open_vault_and_library(&entry)?;
+            let body = ensure_single_h1(title, raw_body);
+            if let Some(existing) = library
+                .find(&DocKey {
+                    workspace: entry.key,
+                    id: id.to_owned(),
+                })
+                .cloned()
+            {
+                if existing.document.kind == Kind::Project {
+                    return Err("项目文档为只读自动识别，禁止通过 MCP 覆盖".into());
+                }
+                let updated = save_document(
+                    &vault,
+                    existing,
+                    &Changes {
+                        title: Some(title.to_owned()),
+                        body: Some(body),
+                    },
+                )
+                .map_err(format_save_error)?;
+                return Ok(json!({
+                    "action": "updated",
+                    "workspace": entry.key.0.to_string(),
+                    "id": updated.document.key.id,
+                    "kind": kind_name(updated.document.kind),
+                    "title": updated.document.title,
+                    "path": updated.path.display().to_string(),
+                }));
+            }
+            let kind = match kind_arg {
+                None | Some("knowledge") => Kind::Knowledge,
+                Some("requirement") => Kind::Requirement,
+                Some(other) => return Err(format!("不支持的文档类型：{other}")),
+            };
+            let draft = Draft {
+                id: id.to_owned(),
+                kind,
+                title: title.to_owned(),
+                body,
+            };
+            let created = create_document(&vault, &draft).map_err(format_save_error)?;
+            Ok(json!({
+                "action": "created",
+                "workspace": entry.key.0.to_string(),
+                "id": created.document.key.id,
+                "kind": kind_name(created.document.kind),
+                "title": created.document.title,
+                "path": created.path.display().to_string(),
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "doc_upsert",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    fn tool_worktree_list(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let profile = self.read_profile(&entry)?;
+        let repo_filter = opt_str(args, "repo").map(str::trim).filter(|s| !s.is_empty());
+        let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let port = LocalWorkspace::new(self.db.clone(), catalog);
+        let mut items = Vec::new();
+        for co in &profile.repositories {
+            let rel = co.relative_path.display().to_string();
+            if let Some(want) = repo_filter
+                && rel != want
+            {
+                continue;
+            }
+            let Ok(options) = port.repo_checkout_options(co) else {
+                continue;
+            };
+            for opt in options {
+                let req_id = if opt.is_primary {
+                    None
+                } else {
+                    extract_req_id(&opt.branch, &opt.path)
+                };
+                items.push(json!({
+                    "repo": rel,
+                    "path": opt.path.display().to_string(),
+                    "branch": opt.branch,
+                    "is_primary": opt.is_primary,
+                    "req_id": req_id,
+                    "label": opt.label,
+                }));
+            }
+        }
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "worktrees": items,
+            "total": items.len(),
+        }))
+    }
+
+    fn tool_worktree_create(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let profile = self.read_profile(&entry)?;
+            let primary = pick_repo(&profile.repositories, opt_str(args, "repo"))?;
+            let repo_rel = primary.relative_path.display().to_string();
+            let ws_root = entry
+                .root
+                .path
+                .canonicalize()
+                .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
+            let primary_root = ws_root.join(&primary.relative_path);
+
+            let slug = derive_worktree_slug(
+                self.db,
+                &entry,
+                req_id,
+                opt_str(args, "slug"),
+            );
+            let folder_name = format!("{req_id}__{slug}");
+            let rel_path = if repo_rel.is_empty() || repo_rel == "." {
+                PathBuf::from(".worktrees").join(&folder_name)
+            } else {
+                PathBuf::from(".worktrees").join(&folder_name).join(&repo_rel)
+            };
+            let rel_str = rel_path.display().to_string();
+            if !safe_relative(&rel_str) {
+                return Err(format!("计算出的工作树路径不安全：{rel_str}"));
+            }
+            let branch = format!("task/{folder_name}");
+            if !branch_name(&branch) {
+                return Err(format!("计算出的分支名无效：{branch}"));
+            }
+            let target_path = ws_root.join(&rel_path);
+            let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let port = LocalWorkspace::new(self.db.clone(), catalog);
+            let _lock = port
+                .repo_lock(primary)
+                .map_err(|e| format!("获取仓库锁失败 · {e}"))?;
+
+            // 幂等检查与冲突拒绝
+            let existing = port
+                .repo_checkout_options(primary)
+                .map_err(|e| format!("检查现有工作树失败 · {e}"))?;
+            let target_canon = target_path.canonicalize().ok();
+            for opt in &existing {
+                let same_path = opt.path == target_path
+                    || target_canon
+                        .as_ref()
+                        .is_some_and(|c| opt.path.canonicalize().ok().as_ref() == Some(c));
+                if same_path && opt.branch == branch {
+                    return Ok(json!({
+                        "workspace": entry.key.0.to_string(),
+                        "repo": repo_rel,
+                        "req_id": req_id,
+                        "branch": branch,
+                        "path": opt.path.display().to_string(),
+                        "reused": true,
+                    }));
+                }
+                if same_path {
+                    return Err(format!(
+                        "目标目录已存在但绑定分支为 {}（期望 {branch}），拒绝覆盖",
+                        opt.branch
+                    ));
+                }
+                if opt.branch == branch {
+                    return Err(format!(
+                        "分支 {branch} 已挂载于其他目录：{}",
+                        opt.path.display()
+                    ));
+                }
+            }
+            if target_path.symlink_metadata().is_ok() {
+                return Err(format!("目标路径已存在且未登记为工作树：{}", target_path.display()));
+            }
+
+            let snap = gitspace_git::inspect(&primary_root)
+                .map_err(|e| format!("读取主检出状态失败 · {e}"))?;
+            let base_branch = opt_str(args, "base_branch")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| match &snap.head {
+                    Head::Branch(name) => Some(name.clone()),
+                    Head::Detached(_) => None,
+                })
+                .unwrap_or_else(|| "main".into());
+            let base_oid = gitspace_git::trees::resolve(&primary_root, &base_branch)
+                .map_err(|e| format!("解析基准分支 {base_branch} 失败 · {e}"))?;
+
+            // 创建父目录并核验未逃逸出工作区根
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建工作树父目录失败 · {e}"))?;
+                let parent_canon = parent
+                    .canonicalize()
+                    .map_err(|e| format!("核验工作树父目录失败 · {e}"))?;
+                if !parent_canon.starts_with(&ws_root) {
+                    return Err("工作树父目录越出工作区边界，拒绝创建".into());
+                }
+            }
+
+            gitspace_git::trees::mount(&primary_root, &target_path, &branch, &base_oid, true)
+                .map_err(|e| format!("创建隔离工作树失败 · {e}"))?;
+            let _ = gitspace_git::trees::linked(&target_path, &branch)
+                .map_err(|e| format!("回读核验新工作树失败 · {e}"))?;
+
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "repo": repo_rel,
+                "req_id": req_id,
+                "branch": branch,
+                "base_branch": base_branch,
+                "base_oid": base_oid.as_str(),
+                "path": target_path.display().to_string(),
+                "reused": false,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "worktree_create",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    fn tool_repo_status(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let profile = self.read_profile(&entry)?;
+        let ws_root = entry
+            .root
+            .path
+            .canonicalize()
+            .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
+        let wt_arg = opt_str(args, "worktree_path")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (repo_rel, target_dir) = if let Some(wt) = wt_arg {
+            let candidate = if Path::new(wt).is_absolute() {
+                PathBuf::from(wt)
+            } else {
+                ws_root.join(wt)
+            };
+            let cand_canon = candidate
+                .canonicalize()
+                .map_err(|e| format!("工作树目录不可访问 · {e}"))?;
+            if !cand_canon.starts_with(&ws_root) {
+                return Err("目标路径不在当前工作区内，拒绝读取".into());
+            }
+            let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let port = LocalWorkspace::new(self.db.clone(), catalog);
+            let mut matched = None;
+            for co in &profile.repositories {
+                if let Ok(opts) = port.repo_checkout_options(co)
+                    && opts
+                        .iter()
+                        .any(|o| o.path.canonicalize().ok().as_ref() == Some(&cand_canon))
+                {
+                    matched = Some((co.relative_path.display().to_string(), cand_canon));
+                    break;
+                }
+            }
+            matched.ok_or_else(|| "指定目录不是本区已登记仓库的有效检出".to_owned())?
+        } else {
+            let primary = pick_repo(&profile.repositories, opt_str(args, "repo"))?;
+            let rel = primary.relative_path.display().to_string();
+            (rel, ws_root.join(&primary.relative_path))
+        };
+
+        let snap = gitspace_git::inspect(&target_dir)
+            .map_err(|e| format!("读取仓库状态失败 · {e}"))?;
+        let (_, git_dir) = gitspace_git::inspect_linked(&target_dir)
+            .map_err(|e| format!("定位 Git 管理目录失败 · {e}"))?;
+        let status = gitspace_git::history::read_status(&target_dir, &git_dir)
+            .map_err(|e| format!("读取文件变更失败 · {e}"))?;
+        let branch = match &snap.head {
+            Head::Branch(name) => Some(name.clone()),
+            Head::Detached(_) => None,
+        };
+        let (ahead, behind) = status.ahead_behind.unwrap_or((0, 0));
+        let changes: Vec<Value> = status
+            .changes
+            .iter()
+            .take(MAX_STATUS_CHANGES)
+            .map(|c| {
+                let side = match c.side {
+                    Side::Index => "staged",
+                    Side::Working => "working",
+                    Side::New => "untracked",
+                    Side::Conflict => "conflict",
+                    Side::Commit { .. } => "commit",
+                };
+                json!({
+                    "side": side,
+                    "code": c.code.to_string(),
+                    "path": c.path.display().to_string(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "repo": repo_rel,
+            "path": target_dir.display().to_string(),
+            "branch": branch,
+            "oid": snap.oid,
+            "upstream": status.upstream,
+            "ahead": ahead,
+            "behind": behind,
+            "operation": status.operation,
+            "change_count": status.changes.len(),
+            "changes": changes,
+            "truncated": status.changes.len() > MAX_STATUS_CHANGES,
+        }))
+    }
+
+    fn find_req_worktrees(&self, entry: &WorkspaceRef, req_id: &str) -> Vec<Value> {
+        let (Ok(profile), Ok(catalog)) = (self.db.read(entry), self.db.load()) else {
+            return vec![];
+        };
+        let port = LocalWorkspace::new(self.db.clone(), catalog);
+        let mut out = Vec::new();
+        for co in &profile.repositories {
+            let rel = co.relative_path.display().to_string();
+            let Ok(opts) = port.repo_checkout_options(co) else {
+                continue;
+            };
+            for opt in opts {
+                if opt.is_primary {
+                    continue;
+                }
+                let path_s = opt.path.display().to_string();
+                if opt.branch.contains(req_id) || path_s.contains(req_id) {
+                    out.push(json!({
+                        "repo": rel,
+                        "branch": opt.branch,
+                        "path": path_s,
+                    }));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
+    fn invoke(&self, client: Uuid, name: &str, args: &Value) -> Result<Value, String> {
+        match name {
+            "workspace_list" => self.tool_workspace_list(),
+            "workspace_overview" => self.tool_workspace_overview(args),
+            "requirement_list" => self.tool_requirement_list(args),
+            "requirement_get" => self.tool_requirement_get(args),
+            "requirement_create" => self.tool_requirement_create(client, args),
+            "requirement_set_state" => self.tool_requirement_set_state(client, args),
+            "doc_search" => self.tool_doc_search(args),
+            "doc_read" => self.tool_doc_read(args),
+            "doc_upsert" => self.tool_doc_upsert(client, args),
+            "worktree_list" => self.tool_worktree_list(args),
+            "worktree_create" => self.tool_worktree_create(client, args),
+            "repo_status" => self.tool_repo_status(args),
+            _ => Err(format!("未知工具：{name}")),
+        }
+    }
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("缺少必填参数：{key}"))
+}
+
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Requirement => "requirement",
+        Kind::Knowledge => "knowledge",
+        Kind::Project => "project",
+    }
+}
+
+fn format_save_error(err: SaveError) -> String {
+    match err {
+        SaveError::Conflict(_) => "目标文档在外部已变更，请刷新核对后再写入".into(),
+        SaveError::Refused(e) => format!("文档写入被拒绝 · {e}"),
+    }
+}
+
+fn find_doc_page<'a>(library: &'a Library, ws: WorkspaceKey, target: &str) -> Option<&'a Page> {
+    if let Some(page) = library.find(&DocKey {
+        workspace: ws,
+        id: target.to_owned(),
+    }) {
+        return Some(page.as_ref());
+    }
+    let clean = target.trim().trim_start_matches("./");
+    library.pages.values().find_map(|p| {
+        let rel = p.path.display().to_string();
+        if rel == clean || rel.ends_with(&format!("/{clean}")) {
+            Some(p.as_ref())
+        } else {
+            None
+        }
+    })
+}
+
+fn pick_repo<'a>(
+    repos: &'a [CheckoutIdentity],
+    repo_arg: Option<&str>,
+) -> Result<&'a CheckoutIdentity, String> {
+    if repos.is_empty() {
+        return Err("当前工作区尚未登记任何仓库".into());
+    }
+    let Some(want) = repo_arg.map(str::trim).filter(|s| !s.is_empty()) else {
+        if repos.len() == 1 {
+            return Ok(&repos[0]);
+        }
+        return Err("当前工作区有多个已登记仓库，请传入 repo 参数".into());
+    };
+    repos
+        .iter()
+        .find(|co| co.relative_path.display().to_string() == want)
+        .ok_or_else(|| format!("未找到已登记仓库：{want}"))
+}
+
+fn derive_worktree_slug(
+    db: &LocalRegistry,
+    entry: &WorkspaceRef,
+    req_id: &str,
+    explicit: Option<&str>,
+) -> String {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let cleaned = sanitize_slug(raw);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if let Ok(VaultStatus::Ready(vault)) = db.inspect_vault(entry)
+        && let Ok(sources) = vault.collect(None, None)
+    {
+        let lib = Library::assemble(entry.key, &sources);
+        if let Some(page) = lib.find(&DocKey {
+            workspace: entry.key,
+            id: req_id.to_owned(),
+        }) {
+            let from_title = sanitize_slug(&page.document.title);
+            if !from_title.is_empty() {
+                return from_title;
+            }
+        }
+    }
+    "task".into()
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect()
+}
+
+fn extract_req_id(branch: &str, path: &Path) -> Option<String> {
+    let parse = |seg: &str| -> Option<String> {
+        let tail = seg
+            .strip_prefix("task/")
+            .or_else(|| seg.strip_prefix("feat/"))
+            .or_else(|| seg.strip_prefix("fix/"))
+            .unwrap_or(seg);
+        let (id, _) = tail.split_once("__")?;
+        if id.len() >= 4
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            Some(id.to_owned())
+        } else {
+            None
+        }
+    };
+    if let Some(id) = parse(branch) {
+        return Some(id);
+    }
+    for comp in path.components().rev().take(2) {
+        if let Some(name) = comp.as_os_str().to_str()
+            && let Some(id) = parse(name)
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn has_h1_outside_fences(body: &str) -> bool {
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && trimmed.starts_with("# ") {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_single_h1(title: &str, body: &str) -> String {
+    if has_h1_outside_fences(body) {
+        if body.ends_with('\n') {
+            body.to_owned()
+        } else {
+            format!("{body}\n")
+        }
+    } else {
+        format!("# {}\n\n{}\n", title.trim(), body.trim_end())
+    }
+}
+
+fn next_requirement_id(library: &Library, layout: &Layout) -> String {
+    let prefix = if layout.id_prefix.trim().is_empty() {
+        "REQ"
+    } else {
+        layout.id_prefix.trim()
+    };
+    let day = today_compact_utc8();
+    let head = format!("{prefix}-{day}-");
+    let max_seq = library
+        .pages
+        .keys()
+        .filter_map(|id| id.strip_prefix(&head))
+        .filter_map(|tail| tail.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("{head}{:03}", max_seq + 1)
+}
+
+/// 纯算术计算 UTC+8 的 `YYYYMMDD` 日期（零外部依赖）。
+fn today_compact_utc8() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64
+        + 8 * 3600;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}{m:02}{d:02}")
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
+
+fn build_snippet(body: &str, query: &str) -> String {
+    let q_lower = query.to_lowercase();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && trimmed.to_lowercase().contains(&q_lower) {
+            return truncate_utf8(trimmed, 160).0;
+        }
+    }
+    truncate_utf8(body.trim(), 160).0
+}
+
+/// 在给定输入/输出流上运行常驻工作区级 MCP JSON-RPC 服务循环。
+pub fn serve_workspace(
+    db: &LocalRegistry,
+    mut input: impl BufRead,
+    mut out: impl Write,
+) -> io::Result<()> {
+    let mut session = WorkspaceSession::new();
+    let handler = WorkspaceMcpHandler { db };
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let read = (&mut input)
+            .take(MAX_INPUT_LINE)
+            .read_until(b'\n', &mut buf)?;
+        if read == 0 {
+            break;
+        }
+        if !buf.ends_with(b"\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MCP 输入行超过上限或缺少换行符",
+            ));
+        }
+        let trimmed = buf.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_slice::<Value>(trimmed) {
+            Ok(msg) => session.handle(&msg, &handler),
+            Err(_) => Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "Parse error" },
+            })),
+        };
+        if let Some(resp) = reply {
+            let mut bytes = serde_json::to_vec(&resp)?;
+            if bytes.len() > MAX_OUTPUT_LINE {
+                bytes = serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": resp["id"],
+                    "error": { "code": -32000, "message": "Response exceeds size limit" },
+                }))?;
+            }
+            bytes.push(b'\n');
+            out.write_all(&bytes)?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// 无窗口常驻工作区级 MCP 标准输入输出入口（`--mcp-workspace`）。
+pub fn workspace_stdio() -> io::Result<()> {
+    let db = LocalRegistry::for_user()?;
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    serve_workspace(&db, BufReader::new(stdin.lock()), stdout.lock())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity;
+    use gitspace_application::Registration;
+    use gitspace_domain::{DirectoryIdentity, RepoKey};
+    use std::process::Command;
+
+    fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(())
+    }
+
+    fn send(db: &LocalRegistry, reqs: &[Value]) -> io::Result<Vec<Value>> {
+        let mut input = String::new();
+        for r in reqs {
+            input.push_str(&serde_json::to_string(r)?);
+            input.push('\n');
+        }
+        let mut output = Vec::new();
+        serve_workspace(db, io::Cursor::new(input.as_bytes()), &mut output)?;
+        let text = String::from_utf8(output).map_err(io::Error::other)?;
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).map_err(io::Error::other))
+            .collect()
+    }
+
+    fn call_payload(resp: &Value) -> Result<Value, String> {
+        if resp["result"]["isError"].as_bool() == Some(true) {
+            return Err(resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_owned());
+        }
+        let txt = resp["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| "missing content text".to_owned())?;
+        serde_json::from_str(txt).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn full_workspace_mcp_lifecycle_on_temp_git_repo() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_dir = temp.path().join("DemoWS");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+
+        run_git(&ws_canon, &["init", "-b", "main"])?;
+        fs::write(ws_canon.join("README.md"), "# DemoWS\n\n架构说明文档\n")?;
+        run_git(&ws_canon, &["add", "README.md"])?;
+        run_git(&ws_canon, &["commit", "-m", "init"])?;
+
+        let db = LocalRegistry::at(data_dir);
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let common: DirectoryIdentity = identity(&ws_canon.join(".git"))?;
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common.clone(),
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = Registration {
+            workspace: entry.clone(),
+            repositories: vec![co],
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(ws_key);
+        next.workspaces.push(entry.clone());
+        db.publish(&before, &next, Some(&profile))?;
+
+        let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+            return Err(io::Error::other("expected proposed vault"));
+        };
+        let _vault = db.enable_vault(plan)?;
+
+        let replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261220-101","title":"MCP自测需求","body":"验证创建需求文档","state":"active"}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"requirement_list","arguments":{"state":"active"}}}),
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"requirement_get","arguments":{"id":"REQ-20261220-101"}}}),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"requirement_set_state","arguments":{"id":"REQ-20261220-101","state":"review"}}}),
+                json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"KNOW-001","title":"协议笔记","body":"常驻 MCP 说明"}}}),
+                json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"KNOW-001","title":"协议笔记","body":"常驻 MCP 已更新说明"}}}),
+                json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"doc_search","arguments":{"query":"MCP"}}}),
+                json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"KNOW-001"}}}),
+                json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261220-101","slug":"mcp_smoke"}}}),
+                json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261220-101","slug":"mcp_smoke"}}}),
+                json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"worktree_list","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"repo_status","arguments":{"repo":"."}}}),
+                json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"not-registered"}}}),
+                json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"@project/README.md","title":"hack","body":"nope"}}}),
+            ],
+        )?;
+
+        assert_eq!(replies.len(), 18);
+        assert_eq!(replies[1]["result"]["tools"].as_array().map(Vec::len), Some(12));
+
+        let ws_list = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(ws_list["total"], 1);
+
+        let created = call_payload(&replies[4]).map_err(io::Error::other)?;
+        assert_eq!(created["id"], "REQ-20261220-101");
+        assert_eq!(created["state"], "active");
+
+        let req_list = call_payload(&replies[5]).map_err(io::Error::other)?;
+        assert_eq!(req_list["total"], 1);
+
+        let req_get = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(req_get["state"], "active");
+
+        let set_st = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(set_st["state"], "review");
+
+        let doc_create = call_payload(&replies[8]).map_err(io::Error::other)?;
+        assert_eq!(doc_create["action"], "created");
+        let doc_update = call_payload(&replies[9]).map_err(io::Error::other)?;
+        assert_eq!(doc_update["action"], "updated");
+
+        let search = call_payload(&replies[10]).map_err(io::Error::other)?;
+        assert!(search["total"].as_u64().unwrap_or(0) >= 1);
+
+        let read = call_payload(&replies[11]).map_err(io::Error::other)?;
+        assert!(read["body"].as_str().unwrap_or("").contains("已更新"));
+
+        let wt1 = call_payload(&replies[12]).map_err(io::Error::other)?;
+        assert_eq!(wt1["reused"], false);
+        assert_eq!(wt1["branch"], "task/REQ-20261220-101__mcp_smoke");
+
+        let wt2 = call_payload(&replies[13]).map_err(io::Error::other)?;
+        assert_eq!(wt2["reused"], true);
+
+        let wt_list = call_payload(&replies[14]).map_err(io::Error::other)?;
+        assert_eq!(wt_list["total"], 2);
+
+        let status = call_payload(&replies[15]).map_err(io::Error::other)?;
+        assert_eq!(status["branch"], "main");
+
+        // 未登记工作区与 @project 写入均须被拒绝
+        assert!(call_payload(&replies[16]).is_err());
+        assert!(call_payload(&replies[17]).is_err());
+
+        // 验证写入审计已落盘
+        let audit = db.mcp_history(ws_key)?;
+        assert!(audit.iter().any(|e| e.command == "requirement_create" && e.state == "ok"));
+        assert!(audit.iter().any(|e| e.command == "requirement_set_state" && e.state == "ok"));
+        assert!(audit.iter().any(|e| e.command == "doc_upsert" && e.state == "ok"));
+        assert!(audit.iter().any(|e| e.command == "worktree_create" && e.state == "ok"));
+
+        Ok(())
+    }
+}

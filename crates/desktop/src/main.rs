@@ -21,15 +21,33 @@ fn main() {
         }
         std::process::exit(1)
     }
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
-        if let Some(id) = args.next().and_then(|id| id.into_string().ok())
-            && args.next().is_none()
-            && gitspace_workspace::mcp::stdio(&id).is_ok()
-        {
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--mcp-workspace")) {
+        if args.next().is_none() && gitspace_workspace::mcp::workspace_stdio().is_ok() {
             return;
         }
-        eprintln!("MCP 本机授权或传输失效，请在原工作区重新核对");
+        eprintln!("GitSpace 工作区级 MCP 启动或通信异常");
         std::process::exit(1);
+    }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
+        match args.next() {
+            None => {
+                if gitspace_workspace::mcp::workspace_stdio().is_ok() {
+                    return;
+                }
+                eprintln!("GitSpace 工作区级 MCP 启动或通信异常");
+                std::process::exit(1);
+            }
+            Some(id) => {
+                if let Some(id) = id.into_string().ok()
+                    && args.next().is_none()
+                    && gitspace_workspace::mcp::stdio(&id).is_ok()
+                {
+                    return;
+                }
+                eprintln!("MCP 本机授权或传输失效，请在原工作区重新核对");
+                std::process::exit(1);
+            }
+        }
     }
     gpui_kit::application()
         // 默认组件集缺少导轨和工具栏使用的 Lucide 图标，如 list-checks、git-branch。
