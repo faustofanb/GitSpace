@@ -179,15 +179,13 @@ impl Patch {
             result.diff = Some(Arc::new(diff));
         } else if change.side != Side::Conflict
             && let Ok(bytes) = reader.diff(&h.checkout, change)
+            && let Ok(raw) = String::from_utf8(bytes)
+            && !raw.is_empty()
         {
-            if let Ok(raw) = String::from_utf8(bytes)
-                && !raw.is_empty()
-            {
-                if !result.note.is_empty() && raw.starts_with(&result.note) {
-                    result.note.clear();
-                }
-                result.raw = Some(Arc::from(raw));
+            if !result.note.is_empty() && raw.starts_with(&result.note) {
+                result.note.clear();
             }
+            result.raw = Some(Arc::from(raw));
         }
         result
     }
@@ -283,6 +281,7 @@ impl Patch {
     }
 
     /// 左右侧的行号和底色独立。统一视图显示两列行号，行来源支持单击定位对应提交。
+    #[allow(clippy::too_many_arguments)]
     fn cell(
         &self,
         cell: Option<&Cell>,
@@ -964,7 +963,7 @@ mod tests {
     use super::*;
 
     /// 单双栏和折叠转换都必须保留变更块身份。左右行数不同时补空侧。
-    #[test]
+    #[::core::prelude::v1::test]
     fn projection_preserves_hunks_and_order() {
         let mut patch = Patch {
             diff: Comparison::text(
@@ -999,7 +998,7 @@ mod tests {
     }
 
     /// 行内标记在汉字边界截断，公共尾部不能覆盖已确认的前缀。
-    #[test]
+    #[::core::prelude::v1::test]
     fn emphasis_preserves_unicode_boundaries() {
         let old = "前缀中文后缀";
         assert_eq!(&old[changed(old, "前缀英文后缀")], "中");

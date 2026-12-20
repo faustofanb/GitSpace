@@ -2157,6 +2157,7 @@ impl WorkspacePreview {
     }
 
     /// 通用策略文本/列表字段行：清楚呈现来源徽章、真实生效值与行内展开修改。
+    #[allow(clippy::too_many_arguments)]
     fn policy_field_row(
         &self,
         page: &SettingsPage,
@@ -2764,7 +2765,7 @@ impl WorkspacePreview {
         let all_presets = gitspace_workspace::PresetProfile::ALL;
         for chunk in all_presets.chunks(2) {
             let mut row = h_flex().w_full().gap_2().items_stretch();
-            for (ci, pk) in chunk.iter().copied().enumerate() {
+            for pk in chunk.iter().copied() {
                 let badge = pk.badge();
                 let is_rec = pk == gitspace_workspace::PresetProfile::FullstackFixedTemplate;
                 row = row.child(
@@ -2822,7 +2823,7 @@ impl WorkspacePreview {
                                 .justify_end()
                                 .pt_1()
                                 .child(
-                                    Button::new(("apply-preset", pk as usize + ci * 0))
+                                    Button::new(("apply-preset", pk as usize))
                                         .xsmall()
                                         .when(is_rec, |b| b.primary())
                                         .when(!is_rec, |b| b.outline())

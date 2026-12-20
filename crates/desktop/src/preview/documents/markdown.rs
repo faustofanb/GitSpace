@@ -52,7 +52,7 @@ fn split_table_row(line: &str) -> Vec<String> {
                 break;
             }
         }
-        if backslashes % 2 == 0 {
+        if backslashes.is_multiple_of(2) {
             s = &s[..s.len() - 1];
         }
     }
@@ -61,7 +61,8 @@ fn split_table_row(line: &str) -> Vec<String> {
     let mut chars = s.chars().peekable();
     let mut tick_len: usize = 0;
     while let Some(ch) = chars.next() {
-        if ch == '\\' && tick_len == 0 {
+        // GFM 表格中 `\|` 在正文与行内代码内均转义为字面量 `|`。
+        if ch == '\\' {
             if let Some(&next) = chars.peek()
                 && next == '|'
             {
@@ -226,23 +227,20 @@ fn find_closing(src: &str, from: usize, needle: &str) -> Option<usize> {
     let bytes = src.as_bytes();
     let mut idx = from;
     while idx < src.len() {
-        if let Some(rel) = src[idx..].find(needle) {
-            let pos = idx + rel;
-            let mut backslashes = 0usize;
-            for b in bytes[..pos].iter().rev() {
-                if *b == b'\\' {
-                    backslashes += 1;
-                } else {
-                    break;
-                }
+        let rel = src[idx..].find(needle)?;
+        let pos = idx + rel;
+        let mut backslashes = 0usize;
+        for b in bytes[..pos].iter().rev() {
+            if *b == b'\\' {
+                backslashes += 1;
+            } else {
+                break;
             }
-            if backslashes % 2 == 0 {
-                return Some(pos);
-            }
-            idx = pos + needle.len();
-        } else {
-            return None;
         }
+        if backslashes.is_multiple_of(2) {
+            return Some(pos);
+        }
+        idx = pos + needle.len();
     }
     None
 }
@@ -619,7 +617,7 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
             trimmed.strip_prefix("~~~").map(|rest| ("~~~", rest))
         };
         if let Some((marker, rest)) = fence {
-            let tag = rest.trim().split_whitespace().next().unwrap_or("");
+            let tag = rest.split_whitespace().next().unwrap_or("");
             let lang = if tag.is_empty() {
                 Lang::Plain
             } else {

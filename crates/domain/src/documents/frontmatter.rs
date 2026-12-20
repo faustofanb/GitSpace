@@ -396,7 +396,7 @@ impl Document {
             return true;
         };
         let Ok(props) = properties(yaml) else {
-            return true;
+            return false;
         };
         match props.get(layout.field("workspace")).and_then(Value::as_str) {
             Some(key) => Uuid::parse_str(key).ok() == Some(workspace.0),
@@ -413,9 +413,16 @@ impl Document {
     ) -> Result<Self, String> {
         layout.validate()?;
         let kind = layout.kind(path).ok_or("文档路径不符合本区布局")?;
-        let parsed_fm = split(source).and_then(|(yaml, body_start)| {
-            properties(yaml).map(|props| (props, body_start))
-        });
+        let parsed_fm = if kind != Kind::Project {
+            match split(source) {
+                Ok((yaml, body_start)) => Ok((properties(yaml)?, body_start)),
+                Err(e) => Err(e),
+            }
+        } else {
+            split(source).and_then(|(yaml, body_start)| {
+                properties(yaml).map(|props| (props, body_start))
+            })
+        };
 
         if kind != Kind::Project
             && let Ok((ref props, body_start)) = parsed_fm

@@ -526,25 +526,25 @@ impl WorkspacePreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(desk) = &mut self.desk {
-            if desk.opened.shelf.library.pages.contains_key(&id) {
-                desk.selected = Some(id.clone());
-                desk.search
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                desk.display(
-                    desk.opened.shelf.library.pages.keys().cloned().collect(),
-                    false,
-                    cx,
-                );
-                desk.unfold_ancestors(&id, cx);
-                if let Some(pos) = desk.doc_row_index(&id) {
-                    desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
-                }
-                self.set_active_view(PrimaryView::Documents, cx);
-                self.focus_if_active(window, cx);
-                cx.notify();
-                return;
+        if let Some(desk) = &mut self.desk
+            && desk.opened.shelf.library.pages.contains_key(&id)
+        {
+            desk.selected = Some(id.clone());
+            desk.search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            desk.display(
+                desk.opened.shelf.library.pages.keys().cloned().collect(),
+                false,
+                cx,
+            );
+            desk.unfold_ancestors(&id, cx);
+            if let Some(pos) = desk.doc_row_index(&id) {
+                desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
             }
+            self.set_active_view(PrimaryView::Documents, cx);
+            self.focus_if_active(window, cx);
+            cx.notify();
+            return;
         }
         self.pending_doc_id = Some(id);
         self.open_documents(window, cx);
@@ -990,7 +990,7 @@ mod tests {
     /// 验证目录树分组、紧凑空目录合并、单文件原生需求目录提升与搜索自动展开。
     #[::core::prelude::v1::test]
     fn builds_compact_doc_tree_with_hoisting_and_search_unfold() -> Result<(), String> {
-        let ws = WorkspaceKey(uuid::Uuid::new_v4());
+        let ws = WorkspaceKey::fresh();
         let arch = mock_page(ws, "@project/docs/02-架构与交互设计.md", "# 架构\n")?;
         let req = mock_page(
             ws,

@@ -364,7 +364,7 @@ pub enum CicdEvent {
     /// 一条流式日志。
     Log(String),
     /// 某个目标的阶段/元数据更新。
-    Target(TargetRunRecord),
+    Target(Box<TargetRunRecord>),
 }
 
 /// 单个待执行目标的运行时入参。
@@ -881,6 +881,7 @@ fn verify_artifact(path: &Path, check_archive: bool) -> io::Result<u64> {
 }
 
 /// 替换结构化参数模板占位符（跳过因 `dry_run_flag` 为空产生的空项）。
+#[allow(clippy::too_many_arguments)]
 fn expand_deploy_args(
     template: &[String],
     env_id: &str,
@@ -1042,6 +1043,7 @@ pub fn format_bytes(bytes: u64) -> String {
 /// - Stage 3 构建打包（全部成功才进入发布闸门）
 /// - Stage 4 制品校验（存在性、非空与归档魔数）
 /// - Stage 5 预演或受控发布（失败即停）
+#[allow(clippy::too_many_arguments)]
 pub fn execute_cicd_run(
     lock_path: PathBuf,
     tmp_root: PathBuf,
@@ -1105,7 +1107,7 @@ pub fn execute_cicd_run(
         for rec in &mut records {
             rec.stage = TargetStage::Skipped;
             rec.error = Some(msg.clone());
-            on_event(CicdEvent::Target(rec.clone()));
+            on_event(CicdEvent::Target(Box::new(rec.clone())));
         }
         return finish(records, false, false);
     }
@@ -1119,7 +1121,7 @@ pub fn execute_cicd_run(
                 for rec in &mut records {
                     rec.stage = TargetStage::Failed;
                     rec.error = Some(msg.clone());
-                    on_event(CicdEvent::Target(rec.clone()));
+                    on_event(CicdEvent::Target(Box::new(rec.clone())));
                 }
                 return finish(records, false, false);
             }
@@ -1137,7 +1139,7 @@ pub fn execute_cicd_run(
         for rec in &mut records {
             rec.stage = TargetStage::Failed;
             rec.error = Some(msg.clone());
-            on_event(CicdEvent::Target(rec.clone()));
+            on_event(CicdEvent::Target(Box::new(rec.clone())));
         }
         return finish(records, false, false);
     }
@@ -1160,12 +1162,12 @@ pub fn execute_cicd_run(
             cancelled = true;
             records[idx].stage = TargetStage::Cancelled;
             records[idx].error = Some("用户中止".into());
-            on_event(CicdEvent::Target(records[idx].clone()));
+            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
             continue;
         }
         let started = Instant::now();
         records[idx].stage = TargetStage::Preflight;
-        on_event(CicdEvent::Target(records[idx].clone()));
+        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
 
         let (work_dir, tmp_guard) = match &req.source {
             CicdSource::CurrentCheckout { path, label } => {
@@ -1187,7 +1189,7 @@ pub fn execute_cicd_run(
                         records[idx].stage = TargetStage::Failed;
                         records[idx].error = Some(msg.clone());
                         records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                        on_event(CicdEvent::Target(records[idx].clone()));
+                        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
                         emit_log(format!("[{}] 失败：{msg}", req.config.repo_rel));
                         build_all_ok = false;
                         continue;
@@ -1217,7 +1219,7 @@ pub fn execute_cicd_run(
                         records[idx].stage = TargetStage::Failed;
                         records[idx].error = Some(msg.clone());
                         records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                        on_event(CicdEvent::Target(records[idx].clone()));
+                        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
                         emit_log(format!("[{}] 失败：{msg}", req.config.repo_rel));
                         build_all_ok = false;
                         continue;
@@ -1229,7 +1231,7 @@ pub fn execute_cicd_run(
         // Stage 3: 构建打包（DryRun 不运行耗时的编译命令）
         if mode != CicdRunMode::DryRun && !req.config.build_cmd.is_empty() {
             records[idx].stage = TargetStage::Building;
-            on_event(CicdEvent::Target(records[idx].clone()));
+            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
             emit_log(format!(
                 "[{}] 执行构建 · {}",
                 req.config.repo_rel,
@@ -1253,7 +1255,7 @@ pub fn execute_cicd_run(
                 };
                 records[idx].error = Some(e.to_string());
                 records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                on_event(CicdEvent::Target(records[idx].clone()));
+                on_event(CicdEvent::Target(Box::new(records[idx].clone())));
                 emit_log(format!("[{}] 构建未通过 · {e}", req.config.repo_rel));
                 continue;
             }
@@ -1281,7 +1283,7 @@ pub fn execute_cicd_run(
                     };
                     records[idx].error = Some(e.to_string());
                     records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                    on_event(CicdEvent::Target(records[idx].clone()));
+                    on_event(CicdEvent::Target(Box::new(records[idx].clone())));
                     emit_log(format!("[{}] 附属构建未通过 · {e}", req.config.repo_rel));
                     continue;
                 }
@@ -1290,7 +1292,7 @@ pub fn execute_cicd_run(
 
         // Stage 4: 制品校验
         records[idx].stage = TargetStage::Verifying;
-        on_event(CicdEvent::Target(records[idx].clone()));
+        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
         let mut main_art = None;
         let mut extra_art = None;
         if !req.config.artifact_path.trim().is_empty() {
@@ -1319,7 +1321,7 @@ pub fn execute_cicd_run(
                         records[idx].stage = TargetStage::Failed;
                         records[idx].error = Some(e.to_string());
                         records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                        on_event(CicdEvent::Target(records[idx].clone()));
+                        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
                         emit_log(format!("[{}] 制品校验失败 · {e}", req.config.repo_rel));
                         build_all_ok = false;
                         continue;
@@ -1340,7 +1342,7 @@ pub fn execute_cicd_run(
                         records[idx].stage = TargetStage::Failed;
                         records[idx].error = Some(format!("附属产物校验失败 · {e}"));
                         records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                        on_event(CicdEvent::Target(records[idx].clone()));
+                        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
                         build_all_ok = false;
                         continue;
                     }
@@ -1350,7 +1352,7 @@ pub fn execute_cicd_run(
         records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
         if mode == CicdRunMode::BuildOnly {
             records[idx].stage = TargetStage::Passed;
-            on_event(CicdEvent::Target(records[idx].clone()));
+            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
         }
         prepared.push(Prepared {
             idx,
@@ -1381,7 +1383,7 @@ pub fn execute_cicd_run(
         for p in &prepared {
             records[p.idx].stage = TargetStage::Skipped;
             records[p.idx].error = Some(msg.into());
-            on_event(CicdEvent::Target(records[p.idx].clone()));
+            on_event(CicdEvent::Target(Box::new(records[p.idx].clone())));
         }
         return finish(records, false, cancelled);
     }
@@ -1396,7 +1398,7 @@ pub fn execute_cicd_run(
             cancelled = true;
             records[idx].stage = TargetStage::Cancelled;
             records[idx].error = Some("用户中止".into());
-            on_event(CicdEvent::Target(records[idx].clone()));
+            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
             continue;
         }
         let cmd_template: Option<Vec<String>> = if !req.config.deploy_cmd_override.is_empty() {
@@ -1424,7 +1426,7 @@ pub fn execute_cicd_run(
                 records[idx].error = Some("未配置发布脚本".into());
                 deploy_all_ok = false;
             }
-            on_event(CicdEvent::Target(records[idx].clone()));
+            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
             continue;
         };
         let art_str = p
@@ -1449,7 +1451,7 @@ pub fn execute_cicd_run(
             is_dry,
         );
         records[idx].stage = TargetStage::Deploying;
-        on_event(CicdEvent::Target(records[idx].clone()));
+        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
         emit_log(format!(
             "[{}] {} · {}",
             req.config.repo_rel,
@@ -1463,7 +1465,7 @@ pub fn execute_cicd_run(
             Ok(()) => {
                 records[idx].stage = TargetStage::Passed;
                 records[idx].elapsed_ms += started.elapsed().as_millis() as u64;
-                on_event(CicdEvent::Target(records[idx].clone()));
+                on_event(CicdEvent::Target(Box::new(records[idx].clone())));
             }
             Err(e) => {
                 let is_int = e.kind() == io::ErrorKind::Interrupted;
@@ -1476,7 +1478,7 @@ pub fn execute_cicd_run(
                 };
                 records[idx].error = Some(e.to_string());
                 records[idx].elapsed_ms += started.elapsed().as_millis() as u64;
-                on_event(CicdEvent::Target(records[idx].clone()));
+                on_event(CicdEvent::Target(Box::new(records[idx].clone())));
                 emit_log(format!("[{}] 发布未通过 · {e}（已停止后续目标）", req.config.repo_rel));
                 break;
             }

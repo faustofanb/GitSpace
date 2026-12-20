@@ -92,39 +92,41 @@ fn has_package_script(root: &Path, name: &str) -> bool {
 
 /// 构造通用的多仓排除目录与工具链自动发现配置。
 fn build_discovery() -> DiscoveryConfig {
-    let mut cfg = DiscoveryConfig::default();
-    cfg.providers = vec![
-        Provider {
-            id: "auto-maven".into(),
-            field: "tool.jvm".into(),
-            requires: ["pom.xml".into()].into_iter().collect(),
-            priority: 10,
-            values: vec!["maven".into()],
-        },
-        Provider {
-            id: "auto-pnpm".into(),
-            field: "tool.node".into(),
-            requires: ["package.json".into(), "pnpm-lock.yaml".into()]
-                .into_iter()
-                .collect(),
-            priority: 10,
-            values: vec!["pnpm".into()],
-        },
-        Provider {
-            id: "auto-rust".into(),
-            field: "tool.rust".into(),
-            requires: ["Cargo.toml".into()].into_iter().collect(),
-            priority: 10,
-            values: vec!["cargo".into()],
-        },
-        Provider {
-            id: "auto-go".into(),
-            field: "tool.go".into(),
-            requires: ["go.mod".into()].into_iter().collect(),
-            priority: 10,
-            values: vec!["go".into()],
-        },
-    ];
+    let mut cfg = DiscoveryConfig {
+        providers: vec![
+            Provider {
+                id: "auto-maven".into(),
+                field: "tool.jvm".into(),
+                requires: ["pom.xml".into()].into_iter().collect(),
+                priority: 10,
+                values: vec!["maven".into()],
+            },
+            Provider {
+                id: "auto-pnpm".into(),
+                field: "tool.node".into(),
+                requires: ["package.json".into(), "pnpm-lock.yaml".into()]
+                    .into_iter()
+                    .collect(),
+                priority: 10,
+                values: vec!["pnpm".into()],
+            },
+            Provider {
+                id: "auto-rust".into(),
+                field: "tool.rust".into(),
+                requires: ["Cargo.toml".into()].into_iter().collect(),
+                priority: 10,
+                values: vec!["cargo".into()],
+            },
+            Provider {
+                id: "auto-go".into(),
+                field: "tool.go".into(),
+                requires: ["go.mod".into()].into_iter().collect(),
+                priority: 10,
+                values: vec!["go".into()],
+            },
+        ],
+        ..DiscoveryConfig::default()
+    };
     cfg.workspace.insert(
         "scan.exclude".into(),
         Override::Set(vec![

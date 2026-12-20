@@ -1181,8 +1181,9 @@ mod tests {
     #[test]
     fn verify_workspace_detects_offline_and_replaced_directory() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
-        let db = LocalRegistry::at(temp.path().join("native"));
-        let root = temp.path().join("client");
+        let temp_dir = temp.path().canonicalize()?;
+        let db = LocalRegistry::at(temp_dir.join("native"));
+        let root = temp_dir.join("client");
         fs::create_dir(&root)?;
         let real_id = crate::identity(&root)?;
         let key = WorkspaceKey(Uuid::new_v4());
@@ -1215,7 +1216,7 @@ mod tests {
         assert_eq!(db.verify_workspace(&entry)?, profile);
 
         // 模拟目录离线。
-        let moved = temp.path().join("client-moved");
+        let moved = temp_dir.join("client-moved");
         fs::rename(&root, &moved)?;
         assert_eq!(
             db.verify_workspace(&entry).err().map(|e| e.kind()),
