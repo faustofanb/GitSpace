@@ -1706,7 +1706,7 @@ impl WorkspacePreview {
                 cx,
             ));
 
-        let perf_card = card("本机性能预算", Some("适配当前机器内存与移动硬盘 I/O，立即生效。"), None, cx)
+        let perf_card = card("本机性能预算", Some("适配当前机器内存与磁盘 I/O，立即生效。"), None, cx)
             .child(card_row(
                 "补丁缓存上限",
                 "单个工作区只读差异内存缓存额度，超出自动 LRU 淘汰。",

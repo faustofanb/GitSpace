@@ -44,7 +44,7 @@ pub struct DeployEnv {
 /// 本地构建并发与内存预算。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CicdResources {
-    /// 并行目标数上限（建议默认 1，适配 16GB 内存本机）。
+    /// 并行目标数上限（建议默认 1，适配受限内存环境）。
     #[serde(default = "default_one")]
     pub build_jobs: usize,
     /// 前端/工具内部工作线程数。
@@ -84,7 +84,7 @@ fn default_schema_version() -> u32 {
 }
 
 impl Default for CicdResources {
-    /// 返回适配 16GB 内存本机的安全默认资源预算。
+    /// 返回适配受限内存环境的安全默认资源预算。
     fn default() -> Self {
         Self {
             build_jobs: 1,

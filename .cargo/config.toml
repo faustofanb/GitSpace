@@ -1,7 +1,3 @@
-[build]
-# 本机默认串行构建，避免同时编译多个高内存依赖。
-jobs = 1
-
 [alias]
 check-desktop = "check --locked -p gitspace-desktop"
 test-core = "test --locked -p gitspace-domain -p gitspace-application -p gitspace-git -p gitspace-workspace --lib"

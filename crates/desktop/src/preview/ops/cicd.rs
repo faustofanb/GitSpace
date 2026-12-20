@@ -949,7 +949,7 @@ impl WorkspacePreview {
             };
             dialog
                 .title("构建资源预算")
-                .description("适配本机 16GB 内存上限，限制 Node / JVM 堆并降低后台构建优先级。")
+                .description("按机器内存预算限制 Node / JVM 堆并降低后台构建优先级。")
                 .width(px(460.))
                 .child(
                     v_flex()
