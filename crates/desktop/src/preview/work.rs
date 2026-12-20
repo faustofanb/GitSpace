@@ -7,7 +7,7 @@ mod trees;
 mod view;
 use super::*;
 use gitspace_application::{
-    documents::{Page, SaveError},
+    documents::{DocumentStore, Page, SaveError},
     work::{
         Action, Focus, Notebook, Proposal, TaskInput, WorkPlan, WorkStore, confirm_work,
         prepare_work, project_policy,
@@ -341,6 +341,192 @@ struct Entry {
     title: String,
     id: String,
     state: &'static str,
+    rel_path: Option<PathBuf>,
+}
+
+/// 需求左侧目录树投影行（供 `uniform_list` 虚拟滚动渲染）。
+#[derive(Clone, Debug)]
+enum WorkTreeRow {
+    Dir {
+        key: String,
+        name: String,
+        depth: usize,
+        count: usize,
+        folded: bool,
+    },
+    Item {
+        entry_idx: usize,
+        depth: usize,
+    },
+}
+
+/// 构建需求目录树的临时树节点。
+#[derive(Default)]
+struct WorkNode {
+    dirs: BTreeMap<String, WorkNode>,
+    items: Vec<usize>,
+}
+
+impl WorkNode {
+    fn count(&self) -> usize {
+        self.items.len() + self.dirs.values().map(WorkNode::count).sum::<usize>()
+    }
+
+    fn is_hoistable_req(&self, name: &str) -> bool {
+        self.dirs.is_empty() && self.items.len() == 1 && name.contains("__")
+    }
+
+    fn flatten(
+        &self,
+        prefix: &str,
+        depth: usize,
+        entries: &[Entry],
+        folded: &BTreeSet<String>,
+        searching: bool,
+        out: &mut Vec<WorkTreeRow>,
+    ) {
+        let mut hoisted: Vec<usize> = Vec::new();
+        let mut dir_names: Vec<&String> = self.dirs.keys().collect();
+        // 4 位年份目录倒序（如 2026 在 2025 前），其余目录按字典序升序。
+        let is_year = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
+        dir_names.sort_by(|a, b| match (is_year(a), is_year(b)) {
+            (true, true) => b.cmp(a),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => a.cmp(b),
+        });
+        for name in dir_names {
+            let Some(child) = self.dirs.get(name) else {
+                continue;
+            };
+            if child.is_hoistable_req(name) {
+                hoisted.extend(child.items.iter().copied());
+                continue;
+            }
+            // 单链空目录紧凑合并（Compact Folders），但不吞并可提升的原生需求目录。
+            let mut compact_name = name.clone();
+            let mut node = child;
+            while node.items.is_empty() && node.dirs.len() == 1 {
+                let Some((sub_name, sub_node)) = node.dirs.iter().next() else {
+                    break;
+                };
+                if sub_node.is_hoistable_req(sub_name) {
+                    break;
+                }
+                compact_name.push('/');
+                compact_name.push_str(sub_name);
+                node = sub_node;
+            }
+            let key = format!("{prefix}/{compact_name}");
+            let is_folded = !searching && folded.contains(&key);
+            out.push(WorkTreeRow::Dir {
+                key: key.clone(),
+                name: compact_name,
+                depth,
+                count: node.count(),
+                folded: is_folded,
+            });
+            if !is_folded {
+                node.flatten(&key, depth + 1, entries, folded, searching, out);
+            }
+        }
+        let mut items: Vec<usize> = self.items.iter().chain(hoisted.iter()).copied().collect();
+        items.sort_by(|a, b| entries[*b].id.cmp(&entries[*a].id));
+        for entry_idx in items {
+            out.push(WorkTreeRow::Item { entry_idx, depth });
+        }
+    }
+}
+
+/// 将可见需求项按目录树或平铺模式投影为虚拟列表行。
+fn build_work_tree(
+    entries: &[Entry],
+    req_root_dir: &str,
+    tree_mode: bool,
+    folded: &BTreeSet<String>,
+    searching: bool,
+) -> Vec<WorkTreeRow> {
+    if !tree_mode {
+        return (0..entries.len())
+            .map(|entry_idx| WorkTreeRow::Item {
+                entry_idx,
+                depth: 0,
+            })
+            .collect();
+    }
+    let mut draft_indices = Vec::new();
+    let mut worktree_indices = Vec::new();
+    let mut root_node = WorkNode::default();
+    let req_root_clean = req_root_dir.trim_matches('/');
+    for (idx, entry) in entries.iter().enumerate() {
+        match &entry.focus {
+            ItemFocus::Saved(Focus::Draft(_)) => draft_indices.push(idx),
+            ItemFocus::Worktree(_) => worktree_indices.push(idx),
+            ItemFocus::Saved(Focus::Page(_, _)) => {
+                let mut cursor = &mut root_node;
+                if let Some(rel) = &entry.rel_path
+                    && let Some(parent) = rel.parent()
+                {
+                    let mut parts = parent
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty() && s != ".")
+                        .peekable();
+                    if !req_root_clean.is_empty()
+                        && parts.peek().is_some_and(|p| p == req_root_clean)
+                    {
+                        let _ = parts.next();
+                    }
+                    for seg in parts {
+                        cursor = cursor.dirs.entry(seg).or_default();
+                    }
+                }
+                cursor.items.push(idx);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if !draft_indices.is_empty() {
+        let key = "@group:drafts".to_owned();
+        let is_folded = !searching && folded.contains(&key);
+        out.push(WorkTreeRow::Dir {
+            key: key.clone(),
+            name: "草稿".into(),
+            depth: 0,
+            count: draft_indices.len(),
+            folded: is_folded,
+        });
+        if !is_folded {
+            for entry_idx in draft_indices {
+                out.push(WorkTreeRow::Item {
+                    entry_idx,
+                    depth: 1,
+                });
+            }
+        }
+    }
+    if !worktree_indices.is_empty() {
+        let key = "@group:worktrees".to_owned();
+        let is_folded = !searching && folded.contains(&key);
+        out.push(WorkTreeRow::Dir {
+            key: key.clone(),
+            name: "活跃工作树（待建档）".into(),
+            depth: 0,
+            count: worktree_indices.len(),
+            folded: is_folded,
+        });
+        if !is_folded {
+            worktree_indices.sort_by(|a, b| entries[*b].id.cmp(&entries[*a].id));
+            for entry_idx in worktree_indices {
+                out.push(WorkTreeRow::Item {
+                    entry_idx,
+                    depth: 1,
+                });
+            }
+        }
+    }
+    root_node.flatten("@req", 0, entries, folded, searching, &mut out);
+    out
 }
 
 /// 当前需求列表的过滤方式。
@@ -362,6 +548,9 @@ pub(super) struct Board {
     _sizing: Subscription,
     filter: Filter,
     entries: Vec<Entry>,
+    tree_mode: bool,
+    folded_dirs: BTreeSet<String>,
+    tree_rows: Vec<WorkTreeRow>,
     current: Option<Focus>,
     selected_worktree: Option<String>,
     form: Option<Form>,
@@ -374,6 +563,11 @@ impl Board {
     /// 只读访问当前需求库中已加载的文档页，供 Git 视图关联受管工作树。
     pub(super) fn pages(&self) -> impl Iterator<Item = &Arc<Page>> {
         self.data.shelf.library.pages.values()
+    }
+
+    /// 只读访问当前需求库文档存储句柄，供变更页受控更新轻量需求状态。
+    pub(super) fn vault(&self) -> &LocalVault {
+        &self.data.vault
     }
 
     /// 当前列表高亮焦点（统一映射文档/草稿与工作树聚合需求）。
@@ -402,6 +596,8 @@ impl Board {
             self.review = None;
             self.changes = None;
             self.update(cx);
+            self.unfold_selected();
+            self.rebuild_tree(cx);
             true
         } else if self.data.worktree_reqs.contains_key(id) {
             self.filter = Filter::All;
@@ -411,6 +607,8 @@ impl Board {
             self.review = None;
             self.changes = None;
             self.update(cx);
+            self.unfold_selected();
+            self.rebuild_tree(cx);
             true
         } else {
             false
@@ -436,6 +634,7 @@ impl Board {
                 },
                 id: draft.id.clone(),
                 state: "草稿",
+                rel_path: None,
             });
         }
         let mut seen_ids = BTreeSet::new();
@@ -452,6 +651,7 @@ impl Board {
                     Some("done") => "完成",
                     Some("review") => "验收中",
                     Some("active") => "进行中",
+                    Some("new") => "新建",
                     _ if has_wt => "进行中",
                     _ => "待立项",
                 }
@@ -472,6 +672,7 @@ impl Board {
                 title: d.title.clone(),
                 id: id.clone(),
                 state,
+                rel_path: Some(p.path.clone()),
             });
         }
         // 将尚无文档的活跃工作树需求直接并入需求列表，避免 Git 跳需求报「未登记」。
@@ -484,6 +685,7 @@ impl Board {
                 title: req.title.clone(),
                 id: id.clone(),
                 state: "进行中",
+                rel_path: None,
             });
         }
         // 最新编号排在最前，方便直接继续当前需求。
@@ -518,18 +720,90 @@ impl Board {
             }
         }
         self.entries = rows;
+        self.rebuild_tree(cx);
+    }
+
+    /// 依据当前过滤结果、目录树开关与折叠状态重建可视行。
+    fn rebuild_tree(&mut self, cx: &App) {
+        let searching = !self.search.read(cx).value().trim().is_empty();
+        self.tree_rows = build_work_tree(
+            &self.entries,
+            self.data.vault.layout().requirements.as_str(),
+            self.tree_mode,
+            &self.folded_dirs,
+            searching,
+        );
         self.locate();
     }
 
-    /// 保留同一对象在列表中的位置。
+    /// 展开当前选中项所属的所有祖先目录，确保跳转定位后条目立即可见。
+    fn unfold_selected(&mut self) {
+        let Some(cur) = self.active_focus() else {
+            return;
+        };
+        let Some(entry_idx) = self.entries.iter().position(|e| e.focus == cur) else {
+            return;
+        };
+        let full = build_work_tree(
+            &self.entries,
+            self.data.vault.layout().requirements.as_str(),
+            true,
+            &BTreeSet::new(),
+            false,
+        );
+        let mut stack: Vec<(usize, String)> = Vec::new();
+        for row in full {
+            match row {
+                WorkTreeRow::Dir { key, depth, .. } => {
+                    while stack.last().is_some_and(|(d, _)| *d >= depth) {
+                        stack.pop();
+                    }
+                    stack.push((depth, key));
+                }
+                WorkTreeRow::Item {
+                    entry_idx: idx,
+                    depth,
+                } => {
+                    if idx == entry_idx {
+                        for (d, k) in &stack {
+                            if *d < depth {
+                                self.folded_dirs.remove(k);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 收集当前可见需求集合下的全部目录键（供一键折叠全部）。
+    fn all_dir_keys(&self) -> BTreeSet<String> {
+        build_work_tree(
+            &self.entries,
+            self.data.vault.layout().requirements.as_str(),
+            true,
+            &BTreeSet::new(),
+            false,
+        )
+        .into_iter()
+        .filter_map(|row| match row {
+            WorkTreeRow::Dir { key, .. } => Some(key),
+            WorkTreeRow::Item { .. } => None,
+        })
+        .collect()
+    }
+
+    /// 保留同一对象在目录树或平铺列表中的滚动位置。
     fn locate(&self) {
         let cur = self.active_focus();
-        if let Some(i) = self
-            .entries
-            .iter()
-            .position(|r| Some(&r.focus) == cur.as_ref())
-        {
-            self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        if let Some(pos) = self.tree_rows.iter().position(|row| match row {
+            WorkTreeRow::Item { entry_idx, .. } => {
+                self.entries.get(*entry_idx).is_some_and(|r| Some(&r.focus) == cur.as_ref())
+            }
+            WorkTreeRow::Dir { .. } => false,
+        }) {
+            self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
         }
     }
 
@@ -745,6 +1019,9 @@ impl WorkspacePreview {
                         _sizing: sizing,
                         filter: Filter::All,
                         entries: vec![],
+                        tree_mode: true,
+                        folded_dirs: BTreeSet::new(),
+                        tree_rows: vec![],
                         form: None,
                         review: None,
                         changes: None,

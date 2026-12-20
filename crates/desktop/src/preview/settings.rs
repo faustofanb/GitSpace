@@ -989,10 +989,10 @@ impl WorkspacePreview {
             let active = page.scope_repo.as_deref() == Some(repo.as_str());
             let cnt = page.policy.repositories.get(&repo).map_or(0, |l| l.len());
             let r_set = repo.clone();
-            let label = if repo == "." {
-                "根仓".to_owned()
-            } else {
-                repo
+            let label = match self.workspace_root_path() {
+                Some(root) => super::format_repo_key_display(root, &repo),
+                None if repo == "." => "根仓".to_owned(),
+                None => repo.clone(),
             };
             wrap = wrap.child(
                 shell::segmented_item(SharedString::from(format!("scope-repo-{i}")), active, cx)
@@ -1497,7 +1497,7 @@ impl WorkspacePreview {
             let mut list = v_flex().py_1();
             for row in plan.repositories() {
                 let conflict = row.proposed.conflicted();
-                let name = row.checkout.relative_path.display().to_string();
+                let name = self.repo_display_name(&row.checkout.relative_path);
                 let placement = row
                     .proposed
                     .fields
@@ -4122,8 +4122,12 @@ impl WorkspacePreview {
                         }
                         menu
                     });
+                let repo_label = match self.workspace_root_path() {
+                    Some(root) => super::format_repo_key_display(root, &rel),
+                    None => rel.clone(),
+                };
                 repos_card = repos_card.child(card_row(
-                    rel.clone(),
+                    repo_label,
                     format!(
                         "编辑器来源：{} · 终端来源：{}",
                         resolved.editor_source, resolved.terminal_source

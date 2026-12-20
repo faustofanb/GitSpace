@@ -26,28 +26,28 @@ use std::{
 
 /// 单条可配置或自动装配的仓库命令。
 #[derive(Clone, Debug)]
-pub(super) struct RepoCommand {
+pub(in crate::preview) struct RepoCommand {
     /// 策略键（如 `job.compile`、`job.test`、`service.dev`、`terminal.shell`）。
-    pub(super) key: String,
+    pub(in crate::preview) key: String,
     /// 显示名（键的短名）。
-    pub(super) name: String,
+    pub(in crate::preview) name: String,
     /// 类别标签（构建 / 检查 / 测试 / 打包 / 服务 / 终端）。
-    pub(super) kind_key: String,
+    pub(in crate::preview) kind_key: String,
     /// 实际可执行程序与参数列表。
-    pub(super) args: Vec<String>,
+    pub(in crate::preview) args: Vec<String>,
     /// 来源说明（如 `自动装配 · pom.xml`、`工作区配置`、`单仓覆写`）。
-    pub(super) source: String,
+    pub(in crate::preview) source: String,
     /// 是否已在当前作用域被显式禁用。
-    pub(super) disabled: bool,
+    pub(in crate::preview) disabled: bool,
     /// 是否存在单仓级覆写。
-    pub(super) repo_override: bool,
+    pub(in crate::preview) repo_override: bool,
     /// 是否存在工作区级覆写。
-    pub(super) ws_override: bool,
+    pub(in crate::preview) ws_override: bool,
 }
 
 impl RepoCommand {
     /// 中文类别标签。
-    pub(super) fn kind_label(&self) -> &'static str {
+    pub(in crate::preview) fn kind_label(&self) -> &'static str {
         match self.kind_key.as_str() {
             "compile" => "构建",
             "check" => "检查",
@@ -60,7 +60,8 @@ impl RepoCommand {
     }
 
     /// 类别徽章色调。
-    pub(super) fn kind_tone(&self) -> shell::Tone {
+    #[allow(dead_code)]
+    pub(in crate::preview) fn kind_tone(&self) -> shell::Tone {
         match self.kind_key.as_str() {
             "compile" | "package" => shell::Tone::Primary,
             "check" => shell::Tone::Neutral,
@@ -257,7 +258,7 @@ fn parse_package_scripts(raw: &str) -> BTreeSet<String> {
 }
 
 /// 读取仓库根清单并叠加 `policy.json` 的工作区/单仓覆写，自动装配默认命令。
-fn assemble_repo_commands(
+pub(in crate::preview) fn assemble_repo_commands(
     root: &Path,
     rel: &str,
     policy: &Policy,
@@ -992,7 +993,10 @@ impl WorkspacePreview {
                                     .text_xs()
                                     .when(active, |e| e.font_weight(FontWeight::SEMIBOLD))
                                     .truncate()
-                                    .child(r.rel.clone()),
+                                    .child(match self.workspace_root_path() {
+                                        Some(root) => crate::preview::format_repo_key_display(root, &r.rel),
+                                        None => r.rel.clone(),
+                                    }),
                             )
                             .child(
                                 div()

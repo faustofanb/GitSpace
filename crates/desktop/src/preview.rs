@@ -326,7 +326,87 @@ pub(super) struct WorkspacePreview {
 
 impl EventEmitter<WorkspaceEvent> for WorkspacePreview {}
 
+/// 将仓库相对路径格式化为界面显示名称；根仓库 `.` 映射为工作区目录名。
+pub(super) fn format_repo_display(workspace_root: &Path, relative_path: &Path) -> String {
+    let raw = relative_path.display().to_string();
+    if raw.is_empty() || raw == "." {
+        workspace_root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| workspace_root.display().to_string())
+    } else {
+        raw
+    }
+}
+
+/// 将仓库相对路径格式化为短名称（取末段目录名）；根仓库 `.` 映射为工作区目录名。
+pub(super) fn format_repo_short(workspace_root: &Path, relative_path: &Path) -> String {
+    let raw = relative_path.display().to_string();
+    if raw.is_empty() || raw == "." {
+        format_repo_display(workspace_root, relative_path)
+    } else {
+        relative_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw)
+    }
+}
+
+/// 将仓库相对路径格式化为悬停提示中的完整路径；根仓库 `.` 映射为工作区根目录完整路径。
+pub(super) fn format_repo_full(workspace_root: &Path, relative_path: &Path) -> String {
+    let raw = relative_path.display().to_string();
+    if raw.is_empty() || raw == "." {
+        workspace_root.display().to_string()
+    } else {
+        raw
+    }
+}
+
+/// 将已保存的仓库相对路径键（如 `"."`）格式化为界面显示名称。
+pub(super) fn format_repo_key_display(workspace_root: &Path, rel: &str) -> String {
+    if rel.is_empty() || rel == "." {
+        format_repo_display(workspace_root, Path::new("."))
+    } else {
+        rel.to_owned()
+    }
+}
+
 impl WorkspacePreview {
+    /// 当前工作区根目录路径（用于将根仓 `.` 映射为可读目录名）。
+    pub(super) fn workspace_root_path(&self) -> Option<&Path> {
+        self.session
+            .profile
+            .as_ref()
+            .map(|p| p.workspace.root.path.as_path())
+            .or_else(|| self.selection.as_ref().map(|s| s.snapshot.root.path.as_path()))
+    }
+
+    /// 仓库相对路径的界面显示名称（根仓库 `.` 显示为工作区目录名）。
+    pub(super) fn repo_display_name(&self, relative_path: &Path) -> String {
+        match self.workspace_root_path() {
+            Some(root) => format_repo_display(root, relative_path),
+            None => relative_path.display().to_string(),
+        }
+    }
+
+    /// 仓库相对路径的短名称（页签用；根仓库 `.` 显示为工作区目录名）。
+    pub(super) fn repo_short_name(&self, relative_path: &Path) -> String {
+        match self.workspace_root_path() {
+            Some(root) => format_repo_short(root, relative_path),
+            None => relative_path.display().to_string(),
+        }
+    }
+
+    /// 仓库相对路径的完整显示路径（悬停提示用；根仓库 `.` 显示工作区完整路径）。
+    pub(super) fn repo_full_display(&self, relative_path: &Path) -> String {
+        match self.workspace_root_path() {
+            Some(root) => format_repo_full(root, relative_path),
+            None => relative_path.display().to_string(),
+        }
+    }
+
     /// 为已核验的工作区创建独立会话，仅按需加载最后访问的一级视图。
     #[allow(clippy::too_many_arguments)]
     fn for_workspace(

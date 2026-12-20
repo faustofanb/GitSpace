@@ -1,7 +1,7 @@
 //! 运维视图按本区已确认研发需求分组。预览、执行和日志定位都保留原任务树身份。
 mod cicd;
 mod remote;
-mod repo_ops;
+pub(super) mod repo_ops;
 pub(super) mod services;
 use super::*;
 use gitspace_application::{

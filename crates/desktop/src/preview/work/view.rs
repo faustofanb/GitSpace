@@ -4,6 +4,7 @@ use super::*;
 use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Input, Textarea},
+    tooltip::Tooltip,
 };
 
 /// 单行或多行输入统一使用紧凑标签。
@@ -53,6 +54,54 @@ impl WorkspacePreview {
                 shell::toolbar(cx)
                     .child(shell::title(format!("需求  {}", b.entries.len())))
                     .child(
+                        shell::tool(
+                            "work-tree-toggle",
+                            if b.tree_mode { "list-tree" } else { "list" },
+                            if b.tree_mode {
+                                "切换为平铺列表"
+                            } else {
+                                "切换为目录树"
+                            },
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(b) = &mut v.board {
+                                b.tree_mode = !b.tree_mode;
+                                b.rebuild_tree(cx);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .when(b.tree_mode, |bar| {
+                        bar.child(
+                            shell::tool(
+                                "work-fold-all",
+                                if b.folded_dirs.is_empty() {
+                                    "chevrons-down-up"
+                                } else {
+                                    "chevrons-up-down"
+                                },
+                                if b.folded_dirs.is_empty() {
+                                    "折叠全部目录"
+                                } else {
+                                    "展开全部目录"
+                                },
+                            )
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(b) = &mut v.board {
+                                    if b.folded_dirs.is_empty() {
+                                        b.folded_dirs = b.all_dir_keys();
+                                    } else {
+                                        b.folded_dirs.clear();
+                                    }
+                                    b.rebuild_tree(cx);
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                    })
+                    .child(
                         shell::tool("refresh-work", "refresh-cw", "从磁盘核对本区主记录   ⌘R")
                             .disabled(busy)
                             .on_click(cx.listener(|v, _, w, cx| v.read_work(false, w, cx))),
@@ -80,7 +129,7 @@ impl WorkspacePreview {
                 ),
             )
             .child(pills);
-        if b.entries.is_empty() {
+        if b.tree_rows.is_empty() {
             panel = panel.child(shell::empty(
                 "inbox",
                 "无匹配项",
@@ -91,41 +140,126 @@ impl WorkspacePreview {
             panel = panel.child(
                 uniform_list(
                     "work-items",
-                    b.entries.len(),
+                    b.tree_rows.len(),
                     cx.processor(move |view, range: std::ops::Range<usize>, w, cx| {
                         let Some(b) = &view.board else {
                             return Vec::new();
                         };
                         range
                             .filter_map(|i| {
-                                let entry = b.entries.get(i)?;
-                                let target = entry.focus.clone();
-                                let selected = b.active_focus().as_ref() == Some(&target);
-                                Some(
-                                    shell::row(
-                                        ("work", i),
-                                        selected,
-                                        selected && view.focus.is_focused(w),
-                                        cx,
-                                    )
-                                    .child(shell::text(("work-title", i), entry.title.clone()))
-                                    .child({
-                                        let tone = match entry.state {
-                                            "待核实" => shell::Tone::Danger,
-                                            "完成" => shell::Tone::Success,
-                                            "草稿" => shell::Tone::Warning,
-                                            "进行中" => shell::Tone::Primary,
-                                            _ => shell::Tone::Neutral,
+                                let row_kind = b.tree_rows.get(i)?;
+                                match row_kind {
+                                    WorkTreeRow::Dir {
+                                        key,
+                                        name,
+                                        depth,
+                                        count,
+                                        folded,
+                                    } => {
+                                        let dir_key = key.clone();
+                                        let indent = 8. + (*depth).min(12) as f32 * 14.;
+                                        Some(
+                                            shell::row(("work-dir", i), false, false, cx)
+                                                .h(px(28.))
+                                                .pl(px(indent))
+                                                .pr_2()
+                                                .gap_1p5()
+                                                .text_size(px(12.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(
+                                                    shell::icon(if *folded {
+                                                        "chevron-right"
+                                                    } else {
+                                                        "chevron-down"
+                                                    })
+                                                    .size(px(12.))
+                                                    .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    shell::icon(if *folded {
+                                                        "folder"
+                                                    } else {
+                                                        "folder-open"
+                                                    })
+                                                    .size(px(14.))
+                                                    .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .truncate()
+                                                        .child(name.clone()),
+                                                )
+                                                .child(shell::count_badge(*count, cx))
+                                                .when(!busy, |row| {
+                                                    row.on_click(cx.listener(move |v, _, _, cx| {
+                                                        if let Some(b) = &mut v.board {
+                                                            if !b.folded_dirs.remove(&dir_key) {
+                                                                b.folded_dirs
+                                                                    .insert(dir_key.clone());
+                                                            }
+                                                            b.rebuild_tree(cx);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                })
+                                                .into_any_element(),
+                                        )
+                                    }
+                                    WorkTreeRow::Item { entry_idx, depth } => {
+                                        let entry = b.entries.get(*entry_idx)?;
+                                        let target = entry.focus.clone();
+                                        let selected = b.active_focus().as_ref() == Some(&target);
+                                        let indent = 8. + (*depth).min(12) as f32 * 14.;
+                                        let tip = match &entry.rel_path {
+                                            Some(rel) => format!(
+                                                "{} · {}\n{}",
+                                                entry.id,
+                                                entry.title,
+                                                rel.display()
+                                            ),
+                                            None => format!("{} · {}", entry.id, entry.title),
                                         };
-                                        shell::badge(entry.state, tone, cx)
-                                    })
-                                    .when(busy, |row| row.cursor_default().opacity(0.7))
-                                    .when(!busy, |row| {
-                                        row.on_click(cx.listener(move |v, _, w, cx| {
-                                            v.pick_work(target.clone(), w, cx)
-                                        }))
-                                    }),
-                                )
+                                        Some(
+                                            shell::row(
+                                                ("work", *entry_idx),
+                                                selected,
+                                                selected && view.focus.is_focused(w),
+                                                cx,
+                                            )
+                                            .h(px(28.))
+                                            .pl(px(indent))
+                                            .pr_2()
+                                            .gap_1p5()
+                                            .child(shell::text(
+                                                ("work-title", *entry_idx),
+                                                entry.title.clone(),
+                                            ))
+                                            .child({
+                                                let tone = match entry.state {
+                                                    "待核实" => shell::Tone::Danger,
+                                                    "完成" => shell::Tone::Success,
+                                                    "草稿" | "验收中" => shell::Tone::Warning,
+                                                    "进行中" => shell::Tone::Primary,
+                                                    _ => shell::Tone::Neutral,
+                                                };
+                                                shell::badge(entry.state, tone, cx)
+                                            })
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(tip.clone()).build(w, cx)
+                                            })
+                                            .when(busy, |row| row.cursor_default().opacity(0.7))
+                                            .when(!busy, |row| {
+                                                row.on_click(cx.listener(move |v, _, w, cx| {
+                                                    v.pick_work(target.clone(), w, cx)
+                                                }))
+                                            })
+                                            .into_any_element(),
+                                        )
+                                    }
+                                }
                             })
                             .collect()
                     }),
@@ -726,7 +860,62 @@ impl WorkspacePreview {
                 }
             } else if doc.project.is_none() {
                 let doc_id_for_edit = doc.key.id.clone();
+                let doc_id_for_state = doc.key.id.clone();
+                let current_raw_state = doc.state.clone();
+                let state_text = match current_raw_state.as_deref() {
+                    Some("done") => "已完成",
+                    Some("review") => "验收中",
+                    Some("active") => "进行中",
+                    Some("new") => "新建",
+                    _ => "待立项",
+                };
+                let state_icon = if current_raw_state.as_deref() == Some("done") {
+                    "circle-check"
+                } else {
+                    "list-checks"
+                };
+                let owner_state = cx.weak_entity();
                 bar = bar
+                    .child(
+                        Button::new("req-state-picker")
+                            .small()
+                            .outline()
+                            .disabled(self.busy())
+                            .icon(shell::icon(state_icon).size(px(13.)))
+                            .label(format!("状态：{state_text}"))
+                            .tooltip("手动变更轻量需求状态")
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for (code, label) in [
+                                    ("new", "新建 (new)"),
+                                    ("active", "进行中 (active)"),
+                                    ("review", "验收中 (review)"),
+                                    ("done", "已完成 (done)"),
+                                ] {
+                                    let same = current_raw_state.as_deref() == Some(code);
+                                    let o = owner_state.clone();
+                                    let id_sel = doc_id_for_state.clone();
+                                    let prefix = if same { "● " } else { "    " };
+                                    menu = menu.item(
+                                        PopupMenuItem::new(format!("{prefix}{label}")).on_click(
+                                            move |_, w, cx| {
+                                                if same {
+                                                    return;
+                                                }
+                                                let _ = o.update(cx, |v, cx| {
+                                                    v.confirm_change_req_state(
+                                                        id_sel.clone(),
+                                                        code,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            }),
+                    )
                     .child(
                         Button::new("open-req-in-docs")
                             .small()
@@ -929,7 +1118,10 @@ impl WorkspacePreview {
                     .flex_shrink_0()
                     .child(shell::text(
                         ("scope-repo", i),
-                        format!("{}  ·  {head}", row.checkout.relative_path.display()),
+                        format!(
+                            "{}  ·  {head}",
+                            self.repo_display_name(&row.checkout.relative_path)
+                        ),
                     ))
                     .child(shell::text(("scope-summary", i), policy::summary(row)))
                     .when(row.proposed.conflicted(), |r| {
@@ -1059,7 +1251,7 @@ impl WorkspacePreview {
                     details = details.child(shell::field(
                         6 + i,
                         "已登记仓",
-                        row.relative_path.display().to_string(),
+                        self.repo_display_name(&row.relative_path),
                         cx,
                     ));
                 }
