@@ -242,6 +242,14 @@ impl Handler for Call<'_> {
             .get()
             .filter(|v| v.scope == *s && self.grant.live())
             .ok_or("STALE_CONTEXT")?;
+        if self
+            .grant
+            .allowed_tools
+            .as_ref()
+            .is_some_and(|set| !set.contains(name))
+        {
+            return Err("POLICY_DENIED");
+        }
         if matches!(name, "propose" | "proposal_status" | "cancel") {
             return self.grant.proposal(c, client, name, args);
         }

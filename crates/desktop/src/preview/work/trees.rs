@@ -323,12 +323,63 @@ impl WorkspacePreview {
                             .on_click(cx.listener(|v, _, w, cx| v.ask_tree(w, cx))),
                     );
                 }
+                let tree_dir = data.root.join(&data.layout.path);
+                let tree_repo = p.repo.clone();
+                let tree_branch = data.layout.branch.clone();
+                let tree_exists = tree_dir.is_dir();
+                if tree_exists {
+                    let (ed_dir, ed_repo, ed_br) = (
+                        tree_dir.clone(),
+                        tree_repo.clone(),
+                        tree_branch.clone(),
+                    );
+                    let (tm_dir, tm_repo, tm_br) = (
+                        tree_dir.clone(),
+                        tree_repo.clone(),
+                        tree_branch.clone(),
+                    );
+                    top = top
+                        .child(
+                            Button::new("wt-open-editor")
+                                .xsmall()
+                                .outline()
+                                .icon(shell::icon("code").size(px(12.)))
+                                .tooltip("用默认编辑器打开此工作树")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.open_path_in_external(
+                                        ed_dir.clone(),
+                                        &ed_repo,
+                                        Some(&ed_br),
+                                        None,
+                                        false,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("wt-open-term")
+                                .xsmall()
+                                .outline()
+                                .icon(shell::icon("square-terminal").size(px(12.)))
+                                .tooltip("在默认终端打开此工作树")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.open_path_in_external(
+                                        tm_dir.clone(),
+                                        &tm_repo,
+                                        Some(&tm_br),
+                                        None,
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                        );
+                }
                 body = body
                     .child(div().px_3().py_1().child(effect(plan)))
                     .child(shell::field(
                         1,
                         "任务树",
-                        data.root.join(&data.layout.path).display().to_string(),
+                        tree_dir.display().to_string(),
                         cx,
                     ))
                     .child(shell::field(2, "任务分支", data.layout.branch.clone(), cx));

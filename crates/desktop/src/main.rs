@@ -32,7 +32,8 @@ fn main() {
         std::process::exit(1);
     }
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        // 默认组件集缺少导轨和工具栏使用的 Lucide 图标，如 list-checks、git-branch。
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             preview::register_actions(cx);
@@ -42,15 +43,27 @@ fn main() {
                 }
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+            // 首屏给三栏和并排差异留出空间，小屏仍保留系统菜单栏和窗口边缘。
+            let initial = cx
+                .primary_display()
+                .map(|display| {
+                    let area = display.visible_bounds().size;
+                    size(
+                        (area.width - px(48.)).clamp(px(840.), px(1460.)),
+                        (area.height - px(48.)).clamp(px(540.), px(920.)),
+                    )
+                })
+                .unwrap_or(size(px(1180.), px(760.)));
+            let bounds = Bounds::centered(None, initial, cx);
             let options = WindowOptions {
+                is_resizable: true,
                 window_min_size: Some(size(px(840.), px(540.))),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("GitSpace");
-                cx.new(|cx| preview::WorkspacePreview::new(window, cx))
+                cx.new(|cx| preview::AppShell::new(window, cx))
             })
             .detach_and_log_err(cx);
             cx.activate(true);

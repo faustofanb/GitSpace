@@ -84,6 +84,61 @@ pub struct Change {
     pub previous: Option<PathBuf>,
 }
 
+/// 昂贵的版本查询由用户显式发起，不在键入期间扫描 Git 对象。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistorySearch {
+    /// 在增删改路径中按字面子串查找。
+    Path,
+    /// 只查实际增删行中的字面内容。
+    Delta,
+}
+
+/// 未合并索引的只读比较，阶段 1、2、3 分别为基线、当前侧与对方侧。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConflictView {
+    /// 对照两边待合并的内容。
+    #[default]
+    OursTheirs,
+    /// 查看当前侧相对基线的修改。
+    BaseOurs,
+    /// 查看对方侧相对基线的修改。
+    BaseTheirs,
+    /// 查看工作目录中的手工处理进度。
+    OursWorking,
+}
+
+impl ConflictView {
+    /// 两端来源由索引实际阶段决定。工作文件没有阶段号。
+    pub fn stages(self) -> (usize, Option<usize>) {
+        match self {
+            Self::OursTheirs => (2, Some(3)),
+            Self::BaseOurs => (1, Some(2)),
+            Self::BaseTheirs => (1, Some(3)),
+            Self::OursWorking => (2, None),
+        }
+    }
+    /// 避免将变基时的当前侧解释为固定分支。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OursTheirs => "当前侧 → 对方侧",
+            Self::BaseOurs => "基线 → 当前侧",
+            Self::BaseTheirs => "基线 → 对方侧",
+            Self::OursWorking => "当前侧 → 工作文件",
+        }
+    }
+}
+
+/// 对应目标文件中一行的原始提交。行号取该文件自身的位置，不能拿折行后的屏幕索引查询。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineOrigin {
+    /// 最后一次修改这行的完整对象名。
+    pub oid: Oid,
+    /// 来自 Git 历史的作者。
+    pub author: String,
+    /// 该笔修改的提交主题。
+    pub subject: String,
+}
+
 /// 工作区状态和已配置的本地上游跟踪差距，无网络查询。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Status {
@@ -243,6 +298,20 @@ pub struct History {
 /// 仓内操作的影响范围与意图。实际执行还须通过独立审批和锁检查。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum GitAction {
+    /// 只允许用户选定的工作文件或变更块进入索引。
+    Stage,
+    /// 只还原选中路径的索引，保留工作文件。
+    Unstage,
+    /// 将全部未暂存与未跟踪文件加入索引。
+    StageAll,
+    /// 将全部已暂存条目还原到 HEAD，保留工作文件。
+    UnstageAll,
+    /// 丢弃选中文件的未暂存修改或移除未跟踪文件。
+    DiscardFile,
+    /// 仅提交主检出明确核准的索引。
+    CommitIndex,
+    /// 修改尚未推送的末次提交说明，并可选合入已暂存内容。
+    AmendCommit,
     /// 获取远端跟踪引用。
     Fetch,
     /// 拉取并整合上游。
@@ -281,12 +350,25 @@ pub enum GitAction {
     CreateTag,
     /// 移除本地标签。
     DeleteTag,
+    /// 新建并挂载工作树。
+    WorktreeAdd,
+    /// 移除干净的已登记工作树。
+    WorktreeRemove,
+    /// 清理失效的工作树注册记录。
+    WorktreePrune,
 }
 
 impl GitAction {
     /// 权限配置的稳定标识，与界面名称分离。
     pub fn key(self) -> &'static str {
         match self {
+            Self::Stage => "index.stage",
+            Self::Unstage => "index.unstage",
+            Self::StageAll => "index.stage_all",
+            Self::UnstageAll => "index.unstage_all",
+            Self::DiscardFile => "working.discard",
+            Self::CommitIndex => "index.commit",
+            Self::AmendCommit => "index.amend",
             Self::Fetch => "fetch",
             Self::Pull => "pull",
             Self::Push => "push",
@@ -306,11 +388,21 @@ impl GitAction {
             Self::DropStash => "stash.drop",
             Self::CreateTag => "tag.create",
             Self::DeleteTag => "tag.delete",
+            Self::WorktreeAdd => "worktree.add",
+            Self::WorktreeRemove => "worktree.remove",
+            Self::WorktreePrune => "worktree.prune",
         }
     }
 
     /// 操作菜单从同一份动作表生成。
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 29] = [
+        Self::Stage,
+        Self::Unstage,
+        Self::StageAll,
+        Self::UnstageAll,
+        Self::DiscardFile,
+        Self::CommitIndex,
+        Self::AmendCommit,
         Self::Fetch,
         Self::Pull,
         Self::Push,
@@ -330,36 +422,60 @@ impl GitAction {
         Self::DropStash,
         Self::CreateTag,
         Self::DeleteTag,
+        Self::WorktreeAdd,
+        Self::WorktreeRemove,
+        Self::WorktreePrune,
     ];
 
     /// 已约定的本地化操作名称。
     pub fn label(self) -> &'static str {
         match self {
-            Self::Fetch => "Fetch",
-            Self::Pull => "Pull",
-            Self::Push => "Push",
+            Self::Stage => "暂存",
+            Self::Unstage => "取消暂存",
+            Self::StageAll => "全部暂存",
+            Self::UnstageAll => "全部取消暂存",
+            Self::DiscardFile => "丢弃文件修改",
+            Self::CommitIndex => "提交暂存区",
+            Self::AmendCommit => "修补未推送提交",
+            Self::Fetch => "获取",
+            Self::Pull => "拉取",
+            Self::Push => "推送",
             Self::NewBranch => "创建分支",
             Self::Switch => "切换分支",
             Self::DeleteBranch => "删除分支",
             Self::Merge => "合并",
             Self::Rebase => "交互式变基",
-            Self::ResetSoft => "Soft Reset",
-            Self::ResetMixed => "Mixed Reset",
-            Self::ResetHard => "Hard Reset",
-            Self::Revert => "Revert",
-            Self::Pick => "Cherry-pick",
+            Self::ResetSoft => "软重置",
+            Self::ResetMixed => "混合重置",
+            Self::ResetHard => "硬重置",
+            Self::Revert => "还原提交",
+            Self::Pick => "优选提交",
             Self::SaveStash => "储藏修改",
             Self::ApplyStash => "应用储藏",
             Self::PopStash => "弹出储藏",
             Self::DropStash => "删除储藏",
             Self::CreateTag => "创建标签",
             Self::DeleteTag => "删除标签",
+            Self::WorktreeAdd => "创建工作树",
+            Self::WorktreeRemove => "移除工作树",
+            Self::WorktreePrune => "清理失效工作树",
         }
     }
 
     /// 在确认前标明引用、暂存区、文件及远端影响。
     pub fn effect(self) -> &'static str {
         match self {
+            Self::Stage => "仅写入已核对的索引条目，保留工作文件",
+            Self::Unstage => {
+                "将选中路径的暂存状态还原到 HEAD，保留工作文件。仅存于索引的内容可能丢失"
+            }
+            Self::StageAll => "将当前全部未暂存及未跟踪文件加入暂存区",
+            Self::UnstageAll => "将当前全部已暂存条目还原到 HEAD，保留工作文件",
+            Self::DiscardFile => "还原选中文件的未暂存修改（未跟踪文件将从工作区移除），操作不可恢复",
+            Self::CommitIndex => "仅将下列已暂存内容提交到当前本地分支，可能运行仓库钩子，不推送",
+            Self::AmendCommit => {
+                "修改尚未推送的末次提交说明，并将已暂存内容一并合入（仅限未推送提交）"
+            }
             Self::Fetch => "获取当前分支对应的单个远端跟踪引用，不写 FETCH_HEAD",
             Self::Pull => "获取上游，仅快进到已批准版本。跟踪引用改变后需重新核对",
             Self::Push => "将本地分支推送至对应远端分支，可能公开历史",
@@ -379,18 +495,26 @@ impl GitAction {
             Self::DropStash => "永久移除选中的储藏引用",
             Self::CreateTag => "在选中提交创建本地标签",
             Self::DeleteTag => "删除指定本地标签，不修改远端",
+            Self::WorktreeAdd => "从当前检出基线创建独立工作树与新分支",
+            Self::WorktreeRemove => "移除无未提交改动的已登记工作树（不强制删除、保留分支）",
+            Self::WorktreePrune => "清理磁盘目录已不存在的失效工作树注册信息",
         }
     }
 
     /// 需要显式填写或选择的对象。空字符串代表使用当前选择的完整提交。
     pub fn parameter(self) -> Option<&'static str> {
         match self {
+            Self::CommitIndex => Some("填写本次本地提交说明"),
+            Self::AmendCommit => Some("新的提交说明（留空沿用原说明）"),
             Self::Fetch | Self::Pull | Self::Push => Some("远端名称"),
             Self::Switch | Self::DeleteBranch => Some("本地分支名"),
             Self::NewBranch => Some("新分支名"),
             Self::Rebase => Some("从旧到新编号，输入新顺序，如 2 1"),
             Self::CreateTag | Self::DeleteTag => Some("标签名"),
             Self::ApplyStash | Self::PopStash | Self::DropStash => Some("储藏编号，如 stash@{0}"),
+            Self::WorktreeAdd => Some("路径|分支名，如 .worktrees/demo|feat/demo"),
+            Self::WorktreeRemove => Some("工作树绝对路径"),
+            Self::DiscardFile => Some("相对文件路径"),
             _ => None,
         }
     }
@@ -415,9 +539,6 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
     let status = &history.status;
     let name = &intent.parameter;
     let action = intent.action;
-    if history.checkout.git_dir != history.checkout.repo.common.path {
-        block("受管任务树的写操作需回到原需求")
-    }
     if status.changes.iter().any(|c| c.side == Side::Index) && action == ResetSoft {
         block("已有暂存条目，不能自动移动基线")
     }
@@ -447,16 +568,17 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
     if matches!(
         action,
         NewBranch | Merge | Rebase | ResetSoft | ResetMixed | ResetHard | Revert | Pick | CreateTag
-    ) && !intent
-        .commit
-        .as_ref()
-        .is_some_and(|id| history.commits.iter().any(|c| c.oid == *id))
-    {
+    ) && !intent.commit.as_ref().is_some_and(|id| {
+        history.commits.iter().any(|c| c.oid == *id)
+            || matches!(action, NewBranch | Merge | CreateTag)
+                && history.refs.iter().any(|r| r.commit.as_ref() == Some(id))
+    }) {
         block("请选择当前提交图中的目标提交");
     }
     if matches!(
         action,
         Pull | Push | Rebase | Merge | Revert | Pick | ResetSoft | ResetMixed | ResetHard
+            | AmendCommit
     ) && (!matches!(&history.head, Head::Branch(_)) || history.oid.is_none())
     {
         block("必须处于已有提交的本地分支");
@@ -470,6 +592,88 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
         block("合并提交需要明确选择主线父对象");
     }
     match action {
+        Stage | Unstage => {
+            if !work_path(Path::new(name))
+                || !status.changes.iter().any(|c| {
+                    c.path == Path::new(name)
+                        && if action == Stage {
+                            matches!(c.side, Side::Working | Side::New)
+                        } else {
+                            c.side == Side::Index
+                        }
+                })
+            {
+                block("选中的路径或变更侧已失效");
+            }
+        }
+        StageAll => {
+            if !status
+                .changes
+                .iter()
+                .any(|c| matches!(c.side, Side::Working | Side::New))
+            {
+                block("没有可暂存的工作区变更");
+            }
+        }
+        UnstageAll => {
+            if !status.changes.iter().any(|c| c.side == Side::Index) {
+                block("没有可取消暂存的索引条目");
+            }
+        }
+        DiscardFile => {
+            if !work_path(Path::new(name))
+                || !status.changes.iter().any(|c| {
+                    c.path == Path::new(name) && matches!(c.side, Side::Working | Side::New)
+                })
+            {
+                block("选中的路径没有可丢弃的工作区变更");
+            }
+        }
+        CommitIndex => {
+            if !matches!(history.head, Head::Branch(_))
+                || !status.changes.iter().any(|c| c.side == Side::Index)
+            {
+                block("请在本地分支上选择已有暂存内容");
+            }
+            if name.trim().is_empty()
+                || name.len() > 4096
+                || name.chars().any(|c| c.is_control() && c != '\n')
+            {
+                block("请填写提交说明（支持多行，不含控制字符，最多 4096 字节）");
+            }
+        }
+        AmendCommit => {
+            let has_staged = status.changes.iter().any(|c| c.side == Side::Index);
+            if name.trim().is_empty() && !has_staged {
+                block("请填写新提交说明，或先暂存需要合入的改动");
+            }
+            if name.len() > 4096 || name.chars().any(|c| c.is_control() && c != '\n') {
+                block("提交说明不能包含控制字符且最多 4096 字节");
+            }
+        }
+        WorktreeAdd => {
+            let Some((rel, branch)) = name.split_once('|') else {
+                block("请按「相对路径|分支名」格式填写");
+                return reasons;
+            };
+            if rel.trim().is_empty()
+                || rel.starts_with('/')
+                || rel.contains("..")
+                || !branch_name(branch.trim())
+            {
+                block("工作树路径须为安全相对路径且分支名合法");
+            }
+        }
+        WorktreeRemove => {
+            if name.trim().is_empty()
+                || !history
+                    .occupied
+                    .iter()
+                    .any(|o| o.path.to_string_lossy() == name.trim())
+            {
+                block("仅允许移除当前仓库已登记的独立工作树");
+            }
+        }
         Fetch | Pull | Push => {
             if name.starts_with('-') || !history.remotes.contains(name) {
                 block("请指定仓库已登记的远端名称")

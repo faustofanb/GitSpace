@@ -88,11 +88,7 @@ impl LocalWorkspace {
         selected: &Change,
         content: Option<&[u8]>,
     ) -> io::Result<Fingerprint> {
-        let root = self.checkout_root(&tree.checkout)?;
-        let dir = &tree.checkout.git_dir;
-        let original = dir.join("index");
-        let lock = IndexLock::acquire(dir)?;
-        let check = || -> io::Result<()> {
+        self.publish_index(&tree.checkout, selected, content, None, || {
             let (now, files, op) = self.evidence(tree, &stamp.policy)?;
             if &now != stamp || files != changes || op.as_deref() != Some("索引被锁定") {
                 return Err(io::Error::other(
@@ -100,21 +96,46 @@ impl LocalWorkspace {
                 ));
             }
             Ok(())
+        })
+    }
+
+    /// 主仓和任务树共用 Git 自身的索引锁与原子发布。调用方在锁内复验所属工作流的证据。
+    pub(in crate::registry) fn publish_index(
+        &self,
+        checkout: &gitspace_domain::CheckoutIdentity,
+        selected: &Change,
+        content: Option<&[u8]>,
+        restore: Option<Option<&Oid>>,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Fingerprint> {
+        let root = self.checkout_root(checkout)?;
+        let dir = &checkout.git_dir;
+        let original = dir.join("index");
+        let lock = IndexLock::acquire(dir)?;
+        let read_index = || match read_regular(&original, 64 * 1024 * 1024) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         };
         check()?;
-        let before = read_regular(&original, 64 * 1024 * 1024)?;
+        let before = read_index()?;
         let mut candidate = tempfile::NamedTempFile::new_in(dir)?;
-        candidate.write_all(&before)?;
+        if let Some(bytes) = &before {
+            candidate.write_all(bytes)?;
+        } else {
+            git::empty_index(&root, candidate.path())?;
+        }
         // Git 原子替换的是候选路径。随后按路径重开，不能读回替换前的文件描述符。
-        git::stage(&root, candidate.path(), selected, content)?;
+        match restore {
+            Some(head) => git::unstage(&root, candidate.path(), selected, head)?,
+            None => git::stage(&root, candidate.path(), selected, content)?,
+        }
         let proposed = read_regular(candidate.path(), 64 * 1024 * 1024)?;
         let entries = git::entries(&root, Some(candidate.path()))?;
         let expected =
             Fingerprint::of(&(Fingerprint::bytes(&proposed), Fingerprint::bytes(&entries)))?;
         check()?;
-        if read_regular(&original, 64 * 1024 * 1024)? != before
-            || self.checkout_root(&tree.checkout)? != root
-        {
+        if read_index()? != before || self.checkout_root(checkout)? != root {
             return Err(io::Error::other("暂存前索引或工作树身份已变"));
         }
         lock.publish(&original, &proposed)?;

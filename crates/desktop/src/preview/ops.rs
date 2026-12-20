@@ -1,5 +1,7 @@
 //! 运维视图按本区已确认研发需求分组。预览、执行和日志定位都保留原任务树身份。
+mod cicd;
 mod remote;
+mod repo_ops;
 pub(super) mod services;
 use super::*;
 use gitspace_application::{
@@ -12,19 +14,23 @@ use gitspace_domain::{
     jobs::{Kind, State},
 };
 use gitspace_workspace::VaultStatus;
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::{
+    input::{Editor, EditorState},
+    resizable::{h_resizable, resizable_panel},
+};
 
 /// 一条需求下的图和最近执行记录。
-struct Group {
+pub(in crate::preview) struct Group {
     pipelines: Vec<gitspace_application::remote::Row>,
     remote_issues: Vec<String>,
     board: Board,
     result: Report,
 }
 
-/// 三个视图共用同一需求过滤与返回位置。
+/// 四个视图共用同一需求过滤与返回位置。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
+    Repos,
     Jobs,
     Services,
     Pipelines,
@@ -41,6 +47,8 @@ pub(super) struct Ops {
     all: bool,
     selected: Option<(usize, String)>,
     pub(super) running: Option<LocalWorkspace>,
+    repo_ops: repo_ops::RepoOpsState,
+    cicd: cicd::CicdState,
 }
 
 /// 定位返回只读文本，关闭浮层即可回到原筛选与滚动位置。
@@ -49,7 +57,20 @@ pub(super) enum Reply {
     Preview(Box<gitspace_application::services::Launch>),
     Sent(String),
 
-    Loaded(Ops),
+    Loaded {
+        key: WorkspaceKey,
+        live: Vec<gitspace_application::services::View>,
+        groups: Vec<Group>,
+        manual: bool,
+        current: usize,
+        all: bool,
+        repos: Vec<repo_ops::RepoOpsEntry>,
+        active_repo: usize,
+        preferred_mode: Option<Mode>,
+        cicd_cfg: gitspace_workspace::CicdWorkspaceConfig,
+        cicd_choices: std::collections::BTreeMap<String, cicd::RepoSourceChoices>,
+        cicd_runs: Vec<gitspace_workspace::CicdRunRecord>,
+    },
     Finished(usize, Report),
     Reload,
     File(String, String, usize),
@@ -62,15 +83,26 @@ impl Reply {
     }
 }
 impl Ops {
-    /// 只从已确认的本区文档读取分工。未绑定的区展示真实空态。
+    /// 只从已确认的本区文档读取分工，并同步扫描已登记仓库的运维命令与工作树。
     fn load(
         db: LocalRegistry,
         catalog: gitspace_application::Catalog,
         key: WorkspaceKey,
         id: Option<String>,
         all: bool,
+        preferred_repo: Option<String>,
+        preferred_checkout: Option<PathBuf>,
+        preferred_mode: Option<Mode>,
     ) -> io::Result<Outcome> {
         let manual = db.manual(key)?;
+        let (repos, active_repo) = repo_ops::RepoOpsState::scan(
+            &db,
+            &catalog,
+            key,
+            preferred_repo.as_deref(),
+            preferred_checkout.as_deref(),
+        )?;
+        let (cicd_cfg, cicd_choices, cicd_runs) = cicd::CicdState::scan(&db, &catalog, key)?;
         let mut groups = vec![];
         if let VaultStatus::Ready(vault) = db.inspect_vault(catalog.find(key)?)? {
             let port = LocalWorkspace::new(db.clone(), catalog);
@@ -123,19 +155,27 @@ impl Ops {
             .iter()
             .position(|g| Some(&g.board.page.document.key.id) == id.as_ref())
             .unwrap_or_default();
-        Ok(Reply::Loaded(Ops {
+        Ok(Reply::Loaded {
             key,
             live: db.services(key)?,
-            mode: Mode::Jobs,
             groups,
             manual,
             current,
             all,
-            selected: None,
-            running: None,
-        })
+            repos,
+            active_repo,
+            preferred_mode,
+            cicd_cfg,
+            cicd_choices,
+            cicd_runs,
+        }
         .outcome())
     }
+    /// 统计当前工作区由本机托管且仍在运行的服务与终端数，供关闭标签前提示。
+    pub(super) fn owned_count(&self) -> usize {
+        self.live.iter().filter(|v| v.owned).count()
+    }
+
     /// 只在确有执行记录时展示结果。
     pub(super) fn status(&self) -> String {
         format!(
@@ -150,8 +190,61 @@ impl Ops {
     }
 }
 impl WorkspacePreview {
+    /// 打开运维视图并切至指定子模式（如 CI/CD）。
+    pub(super) fn open_ops_with_mode(
+        &mut self,
+        target: Mode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ops_with_mode_opt(Some(target), None, None, w, cx);
+    }
+
+    /// 从需求页或 Git 页定向打开运维「仓库命令」，精准定位到指定仓库与工作树目录。
+    pub(super) fn open_ops_for_checkout(
+        &mut self,
+        repo_rel: String,
+        checkout_path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ops) = &mut self.ops {
+            ops.mode = Mode::Repos;
+            if let Some(idx) = ops.repo_ops.repos.iter().position(|r| r.rel == repo_rel) {
+                ops.repo_ops.active_repo = idx;
+                let canon_want = checkout_path.canonicalize().ok();
+                if let Some(co_idx) = ops.repo_ops.repos[idx].checkouts.iter().position(|(_, p)| {
+                    p == &checkout_path
+                        || canon_want.is_some()
+                            && p.canonicalize().ok() == canon_want
+                }) {
+                    ops.repo_ops.repos[idx].active_co = co_idx;
+                }
+            }
+        }
+        self.set_active_view(PrimaryView::Ops, cx);
+        self.open_ops_with_mode_opt(Some(Mode::Repos), Some(repo_rel), Some(checkout_path), w, cx);
+    }
+
     /// 导航和刷新共用同一读取。没有任务时不自动建库、建树或补命令。
     pub(super) fn open_ops(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_ops_with_mode_opt(None, None, None, w, cx);
+    }
+
+    /// 内部统一读取入口。
+    fn open_ops_with_mode_opt(
+        &mut self,
+        target_mode: Option<Mode>,
+        explicit_repo: Option<String>,
+        explicit_checkout: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(m) = target_mode
+            && let Some(ops) = &mut self.ops
+        {
+            ops.mode = m;
+        }
         let Some(key) = self.session.catalog.active else {
             return;
         };
@@ -167,10 +260,50 @@ impl WorkspacePreview {
                     .map(|p| p.document.key.id.clone())
             });
         let all = self.ops.as_ref().is_some_and(|o| o.all);
-        let catalog = self.session.catalog.clone();
-        self.run("核对运维任务与当前输入", None, w, cx, move |db| {
-            Ops::load(db, catalog, key, id, all)
+        let preferred_repo = explicit_repo
+            .or_else(|| {
+                self.ops
+                    .as_ref()
+                    .and_then(|o| o.repo_ops.repos.get(o.repo_ops.active_repo))
+                    .map(|r| r.rel.clone())
+            })
+            .or_else(|| {
+                self.git
+                    .as_ref()
+                    .map(|g| g.query.checkout.repo.common.path.clone())
+                    .and_then(|common| {
+                        self.session.profile.as_ref().and_then(|p| {
+                            p.repositories
+                                .iter()
+                                .find(|r| r.repo.common.path == common)
+                                .map(|r| r.relative_path.display().to_string())
+                        })
+                    })
+            });
+        let preferred_checkout = explicit_checkout.or_else(|| {
+            let (g, prof) = (self.git.as_ref()?, self.session.profile.as_ref()?);
+            Some(prof.workspace.root.path.join(&g.query.checkout.relative_path))
         });
+        let catalog = self.session.catalog.clone();
+        self.run_read(
+            Lane::Ops,
+            "核对运维任务与当前输入",
+            Some(format!("{}:{all}", key.0)),
+            w,
+            cx,
+            move |db, _| {
+                Ops::load(
+                    db,
+                    catalog,
+                    key,
+                    id,
+                    all,
+                    preferred_repo,
+                    preferred_checkout,
+                    target_mode,
+                )
+            },
+        );
     }
 
     /// 运行期间禁止跨区提交，取消仍等到后台回收子进程后再开放操作。
@@ -181,27 +314,90 @@ impl WorkspacePreview {
             Reply::Sent(id) => {
                 self.console.clear(&id, w, cx);
             }
-            Reply::Loaded(mut ops) => {
-                if let Some(old) = &self.ops
-                    && old.key == ops.key
-                {
-                    ops.mode = old.mode;
-                    ops.selected = old.selected.clone().filter(|(i, id)| {
-                        ops.groups.get(*i).is_some_and(|g| {
-                            g.board.graph.contains_key(id)
-                                && old.groups.get(*i).is_some_and(|a| {
-                                    a.board.page.document.key == g.board.page.document.key
-                                })
-                        })
-                    });
-                }
-                self.board = None;
-                self.desk = None;
-                self.git = None;
+            Reply::Loaded {
+                key,
+                live,
+                groups,
+                manual,
+                current,
+                all,
+                repos,
+                active_repo,
+                preferred_mode,
+                cicd_cfg,
+                cicd_choices,
+                cicd_runs,
+            } => {
+                let (mode, selected, repo_selected, prev_run, panes, sizing, mut cicd_state) =
+                    if let Some(old) = self.ops.take().filter(|o| o.key == key) {
+                        let sel = old.selected.filter(|(i, id)| {
+                            groups.get(*i).is_some_and(|g| {
+                                g.board.graph.contains_key(id)
+                                    && old.groups.get(*i).is_some_and(|a| {
+                                        a.board.page.document.key == g.board.page.document.key
+                                    })
+                            })
+                        });
+                        (
+                            preferred_mode.unwrap_or(old.mode),
+                            sel,
+                            old.repo_ops.selected_key,
+                            old.repo_ops.run,
+                            old.repo_ops.panes,
+                            old.repo_ops._sizing,
+                            Some(old.cicd),
+                        )
+                    } else {
+                        let panes = cx.new(|_| gpui_kit::component::resizable::ResizableState::default());
+                        let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
+                        let default_mode = preferred_mode.unwrap_or(if groups.is_empty() {
+                            Mode::Repos
+                        } else {
+                            Mode::Jobs
+                        });
+                        (default_mode, None, None, None, panes, sizing, None)
+                    };
+                let cicd = if let Some(mut st) = cicd_state.take() {
+                    st.merge_refresh(cicd_cfg, cicd_choices, cicd_runs);
+                    st
+                } else {
+                    cicd::CicdState::new(cicd_cfg, cicd_choices, cicd_runs, cx)
+                };
+                let selected_key = repo_selected.filter(|k| {
+                    repos
+                        .get(active_repo)
+                        .is_some_and(|r| r.commands.iter().any(|c| &c.key == k))
+                }).or_else(|| {
+                    repos
+                        .get(active_repo)
+                        .and_then(|r| r.commands.first().map(|c| c.key.clone()))
+                });
+                let ops = Ops {
+                    live,
+                    mode,
+                    key,
+                    groups,
+                    manual,
+                    current,
+                    all,
+                    selected,
+                    running: None,
+                    repo_ops: repo_ops::RepoOpsState {
+                        repos,
+                        active_repo,
+                        selected_key,
+                        running: false,
+                        cancel: None,
+                        run: prev_run,
+                        panes,
+                        _sizing: sizing,
+                    },
+                    cicd,
+                };
                 self.console.bind(&ops, w, cx);
-                self.mcp = None;
                 self.ops = Some(ops);
-                w.focus(&self.focus, cx);
+                self.set_active_view(PrimaryView::Ops, cx);
+                self.focus_if_active(w, cx);
             }
             Reply::Finished(i, result) => {
                 if let Some(ops) = &mut self.ops {
@@ -415,20 +611,23 @@ impl WorkspacePreview {
                 continue;
             }
             list = list.child(
-                shell::toolbar(cx)
-                    .child(shell::title(format!("{} · {}", doc.key.id, doc.title)))
-                    .when(!g.board.graph.is_empty(), |bar| {
-                        bar.child(
-                            Button::new(("run-all", i))
-                                .small()
-                                .outline()
-                                .label("预览本需求")
-                                .disabled(busy)
-                                .on_click(
-                                    cx.listener(move |v, _, w, cx| v.ask_jobs(i, None, w, cx)),
-                                ),
-                        )
-                    }),
+                shell::section_header(
+                    format!("{} · {}", doc.key.id, doc.title),
+                    Some(g.board.graph.len()),
+                    cx,
+                )
+                .when(!g.board.graph.is_empty(), |bar| {
+                    bar.child(
+                        Button::new(("run-all", i))
+                            .xsmall()
+                            .outline()
+                            .label("预览本需求")
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(move |v, _, w, cx| v.ask_jobs(i, None, w, cx)),
+                            ),
+                    )
+                }),
             );
             for (repo, reason) in &g.board.issues {
                 list = list.child(
@@ -441,11 +640,32 @@ impl WorkspacePreview {
             }
             if g.board.graph.is_empty() {
                 list = list.child(
-                    div()
+                    h_flex()
                         .px_3()
-                        .py_1()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("无已装配任务，请核对任务树和生效配置。"),
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("无已装配任务，可前往设置快速应用 Rust / Maven / pnpm / Go 任务模板。"),
+                        )
+                        .child(
+                            Button::new(("ops-go-set", i))
+                                .xsmall()
+                                .outline()
+                                .icon(shell::icon("settings").size(px(12.)))
+                                .label("配置任务")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.open_settings_section(
+                                        crate::preview::settings::SettingsSection::Automation,
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        ),
                 );
             }
             for (id, j) in &g.board.graph {
@@ -472,15 +692,42 @@ impl WorkspacePreview {
                 let active = ops.selected.as_ref() == Some(&key);
                 let item = SharedString::from(format!("job-{i}-{id}"));
                 let time = rec.map(|r| format!("{} ms", r.millis)).unwrap_or_default();
+                let tone = if status.contains("通过") || status.contains("复用") {
+                    shell::Tone::Success
+                } else if status.contains("失败")
+                    || status.contains("拒绝")
+                    || status.contains("未授权")
+                    || status.contains("冲突")
+                {
+                    shell::Tone::Danger
+                } else if status.contains("保护") || status.contains("过期") || status.contains("待核")
+                {
+                    shell::Tone::Warning
+                } else {
+                    shell::Tone::Neutral
+                };
                 list = list.child(
                     shell::row(item.clone(), active, false, cx)
-                        .child(shell::icon("terminal"))
+                        .child(
+                            shell::icon("terminal")
+                                .size(px(15.))
+                                .text_color(cx.theme().muted_foreground),
+                        )
                         .child(shell::text(
                             SharedString::from(format!("title-{item}")),
                             id.clone(),
                         ))
-                        .child(div().text_xs().child(time))
-                        .child(div().max_w(px(270.)).truncate().child(status))
+                        .when(!time.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(time),
+                            )
+                        })
+                        .child(shell::badge(status, tone, cx))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(p) = &mut v.ops {
                                 p.current = i;
@@ -492,80 +739,75 @@ impl WorkspacePreview {
                 );
             }
         }
-        let mut main = shell::panel(cx)
-            .flex_1()
-            .child(
-                shell::toolbar(cx)
-                    .children(
-                        [
-                            ("jobs-mode", "任务", Mode::Jobs),
-                            ("services-mode", "服务与终端", Mode::Services),
-                            ("remote-mode", "流水线", Mode::Pipelines),
-                        ]
-                        .into_iter()
-                        .map(|(id, label, mode)| {
-                            shell::pill(id, label.into(), ops.mode == mode)
-                                .disabled(busy)
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    if let Some(p) = &mut v.ops {
-                                        p.mode = mode;
-                                        cx.notify()
-                                    }
-                                }))
-                        }),
-                    )
-                    .child(div().flex_1())
-                    .when(ops.running.is_some(), |bar| {
-                        bar.child(
-                            Button::new("stop-job")
-                                .small()
-                                .outline()
-                                .label("中止本次")
-                                .on_click(cx.listener(|v, _, _, _| {
-                                    if let Some(port) =
-                                        v.ops.as_ref().and_then(|o| o.running.as_ref())
-                                    {
-                                        port.cancel()
-                                    }
-                                })),
-                        )
+        let mode_bar = shell::segmented_wrap(cx).children(
+            [
+                ("repos-mode", "仓库命令", Mode::Repos),
+                ("jobs-mode", "需求任务", Mode::Jobs),
+                ("services-mode", "服务与终端", Mode::Services),
+                ("remote-mode", "CI/CD", Mode::Pipelines),
+            ]
+            .into_iter()
+            .map(|(id, label, mode)| {
+                shell::segmented_item(id, ops.mode == mode, cx)
+                    .child(label)
+                    .when(!busy && ops.mode != mode, |el| {
+                        el.on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(p) = &mut v.ops {
+                                p.mode = mode;
+                                cx.notify()
+                            }
+                        }))
                     })
-                    .child(
-                        Button::new("manual")
-                            .small()
-                            .outline()
-                            .disabled(busy)
-                            .label(if ops.manual {
-                                "结束验收保护"
-                            } else {
-                                "开始验收保护"
-                            })
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                if let Some(o) = &v.ops {
-                                    let (key, manual) = (o.key, o.manual);
-                                    v.run(
-                                        "切换本区人工验收保护",
-                                        None,
-                                        w,
-                                        cx,
-                                        move |db| {
-                                            db.protect_acceptance(key, manual)?;
-                                            Ok(Reply::Reload.outcome())
-                                        },
-                                    );
-                                }
-                            })),
-                    )
-                    .child(
-                        shell::tool("reload-ops", "refresh-cw", "复核输入和收据")
-                            .disabled(busy)
-                            .on_click(cx.listener(|v, _, w, cx| v.open_ops(w, cx))),
-                    ),
+            }),
+        );
+        let top_bar = shell::toolbar(cx)
+            .child(mode_bar)
+            .child(div().flex_1())
+            .when(ops.running.is_some(), |bar| {
+                bar.child(
+                    Button::new("stop-job")
+                        .small()
+                        .outline()
+                        .label("中止本次")
+                        .on_click(cx.listener(|v, _, _, _| {
+                            if let Some(port) = v.ops.as_ref().and_then(|o| o.running.as_ref()) {
+                                port.cancel()
+                            }
+                        })),
+                )
+            })
+            .child(
+                Button::new("manual")
+                    .small()
+                    .outline()
+                    .disabled(busy)
+                    .label(if ops.manual {
+                        "结束验收保护"
+                    } else {
+                        "开始验收保护"
+                    })
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        if let Some(o) = &v.ops {
+                            let (key, manual) = (o.key, o.manual);
+                            v.run("切换本区人工验收保护", None, w, cx, move |db| {
+                                db.protect_acceptance(key, manual)?;
+                                Ok(Reply::Reload.outcome())
+                            });
+                        }
+                    })),
             )
-            .child(filter);
-        if ops.mode == Mode::Pipelines {
-            return self.pipeline_body(ops, main, cx);
+            .child(
+                shell::tool("reload-ops", "refresh-cw", "复核仓库命令、输入和收据")
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, w, cx| v.open_ops(w, cx))),
+            );
+        if ops.mode == Mode::Repos {
+            return self.repo_ops_body(ops, top_bar, cx);
         }
+        if ops.mode == Mode::Pipelines {
+            return self.cicd_body(ops, top_bar, filter, cx);
+        }
+        let mut main = shell::pane(cx).child(top_bar).child(filter);
         if ops.mode == Mode::Services {
             return self.service_body(ops, main, cx);
         }
@@ -579,19 +821,28 @@ impl WorkspacePreview {
         } else {
             main.child(list)
         };
-        h_flex()
-            .h_full()
-            .flex_1()
-            .min_w_0()
-            .gap_2()
-            .child(main)
-            .when(self.docked(w), |body| body.child(self.job_details(ops, cx)))
-            .into_any_element()
+        let docked = self.docked(w);
+        let group = h_resizable("ops-columns")
+            .with_state(&self.ops_panes)
+            .child(
+                resizable_panel()
+                    .size_range(px(360.)..Pixels::MAX)
+                    .child(main),
+            )
+            .child(
+                resizable_panel()
+                    .visible(docked)
+                    .size(px(360.))
+                    .flex_grow_0()
+                    .size_range(px(260.)..px(560.))
+                    .child(self.job_details(ops, cx)),
+            );
+        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
     }
 
     /// 命令参数只给当前操作人预览，结果只引用本仓的运行标识。
     fn job_details(&self, ops: &Ops, cx: &Context<Self>) -> Div {
-        let panel = shell::panel(cx).w(px(362.)).flex_shrink_0();
+        let panel = shell::pane(cx);
         let Some((i, id)) = ops.selected.clone() else {
             return panel.child(shell::empty(
                 "server",
@@ -674,8 +925,19 @@ impl WorkspacePreview {
         }
         if let Some(lines) = g.result.output.get(&id) {
             detail = detail
-                .child(div().text_xs().child("本次输出 · 已过滤并截断"))
-                .child(div().text_sm().child(lines.join("\n")));
+                .child(shell::section_header("本次输出 · 已过滤并截断", None, cx))
+                .child(
+                    div()
+                        .rounded(px(6.))
+                        .bg(cx.theme().muted.opacity(0.42))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .p_2()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .line_height(px(18.))
+                        .child(lines.join("\n")),
+                );
         }
         panel
             .child(

@@ -1,6 +1,10 @@
 //! 本地只读扫描与新版登记。业务目录仅用于检查直属候选和白名单证据。
 
+pub mod ai_agent;
+pub mod cicd;
+pub mod external;
 mod history;
+pub mod presets;
 mod registry;
 use gitspace_application::RuleReader;
 use gitspace_application::{Catalog, WorkspaceReader};
@@ -9,21 +13,36 @@ use gitspace_domain::{
     DirectoryIdentity, Observation, Preview, Repository, RepositoryState,
     discovery::{DiscoveryConfig, Evidence, MANIFESTS, NODE_MANAGERS, RULE_FILES},
 };
+pub use ai_agent::{
+    AiAgentKind, AiAgentProfile, AiAgentsConfig, build_commit_prompt, default_commit_prompt,
+    detect_installed_cli_agents, infer_cli_agent_from_path, invoke_ai_agent, make_agent_id,
+    merge_available_agents, resolve_default_agent,
+};
+pub use cicd::{
+    CicdEvent, CicdResources, CicdRunMode, CicdRunRecord, CicdSource, CicdTargetConfig,
+    CicdTargetRequest, CicdWorkspaceConfig, DeployEnv, TargetRunRecord, TargetStage,
+    execute_cicd_run, format_bytes, reconcile_cicd_targets, seed_cicd_targets,
+};
+pub use external::{
+    ExternalApp, ExternalAppKind, ExternalAppsConfig, ResolvedOpeners, detect_installed_apps,
+    infer_app_from_path, launch_external_app, make_custom_app_id, merge_available_apps,
+    resolve_repo_openers,
+};
+pub use gitspace_git::CancelToken;
 pub use gitspace_git::actions::sequence_editor;
-pub use registry::LocalRegistry;
+pub use gitspace_git::history::RepoFilePreview;
+pub use history::CheckoutOption;
+pub use presets::{GeneratedPreset, PresetProfile, generate_workspace_preset};
 pub use registry::actions::{ActionPlan, ActionRecord};
 pub use registry::documents::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
 pub use registry::mcp;
 pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
+pub use registry::{DocSettingsDraft, LocalRegistry, WindowTabs, WorkspaceUiState};
 use serde::Deserialize;
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 /// 每次请求独立，保留当时的切换索引和协作式取消句柄。
@@ -31,30 +50,37 @@ use std::{
 pub struct LocalWorkspace {
     registry: LocalRegistry,
     catalog: Catalog,
-    cancelled: Arc<AtomicBool>,
+    cancel: CancelToken,
 }
 
 impl LocalWorkspace {
     /// 无磁盘副作用，实际配置在后台扫描时才读。
     pub fn new(registry: LocalRegistry, catalog: Catalog) -> Self {
+        Self::with_cancel(registry, catalog, CancelToken::new())
+    }
+
+    /// 携带外部取消令牌，用于可中断的只读查询与后台 Git 读取。
+    pub fn with_cancel(registry: LocalRegistry, catalog: Catalog, cancel: CancelToken) -> Self {
         Self {
             registry,
             catalog,
-            cancelled: Arc::default(),
+            cancel,
         }
     }
 
-    /// 已运行的本地查询结束后不再探测后续目录。
+    /// 获取当前请求关联的取消令牌。
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
+    /// 已运行的本地查询结束后不再探测后续目录，并尝试终止只读 Git 子进程。
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 
     /// 取消与空工作区明确区分。
     fn check_cancelled(&self) -> io::Result<()> {
-        if self.cancelled.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消扫描"));
-        }
-        Ok(())
+        self.cancel.check()
     }
 }
 

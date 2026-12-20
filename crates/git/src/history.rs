@@ -1,11 +1,12 @@
 //! 本地 Git 浏览。只执行固定只读命令，不调用分页器、网络、仓库过滤器或外部差异驱动。
 
-use super::{command, decode_path, inspect_checkout, query};
+use super::{CancelToken, command, decode_path, inspect_checkout, query};
 use gitspace_domain::{CheckoutIdentity, history::*};
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
 };
 
 /// 机器输出设置硬上限，超过时不解析半条记录。
@@ -23,29 +24,66 @@ pub(crate) fn run(
     paths: &[&Path],
     no_index: bool,
 ) -> io::Result<Vec<u8>> {
+    run_cancellable(root, args, paths, no_index, None)
+}
+
+/// 可协作取消的只读 Git 命令入口。仅应由查询链路传入取消令牌。
+pub(crate) fn run_cancellable(
+    root: &Path,
+    args: &[&str],
+    paths: &[&Path],
+    no_index: bool,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<u8>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     if paths.iter().any(|p| !work_path(p)) {
         return Err(io::Error::other("Git 文件路径越界"));
     }
     let mut cmd = command(root, args);
     cmd.args(paths);
-    capture(cmd, args.first().copied().unwrap_or(""), no_index)
+    capture_cancellable(cmd, args.first().copied().unwrap_or(""), no_index, cancel)
 }
 
 /// 共用输出上限和错误脱敏，临时索引命令也不得产生无界输出。
 pub(crate) fn capture(
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     name: &str,
     no_index: bool,
 ) -> io::Result<Vec<u8>> {
+    capture_cancellable(cmd, name, no_index, None)
+}
+
+/// 可取消的子进程输出采集。终止前先取回句柄并等待回收，避免留下僵尸进程。
+pub(crate) fn capture_cancellable(
+    mut cmd: std::process::Command,
+    name: &str,
+    no_index: bool,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<u8>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     cmd.stderr(Stdio::null()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().ok_or_else(malformed)?;
+    let holder = Arc::new(Mutex::new(Some(child)));
+    if let Some(token) = cancel {
+        token.register(&holder);
+    }
     let mut out = vec![];
-    let result = child
-        .stdout
+    let result = stdout.take(MAX_OUTPUT + 1).read_to_end(&mut out);
+    let mut child = holder
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take()
-        .ok_or_else(malformed)?
-        .take(MAX_OUTPUT + 1)
-        .read_to_end(&mut out);
+        .ok_or_else(malformed)?;
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
+    }
     if result.is_err() || out.len() as u64 > MAX_OUTPUT {
         let _ = child.kill();
         let _ = child.wait();
@@ -192,8 +230,20 @@ fn status(data: &[u8]) -> io::Result<Status> {
 
 /// 同时识别已在 Git 目录中启动但没有未合并文件的流程。
 pub fn read_status(root: &Path, git_dir: &Path) -> io::Result<Status> {
+    read_status_cancellable(root, git_dir, None)
+}
+
+/// 可协作取消的工作区状态查询，不在读取期间执行仓级内容过滤器。
+pub(crate) fn read_status_cancellable(
+    root: &Path,
+    git_dir: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Status> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     check_filters(root)?;
-    let mut state = status(&run(
+    let mut state = status(&run_cancellable(
         root,
         &[
             "status",
@@ -207,6 +257,7 @@ pub fn read_status(root: &Path, git_dir: &Path) -> io::Result<Status> {
         ],
         &[],
         false,
+        cancel,
     )?)?;
     for (file, kind) in [
         ("rebase-merge", "变基"),
@@ -308,9 +359,38 @@ pub fn read(
     start: Option<&Oid>,
     limit: usize,
 ) -> io::Result<History> {
+    read_tips(
+        root,
+        checkout,
+        start.map_or(&[], std::slice::from_ref),
+        limit,
+    )
+}
+
+/// 在一次拓扑遍历中合并多条历史，共同祖先只出现一次。空集合保持所有引用语义。
+pub fn read_tips(
+    root: &Path,
+    checkout: &CheckoutIdentity,
+    tips: &[Oid],
+    limit: usize,
+) -> io::Result<History> {
+    read_tips_cancellable(root, checkout, tips, limit, None)
+}
+
+/// 可取消的多引用历史快照读取。各个 Git 调用之间检查取消令牌。
+pub fn read_tips_cancellable(
+    root: &Path,
+    checkout: &CheckoutIdentity,
+    tips: &[Oid],
+    limit: usize,
+    cancel: Option<&CancelToken>,
+) -> io::Result<History> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     let before = inspect_checkout(root, checkout.git_dir == checkout.repo.common.path)?;
-    let state = read_status(root, &checkout.git_dir)?;
-    let refs = references(&run(
+    let state = read_status_cancellable(root, &checkout.git_dir, cancel)?;
+    let refs = references(&run_cancellable(
         root,
         &[
             "for-each-ref",
@@ -323,9 +403,10 @@ pub fn read(
         ],
         &[],
         false,
+        cancel,
     )?)?;
     let logs = |key: &str| -> io::Result<Vec<LogEntry>> {
-        log_entries(&run(
+        log_entries(&run_cancellable(
             root,
             &[
                 "log",
@@ -339,6 +420,7 @@ pub fn read(
             ],
             &[],
             false,
+            cancel,
         )?)
     };
     let stashes = if refs.iter().any(|r| r.name == "refs/stash") {
@@ -351,37 +433,35 @@ pub fn read(
     } else {
         vec![]
     };
-    if let Some(start) = start
-        && !refs.iter().any(|r| r.commit.as_ref() == Some(start))
-        && !stashes
-            .iter()
-            .chain(&reflog)
-            .any(|entry| &entry.oid == start)
-    {
+    let available = refs
+        .iter()
+        .filter_map(|r| r.commit.as_ref())
+        .chain(stashes.iter().chain(&reflog).map(|e| &e.oid))
+        .collect::<std::collections::BTreeSet<_>>();
+    if tips.iter().any(|id| !available.contains(id)) {
         return Err(io::Error::other("所选引用已移动或失效，请刷新"));
     }
     let limit = limit.clamp(1, 10000);
-    let mut history =
-        if start.is_some() || before.oid.is_some() || refs.iter().any(|r| r.commit.is_some()) {
-            let count = format!("--max-count={}", limit + 1);
-            commits(&run(
-                root,
-                &[
-                    "log",
-                    "--topo-order",
-                    "--no-notes",
-                    "-z",
-                    "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s",
-                    &count,
-                    start.map_or("--all", Oid::as_str),
-                    "--",
-                ],
-                &[],
-                false,
-            )?)?
+    let mut history = if before.oid.is_some() || !available.is_empty() {
+        let count = format!("--max-count={}", limit + 1);
+        let mut args = vec![
+            "log",
+            "--topo-order",
+            "--no-notes",
+            "-z",
+            "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s",
+            &count,
+        ];
+        if tips.is_empty() {
+            args.push("--all");
         } else {
-            vec![]
-        };
+            args.extend(tips.iter().map(Oid::as_str));
+        }
+        args.push("--");
+        commits(&run_cancellable(root, &args, &[], false, cancel)?)?
+    } else {
+        vec![]
+    };
     let has_more = history.len() > limit;
     history.truncate(limit);
     let after = inspect_checkout(root, checkout.git_dir == checkout.repo.common.path)?;
@@ -411,6 +491,224 @@ pub fn read(
     })
 }
 
+/// 增量分页读取拓扑历史。仅执行一次 `git log --skip` 查询并核验 HEAD 未发生漂移。
+pub fn read_page_cancellable(
+    root: &Path,
+    checkout: &CheckoutIdentity,
+    tips: &[Oid],
+    expected_head: Option<&Oid>,
+    skip: usize,
+    limit: usize,
+    cancel: Option<&CancelToken>,
+) -> io::Result<(Vec<Commit>, bool)> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    let before = inspect_checkout(root, checkout.git_dir == checkout.repo.common.path)?;
+    if before.oid.as_deref() != expected_head.map(Oid::as_str) {
+        return Err(io::Error::other("引用或 HEAD 已变化，请按 ⌘R 刷新"));
+    }
+    let limit = limit.clamp(1, 10000);
+    let skip_arg = format!("--skip={skip}");
+    let count_arg = format!("--max-count={}", limit + 1);
+    let mut args = vec![
+        "log",
+        "--topo-order",
+        "--no-notes",
+        "-z",
+        "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s",
+        &skip_arg,
+        &count_arg,
+    ];
+    if tips.is_empty() {
+        args.push("--all");
+    } else {
+        args.extend(tips.iter().map(Oid::as_str));
+    }
+    args.push("--");
+    let mut list = commits(&run_cancellable(root, &args, &[], false, cancel)?)?;
+    let has_more = list.len() > limit;
+    list.truncate(limit);
+    let after = inspect_checkout(root, checkout.git_dir == checkout.repo.common.path)?;
+    if before.oid != after.oid
+        || before.head != after.head
+        || before.common_dir != after.common_dir
+    {
+        return Err(io::Error::other("读取期间仓引用变化，请刷新"));
+    }
+    Ok((list, has_more))
+}
+
+/// 只遍历给定的一批提交。禁用重命名合并，旧路径与新路径都能命中。
+pub fn search_loaded(
+    root: &Path,
+    commits: &[Commit],
+    mode: HistorySearch,
+    term: &str,
+) -> io::Result<std::collections::BTreeSet<Oid>> {
+    search_loaded_cancellable(root, commits, mode, term, None)
+}
+
+/// 可协作取消的提交路径与变更内容检索。
+pub fn search_loaded_cancellable(
+    root: &Path,
+    commits: &[Commit],
+    mode: HistorySearch,
+    term: &str,
+    cancel: Option<&CancelToken>,
+) -> io::Result<std::collections::BTreeSet<Oid>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    if term.is_empty()
+        || term.len() > 256
+        || term.chars().any(char::is_control)
+        || commits.len() > 200
+    {
+        return Err(io::Error::other(
+            "请输入不含控制字符的搜索文字，最多 256 字节",
+        ));
+    }
+    if commits.is_empty() {
+        return Ok(Default::default());
+    }
+    check_filters(root)?;
+    let mut args = vec![
+        "log",
+        "--no-walk=unsorted",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-notes",
+        "--root",
+        "--diff-merges=separate",
+        "--name-only",
+        "-z",
+        "--pretty=tformat:%x00%H",
+    ];
+    let mut pattern = String::from("-G");
+    if mode == HistorySearch::Delta {
+        // -G 使用扩展正则表达式。用户输入只作字面量，所有元字符都转义。
+        for c in term.chars() {
+            if r"\.^$[]{}()*+?|".contains(c) {
+                pattern.push('\\');
+            }
+            pattern.push(c);
+        }
+        args.push(&pattern);
+    }
+    args.extend(commits.iter().map(|c| c.oid.as_str()));
+    args.push("--");
+    let bytes = run_cancellable(root, &args, &[], false, cancel)?;
+    let matches = search_records(&bytes, mode, term)?;
+    if matches
+        .iter()
+        .any(|id| !commits.iter().any(|c| &c.oid == id))
+    {
+        return Err(malformed());
+    }
+    Ok(matches)
+}
+
+/// NUL 空字段标识提交头。换行和看似对象号的文件名不能改变后续路径归属。
+fn search_records(
+    bytes: &[u8],
+    mode: HistorySearch,
+    term: &str,
+) -> io::Result<std::collections::BTreeSet<Oid>> {
+    let mut matches = std::collections::BTreeSet::new();
+    let mut data = records(bytes)?.into_iter();
+    let mut current = None;
+    let query = term.to_lowercase();
+    while let Some(row) = data.next() {
+        if row.is_empty() {
+            current = Some(oid(data.next().ok_or_else(malformed)?)?);
+        } else {
+            let id = current.as_ref().ok_or_else(malformed)?;
+            if mode == HistorySearch::Delta
+                || String::from_utf8_lossy(row).to_lowercase().contains(&query)
+            {
+                matches.insert(id.clone());
+            }
+        }
+    }
+    Ok(matches)
+}
+
+/// 固定右侧提交和精确相对路径，按需读取行来源。不能使用当前分支代替历史版本。
+pub fn origins(root: &Path, commit: &Oid, path: &Path) -> io::Result<Vec<LineOrigin>> {
+    origins_cancellable(root, commit, path, None)
+}
+
+/// 可协作取消的逐行作者查询。
+pub fn origins_cancellable(
+    root: &Path,
+    commit: &Oid,
+    path: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<LineOrigin>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    check_filters(root)?;
+    let data = run_cancellable(
+        root,
+        &[
+            "blame",
+            "--no-textconv",
+            "--line-porcelain",
+            "--no-progress",
+            commit.as_str(),
+            "--",
+        ],
+        &[path],
+        false,
+        cancel,
+    )?;
+    parse_origins(&data)
+}
+
+/// 每条记录须含完整对象、目标行号、作者与原文分隔。忽略实际代码，防止正文冒充元信息。
+fn parse_origins(data: &[u8]) -> io::Result<Vec<LineOrigin>> {
+    if data.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut lines = data
+        .strip_suffix(b"\n")
+        .ok_or_else(malformed)?
+        .split(|c| *c == b'\n');
+    let mut origins = vec![];
+    while let Some(header) = lines.next() {
+        let mut fields = header.split(|c| *c == b' ');
+        let id = oid(fields.next().ok_or_else(malformed)?)?;
+        let position = text(fields.nth(1).ok_or_else(malformed)?)?
+            .parse::<usize>()
+            .map_err(|_| malformed())?;
+        if position != origins.len() + 1 || position > 100_000 {
+            return Err(malformed());
+        }
+        let (mut author, mut subject) = (None, String::new());
+        loop {
+            let field = lines.next().ok_or_else(malformed)?;
+            if field.starts_with(b"\t") {
+                break;
+            }
+            if let Some(name) = field.strip_prefix(b"author ") {
+                author = Some(String::from_utf8_lossy(name).into_owned());
+            }
+            if let Some(summary) = field.strip_prefix(b"summary ") {
+                subject = String::from_utf8_lossy(summary).into_owned();
+            }
+        }
+        origins.push(LineOrigin {
+            oid: id,
+            author: author.ok_or_else(malformed)?,
+            subject,
+        });
+    }
+    Ok(origins)
+}
+
 /// 提交对比只允许直接父对象，防止 UI 的旧父行与新提交混用。
 fn pair(commit: &Commit, parent: usize) -> io::Result<Side> {
     if parent != 0 && parent >= commit.parents.len() {
@@ -424,12 +722,31 @@ fn pair(commit: &Commit, parent: usize) -> io::Result<Side> {
 
 /// 与父提交对比，初始提交使用 Git 的空树语义。
 pub fn changed(root: &Path, commit: &Commit, parent: usize) -> io::Result<Vec<Change>> {
+    changed_cancellable(root, commit, parent, None)
+}
+
+/// 可协作取消的提交变更文件列表查询。
+pub fn changed_cancellable(
+    root: &Path,
+    commit: &Commit,
+    parent: usize,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<Change>> {
     let side = pair(commit, parent)?;
-    range(root, side)
+    range_cancellable(root, side, cancel)
 }
 
 /// 初始基线到任务 HEAD 的文件列表沿用同一套 Git 路径与重命名解析。
 pub fn range(root: &Path, side: Side) -> io::Result<Vec<Change>> {
+    range_cancellable(root, side, None)
+}
+
+/// 可协作取消的两提交间文件差异列表查询。
+pub fn range_cancellable(
+    root: &Path,
+    side: Side,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<Change>> {
     let Side::Commit { parent, oid } = &side else {
         return Err(malformed());
     };
@@ -448,7 +765,7 @@ pub fn range(root: &Path, side: Side) -> io::Result<Vec<Change>> {
         args.push(previous.as_str())
     }
     args.extend([oid.as_str(), "--"]);
-    let data = run(root, &args, &[], false)?;
+    let data = run_cancellable(root, &args, &[], false, cancel)?;
     let mut fields = records(&data)?.into_iter();
     let mut rows = vec![];
     while let Some(code) = fields.next() {
@@ -471,6 +788,18 @@ pub fn range(root: &Path, side: Side) -> io::Result<Vec<Change>> {
 
 /// 统一生成索引、工作区和提交补丁，不运行 textconv、外部 diff 或工作区脚本。
 pub fn diff(root: &Path, change: &Change) -> io::Result<Vec<u8>> {
+    diff_cancellable(root, change, None)
+}
+
+/// 可协作取消的单文件差异补丁查询。
+pub fn diff_cancellable(
+    root: &Path,
+    change: &Change,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<u8>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     check_filters(root)?;
     let mut args = vec!["diff"];
     match &change.side {
@@ -507,7 +836,7 @@ pub fn diff(root: &Path, change: &Change) -> io::Result<Vec<u8>> {
     if change.side == Side::New {
         args.push(if cfg!(windows) { "NUL" } else { "/dev/null" })
     }
-    run(root, &args, &paths, change.side == Side::New)
+    run_cancellable(root, &args, &paths, change.side == Side::New, cancel)
 }
 
 /// 仅退出码 1 表示明确的非祖先，缺对象等故障须暂停判断。
@@ -522,6 +851,155 @@ pub fn ancestor(root: &Path, base: &Oid, tip: &Oid) -> io::Result<bool> {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
         _ => Err(io::Error::other("无法核实合并关系，请核对对象和浅克隆边界")),
+    }
+}
+
+/// 仓库文件只读预览结果，区分文本、二进制与截断。
+#[derive(Clone, Debug)]
+pub struct RepoFilePreview {
+    /// 文本文件内容；二进制文件时为 `None`。
+    pub text: Option<String>,
+    /// 是否检测到二进制内容（包含空字节或非 UTF-8 序列）。
+    pub binary: bool,
+    /// 文件大小是否超出预览上限（512 KiB）。
+    pub truncated: bool,
+    /// 文件原始或已读取字节数。
+    pub bytes: u64,
+}
+
+/// 单次仓库文件列表上限，防止超大单仓耗尽桌面内存。
+const MAX_REPO_FILES: usize = 50_000;
+/// 单文件只读预览字节上限（512 KiB）。
+const MAX_PREVIEW_BYTES: usize = 512 * 1024;
+
+/// 读取指定提交或当前检出索引中的全部仓内相对路径。
+pub fn list_files_cancellable(
+    root: &Path,
+    oid: Option<&Oid>,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Vec<PathBuf>> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    let raw = match oid {
+        Some(id) => run_cancellable(
+            root,
+            &["ls-tree", "-r", "-z", "--name-only", id.as_str()],
+            &[],
+            false,
+            cancel,
+        )?,
+        None => run_cancellable(
+            root,
+            &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            &[],
+            false,
+            cancel,
+        )?,
+    };
+    let mut paths = Vec::new();
+    for entry in raw.split(|b| *b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        if let Ok(path) = decode_path(entry)
+            && work_path(&path)
+        {
+            paths.push(path);
+            if paths.len() >= MAX_REPO_FILES {
+                break;
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// 安全截断 UTF-8 字节前缀，避免把多字节汉字截成无效序列。
+fn utf8_prefix(bytes: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(err) if err.error_len().is_none() => std::str::from_utf8(&bytes[..err.valid_up_to()]),
+        Err(err) => Err(err),
+    }
+}
+
+/// 只读读取指定提交或工作区的单个仓内普通文件（上限 512 KiB）。
+pub fn read_file_cancellable(
+    root: &Path,
+    oid: Option<&Oid>,
+    path: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<RepoFilePreview> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
+    if !work_path(path) {
+        return Err(io::Error::other("文件路径越界"));
+    }
+    let (bytes, total, truncated) = match oid {
+        Some(id) => {
+            let rel = path
+                .to_str()
+                .filter(|s| !s.contains('\0') && !s.contains('\n'))
+                .ok_or_else(|| io::Error::other("文件路径包含不支持的字符"))?;
+            let spec = format!("{}:{rel}", id.as_str());
+            let out = run_cancellable(root, &["show", &spec], &[], false, cancel)?;
+            let total = out.len() as u64;
+            let truncated = out.len() > MAX_PREVIEW_BYTES;
+            let slice = if truncated {
+                out[..MAX_PREVIEW_BYTES].to_vec()
+            } else {
+                out
+            };
+            (slice, total, truncated)
+        }
+        None => {
+            let full = root.join(path);
+            let meta = full.symlink_metadata()?;
+            if !meta.is_file() || !full.canonicalize()?.starts_with(root) {
+                return Err(io::Error::other("目标不是仓内普通文件"));
+            }
+            let total = meta.len();
+            let mut file = std::fs::File::open(&full)?;
+            let mut buf = Vec::new();
+            file.by_ref()
+                .take(MAX_PREVIEW_BYTES as u64 + 1)
+                .read_to_end(&mut buf)?;
+            let truncated = buf.len() > MAX_PREVIEW_BYTES || total > MAX_PREVIEW_BYTES as u64;
+            if buf.len() > MAX_PREVIEW_BYTES {
+                buf.truncate(MAX_PREVIEW_BYTES);
+            }
+            (buf, total, truncated)
+        }
+    };
+    if bytes.contains(&0) {
+        return Ok(RepoFilePreview {
+            text: None,
+            binary: true,
+            truncated,
+            bytes: total,
+        });
+    }
+    let parsed = if truncated {
+        utf8_prefix(&bytes)
+    } else {
+        std::str::from_utf8(&bytes)
+    };
+    match parsed {
+        Ok(text) => Ok(RepoFilePreview {
+            text: Some(text.to_owned()),
+            binary: false,
+            truncated,
+            bytes: total,
+        }),
+        Err(_) => Ok(RepoFilePreview {
+            text: None,
+            binary: true,
+            truncated,
+            bytes: total,
+        }),
     }
 }
 

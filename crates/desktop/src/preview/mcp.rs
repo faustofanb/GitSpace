@@ -2,7 +2,10 @@
 use super::*;
 use gitspace_workspace::mcp::Event;
 use gitspace_workspace::mcp::{Server, Target};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{
+    input::{Input, InputState},
+    resizable::{h_resizable, resizable_panel},
+};
 mod approval;
 
 /// 只保留当前区的分工选择，切区丢弃。
@@ -38,13 +41,20 @@ impl WorkspacePreview {
             return;
         };
         let entry = p.workspace.clone();
-        self.run("核对本区分工", None, w, cx, move |db| {
-            Ok(Outcome::Mcp(Box::new(Reply::List(
-                entry.key,
-                db.targets(&entry),
-                db.mcp_history(entry.key),
-            ))))
-        })
+        self.run_read(
+            Lane::Mcp,
+            "核对本区分工",
+            Some(entry.key.0.to_string()),
+            w,
+            cx,
+            move |db, _| {
+                Ok(Outcome::Mcp(Box::new(Reply::List(
+                    entry.key,
+                    db.targets(&entry),
+                    db.mcp_history(entry.key),
+                ))))
+            },
+        );
     }
     /// 同一区可开启不同仓，切换视图不改变已签发的范围。
     pub(super) fn show_mcp(&mut self, reply: Reply, w: &mut Window, cx: &mut Context<Self>) {
@@ -72,11 +82,8 @@ impl WorkspacePreview {
                     issue,
                     coverage: None,
                 });
-                self.board = None;
-                self.ops = None;
-                self.git = None;
-                self.desk = None;
-                w.focus(&self.focus, cx);
+                self.set_active_view(PrimaryView::Mcp, cx);
+                self.focus_if_active(w, cx);
             }
             Reply::Started(s) if self.session.catalog.active == Some(s.scope().workspace) => {
                 self.servers.push(s)
@@ -213,16 +220,24 @@ impl WorkspacePreview {
             .min_h_0()
             .overflow_y_scroll()
             .children(self.pending_rows(p.key, None, cx));
+        let has_local = !local.is_empty();
+        if has_local {
+            list = list.child(shell::section_header("已开放连接", Some(local.len()), cx));
+        }
         for (i, s) in local {
             let q = s.scope();
 
             let op = s.operator();
             list = list.child(
                 h_flex()
-                    .px_2()
+                    .px_3()
                     .py_1()
                     .gap_2()
-                    .child(shell::icon("plug"))
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.5))
+                    .child(shell::pulse_dot(("mcp-live", i), cx.theme().success))
+                    .child(shell::icon("plug").size(px(15.)))
                     .child(shell::text(
                         ("active", i),
                         format!("{} / {} · {} · {}", q.request, q.round, q.repo, s.status()),
@@ -302,14 +317,20 @@ impl WorkspacePreview {
                 cx,
             ))
         }
+        if !p.list.is_empty() {
+            list = list.child(shell::section_header("可选分工", Some(p.list.len()), cx));
+        }
         for (i, t) in p.list.iter().enumerate() {
             list = list.child(
                 shell::row(("mcp-target", i), p.selected.as_ref() == Some(t), false, cx)
-                    .child(shell::icon("git-branch"))
-                    .child(shell::text(
-                        ("scope", i),
-                        format!("{}   ·   第 {} 轮   /   {}", t.id, t.round, t.repo),
-                    ))
+                    .child(
+                        shell::icon("git-branch")
+                            .size(px(15.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(shell::text(("scope", i), t.id.clone()))
+                    .child(shell::badge(format!("第 {} 轮", t.round), shell::Tone::Neutral, cx))
+                    .child(shell::badge(t.repo.clone(), shell::Tone::Primary, cx))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(p) = &mut v.mcp {
                             p.selected = p.list.get(i).cloned();
@@ -321,41 +342,73 @@ impl WorkspacePreview {
             )
         }
         list = list.children(self.audit_rows(p, cx));
-        h_flex()
-            .size_full()
-            .items_start()
-            .gap_2()
-            .child(shell::panel(cx).flex_1().child(head).child(list))
-            .when(self.docked(w), |row| {
-                row.child(
-                    shell::panel(cx)
-                        .w(px(310.))
-                        .child(shell::toolbar(cx).child(shell::title("作用域")))
-                        .child(shell::field(0, "工作区", p.key.0.to_string(), cx))
-                        .child(shell::field(
-                            1,
-                            "选定目标",
-                            p.selected
-                                .as_ref()
-                                .map(|t| format!("{} / {} · {}", t.id, t.round, t.repo))
-                                .unwrap_or_else(|| "尚未选择".into()),
-                            cx,
-                        ))
-                        .child(shell::field(
-                            2,
-                            "绑定顺序",
-                            "scope → bind → request / review / diff / policy".into(),
-                            cx,
-                        ))
-                        .child(shell::field(
-                            3,
-                            "限制",
-                            "不开放提交、暂存、核销、终端代输或签验".into(),
-                            cx,
-                        )),
-                )
-            })
-            .into_any_element()
+        let docked = self.docked(w);
+        let group = h_resizable("mcp-columns")
+            .with_state(&self.mcp_panes)
+            .child(
+                resizable_panel()
+                    .size_range(px(380.)..Pixels::MAX)
+                    .child(shell::pane(cx).child(head).child(list)),
+            )
+            .child(
+                resizable_panel()
+                    .visible(docked)
+                    .size(px(300.))
+                    .flex_grow_0()
+                    .size_range(px(230.)..px(480.))
+                    .child(
+                        shell::pane(cx)
+                            .child(shell::toolbar(cx).child(shell::title("作用域")))
+                            .child(
+                                v_flex()
+                                    .id("mcp-scope-details")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .py_1()
+                                    .child(shell::field(0, "工作区", p.key.0.to_string(), cx))
+                                    .child(shell::field(
+                                        1,
+                                        "选定目标",
+                                        p.selected
+                                            .as_ref()
+                                            .map(|t| format!("{} / {} · {}", t.id, t.round, t.repo))
+                                            .unwrap_or_else(|| "尚未选择".into()),
+                                        cx,
+                                    ))
+                                    .child(shell::field(
+                                        2,
+                                        "绑定顺序",
+                                        "scope → bind → request / review / diff / policy".into(),
+                                        cx,
+                                    ))
+                                    .child(shell::field(
+                                        3,
+                                        "限制",
+                                        "不开放提交、暂存、核销、终端代输或签验".into(),
+                                        cx,
+                                    ))
+                                    .child(
+                                        div().p_3().child(
+                                            Button::new("mcp-open-settings")
+                                                .small()
+                                                .outline()
+                                                .w_full()
+                                                .icon(shell::icon("settings").size(px(13.)))
+                                                .label("配置 MCP 工具与权限")
+                                                .on_click(cx.listener(|v, _, w, cx| {
+                                                    v.open_settings_section(
+                                                        crate::preview::settings::SettingsSection::Mcp,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                    ),
+                            ),
+                    ),
+            );
+        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
     }
 }
 

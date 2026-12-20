@@ -93,5 +93,30 @@ pub(super) fn patch(pack: Pack) -> Layer {
             ),
         ]
         .into(),
+        Pack::GitFlow => [
+            ("role.upstream".into(), Override::Set(vec!["develop".into()])),
+            ("role.release".into(), Override::Set(vec!["main".into()])),
+            ("role.hotfix".into(), Override::Set(vec!["main".into()])),
+            (
+                "task.branch".into(),
+                Override::Set(vec!["feature/{id}--{round}".into()]),
+            ),
+            (
+                "sync.when".into(),
+                Override::Set(vec!["before_create".into()]),
+            ),
+            ("sync.method".into(), Override::Set(vec!["merge".into()])),
+        ]
+        .into(),
+        Pack::TrunkBased => [
+            ("template.placement".into(), Override::Use("direct".into())),
+            ("role.upstream".into(), Override::Set(vec!["main".into()])),
+            (
+                "task.branch".into(),
+                Override::Set(vec!["feat/{id}--{round}".into()]),
+            ),
+            ("sync.method".into(), Override::Set(vec!["ff_only".into()])),
+        ]
+        .into(),
     }
 }

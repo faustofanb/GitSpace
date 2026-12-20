@@ -218,7 +218,7 @@ impl WorkspacePreview {
                             b.filter = Filter::All;
                             b.search.update(cx, |s, cx| s.set_value("", w, cx));
                         }
-                        v.pick_work(key.clone(), w, cx)
+                        v.pick_work(ItemFocus::Saved(key.clone()), w, cx)
                     })),
             );
         }

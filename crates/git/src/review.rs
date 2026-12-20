@@ -47,6 +47,52 @@ fn entry(bytes: &[u8], file: &Path, tree: bool) -> io::Result<Option<Blob>> {
     }))
 }
 
+/// 未合并文件可以缺失任意一侧，缺失由 None 表达，不能假设三个版本总是齐备。
+pub fn unmerged(root: &Path, path: &Path) -> io::Result<[Option<Blob>; 3]> {
+    let bytes = run(
+        root,
+        &["ls-files", "--unmerged", "-z", "--"],
+        &[path],
+        false,
+    )?;
+    parse_unmerged(&bytes, path)
+}
+
+/// 只读取目标文件的阶段 1 至 3，拒绝重复阶段、子模块和不完整记录。
+fn parse_unmerged(bytes: &[u8], path: &Path) -> io::Result<[Option<Blob>; 3]> {
+    let invalid = || io::Error::other("冲突索引已变化或类型不支持，请重新核对");
+    let mut out = [None, None, None];
+    let data = bytes.strip_suffix(&[0]).ok_or_else(invalid)?;
+    for record in data.split(|b| *b == 0) {
+        let mut fields = record.splitn(2, |b| *b == b'\t');
+        let meta =
+            std::str::from_utf8(fields.next().ok_or_else(invalid)?).map_err(io::Error::other)?;
+        if decode_path(fields.next().ok_or_else(invalid)?)? != path {
+            return Err(invalid());
+        }
+        let mut parts = meta.split(' ');
+        let mode = parts.next().ok_or_else(invalid)?;
+        let oid = Oid::parse(parts.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
+        let stage = match parts.next() {
+            Some("1") => 0,
+            Some("2") => 1,
+            Some("3") => 2,
+            _ => return Err(invalid()),
+        };
+        if !matches!(mode, "100644" | "100755" | "120000")
+            || parts.next().is_some()
+            || out[stage].is_some()
+        {
+            return Err(invalid());
+        }
+        out[stage] = Some(Blob {
+            mode: mode.into(),
+            oid,
+        });
+    }
+    Ok(out)
+}
+
 /// 读取索引零阶段或指定树中的文件，缺失和错误严格分开。
 pub fn blob(root: &Path, file: &Path, tree: Option<&Oid>) -> io::Result<Option<Blob>> {
     let data = match tree {
@@ -147,6 +193,38 @@ fn write_blob(root: &Path, bytes: &[u8]) -> io::Result<Oid> {
     Oid::parse(super::output_line(&output.stdout)?).ok_or_else(|| io::Error::other("无效暂存对象"))
 }
 
+/// 无首提交的空仓没有 index，先仅在候选文件创建空索引。
+pub fn empty_index(root: &Path, index: &Path) -> io::Result<()> {
+    let mut cmd = command(root, &["read-tree", "--empty"]);
+    cmd.env("GIT_INDEX_FILE", index);
+    capture(cmd, "空索引", false).map(|_| ())
+}
+
+/// 对选定路径在临时索引内撤销暂存。改名包含两端，未选条目必须逐字节相同。
+pub fn unstage(root: &Path, index: &Path, change: &Change, head: Option<&Oid>) -> io::Result<()> {
+    if change.side != gitspace_domain::history::Side::Index
+        || !work_path(&change.path)
+        || change.previous.iter().any(|p| !work_path(p))
+    {
+        return Err(io::Error::other("待还原路径无效"));
+    }
+    let before = entries(root, Some(index))?;
+    let mut cmd = command(root, &["-c", "core.splitIndex=false"]);
+    cmd.env("GIT_INDEX_FILE", index);
+    if let Some(id) = head {
+        cmd.args(["reset", "-q", id.as_str(), "--"]);
+    } else {
+        cmd.args(["update-index", "--force-remove", "--"]);
+    }
+    cmd.args(change.previous.iter()).arg(&change.path);
+    capture(cmd, "取消暂存", false)?;
+    let after = entries(root, Some(index))?;
+    if before == after || untouched(&before, change)? != untouched(&after, change)? {
+        return Err(io::Error::other("取消暂存未生效或影响了未选条目"));
+    }
+    Ok(())
+}
+
 /// 在由原始索引复制出的独占临时文件上应用确认过的选择，不接受来自调用方的补丁文本。
 pub fn stage(root: &Path, index: &Path, change: &Change, partial: Option<&[u8]>) -> io::Result<()> {
     if !work_path(&change.path) || change.previous.as_ref().is_some_and(|p| !work_path(p)) {
@@ -212,6 +290,20 @@ mod tests {
         assert!(entry(line.repeat(2).as_bytes(), path, false).is_err());
         assert!(entry(line.as_bytes(), Path::new("a"), false).is_err());
         assert!(entry(format!("100644 blob {oid}\ta\tb\0").as_bytes(), path, true)?.is_some());
+        Ok(())
+    }
+
+    /// 删除和新增冲突可能缺一侧。重复、错路径与零阶段不能被当作冲突版本。
+    #[test]
+    fn conflict_stages_allow_missing_sides_only() -> io::Result<()> {
+        let id = "a".repeat(40);
+        let file = Path::new("a\tb");
+        let data = format!("100644 {id} 1\ta\tb\x00100644 {id} 3\ta\tb\0");
+        let stages = parse_unmerged(data.as_bytes(), file)?;
+        assert!(stages[0].is_some() && stages[1].is_none() && stages[2].is_some());
+        assert!(parse_unmerged(data.repeat(2).as_bytes(), file).is_err());
+        assert!(parse_unmerged(data.as_bytes(), Path::new("a")).is_err());
+        assert!(parse_unmerged(data.replace(" 1\t", " 0\t").as_bytes(), file).is_err());
         Ok(())
     }
 

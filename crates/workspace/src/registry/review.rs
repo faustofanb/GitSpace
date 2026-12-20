@@ -12,7 +12,7 @@ use gitspace_application::{
     trees::TreePort,
 };
 use gitspace_domain::{
-    history::{Change, Oid, Side, work_path},
+    history::{Change, ConflictView, History, Oid, Side, work_path},
     trees::{Binding, Task},
 };
 use gitspace_git::{history, review as git};
@@ -112,6 +112,129 @@ pub(super) fn work_stamp(root: &Path, changes: &[Change]) -> io::Result<Fingerpr
 }
 
 impl LocalWorkspace {
+    /// 任务审阅和单仓差异共用原始两侧、索引及工作文件检查，行号不会依赖补丁头。
+    pub fn checkout_sides(
+        &self,
+        checkout: &gitspace_domain::CheckoutIdentity,
+        head: Option<&Oid>,
+        c: &Change,
+    ) -> io::Result<Sides> {
+        self.check_cancelled()?;
+        let root = self.checkout_root(checkout)?;
+        Self::check_preview_path(&root, c)?;
+        self.read_sides(checkout, head, c)
+    }
+
+    /// 任务审阅保留既有文件上限，单仓预览须先核对自己的未跟踪路径约束。
+    fn read_sides(
+        &self,
+        checkout: &gitspace_domain::CheckoutIdentity,
+        head: Option<&Oid>,
+        c: &Change,
+    ) -> io::Result<Sides> {
+        let root = self.checkout_root(checkout)?;
+        let old = c.previous.as_ref().unwrap_or(&c.path);
+        let from = |file: &Path, oid: Option<&Oid>| -> io::Result<(Vec<u8>, bool)> {
+            match git::blob(&root, file, oid)? {
+                Some(entry) => Ok((
+                    git::content(&root, &entry)?,
+                    matches!(entry.mode.as_str(), "100644" | "100755"),
+                )),
+                None => Ok((vec![], false)),
+            }
+        };
+        let empty = || (vec![], false);
+        let (left, right) = match &c.side {
+            Side::New => (empty(), working(&root, &c.path)?),
+            Side::Working => (from(old, None)?, working(&root, &c.path)?),
+            Side::Index => (
+                match head {
+                    Some(id) => from(old, Some(id))?,
+                    None => empty(),
+                },
+                from(&c.path, None)?,
+            ),
+            Side::Commit { parent, oid } => (
+                if let Some(parent) = parent {
+                    from(old, Some(parent))?
+                } else {
+                    empty()
+                },
+                from(&c.path, Some(oid))?,
+            ),
+            Side::Conflict => (empty(), working(&root, &c.path)?),
+        };
+        let fallback = if c.side == Side::Conflict
+            || left.0 == right.0
+            || left.0.contains(&0)
+            || right.0.contains(&0)
+        {
+            String::from_utf8_lossy(&self.diff(checkout, c)?)
+                .chars()
+                .take(4096)
+                .collect()
+        } else {
+            format!(
+                "原始字节 {} → {} · 文件不可安全切分时只核对整项",
+                left.0.len(),
+                right.0.len()
+            )
+        };
+        let ordinary =
+            c.side == Side::Working && left.1 && right.1 && git::unconverted(&root, &c.path)?;
+        if self.checkout_root(checkout)? != root {
+            return Err(io::Error::other("检出位置已变化"));
+        }
+        Ok(Sides {
+            left: left.0,
+            right: right.0,
+            ordinary,
+            fallback,
+        })
+    }
+
+    /// 只读未合并索引。切换比较侧时前后复核版本，选择任一侧都不会改写冲突文件。
+    pub fn conflict_sides(&self, h: &History, c: &Change, view: ConflictView) -> io::Result<Sides> {
+        self.check_cancelled()?;
+        if c.side != Side::Conflict || !h.status.changes.contains(c) {
+            return Err(io::Error::other("冲突文件与当前检出不符"));
+        }
+        let root = self.checkout_root(&h.checkout)?;
+        let entries = git::unmerged(&root, &c.path)?;
+        let read = |stage: usize| match &entries[stage - 1] {
+            Some(blob) => git::content(&root, blob),
+            None => Ok(vec![]),
+        };
+        let (a, b) = view.stages();
+        let left = read(a)?;
+        let right = match b {
+            Some(i) => read(i)?,
+            None => working(&root, &c.path)?.0,
+        };
+        if self.checkout_root(&h.checkout)? != root || git::unmerged(&root, &c.path)? != entries {
+            return Err(io::Error::other("冲突版本已改变，请刷新"));
+        }
+        let describe = |stage: usize| {
+            entries[stage - 1]
+                .as_ref()
+                .map(|e| format!("{}   {}", e.mode, e.oid.short()))
+                .unwrap_or_else(|| "无此版本".into())
+        };
+        let fallback = format!(
+            "{} → {}   ·   {} → {} 字节",
+            describe(a),
+            b.map(describe).unwrap_or_else(|| "工作文件".into()),
+            left.len(),
+            right.len()
+        );
+        Ok(Sides {
+            left,
+            right,
+            ordinary: false,
+            fallback,
+        })
+    }
+
     /// 只对已核实的检出订阅工作目录和独立管理目录。
     pub fn watch_review(&self, tree: &Binding) -> io::Result<ReviewWatch> {
         let root = self.checkout_root(&tree.checkout)?;
@@ -256,58 +379,12 @@ impl ReviewPort for LocalWorkspace {
     /// 从对应 blob 和实际文件生成两侧内容。改名只在左侧使用旧路径。
     fn sides(&self, tree: &Binding, c: &Change) -> io::Result<Sides> {
         let root = self.checkout_root(&tree.checkout)?;
-        let old = c.previous.as_ref().unwrap_or(&c.path);
-        let from = |file: &Path, oid: Option<&Oid>| -> io::Result<(Vec<u8>, bool)> {
-            match git::blob(&root, file, oid)? {
-                Some(entry) => Ok((
-                    git::content(&root, &entry)?,
-                    matches!(entry.mode.as_str(), "100644" | "100755"),
-                )),
-                None => Ok((vec![], false)),
-            }
-        };
-        let empty = || (vec![], false);
-        let (left, right) = match &c.side {
-            Side::New => (empty(), working(&root, &c.path)?),
-            Side::Working => (from(old, None)?, working(&root, &c.path)?),
-            Side::Index => {
-                let head = gitspace_git::trees::resolve(&root, &tree.branch)?;
-                (from(old, Some(&head))?, from(&c.path, None)?)
-            }
-            Side::Commit { parent, oid } => (
-                if let Some(parent) = parent {
-                    from(old, Some(parent))?
-                } else {
-                    empty()
-                },
-                from(&c.path, Some(oid))?,
-            ),
-            Side::Conflict => (empty(), working(&root, &c.path)?),
-        };
-        let fallback = if c.side == Side::Conflict
-            || left.0 == right.0
-            || left.0.contains(&0)
-            || right.0.contains(&0)
-        {
-            String::from_utf8_lossy(&self.diff(&tree.checkout, c)?)
-                .chars()
-                .take(4096)
-                .collect()
+        let head = if c.side == Side::Index {
+            Some(gitspace_git::trees::resolve(&root, &tree.branch)?)
         } else {
-            format!(
-                "原始字节 {} → {} · 文件不可安全切分时只核对整项",
-                left.0.len(),
-                right.0.len()
-            )
+            None
         };
-        let ordinary =
-            c.side == Side::Working && left.1 && right.1 && git::unconverted(&root, &c.path)?;
-        Ok(Sides {
-            left: left.0,
-            right: right.0,
-            ordinary,
-            fallback,
-        })
+        self.read_sides(&tree.checkout, head.as_ref(), c)
     }
 
     /// 记录属于本仓本轮，不随索引重建删除。

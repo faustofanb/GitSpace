@@ -192,7 +192,7 @@ impl LocalWorkspace {
         write_json(&path, &record, true)?;
         let mut lines = vec![];
         let start = std::time::Instant::now();
-        record.state = match run::execute(&root.cwd, workspace, &job.args, &self.cancelled) {
+        record.state = match run::execute(&root.cwd, workspace, &job.args, self.cancel.flag()) {
             Ok(result) => {
                 if matches!(result.state, State::Unknown(_)) {
                     self.cancel()

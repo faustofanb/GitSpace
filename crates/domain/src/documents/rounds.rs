@@ -59,7 +59,7 @@ impl Project {
             || operation == old.operation
             || operation.is_nil()
         {
-            return Err("仅已完成且完整核实的新版研发轮次可重开".into());
+            return Err("仅已完成且完整核实的研发轮次可重开".into());
         }
         let mut next = Flow {
             operation,

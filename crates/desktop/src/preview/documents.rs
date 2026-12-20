@@ -3,7 +3,8 @@
 mod code;
 mod drafts;
 mod markup;
-mod view;
+pub(in crate::preview) mod view;
+pub(in crate::preview) use view::render_markdown_preview;
 
 use super::*;
 use gitspace_application::{
@@ -12,8 +13,9 @@ use gitspace_application::{
 };
 use gitspace_domain::documents::{Changes, Draft, Kind};
 use gitspace_workspace::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
-use gpui_kit::component::input::{
-    Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState,
+use gpui_kit::component::{
+    input::{Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState},
+    resizable::{ResizableState, h_resizable, resizable_panel},
 };
 use std::{
     sync::Arc,
@@ -85,6 +87,8 @@ pub(super) struct Desk {
     visible: Vec<String>,
     selected: Option<String>,
     scroll: UniformListScrollHandle,
+    panes: Entity<ResizableState>,
+    _sizing: Subscription,
     fallback: bool,
     frozen: Option<String>,
     editor: Option<Editor>,
@@ -212,23 +216,55 @@ impl WorkspacePreview {
             && !self.editing()
     }
 
+    /// 从其他视图跳转至「文档」页并定位到指定文档 ID。
+    pub(super) fn open_document_by_id(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(desk) = &mut self.desk {
+            if desk.opened.shelf.library.pages.contains_key(&id) {
+                desk.selected = Some(id.clone());
+                desk.search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                desk.display(
+                    desk.opened.shelf.library.pages.keys().cloned().collect(),
+                    false,
+                );
+                if let Some(pos) = desk.visible.iter().position(|x| x == &id) {
+                    desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+                }
+                self.set_active_view(PrimaryView::Documents, cx);
+                self.focus_if_active(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.pending_doc_id = Some(id);
+        self.open_documents(window, cx);
+    }
+
     /// 进入时只读检查本区绑定。首次使用必须经过专门的确认按钮。
-    pub(super) fn switch_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_documents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.may_switch_view() || window.has_active_dialog(cx) {
             return;
         }
-        if self.desk.is_some() {
-            self.cancel(window, cx);
-        } else if let Some(profile) = &self.session.profile {
+        if let Some(profile) = &self.session.profile {
             let entry = profile.workspace.clone();
-            self.run("核对文档根", None, window, cx, move |db| {
-                match db.inspect_vault(&entry)? {
+            self.run_read(
+                Lane::Documents,
+                "核对文档根",
+                Some(entry.key.0.to_string()),
+                window,
+                cx,
+                move |db, _| match db.inspect_vault(&entry)? {
                     VaultStatus::Proposed(plan) => {
                         Ok(Response::Ask(plan, db.document_settings(entry.key)).outcome())
                     }
                     VaultStatus::Ready(vault) => Response::open(vault),
-                }
-            });
+                },
+            );
         }
     }
 
@@ -241,6 +277,7 @@ impl WorkspacePreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _ = settings;
         let root = plan.path().display().to_string();
         let overrides = plan.overrides().join("、");
         let source = if overrides.is_empty() {
@@ -292,13 +329,11 @@ impl WorkspacePreview {
                     });
                 });
             dialog
-                .width(px(560.))
-                .title("创建独立文档根")
-                .description(format!(
-                    "{source}。将创建空目录、绑定和查询索引，不导入旧文档。"
-                ))
-                .child(shell::field(0, "即将创建", root.clone(), cx))
-                .child(shell::field(1, "需求主文件与知识目录", names.clone(), cx))
+                .width(px(520.))
+                .title("初始化文档库")
+                .description(format!("{source}，将创建空文档库与本地索引。"))
+                .child(shell::field(0, "文档库位置", root.clone(), cx))
+                .child(shell::field(1, "目录结构", names.clone(), cx))
                 .child(shell::field(
                     2,
                     "属性映射",
@@ -309,12 +344,14 @@ impl WorkspacePreview {
                     },
                     cx,
                 ))
-                .child(shell::field(
-                    3,
-                    "首次创建前可选的设置文件",
-                    settings.display().to_string(),
-                    cx,
-                ))
+                .child(
+                    div()
+                        .px_3()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("如需自定义路径或目录名，请先前往「设置 → 文档库」。"),
+                )
                 .footer(DialogFooter::new().child(cancel).child(confirm))
         });
     }
@@ -329,6 +366,9 @@ impl WorkspacePreview {
                     .await;
                 let result = cx.update(|window, cx| {
                     owner.update(cx, |view, cx| {
+                        if !view.is_active_view(PrimaryView::Documents) {
+                            return;
+                        }
                         let Some(desk) = &view.desk else { return };
                         if view.busy() || view.editing() || window.has_active_dialog(cx) {
                             return;
@@ -363,10 +403,6 @@ impl WorkspacePreview {
             Response::Archive(plan) => self.confirm_archive(*plan, window, cx),
             Response::Ask(plan, settings) => self.ask_vault(plan, settings, false, window, cx),
             Response::Open(opened) => {
-                self.mcp = None;
-                self.board = None;
-                self.git = None;
-                self.ops = None;
                 let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索本区全文"));
                 let events = cx.subscribe(&search, |view, source, event: &InputEvent, cx| {
                     if let Some(desk) = &mut view.desk
@@ -376,6 +412,8 @@ impl WorkspacePreview {
                         desk.filter(cx);
                     }
                 });
+                let panes = cx.new(|_| ResizableState::default());
+                let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
                 let mut desk = Desk {
                     code: None,
                     opened,
@@ -383,6 +421,8 @@ impl WorkspacePreview {
                     visible: vec![],
                     selected: None,
                     scroll: UniformListScrollHandle::new(),
+                    panes,
+                    _sizing: sizing,
                     fallback: false,
                     frozen: None,
                     editor: None,
@@ -391,9 +431,17 @@ impl WorkspacePreview {
                     query: None,
                 };
                 desk.filter(cx);
+                if let Some(target_id) = self.pending_doc_id.take()
+                    && desk.opened.shelf.library.pages.contains_key(&target_id)
+                {
+                    desk.selected = Some(target_id.clone());
+                    if let Some(pos) = desk.visible.iter().position(|x| x == &target_id) {
+                        desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+                    }
+                }
                 self.desk = Some(desk);
-                self.pinned = None;
-                window.focus(&self.focus, cx);
+                self.set_active_view(PrimaryView::Documents, cx);
+                self.focus_if_active(window, cx);
             }
             Response::Updated(result, saved) => {
                 let Some(desk) = &mut self.desk else { return };
@@ -459,7 +507,8 @@ impl WorkspacePreview {
         } else {
             "核对文档"
         };
-        self.run(message, None, window, cx, move |_| {
+        let dedup = Some(format!("{full}:{rebuild}"));
+        self.run_read(Lane::Documents, message, dedup, window, cx, move |_, _| {
             let result = match watch {
                 Some(watch) if !rebuild => watch.refresh(&shelf, full),
                 _ => vault.refresh(Some(&shelf), rebuild),

@@ -1,10 +1,141 @@
 //! 文档栏、正文和可停靠的本区关系。复用工作区的标题栏、列表行、空态与反馈。
 
 use super::*;
+use crate::preview::git::syntax::{Lang, highlight_line};
 use gpui_kit::component::{
     clipboard::Clipboard,
     input::{Input, Textarea},
 };
+
+/// 轻量原生 Markdown 块级渲染：标题、引用、列表、分隔线及语法高亮代码块。
+pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
+    let dark = cx.theme().is_dark();
+    let mut out = v_flex().w_full().gap_1p5();
+    let mut in_code = false;
+    let mut code_lang = Lang::Plain;
+    let mut code_buf: Vec<String> = vec![];
+    let flush_code = |out: Div, lang: Lang, buf: &mut Vec<String>| -> Div {
+        let mut blk = v_flex()
+            .w_full()
+            .p_2p5()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.45))
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_xs()
+            .line_height(px(19.));
+        for line in buf.drain(..) {
+            if lang != Lang::Plain {
+                let hl = highlight_line(lang, &line, dark);
+                blk = blk.child(
+                    div()
+                        .whitespace_normal()
+                        .child(StyledText::new(line).with_highlights(hl)),
+                );
+            } else {
+                blk = blk.child(div().whitespace_normal().child(line));
+            }
+        }
+        out.child(blk)
+    };
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if in_code {
+                out = flush_code(out, code_lang, &mut code_buf);
+                in_code = false;
+                code_lang = Lang::Plain;
+            } else {
+                let tag = rest.trim().split_whitespace().next().unwrap_or("");
+                code_lang = if tag.is_empty() {
+                    Lang::Plain
+                } else {
+                    Lang::from_path(Path::new(&format!("f.{tag}")))
+                };
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code_buf.push(line.to_owned());
+            continue;
+        }
+        if trimmed.is_empty() {
+            out = out.child(div().h(px(6.)));
+            continue;
+        }
+        if matches!(trimmed, "---" | "***" | "___") {
+            out = out.child(
+                div()
+                    .w_full()
+                    .h(px(1.))
+                    .my_1()
+                    .bg(cx.theme().border),
+            );
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let content = trimmed[hashes + 1..].to_owned();
+            let sz = match hashes {
+                1 => 20.,
+                2 => 17.,
+                3 => 15.,
+                _ => 14.,
+            };
+            out = out.child(
+                div()
+                    .mt_1p5()
+                    .text_size(px(sz))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(content),
+            );
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix("> ") {
+            out = out.child(
+                div()
+                    .pl_3()
+                    .py_1()
+                    .border_l_2()
+                    .border_color(cx.theme().primary.opacity(0.6))
+                    .bg(cx.theme().muted.opacity(0.28))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(quote.to_owned()),
+            );
+            continue;
+        }
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            out = out.child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .pl_2()
+                    .text_sm()
+                    .line_height(px(21.))
+                    .child(div().text_color(cx.theme().muted_foreground).child("•"))
+                    .child(div().flex_1().min_w_0().whitespace_normal().child(item.to_owned())),
+            );
+            continue;
+        }
+        out = out.child(
+            div()
+                .text_sm()
+                .line_height(px(22.))
+                .whitespace_normal()
+                .child(line.to_owned()),
+        );
+    }
+    if in_code && !code_buf.is_empty() {
+        out = flush_code(out, code_lang, &mut code_buf);
+    }
+    out
+}
 
 /// 同一文档类型在列表、编辑器和新建菜单使用相同的短名称。
 fn label(kind: Kind) -> &'static str {
@@ -88,9 +219,7 @@ impl WorkspacePreview {
     fn document_list(&self, desk: &Desk, cx: &Context<Self>) -> Div {
         let disabled = self.busy() || self.editing();
         let issues = &desk.opened.shelf.library.issues;
-        let mut list = shell::panel(cx)
-            .w(px(246.))
-            .flex_shrink_0()
+        let mut list = shell::pane(cx)
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(format!("文档  {}", desk.visible.len())))
@@ -163,12 +292,15 @@ impl WorkspacePreview {
                                 let focused = selected && view.focus.is_focused(window);
                                 Some(
                                     shell::row(("document", index), selected, focused, cx)
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(label(page.document.kind)),
-                                        )
+                                        .child(shell::badge(
+                                            label(page.document.kind),
+                                            if page.document.kind == Kind::Requirement {
+                                                shell::Tone::Primary
+                                            } else {
+                                                shell::Tone::Neutral
+                                            },
+                                            cx,
+                                        ))
                                         .child(shell::text(
                                             ("doc-title", index),
                                             page.document.title.clone(),
@@ -193,7 +325,7 @@ impl WorkspacePreview {
             );
         }
         list.child(
-            shell::toolbar(cx)
+            shell::footer_bar(cx)
                 .child(
                     div()
                         .flex_1()
@@ -225,8 +357,7 @@ impl WorkspacePreview {
         let new = editor.before.is_none();
         let verb = if new { "新建" } else { "编辑" };
         let busy = self.busy();
-        shell::panel(cx)
-            .flex_1()
+        shell::pane(cx)
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(format!("{verb}{}", label(editor.kind))))
@@ -306,27 +437,77 @@ impl WorkspacePreview {
                         .min_h_0()
                         .when(new, |form| {
                             form.child(
-                                h_flex().gap_2().child("文档 ID").child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&editor.id).small().disabled(busy)),
-                                ),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(52.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("文档 ID"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&editor.id).small().disabled(busy)),
+                                    ),
                             )
                         })
                         .child(
-                            h_flex().gap_2().child("标题").child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&editor.title).small().disabled(busy)),
-                            ),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(52.))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("标题"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&editor.title).small().disabled(busy)),
+                                ),
                         )
                         .child(
-                            div()
+                            h_flex()
                                 .flex_1()
                                 .min_h_0()
-                                .child(Textarea::new(&editor.body).h(relative(1.)).disabled(busy)),
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .child(
+                                            Textarea::new(&editor.body)
+                                                .h(relative(1.))
+                                                .disabled(busy),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .id("md-live-preview")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .p_3()
+                                        .overflow_y_scroll()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .bg(cx.theme().muted.opacity(0.18))
+                                        .child(render_markdown_preview(
+                                            &editor.body.read(cx).value(),
+                                            cx,
+                                        )),
+                                ),
                         ),
                 )
             })
@@ -334,7 +515,7 @@ impl WorkspacePreview {
 
     /// 阅读原文时可检查完整属性头，正文不解释为可执行内容。
     fn reader_panel(&self, desk: &Desk, cx: &Context<Self>) -> Div {
-        let panel = shell::panel(cx).flex_1();
+        let panel = shell::pane(cx);
         let Some(page) = desk.page() else {
             return panel
                 .child(shell::toolbar(cx).child(shell::title("Markdown")))
@@ -425,7 +606,12 @@ impl WorkspacePreview {
                     .min_h_0()
                     .p_4()
                     .overflow_y_scroll()
-                    .child(page.body().to_owned()),
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.))
+                            .child(render_markdown_preview(page.body(), cx)),
+                    ),
             )
     }
 
@@ -475,9 +661,7 @@ impl WorkspacePreview {
             }
             for (back, title) in [(false, "链接"), (true, "反链")] {
                 let links = library.links(key, back);
-                data = data.child(
-                    shell::toolbar(cx).child(shell::title(format!("{title}  {}", links.len()))),
-                );
+                data = data.child(shell::section_header(title, Some(links.len()), cx));
                 for (index, id) in links.into_iter().enumerate() {
                     let Some(target) = library.pages.get(&id) else {
                         continue;
@@ -502,9 +686,7 @@ impl WorkspacePreview {
                 }
             }
         }
-        shell::panel(cx)
-            .w(px(258.))
-            .flex_shrink_0()
+        shell::pane(cx)
             .child(shell::toolbar(cx).child(shell::title("属性与关系")))
             .child(data)
     }
@@ -531,17 +713,30 @@ impl WorkspacePreview {
                 .when(self.docked(window), |body| body.child(center))
                 .into_any_element();
         }
-        h_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .gap_2()
-            .child(self.document_list(desk, cx))
-            .child(center)
-            .when(self.docked(window), |body| {
-                body.child(self.document_details(desk, cx))
-            })
-            .into_any_element()
+        let docked = self.docked(window);
+        let group = h_resizable("document-columns")
+            .with_state(&desk.panes)
+            .child(
+                resizable_panel()
+                    .size(px(248.))
+                    .flex_grow_0()
+                    .size_range(px(200.)..px(420.))
+                    .child(self.document_list(desk, cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(340.)..Pixels::MAX)
+                    .child(center),
+            )
+            .child(
+                resizable_panel()
+                    .visible(docked)
+                    .size(px(262.))
+                    .flex_grow_0()
+                    .size_range(px(210.)..px(460.))
+                    .child(self.document_details(desk, cx)),
+            );
+        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
     }
 
     /// 原文查看器和冲突查看器都提供逐版完整复制。

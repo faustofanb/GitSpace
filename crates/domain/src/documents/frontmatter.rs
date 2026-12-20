@@ -213,21 +213,157 @@ fn wiki_links(
     Ok(())
 }
 
+/// 对稳定字符串计算 32 位 FNV-1a 短哈希，用于超长/重名路径的确定性去重。
+fn fnv1a_hex8(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in input.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+/// 从相对路径生成稳定、唯一且满足 `valid_id` 的文档 ID。
+fn derive_path_id(path: &Path) -> String {
+    let raw = path.with_extension("").to_string_lossy().replace('\\', "/");
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c == '/' {
+                '-'
+            } else if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.chars().count() <= 64 && valid_id(&sanitized) {
+        sanitized
+    } else {
+        let prefix: String = sanitized.chars().take(52).collect();
+        let trimmed = prefix.trim_end_matches(['-', '_']);
+        let head = if trimmed.is_empty() { "doc" } else { trimmed };
+        let digest = fnv1a_hex8(&raw);
+        let candidate = format!("{head}-{digest}");
+        if valid_id(&candidate) {
+            candidate
+        } else {
+            format!("doc-{digest}")
+        }
+    }
+}
+
+/// 从 `a__b` 形态的文件名或目录名提取 `(疑似 ID, 疑似标题)`。
+fn split_double_underscore(name: &str) -> Option<(String, String)> {
+    let (left, right) = name.split_once("__")?;
+    let is_req_id = |s: &str| {
+        valid_id(s) && s.is_ascii() && s.bytes().any(|b| b.is_ascii_digit())
+    };
+    if is_req_id(right) {
+        Some((right.to_owned(), left.to_owned()))
+    } else if is_req_id(left) {
+        Some((left.to_owned(), right.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// 从 Markdown 正文前 40 行提取首个 `# ` 一级标题。
+fn first_heading(body: &str) -> Option<String> {
+    let mut in_fence = false;
+    for line in body.lines().take(40) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let t = rest.trim();
+            if !t.is_empty() && !t.chars().any(char::is_control) {
+                return Some(t.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 宽松双链采集：保留跨工作区 UUID 拦截，但忽略不规则双链与非唯一 H1。
+fn wiki_links_relaxed(
+    body: &str,
+    workspace: WorkspaceKey,
+    refs: &mut BTreeSet<Reference>,
+) -> Result<(), String> {
+    let Ok(tree) = markdown::to_mdast(body, &ParseOptions::default()) else {
+        return Ok(());
+    };
+    let mut nodes = vec![&tree];
+    while let Some(node) = nodes.pop() {
+        if let Some(children) = node.children() {
+            nodes.extend(children);
+        }
+        if let Node::Text(text) = node {
+            for tail in text.value.split("[[").skip(1) {
+                let Some((link, _)) = tail.split_once("]]") else {
+                    continue;
+                };
+                let dest = link.split(['|', '#']).next().unwrap_or_default().trim();
+                if dest.is_empty() {
+                    continue;
+                }
+                let dest = if let Some((scope, id)) = dest.split_once("::") {
+                    if Uuid::parse_str(scope).ok() != Some(workspace.0) {
+                        return Err("禁止跨工作区双链".into());
+                    }
+                    id
+                } else {
+                    dest
+                };
+                if dest.split('/').any(|part| !super::safe_name(part)) {
+                    continue;
+                }
+                refs.insert(Reference {
+                    kind: Relation::Wiki,
+                    target: dest.trim_end_matches(".md").to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 将 Obsidian/常见中文需求状态映射为统一内部状态键。
+fn map_requirement_state(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim) else {
+        return "new".into();
+    };
+    match s.to_lowercase().as_str() {
+        "done" | "closed" | "已完成" | "完成" | "已交付" | "已结案" => "done".into(),
+        "review" | "verifying" | "验收中" | "待验收" => "review".into(),
+        "active" | "in_progress" | "进行中" | "实施中" | "开发中" => "active".into(),
+        _ => "new".into(),
+    }
+}
+
 impl Document {
-    /// 只读诊断允许查看较新版本，但仍需能唯一核对归属，不能凭文件名猜测。
+    /// 只读诊断允许查看较新版本：声明了 workspace 时必须严格匹配；普通无 workspace 文档归属当前已绑定根。
     pub fn belongs_to(workspace: WorkspaceKey, layout: &Layout, source: &str) -> bool {
-        split(source)
-            .and_then(|(yaml, _)| properties(yaml))
-            .is_ok_and(|props| {
-                props
-                    .get(layout.field("workspace"))
-                    .and_then(Value::as_str)
-                    .and_then(|key| Uuid::parse_str(key).ok())
-                    == Some(workspace.0)
-            })
+        let Ok((yaml, _)) = split(source) else {
+            return true;
+        };
+        let Ok(props) = properties(yaml) else {
+            return true;
+        };
+        match props.get(layout.field("workspace")).and_then(Value::as_str) {
+            Some(key) => Uuid::parse_str(key).ok() == Some(workspace.0),
+            None => true,
+        }
     }
 
-    /// 精确校验 schema、工作区、ID、轮次和关系。未知自定义属性不进入业务模型。
+    /// 精确校验 GitSpace 原生主记录；对普通 Obsidian/Markdown 文档执行无损兼容解析。
     pub fn parse(
         workspace: WorkspaceKey,
         layout: &Layout,
@@ -236,73 +372,179 @@ impl Document {
     ) -> Result<Self, String> {
         layout.validate()?;
         let kind = layout.kind(path).ok_or("文档路径不符合本区布局")?;
-        let (yaml, body_start) = split(source)?;
-        let props = properties(yaml)?;
-        let field = |key: &str| props.get(layout.field(key));
-        let string = |key: &str| {
-            field(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
-                .ok_or_else(|| format!("属性缺失或无效 · {key}"))
-        };
-        if field("schema_version").and_then(Value::as_u64) != Some(1) {
-            return Err("不支持此文档版本".into());
-        }
-        if Uuid::parse_str(string("workspace")?).ok() != Some(workspace.0) {
-            return Err("文档工作区不匹配，拒绝登记".into());
-        }
-        let id = string("id")?;
-        if !valid_id(id) {
-            return Err("文档 ID 格式无效".into());
-        }
-        let title = string("title")?.to_owned();
-        let (state, round) = if kind == Kind::Requirement {
-            let folder = path
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|s| s.to_str())
-                .ok_or("缺少需求目录")?;
-            if folder != format!("{id}__{}", string("slug")?) {
-                return Err("需求目录与 ID 或固定简称不符".into());
-            }
-            let round = field("round")
-                .and_then(Value::as_u64)
-                .filter(|r| *r > 0)
-                .ok_or("需求轮次无效")?;
-            (Some(string("state")?.to_owned()), Some(round))
-        } else {
-            (None, None)
-        };
-        let mut references = BTreeSet::new();
-        if let Some(value) = field("relations") {
-            let links: Vec<Link> =
-                serde_json::from_value(value.clone()).map_err(|_| "关系需要 kind 和 id")?;
-            for link in links {
-                if link.workspace.is_some_and(|k| k != workspace.0) || !valid_id(&link.id) {
-                    return Err("跨区或无效的需求关系".into());
+        let parsed_fm = split(source).and_then(|(yaml, body_start)| {
+            properties(yaml).map(|props| (props, body_start))
+        });
+
+        if let Ok((ref props, body_start)) = parsed_fm {
+            let field = |key: &str| props.get(layout.field(key));
+            let is_native = field("schema_version").is_some()
+                && field("workspace").is_some()
+                && field("id").is_some();
+            if is_native {
+                let string = |key: &str| {
+                    field(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+                        .ok_or_else(|| format!("属性缺失或无效 · {key}"))
+                };
+                if field("schema_version").and_then(Value::as_u64) != Some(1) {
+                    return Err("不支持此文档版本".into());
                 }
-                references.insert(Reference {
-                    kind: link.kind,
-                    target: link.id,
+                if Uuid::parse_str(string("workspace")?).ok() != Some(workspace.0) {
+                    return Err("文档工作区不匹配，拒绝登记".into());
+                }
+                let id = string("id")?;
+                if !valid_id(id) {
+                    return Err("文档 ID 格式无效".into());
+                }
+                let title = string("title")?.to_owned();
+                let (state, round) = if kind == Kind::Requirement {
+                    let folder = path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|s| s.to_str())
+                        .ok_or("缺少需求目录")?;
+                    if folder != format!("{id}__{}", string("slug")?) {
+                        return Err("需求目录与 ID 或固定简称不符".into());
+                    }
+                    let round = field("round")
+                        .and_then(Value::as_u64)
+                        .filter(|r| *r > 0)
+                        .ok_or("需求轮次无效")?;
+                    (Some(string("state")?.to_owned()), Some(round))
+                } else {
+                    (None, None)
+                };
+                let mut references = BTreeSet::new();
+                if let Some(value) = field("relations") {
+                    let links: Vec<Link> =
+                        serde_json::from_value(value.clone()).map_err(|_| "关系需要 kind 和 id")?;
+                    for link in links {
+                        if link.workspace.is_some_and(|k| k != workspace.0) || !valid_id(&link.id) {
+                            return Err("跨区或无效的需求关系".into());
+                        }
+                        references.insert(Reference {
+                            kind: link.kind,
+                            target: link.id,
+                        });
+                    }
+                }
+                wiki_links(&source[body_start..], workspace, &mut references)?;
+                if references.iter().any(|r| r.target == id) {
+                    return Err("文档不能关联自身".into());
+                }
+                return Ok(Self {
+                    project: super::Project::parse(props, layout, kind)?,
+                    key: DocKey {
+                        workspace,
+                        id: id.into(),
+                    },
+                    kind,
+                    title,
+                    state,
+                    acceptance: field("acceptance")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    round,
+                    references,
+                    body_start,
                 });
             }
         }
-        wiki_links(&source[body_start..], workspace, &mut references)?;
-        if references.iter().any(|r| r.target == id) {
-            return Err("文档不能关联自身".into());
+
+        // 兼容分支：普通 Obsidian / Markdown 文档（保留跨区 UUID 校验）。
+        let (props, body_start) = match parsed_fm {
+            Ok((p, start)) => (Some(p), start),
+            Err(_) => (
+                None,
+                if source.starts_with('\u{feff}') {
+                    '\u{feff}'.len_utf8()
+                } else {
+                    0
+                },
+            ),
+        };
+        if let Some(p) = &props
+            && let Some(ws) = p.get(layout.field("workspace")).and_then(Value::as_str)
+            && Uuid::parse_str(ws).ok() != Some(workspace.0)
+        {
+            return Err("文档工作区不匹配，拒绝登记".into());
         }
+        let str_prop = |keys: &[&str]| -> Option<String> {
+            let p = props.as_ref()?;
+            for k in keys {
+                if let Some(v) = p
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                {
+                    return Some(v.to_owned());
+                }
+            }
+            None
+        };
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("doc")
+            .to_owned();
+        let parent_name = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .map(str::to_owned);
+        let pair_from_file = if kind == Kind::Requirement {
+            split_double_underscore(&stem)
+        } else {
+            None
+        };
+        let pair_from_parent = if kind == Kind::Requirement {
+            parent_name
+                .as_deref()
+                .and_then(split_double_underscore)
+        } else {
+            None
+        };
+        let pair = pair_from_file.or(pair_from_parent);
+
+        let id = str_prop(&[layout.field("id"), "id", "需求编号"])
+            .filter(|s| valid_id(s))
+            .or_else(|| pair.as_ref().map(|(i, _)| i.clone()))
+            .unwrap_or_else(|| derive_path_id(path));
+
+        let title = str_prop(&[layout.field("title"), "title", "需求简称", "标题"])
+            .or_else(|| first_heading(&source[body_start..]))
+            .or_else(|| pair.as_ref().map(|(_, t)| t.clone()).filter(|t| !t.is_empty()))
+            .unwrap_or_else(|| match (kind, parent_name.as_deref()) {
+                (Kind::Knowledge, Some(p)) if !p.is_empty() => format!("{p} · {stem}"),
+                _ => stem.clone(),
+            });
+
+        let (state, round) = if kind == Kind::Requirement {
+            let st = map_requirement_state(
+                str_prop(&[layout.field("state"), "state", "需求状态", "status"]).as_deref(),
+            );
+            (Some(st), Some(1))
+        } else {
+            (None, None)
+        };
+
+        let mut references = BTreeSet::new();
+        wiki_links_relaxed(&source[body_start..], workspace, &mut references)?;
+        references.remove(&Reference {
+            kind: Relation::Wiki,
+            target: id.clone(),
+        });
+
         Ok(Self {
-            project: super::Project::parse(&props, layout, kind)?,
-            key: DocKey {
-                workspace,
-                id: id.into(),
-            },
+            project: None,
+            key: DocKey { workspace, id },
             kind,
             title,
             state,
-            acceptance: field("acceptance")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            acceptance: str_prop(&[layout.field("acceptance"), "acceptance"]),
             round,
             references,
             body_start,

@@ -9,7 +9,42 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// 供 CI/CD 与运维命令选取的检出项（主检出或有效关联工作树）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckoutOption {
+    /// 面向界面展示的简短标签。
+    pub label: String,
+    /// 检出目录绝对路径。
+    pub path: PathBuf,
+    /// 当前分支名或游离提交简称。
+    pub branch: String,
+    /// 是否为主检出目录。
+    pub is_primary: bool,
+}
+
 impl LocalWorkspace {
+    /// 单仓原始比较与 Git 补丁共用未跟踪文件的读取上限和路径规则。
+    pub(crate) fn check_preview_path(root: &Path, change: &Change) -> io::Result<()> {
+        if change.side == Side::New {
+            if !work_path(&change.path) {
+                return Err(io::Error::other("文件路径越界"));
+            }
+            let file = root.join(&change.path);
+            let meta = file.symlink_metadata()?;
+            if !meta.is_file() || file.canonicalize()? != file || meta.len() > 8 * 1024 * 1024 {
+                return Err(io::Error::other("未跟踪文件超出 8 MiB 或不是仓内普通文件"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(io::Error::other("文件有其他硬链接"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// 查询不得接受单纯的路径字符串、旧工作区的选择或被替换的 .git 目录。
     pub(crate) fn checkout_root(&self, checkout: &CheckoutIdentity) -> io::Result<PathBuf> {
         self.check_cancelled()?;
@@ -28,7 +63,10 @@ impl LocalWorkspace {
                 .iter()
                 .find(|r| r.repo == checkout.repo)
                 .ok_or_else(|| io::Error::other("当前检出位置未在本区登记"))?;
-            return self.bound_root(primary, checkout);
+            if let Ok(root) = self.bound_root(primary, checkout) {
+                return Ok(root);
+            }
+            return self.linked_worktree_root(primary, checkout);
         }
         let path = entry.root.path.join(&checkout.relative_path);
         let root = path.canonicalize()?;
@@ -46,6 +84,243 @@ impl LocalWorkspace {
             return Err(io::Error::other("仓或公共目录身份不符，请核对原位置"));
         }
         Ok(root)
+    }
+
+    /// 快速列出指定主检出及其全部有效关联工作树，供运维命令按仓/树联动执行。
+    pub fn repo_checkouts(&self, co: &CheckoutIdentity) -> io::Result<Vec<(String, PathBuf)>> {
+        let root = self.checkout_root(co)?;
+        let label = |h: &gitspace_domain::Head| match h {
+            gitspace_domain::Head::Branch(name) => name.clone(),
+            gitspace_domain::Head::Detached(oid) => format!("游离 {}", &oid[..oid.len().min(8)]),
+        };
+        let Ok(snap) = gitspace_git::inspect(&root) else {
+            return Ok(vec![(co.relative_path.display().to_string(), root)]);
+        };
+        let mut out = vec![(format!("主检出 · {}", label(&snap.head)), snap.main)];
+        for wt in snap.occupied {
+            if wt.prunable {
+                continue;
+            }
+            let head = wt
+                .head
+                .as_ref()
+                .map(label)
+                .unwrap_or_else(|| "未知引用".into());
+            out.push((format!("工作树 · {head}"), wt.path));
+        }
+        Ok(out)
+    }
+
+    /// 列出指定仓库的主检出及全部有效关联工作树（带分支名和主检出标记）。
+    pub fn repo_checkout_options(
+        &self,
+        co: &CheckoutIdentity,
+    ) -> io::Result<Vec<CheckoutOption>> {
+        let root = self.checkout_root(co)?;
+        let branch_name = |h: &gitspace_domain::Head| match h {
+            gitspace_domain::Head::Branch(name) => name.clone(),
+            gitspace_domain::Head::Detached(oid) => format!("游离 {}", &oid[..oid.len().min(8)]),
+        };
+        let Ok(snap) = gitspace_git::inspect(&root) else {
+            return Ok(vec![CheckoutOption {
+                label: co.relative_path.display().to_string(),
+                path: root,
+                branch: "未知引用".into(),
+                is_primary: true,
+            }]);
+        };
+        let primary_branch = branch_name(&snap.head);
+        let mut out = vec![CheckoutOption {
+            label: format!("主检出 · {primary_branch}"),
+            path: snap.main,
+            branch: primary_branch,
+            is_primary: true,
+        }];
+        for wt in snap.occupied {
+            if wt.prunable {
+                continue;
+            }
+            let br = wt
+                .head
+                .as_ref()
+                .map(branch_name)
+                .unwrap_or_else(|| "未知引用".into());
+            out.push(CheckoutOption {
+                label: format!("工作树 · {br}"),
+                path: wt.path,
+                branch: br,
+                is_primary: false,
+            });
+        }
+        Ok(out)
+    }
+
+    /// 读取指定已登记仓库的本地分支清单（`refs/heads/*`）。
+    pub fn repo_local_branches(&self, co: &CheckoutIdentity) -> io::Result<Vec<String>> {
+        let root = self.checkout_root(co)?;
+        gitspace_git::local_branches(&root)
+    }
+
+    /// 按已载入的完整对象分批查询，避免超出命令行长度，切区和文件身份变化会使结果失效。
+    pub fn search_history(
+        &self,
+        h: &History,
+        mode: HistorySearch,
+        term: &str,
+    ) -> io::Result<std::collections::BTreeSet<Oid>> {
+        self.with_checkout(&h.checkout, |root| {
+            let mut matches = std::collections::BTreeSet::new();
+            for batch in h.commits.chunks(200) {
+                self.check_cancelled()?;
+                matches.extend(history::search_loaded_cancellable(
+                    root,
+                    batch,
+                    mode,
+                    term,
+                    Some(&self.cancel),
+                )?);
+            }
+            Ok(matches)
+        })
+    }
+
+    /// 仅对当前快照能定位的已提交版本提供逐行来源，不向工作文件套用旧作者。
+    pub fn line_origins(&self, h: &History, file: &Change) -> io::Result<Vec<LineOrigin>> {
+        let Side::Commit { oid, .. } = &file.side else {
+            return Err(io::Error::other("仅已提交版本可以查看行来源"));
+        };
+        Self::check_version(h, oid)?;
+        self.with_checkout(&h.checkout, |root| {
+            history::origins_cancellable(root, oid, &file.path, Some(&self.cancel))
+        })
+    }
+
+    /// 校验同一物理仓下已注册的外部关联工作树（只读浏览）。
+    fn linked_worktree_root(
+        &self,
+        primary: &CheckoutIdentity,
+        checkout: &CheckoutIdentity,
+    ) -> io::Result<PathBuf> {
+        let worktrees_dir = primary.repo.common.path.join("worktrees");
+        if !checkout.git_dir.starts_with(&worktrees_dir) {
+            return Err(io::Error::other("工作树控制目录不属于当前物理仓"));
+        }
+        let gitdir_file = checkout.git_dir.join("gitdir");
+        let raw = std::fs::read_to_string(&gitdir_file)
+            .map_err(|_| io::Error::other("无法读取工作树指向，请确认原目录是否在线"))?;
+        let dot_git = PathBuf::from(raw.trim());
+        let root_candidate = dot_git
+            .parent()
+            .ok_or_else(|| io::Error::other("工作树路径无效"))?;
+        let root = root_candidate
+            .canonicalize()
+            .map_err(|_| io::Error::other("工作树目录不存在或已离线"))?;
+        let (common_dir, git_dir) = gitspace_git::inspect_linked(&root)?;
+        if identity(&common_dir)? != primary.repo.common || git_dir != checkout.git_dir {
+            return Err(io::Error::other("工作树身份与原物理仓不符"));
+        }
+        Ok(root)
+    }
+
+    /// 将工作树实际磁盘路径解析并校验为同一物理仓下的只读检出身份。
+    pub fn resolve_worktree(
+        &self,
+        primary: &CheckoutIdentity,
+        worktree_path: &Path,
+    ) -> io::Result<CheckoutIdentity> {
+        self.check_cancelled()?;
+        let key = primary.repo.workspace;
+        if self.catalog.active != Some(key) || self.registry.load()? != self.catalog {
+            return Err(io::Error::other("工作区已变化，请重新加载登记"));
+        }
+        let entry = self.catalog.find(key)?;
+        let root = worktree_path
+            .canonicalize()
+            .map_err(|_| io::Error::other("工作树目录不存在或已离线"))?;
+        let (common_dir, git_dir) = gitspace_git::inspect_linked(&root)?;
+        if identity(&common_dir)? != primary.repo.common {
+            return Err(io::Error::other("该工作树不属于当前物理仓库"));
+        }
+        let relative_path = root
+            .strip_prefix(&entry.root.path)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| root.clone());
+        Ok(CheckoutIdentity {
+            repo: primary.repo.clone(),
+            relative_path,
+            git_dir,
+        })
+    }
+
+    /// 列出指定提交或当前检出的全部仓内相对路径。
+    pub fn repo_files(
+        &self,
+        checkout: &CheckoutIdentity,
+        oid: Option<&Oid>,
+    ) -> io::Result<Vec<PathBuf>> {
+        self.with_checkout(checkout, |root| {
+            history::list_files_cancellable(root, oid, Some(&self.cancel))
+        })
+    }
+
+    /// 只读读取指定提交或工作区的单个仓内普通文件（上限 512 KiB）。
+    pub fn read_repo_file(
+        &self,
+        checkout: &CheckoutIdentity,
+        oid: Option<&Oid>,
+        path: &Path,
+    ) -> io::Result<gitspace_git::history::RepoFilePreview> {
+        self.with_checkout(checkout, |root| {
+            history::read_file_cancellable(root, oid, path, Some(&self.cancel))
+        })
+    }
+
+    /// 增量分页加载后续拓扑提交，不重读引用、状态或前序已载入记录。
+    pub fn history_page(
+        &self,
+        h: &History,
+        tips: &[Oid],
+        skip: usize,
+        limit: usize,
+    ) -> io::Result<(Vec<Commit>, bool)> {
+        self.with_checkout(&h.checkout, |root| {
+            history::read_page_cancellable(
+                root,
+                &h.checkout,
+                tips,
+                h.oid.as_ref(),
+                skip,
+                limit,
+                Some(&self.cancel),
+            )
+        })
+    }
+
+    /// 文件和提交图使用同一组可见的端点。
+    fn check_version(h: &History, id: &Oid) -> io::Result<()> {
+        if !h.commits.iter().any(|c| &c.oid == id)
+            && !h.refs.iter().any(|r| r.commit.as_ref() == Some(id))
+            && h.oid.as_ref() != Some(id)
+        {
+            return Err(io::Error::other("对象已不在当前快照"));
+        }
+        Ok(())
+    }
+
+    /// 两端只接受本次检出历史中可见的完整对象。允许无亲缘关系的跨分支对比。
+    pub fn compare_commits(&self, h: &History, left: &Oid, right: &Oid) -> io::Result<Vec<Change>> {
+        Self::check_version(h, left)?;
+        Self::check_version(h, right)?;
+        self.with_checkout(&h.checkout, |root| {
+            history::range_cancellable(
+                root,
+                Side::Commit {
+                    parent: Some(left.clone()),
+                    oid: right.clone(),
+                },
+                Some(&self.cancel),
+            )
+        })
     }
 
     /// 磁盘或登记在读取期间切换时不返回旧快照。
@@ -71,7 +346,18 @@ impl HistoryReader for LocalWorkspace {
         start: Option<&Oid>,
         limit: usize,
     ) -> io::Result<History> {
-        self.with_checkout(checkout, |root| history::read(root, checkout, start, limit))
+        self.history_tips(checkout, start.map_or(&[], std::slice::from_ref), limit)
+    }
+    /// 沿用登记身份和目录前后复验，一次读取所有可见分支。
+    fn history_tips(
+        &self,
+        checkout: &CheckoutIdentity,
+        tips: &[Oid],
+        limit: usize,
+    ) -> io::Result<History> {
+        self.with_checkout(checkout, |root| {
+            history::read_tips_cancellable(root, checkout, tips, limit, Some(&self.cancel))
+        })
     }
     /// 比较所选提交与其真实父节点。
     fn changed(
@@ -80,29 +366,15 @@ impl HistoryReader for LocalWorkspace {
         commit: &Commit,
         parent: usize,
     ) -> io::Result<Vec<Change>> {
-        self.with_checkout(checkout, |root| history::changed(root, commit, parent))
+        self.with_checkout(checkout, |root| {
+            history::changed_cancellable(root, commit, parent, Some(&self.cancel))
+        })
     }
     /// 未跟踪文件只读本仓普通文件，禁止目录、链接、管道及跨路径别名。
     fn diff(&self, checkout: &CheckoutIdentity, change: &Change) -> io::Result<Vec<u8>> {
         self.with_checkout(checkout, |root| {
-            if change.side == Side::New {
-                if !work_path(&change.path) {
-                    return Err(io::Error::other("文件路径越界"));
-                }
-                let file = root.join(&change.path);
-                let meta = file.symlink_metadata()?;
-                if !meta.is_file() || file.canonicalize()? != file || meta.len() > 8 * 1024 * 1024 {
-                    return Err(io::Error::other("未跟踪文件超出 8 MiB 或不是仓内普通文件"));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if meta.nlink() != 1 {
-                        return Err(io::Error::other("文件有其他硬链接"));
-                    }
-                }
-            }
-            history::diff(root, change)
+            Self::check_preview_path(root, change)?;
+            history::diff_cancellable(root, change, Some(&self.cancel))
         })
     }
     /// 不把 Git 的失败解释为未合入。

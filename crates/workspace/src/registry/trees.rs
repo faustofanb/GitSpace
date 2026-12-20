@@ -285,7 +285,7 @@ impl LocalWorkspace {
                     return Err(io::Error::other("人工验收中，初始化与安装已暂停"));
                 }
                 let _resource = self.registry.heavy()?;
-                let result = run::execute(&cwd, &data.root, args, &self.cancelled)?;
+                let result = run::execute(&cwd, &data.root, args, self.cancel.flag())?;
                 if !result.state.passed() {
                     return Err(io::Error::other(result.state.label()));
                 }

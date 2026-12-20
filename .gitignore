@@ -13,3 +13,6 @@
 .DS_Store
 .env
 .env.*
+
+/.gitspace-vault/
+/.gitspace-v2/

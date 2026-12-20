@@ -1,6 +1,7 @@
 //! 首页的配置预览。沿用窗口的请求序号、取消、焦点、停靠栏和确认方式。
 
 use super::*;
+use gpui_kit::component::tooltip::Tooltip;
 use gitspace_application::policy::{PlanSnapshot, confirm_policy, preview_policy};
 use gitspace_domain::{
     Head,
@@ -13,6 +14,8 @@ pub(super) struct PolicyPage {
     pub(super) plan: PolicyPlan,
     selected: usize,
     scroll: UniformListScrollHandle,
+    only_overrides: bool,
+    collapsed: BTreeSet<&'static str>,
 }
 
 impl PolicyPage {
@@ -27,6 +30,8 @@ impl PolicyPage {
         let pack = match self.plan.pack() {
             Pack::General => "通用",
             Pack::Fixed => "固定模板",
+            Pack::GitFlow => "Git Flow",
+            Pack::TrunkBased => "主干开发",
         };
         let message = if conflicts > 0 {
             format!("{conflicts} 仓存在冲突，请查看来源")
@@ -40,7 +45,7 @@ impl PolicyPage {
         } else {
             "与当前版本一致，无需启用".into()
         };
-        format!("{pack} v1   ·   {message}   ·   ⌘R 重新预览")
+        format!("{pack}预设   ·   {message}   ·   ⌘R 刷新")
     }
 }
 
@@ -52,19 +57,21 @@ impl WorkspacePreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(db) = &self.registry else { return };
+        let Ok(db) = self.workspace_db() else { return };
         let catalog = self.session.catalog.clone();
-        let reader = LocalWorkspace::new(db.clone(), catalog.clone());
-        self.run(
+        self.run_read(
+            Lane::Policy,
             "核对本区策略",
-            Some(reader.clone()),
+            Some(format!("{source:?}")),
             window,
             cx,
-            move |db| {
+            move |db, cancel| {
+                let reader = LocalWorkspace::with_cancel(db.clone(), catalog.clone(), cancel);
                 preview_policy(&db, &reader, &catalog, source)
                     .map(|plan| Outcome::Policy(Box::new(plan)))
             },
         );
+        let _ = db;
     }
 
     /// 在同一工作区切换生效值和草稿时保持仓选择。
@@ -84,15 +91,17 @@ impl WorkspacePreview {
                     .position(|r| r.checkout == row.checkout)
             })
             .unwrap_or(0);
-        let scroll = self
+        let (scroll, only_overrides, collapsed) = self
             .policy
             .take()
-            .map(|page| page.scroll)
-            .unwrap_or_default();
+            .map(|page| (page.scroll, page.only_overrides, page.collapsed))
+            .unwrap_or_else(|| (UniformListScrollHandle::default(), false, BTreeSet::from(["tech"])));
         self.policy = Some(PolicyPage {
             plan,
             selected,
             scroll,
+            only_overrides,
+            collapsed,
         });
         window.focus(&self.focus, cx);
     }
@@ -192,31 +201,99 @@ impl WorkspacePreview {
             )
             .child(list);
         if let (Ok(db), Some(key)) = (&self.registry, self.session.catalog.active) {
-            panel = panel.child(shell::field(
-                0,
-                "策略草稿 · 编辑后重新预览",
-                db.policy_path(key).display().to_string(),
-                cx,
-            ));
+            let draft_path = db.policy_path(key).display().to_string();
+            panel = panel.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .h(px(36.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.24))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("可在设置页可视化编辑或套用场景预设，保存后点击「预览草稿」核对生效。"),
+                    )
+                    .child(
+                        Button::new("policy-open-settings")
+                            .xsmall()
+                            .outline()
+                            .icon(shell::icon("settings").size(px(12.)))
+                            .label("前往设置")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.open_settings_section(
+                                    settings::SettingsSection::Workspace,
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("policy-copy-path")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("copy").size(px(12.)))
+                            .tooltip("复制策略草稿路径")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    draft_path.clone(),
+                                ));
+                            }),
+                    ),
+            );
         }
         let mut body = h_flex().flex_1().min_w_0().h_full().gap_2().child(panel);
         if self.docked(window)
             && let Some(row) = plan.repositories().get(page.selected)
         {
             let width = if window.viewport_size().width < px(1100.) {
-                310.
+                340.
             } else {
-                392.
+                440.
             };
             body = body.child(
                 shell::panel(cx)
                     .w(px(width))
                     .flex_shrink_0()
-                    .child(shell::toolbar(cx).child(shell::title(format!(
-                        "策略来源   ·   {}",
-                        row.checkout.relative_path.display()
-                    ))))
-                    .child(details(&page.plan, page.selected, row, cx)),
+                    .child(
+                        shell::toolbar(cx)
+                            .child(shell::title(format!(
+                                "策略详情 · {}",
+                                row.checkout.relative_path.display()
+                            )))
+                            .child(div().flex_1())
+                            .child(
+                                shell::segmented_wrap(cx)
+                                    .child(
+                                        shell::segmented_item("pol-filter-ov", page.only_overrides, cx)
+                                            .child("重点与覆写")
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                if let Some(p) = &mut v.policy {
+                                                    p.only_overrides = true;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        shell::segmented_item("pol-filter-all", !page.only_overrides, cx)
+                                            .child("全部配置")
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                if let Some(p) = &mut v.policy {
+                                                    p.only_overrides = false;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(self.policy_details(page, row, cx)),
             );
         }
         body.into_any_element()
@@ -272,6 +349,327 @@ impl WorkspacePreview {
                 cx.notify();
             })),
         )
+    }
+
+    /// 将单个字段归类并翻译为精炼中文名称，便于分组卡片高密度阅读。
+    fn policy_details(
+        &self,
+        page: &PolicyPage,
+        row: &PlanSnapshot,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let plan = &page.plan;
+        let ver_label = plan
+            .version()
+            .map(|id| {
+                let s = id.to_string();
+                if s.len() > 8 {
+                    format!("版本 {}", &s[..8])
+                } else {
+                    format!("版本 {s}")
+                }
+            })
+            .unwrap_or_else(|| "内置预设".into());
+        let mut container = v_flex()
+            .id(("policy-details", page.selected))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_2p5();
+
+        // 顶部紧凑结论卡
+        let mut top_card = v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.24))
+            .p_2p5()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(shell::badge(ver_label, shell::Tone::Primary, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(summary(row)),
+                    ),
+            );
+        if let Some(template) = &row.proposed.template
+            && let Placement::FixedTree(path) = &template.placement
+        {
+            top_card = top_card.child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("模板树：{}", path.display())),
+            );
+        }
+        if let Some(argv) = &row.proposed.installer {
+            top_card = top_card.child(
+                div()
+                    .text_xs()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("安装命令：{}", argv.join(" "))),
+            );
+        }
+        for msg in &row.proposed.pending {
+            top_card = top_card.child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .text_xs()
+                    .text_color(cx.theme().warning)
+                    .child(shell::icon("triangle-alert").size(px(12.)))
+                    .child(div().flex_1().min_w_0().child(msg.clone())),
+            );
+        }
+        container = container.child(top_card);
+
+        // 将字段按 5 个业务分组归类
+        let group_order = [
+            ("branch", "分支与工作树挂载"),
+            ("tool", "工具链与打开方式"),
+            ("delivery", "交付与提交规范"),
+            ("ops", "运维与 CI/CD"),
+            ("mcp", "MCP 与权限上限"),
+        ];
+        let mut grouped: std::collections::BTreeMap<&'static str, Vec<(&String, Option<&Resolution>, Option<&Resolution>)>> =
+            std::collections::BTreeMap::new();
+        let keys: BTreeSet<&String> = row
+            .active
+            .fields
+            .keys()
+            .chain(row.proposed.fields.keys())
+            .collect();
+        for key in keys {
+            let old = row.active.fields.get(key);
+            let next = row.proposed.fields.get(key);
+            let changed = old != next;
+            let (grp, _) = policy_field_meta(key);
+            let is_override = next.is_some_and(|r| {
+                r.conflict.is_some()
+                    || r.disabled
+                    || r.trace.iter().any(|t| {
+                        t.starts_with("仓库")
+                            || t.starts_with("工作区")
+                            || t.starts_with("需求")
+                            || t.starts_with("预设覆写")
+                    })
+            });
+            if page.only_overrides && !changed && !is_override {
+                continue;
+            }
+            grouped.entry(grp).or_default().push((key, old, next));
+        }
+
+        let mut shown_any = false;
+        for (gid, gtitle) in group_order {
+            let Some(items) = grouped.get(gid) else {
+                continue;
+            };
+            if items.is_empty() {
+                continue;
+            }
+            shown_any = true;
+            let folded = page.collapsed.contains(gid);
+            let mut card = v_flex()
+                .w_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("pol-grp-{gid}")))
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(cx.theme().muted.opacity(0.32))
+                        .when(!folded, |el| {
+                            el.border_b_1().border_color(cx.theme().border.opacity(0.7))
+                        })
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .child(
+                            shell::icon(if folded {
+                                "chevron-right"
+                            } else {
+                                "chevron-down"
+                            })
+                            .size(px(12.))
+                            .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(gtitle),
+                        )
+                        .child(shell::count_badge(items.len(), cx))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(p) = &mut v.policy {
+                                if !p.collapsed.remove(gid) {
+                                    p.collapsed.insert(gid);
+                                }
+                                cx.notify();
+                            }
+                        })),
+                );
+            if !folded {
+                for (ri, (key, old, next)) in items.iter().enumerate() {
+                    let (_, label) = policy_field_meta(key);
+                    let changed = old != next;
+                    let (src_label, src_tone) = source_badge(*next);
+                    let val_text = if let Some(field) = next {
+                        let cur = value(field);
+                        if changed
+                            && let Some(prev) = old
+                        {
+                            format!("{} → {cur}", short_value(&value(prev)))
+                        } else {
+                            short_value(&cur)
+                        }
+                    } else {
+                        "恢复继承".into()
+                    };
+                    let tip_text = format!(
+                        "{label}（{key}）\n生效值：{}\n来源：{}",
+                        next.map(value).unwrap_or_else(|| "恢复继承".into()),
+                        next.map(|f| {
+                            if f.trace.is_empty() {
+                                "内置默认".into()
+                            } else {
+                                f.trace.join("\n")
+                            }
+                        })
+                        .unwrap_or_default()
+                    );
+                    card = card.child(
+                        h_flex()
+                            .id(SharedString::from(format!("pol-item-{gid}-{ri}")))
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .when(ri > 0, |el| {
+                                el.border_t_1().border_color(cx.theme().border.opacity(0.45))
+                            })
+                            .when(changed, |el| el.bg(cx.theme().primary.opacity(0.05)))
+                            .tooltip(move |w, cx| Tooltip::new(tip_text.clone()).build(w, cx))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(label),
+                            )
+                            .child(shell::badge(src_label, src_tone, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(11.))
+                                    .text_color(if next.is_some_and(|r| r.conflict.is_some()) {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .child(val_text),
+                            ),
+                    );
+                }
+            }
+            container = container.child(card);
+        }
+        if !shown_any {
+            container = container.child(shell::empty(
+                "sliders-horizontal",
+                if page.only_overrides {
+                    "暂无覆写或变更项"
+                } else {
+                    "暂无策略项"
+                },
+                "可切换上方「全部配置」查看内置默认值，或前往设置一键套用场景预设。",
+                cx,
+            ));
+        }
+
+        // 底部默认折叠「技术核验摘要」
+        let tech_folded = page.collapsed.contains("tech");
+        let mut tech_card = v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .id("pol-grp-tech")
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(cx.theme().muted.opacity(0.28))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .child(
+                        shell::icon(if tech_folded {
+                            "chevron-right"
+                        } else {
+                            "chevron-down"
+                        })
+                        .size(px(12.))
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("技术核验摘要"),
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(p) = &mut v.policy {
+                            if !p.collapsed.remove("tech") {
+                                p.collapsed.insert("tech");
+                            }
+                            cx.notify();
+                        }
+                    })),
+            );
+        if !tech_folded {
+            for (i, (k, val)) in [
+                ("当前提交", row.oid.clone().unwrap_or_else(|| "尚无提交".into())),
+                ("输入摘要", row.inputs.0.clone()),
+                ("配置摘要", row.config.0.clone()),
+                ("计划摘要", plan.digest().0.clone()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                tech_card = tech_card.child(shell::field(i + 1, k, val, cx));
+            }
+        }
+        container.child(tech_card).into_any_element()
     }
 
     /// 不绑定默认确认。只从对话框专用按钮消费原始预览，过期请求拒绝复用。
@@ -377,75 +775,261 @@ fn value(field: &Resolution) -> String {
     field.values.join("、")
 }
 
-/// 逐项展示原值、候选、提供方退让及权限来源。
+/// 将字段键归入 5 大业务分组并映射为精炼中文名。
+fn policy_field_meta(key: &str) -> (&'static str, String) {
+    match key {
+        "template.placement" => ("branch", "模板挂载方式".into()),
+        "template.path" => ("branch", "固定模板路径".into()),
+        "sync.when" => ("branch", "模板同步时机".into()),
+        "sync.method" => ("branch", "模板同步方式".into()),
+        "task.path" => ("branch", "任务树路径".into()),
+        "task.branch" => ("branch", "任务分支模板".into()),
+        "init.copy" => ("branch", "初始化复制文件".into()),
+        "init.link" => ("branch", "初始化软链文件".into()),
+        "init.command" => ("branch", "初始化命令".into()),
+        "workflow.mode" => ("branch", "工作流模式".into()),
+        "workflow.skip" => ("branch", "允许跳过步骤".into()),
+        "installer" => ("tool", "依赖安装器".into()),
+        "open.editor" => ("tool", "默认编辑器".into()),
+        "open.terminal" => ("tool", "默认终端".into()),
+        "open.apps" => ("tool", "自定义打开软件".into()),
+        "delivery.requires" => ("delivery", "交付前置要求".into()),
+        "delivery.environment" => ("delivery", "目标环境".into()),
+        "delivery.targets" => ("delivery", "发布目标线".into()),
+        "delivery.tests" => ("delivery", "测试轨道识别".into()),
+        "delivery.private" => ("delivery", "私密文件排除".into()),
+        "delivery.test_type" => ("delivery", "测试提交类型".into()),
+        "delivery.test_body" => ("delivery", "测试提交标识".into()),
+        "delivery.business" => ("delivery", "业务提交模板".into()),
+        "delivery.validation" => ("delivery", "验收校验模式".into()),
+        "delivery.cleanup" => ("delivery", "结案清理策略".into()),
+        "delivery.commit" => ("delivery", "提交责任人".into()),
+        "permissions" => ("mcp", "能力权限上限".into()),
+        "git.actions" => ("mcp", "单仓 Git 动作".into()),
+        "mcp.audit_days" => ("mcp", "审计保留天数".into()),
+        "mcp.tools" => ("mcp", "允许的 MCP 工具".into()),
+        "mcp.timeout_minutes" => ("mcp", "MCP 会话超时".into()),
+        "mcp.prompt" => ("mcp", "工作区提示词".into()),
+        "review.snapshot_bytes" => ("mcp", "审阅快照上限".into()),
+        "cicd.build" => ("ops", "构建命令".into()),
+        "cicd.artifact" => ("ops", "主产物路径".into()),
+        "cicd.extra_build" => ("ops", "附属构建命令".into()),
+        "cicd.extra_artifact" => ("ops", "附属产物路径".into()),
+        "cicd.extra_requires_primary" => ("ops", "附属联动主产物".into()),
+        "cicd.deploy" => ("ops", "发布命令覆写".into()),
+        "cicd.target" => ("ops", "发布目标标识".into()),
+        "cicd.workers" => ("ops", "构建线程数".into()),
+        "cicd.node_heap_mb" => ("ops", "Node 堆上限".into()),
+        other => {
+            if let Some(id) = other.strip_prefix("role.") {
+                ("branch", format!("分支角色 · {id}"))
+            } else if let Some(id) = other.strip_prefix("base.") {
+                ("branch", format!("派生基线 · {id}"))
+            } else if let Some(id) = other.strip_prefix("branch.pattern.") {
+                ("branch", format!("分支规则 · {id}"))
+            } else if let Some(id) = other.strip_prefix("tool.") {
+                ("tool", format!("工具链 · {id}"))
+            } else if let Some(id) = other.strip_prefix("job.") {
+                ("ops", format!("构建任务 · {id}"))
+            } else if let Some(id) = other.strip_prefix("needs.") {
+                ("ops", format!("任务依赖 · {id}"))
+            } else if let Some(id) = other.strip_prefix("service.") {
+                ("ops", format!("本地服务 · {id}"))
+            } else if let Some(id) = other.strip_prefix("port.") {
+                ("ops", format!("服务端口 · {id}"))
+            } else if let Some(id) = other.strip_prefix("probe.") {
+                ("ops", format!("就绪探针 · {id}"))
+            } else if let Some(id) = other.strip_prefix("endpoint.") {
+                ("ops", format!("端点注入 · {id}"))
+            } else if let Some(id) = other.strip_prefix("terminal.") {
+                ("ops", format!("终端命令 · {id}"))
+            } else if let Some(id) = other.strip_prefix("pipeline.") {
+                ("ops", format!("远端流水线 · {id}"))
+            } else {
+                ("delivery", other.to_owned())
+            }
+        }
+    }
+}
+
+/// 根据溯源链生成简短来源徽章文案与色调。
+fn source_badge(field: Option<&Resolution>) -> (&'static str, shell::Tone) {
+    let Some(r) = field else {
+        return ("继承", shell::Tone::Neutral);
+    };
+    if r.conflict.is_some() {
+        return ("冲突", shell::Tone::Danger);
+    }
+    if r.disabled {
+        return ("禁用", shell::Tone::Warning);
+    }
+    if r.trace.iter().any(|t| t.starts_with("需求")) {
+        ("需求", shell::Tone::Primary)
+    } else if r.trace.iter().any(|t| t.starts_with("仓库")) {
+        ("单仓", shell::Tone::Primary)
+    } else if r.trace.iter().any(|t| t.starts_with("工作区")) {
+        ("工作区", shell::Tone::Primary)
+    } else if r.trace.iter().any(|t| t.starts_with("预设包")) {
+        ("预设包", shell::Tone::Neutral)
+    } else if r.trace.iter().any(|t| t.starts_with("提供方") || t.contains("自动")) {
+        ("自动", shell::Tone::Success)
+    } else {
+        ("内置", shell::Tone::Neutral)
+    }
+}
+
+/// 紧凑单行展示值，过长自动截断并在 Tooltip 保留全文。
+fn short_value(raw: &str) -> String {
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(40).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// 供需求页等复用的分组紧凑策略详情（无平铺重复行）。
 pub(super) fn details(
     plan: &PolicyPlan,
     selected: usize,
     row: &PlanSnapshot,
     cx: &App,
 ) -> impl IntoElement {
-    let mut fields = vec![
-        (
-            "当前版本".to_owned(),
-            plan.version()
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "内置预设".into()),
-        ),
-        ("执行参数预览 · 未授权执行".into(), summary(row)),
-    ];
-    if let Some(template) = &row.proposed.template
-        && let Placement::FixedTree(path) = &template.placement
-    {
-        fields.push(("固定树 · 相对客户根".into(), path.display().to_string()));
-    }
+    let ver_label = plan
+        .version()
+        .map(|id| {
+            let s = id.to_string();
+            if s.len() > 8 {
+                format!("版本 {}", &s[..8])
+            } else {
+                format!("版本 {s}")
+            }
+        })
+        .unwrap_or_else(|| "内置预设".into());
+    let mut container = v_flex()
+        .id(("policy-details-shared", selected))
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_3()
+        .gap_2();
+    let mut top = v_flex()
+        .w_full()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted.opacity(0.24))
+        .p_2p5()
+        .gap_1()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(shell::badge(ver_label, shell::Tone::Primary, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(summary(row)),
+                ),
+        );
     if let Some(argv) = &row.proposed.installer {
-        fields.push(("安装器参数".into(), format!("{argv:?}")));
+        top = top.child(
+            div()
+                .text_xs()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("安装命令：{}", argv.join(" "))),
+        );
     }
-    for message in &row.proposed.pending {
-        fields.push(("待核对".into(), message.clone()));
-    }
-    let keys = row
+    container = container.child(top);
+    let group_order = [
+        ("branch", "分支与工作树挂载"),
+        ("tool", "工具链与打开方式"),
+        ("delivery", "交付与提交规范"),
+        ("ops", "运维与 CI/CD"),
+        ("mcp", "MCP 与权限上限"),
+    ];
+    let mut grouped: std::collections::BTreeMap<&'static str, Vec<(&String, Option<&Resolution>)>> =
+        std::collections::BTreeMap::new();
+    for key in row
         .active
         .fields
         .keys()
         .chain(row.proposed.fields.keys())
-        .collect::<BTreeSet<_>>();
-    for key in keys {
-        let old = row.active.fields.get(key);
-        let next = row.proposed.fields.get(key);
-        if old != next
-            && let Some(before) = old
-        {
-            fields.push((format!("{key} · 原值"), value(before)));
-        }
-        if let Some(field) = next {
-            fields.push((
-                format!("{key} · {}", if old != next { "候选" } else { "生效" }),
-                value(field),
-            ));
-            for line in &field.trace {
-                fields.push(("来源".into(), line.clone()));
-            }
-        } else {
-            fields.push((key.clone(), "移除覆写 · 恢复继承".into()));
-        }
+        .collect::<BTreeSet<_>>()
+    {
+        let (grp, _) = policy_field_meta(key);
+        grouped
+            .entry(grp)
+            .or_default()
+            .push((key, row.proposed.fields.get(key)));
     }
-    fields.push((
-        "当前提交".into(),
-        row.oid.clone().unwrap_or_else(|| "尚无提交".into()),
-    ));
-    fields.push(("本仓输入摘要".into(), row.inputs.0.clone()));
-    fields.push(("本仓配置摘要".into(), row.config.0.clone()));
-    fields.push(("计划摘要".into(), plan.digest().0.clone()));
-    v_flex()
-        .id(("policy-details", selected))
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .children(
-            fields
-                .into_iter()
-                .enumerate()
-                .map(|(i, (k, v))| shell::field(i + 1, &k, v, cx)),
-        )
+    for (gid, gtitle) in group_order {
+        let Some(items) = grouped.get(gid) else {
+            continue;
+        };
+        let mut card = v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .bg(cx.theme().muted.opacity(0.32))
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.7))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(gtitle),
+                    )
+                    .child(shell::count_badge(items.len(), cx)),
+            );
+        for (ri, (key, next)) in items.iter().enumerate() {
+            let (_, label) = policy_field_meta(key);
+            let (src_label, src_tone) = source_badge(*next);
+            let val_text = next
+                .map(|f| short_value(&value(f)))
+                .unwrap_or_else(|| "恢复继承".into());
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .when(ri > 0, |el| {
+                        el.border_t_1().border_color(cx.theme().border.opacity(0.45))
+                    })
+                    .child(div().flex_shrink_0().text_xs().child(label))
+                    .child(shell::badge(src_label, src_tone, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(val_text),
+                    ),
+            );
+        }
+        container = container.child(card);
+    }
+    container
 }

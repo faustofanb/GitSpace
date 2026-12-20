@@ -16,6 +16,18 @@ pub trait HistoryReader: WorkspaceReader {
         start: Option<&Oid>,
         limit: usize,
     ) -> io::Result<History>;
+    /// 查询多引用并集。单引用实现保持既有行为，不能悄悄丢掉其余分支。
+    fn history_tips(
+        &self,
+        checkout: &CheckoutIdentity,
+        tips: &[Oid],
+        limit: usize,
+    ) -> io::Result<History> {
+        if tips.len() > 1 {
+            return Err(invalid("此读取器不支持多引用历史"));
+        }
+        self.history(checkout, tips.first(), limit)
+    }
     /// 文件列表由实际提交及所选父对象推导。
     fn changed(
         &self,
@@ -58,12 +70,40 @@ pub fn preview_git(
     limit: usize,
     intent: Intent,
 ) -> io::Result<GitPreview> {
+    preview_git_tips(
+        db,
+        reader,
+        catalog,
+        shown,
+        start.map_or(&[], std::slice::from_ref),
+        limit,
+        intent,
+    )
+}
+
+/// 预览与最终执行都必须按原查询范围重建快照，不能退回单条分支。
+pub fn preview_git_tips(
+    db: &impl PolicyStore,
+    reader: &impl HistoryReader,
+    catalog: &Catalog,
+    shown: &History,
+    tips: &[Oid],
+    limit: usize,
+    intent: Intent,
+) -> io::Result<GitPreview> {
     use GitAction::*;
     let checkout = &shown.checkout;
     if Some(checkout.repo.workspace) != catalog.active {
         return Err(invalid("当前区与仓库不符"));
     }
-    let name = checkout
+    let profile = db.read(catalog.find(checkout.repo.workspace)?)?;
+    let primary = profile
+        .repositories
+        .iter()
+        .find(|r| r.repo == checkout.repo)
+        .ok_or_else(|| invalid("所选仓尚未在本区登记"))?;
+    let is_primary = checkout.git_dir == checkout.repo.common.path;
+    let name = primary
         .relative_path
         .to_str()
         .ok_or_else(|| invalid("仓名无法表示"))?;
@@ -76,12 +116,13 @@ pub fn preview_git(
     let row = policy
         .repositories()
         .first()
-        .filter(|p| p.checkout == *checkout)
+        .filter(|p| p.checkout.repo == checkout.repo && (!is_primary || p.checkout == *checkout))
         .ok_or_else(|| invalid("仓库登记已变化，请重新选择"))?;
-    let fresh = reader.history(checkout, start, limit)?;
+    let fresh = reader.history_tips(checkout, tips, limit)?;
     if &fresh != shown
-        || row.head != fresh.head
-        || row.oid.as_deref() != fresh.oid.as_ref().map(Oid::as_str)
+        || (is_primary
+            && (row.head != fresh.head
+                || row.oid.as_deref() != fresh.oid.as_ref().map(Oid::as_str)))
     {
         return Err(invalid("仓库状态或引用已变化，请先刷新再预览"));
     }
@@ -99,8 +140,10 @@ pub fn preview_git(
     {
         reasons.push("当前项目或仓库策略不允许该操作".into());
     }
-    if intent.action == Rebase && !row.proposed.allowed.contains(&Operation::Reorder) {
-        reasons.push("变基超出当前执行权限".into());
+    if matches!(intent.action, Rebase | AmendCommit)
+        && !row.proposed.allowed.contains(&Operation::Reorder)
+    {
+        reasons.push("改写未推送本地历史超出当前执行权限".into());
     }
     let find = |prefix: &str| {
         fresh
@@ -124,7 +167,8 @@ pub fn preview_git(
                 .find(|r| r.name == format!("refs/remotes/{up}"))
                 .map(|r| r.oid.clone())
         }),
-        Push | SaveStash => fresh.oid.clone(),
+        Push | SaveStash | Stage | Unstage | CommitIndex | AmendCommit | WorktreeAdd
+        | WorktreeRemove | WorktreePrune => fresh.oid.clone(),
         Fetch => None,
         _ => intent.commit.clone(),
     };

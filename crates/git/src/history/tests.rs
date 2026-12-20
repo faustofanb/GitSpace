@@ -84,3 +84,36 @@ fn commit_graph_connects_shared_parents() -> io::Result<()> {
     assert!(pair(&commits[0], 2).is_err());
     Ok(())
 }
+
+/// 行作者协议以完整对象和目标行号定位，缩进的正文即使形似元信息也保留原归属。
+#[test]
+fn origin_rows_preserve_positions() -> io::Result<()> {
+    let id = "b".repeat(40);
+    let data = format!(
+        "{id} 5 1 2\nauthor 甲\nsummary 首次引入\n\tauthor 乙\n{id} 6 2\nauthor 甲\n\t正文\n"
+    );
+    let lines = parse_origins(data.as_bytes())?;
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].author, "甲");
+    assert_eq!(lines[0].subject, "首次引入");
+    assert!(parse_origins(data.replace("6 2", "6 3").as_bytes()).is_err());
+    assert!(parse_origins(data.trim_end().as_bytes()).is_err());
+    Ok(())
+}
+
+/// 哈希形状的文件名不能被解释为下一条提交。增删行搜索仅收录有匹配路径的记录。
+#[test]
+fn history_matches_respect_nul_boundaries() -> io::Result<()> {
+    let a = "a".repeat(40);
+    let b = "b".repeat(40);
+    let data = format!("\0{a}\0\nsrc/文件\nA.rs\0{b}\0\0{b}\0\ntests/B.rs\0");
+    let paths = search_records(data.as_bytes(), HistorySearch::Path, "文件")?;
+    assert_eq!(paths.len(), 1);
+    assert!(paths.iter().any(|id| id.as_str() == a));
+    assert_eq!(
+        search_records(data.as_bytes(), HistorySearch::Delta, "x")?.len(),
+        2
+    );
+    assert!(search_records(b"file\0", HistorySearch::Path, "file").is_err());
+    Ok(())
+}

@@ -122,6 +122,23 @@ pub struct Sides {
     pub fallback: String,
 }
 
+impl Sides {
+    /// 捕获用户看到的原始两侧，文件名相同而内容变化也会失效。
+    pub fn identity(&self, comparison: Option<&Comparison>) -> io::Result<Fingerprint> {
+        Fingerprint::of(&(
+            Fingerprint::bytes(&self.left),
+            Fingerprint::bytes(&self.right),
+            self.ordinary,
+            // 比较器有时间上限，同一原件也必须保证行位置与块划分未改变。
+            comparison.map(|c| {
+                c.0.iter()
+                    .map(|l| (l.old, l.new, l.hunk))
+                    .collect::<Vec<_>>()
+            }),
+        ))
+    }
+}
+
 /// 只在用户显式选择批注时读取一份允许的返工前像。
 #[derive(Clone, Debug)]
 pub struct Rework {

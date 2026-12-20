@@ -158,3 +158,59 @@ fn protected_writes() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// 文件侧、引用上下文和提交说明都必须与主检出当前状态相符。
+#[test]
+fn stage_and_commit_require_the_correct_side() -> Result<(), String> {
+    use GitAction::*;
+    let mut h = snapshot()?;
+    h.status.changes.push(Change {
+        path: "src/file".into(),
+        side: Side::Working,
+        code: 'M',
+        previous: None,
+    });
+    let allowed = |h: &History, action, parameter: &str| {
+        blockers(
+            h,
+            &Intent {
+                action,
+                parameter: parameter.into(),
+                commit: None,
+            },
+        )
+        .is_empty()
+    };
+    assert!(allowed(&h, Stage, "src/file"));
+    assert!(!allowed(&h, Stage, "src/other"));
+    assert!(!allowed(&h, Unstage, "src/file"));
+    assert!(!allowed(&h, CommitIndex, "说明"));
+    h.status.changes[0].side = Side::Index;
+    assert!(allowed(&h, Unstage, "src/file"));
+    assert!(!allowed(&h, Stage, "src/file"));
+    assert!(allowed(&h, CommitIndex, "说明"));
+    assert!(!allowed(&h, CommitIndex, " "));
+    assert!(!allowed(&h, CommitIndex, "第一行\n第二行"));
+    h.status.operation = Some("合并".into());
+    assert!(!allowed(&h, CommitIndex, "说明"));
+    Ok(())
+}
+
+/// 跨分支的引用菜单可以指向首屏以外的已核对目标，破坏性动作仍须显式选中提交。
+#[test]
+fn ref_menu_is_bound_to_known_targets() -> Result<(), String> {
+    let mut h = snapshot()?;
+    let oid = Oid::parse(&"f".repeat(40)).ok_or("对象")?;
+    let mut i = Intent {
+        action: GitAction::NewBranch,
+        parameter: "new-topic".into(),
+        commit: Some(oid.clone()),
+    };
+    assert!(!blockers(&h, &i).is_empty());
+    h.refs[0].commit = Some(oid.clone());
+    h.refs[0].oid = oid;
+    assert!(blockers(&h, &i).is_empty());
+    i.action = GitAction::ResetHard;
+    assert!(!blockers(&h, &i).is_empty());
+    Ok(())
+}

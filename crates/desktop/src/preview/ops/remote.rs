@@ -29,28 +29,61 @@ impl WorkspacePreview {
         } else {
             "外部程序将查询远端状态。仅使用已信任且支持只读协议的适配器。"
         };
-        let desc = format!(
-            "{} · {} · {} / {}\n{} · {}\n{} --gitspace-json\n{}\n请求 {} · 运行 {}\n{}",
-            row.page.document.key.id,
-            row.repo,
-            request.project,
-            request.flow,
-            request.branch,
-            request.commit.as_str(),
-            call.program().display(),
-            row.cwd.display(),
-            request.request,
-            request.run.as_deref().unwrap_or("待提供方返回"),
-            row.adapter.trace.join(" · ")
-        );
+        let fields = vec![
+            ("需求与仓库", format!("{} · {}", row.page.document.key.id, row.repo)),
+            ("项目与流水线", format!("{} / {}", request.project, request.flow)),
+            ("分支", request.branch.clone()),
+            ("提交号", request.commit.as_str().to_owned()),
+            ("适配器命令", format!("{} --gitspace-json", call.program().display())),
+            ("工作目录", row.cwd.display().to_string()),
+            ("请求编号", request.request.to_string()),
+            ("运行编号", request.run.as_deref().unwrap_or("待提供方返回").to_owned()),
+            ("配置来源", row.adapter.trace.join(" · ")),
+        ];
         let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, _, _| {
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (owner, call) = (owner.clone(), call.clone());
+            let mut body = v_flex()
+                .w_full()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .overflow_hidden();
+            for (idx, (k, v)) in fields.iter().enumerate() {
+                body = body.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_3()
+                        .items_start()
+                        .when(idx > 0, |r| {
+                            r.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                        })
+                        .child(
+                            div()
+                                .w(px(88.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(*k),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .whitespace_normal()
+                                .child(v.clone()),
+                        ),
+                );
+            }
             dialog
                 .title(label)
                 .description(warning)
-                .width(px(650.))
-                .child(div().text_sm().child(desc.clone()))
+                .width(px(640.))
+                .child(body)
                 .footer(
                     DialogFooter::new()
                         .child(
@@ -195,13 +228,34 @@ impl WorkspacePreview {
             }
         }
         if n == 0 {
-            list = list.child(shell::empty(
-                "server",
-                "无可用流水线",
-                "在需求页的配置预览中核对 pipeline 规则、适配器和受管任务树。",
-                cx,
-            ))
+            list = list.child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(shell::empty(
+                        "server",
+                        "无可用流水线",
+                        "在「设置 → 运维与 CI/CD」配置 pipeline 适配器后即可查询与触发。",
+                        cx,
+                    ))
+                    .child(
+                        Button::new("pipe-go-set")
+                            .small()
+                            .primary()
+                            .icon(shell::icon("settings").size(px(14.)))
+                            .label("前往配置 CI/CD 流水线")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.open_settings_section(
+                                    crate::preview::settings::SettingsSection::Automation,
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
         }
-        main.child(list).into_any_element()
+        shell::panel(cx).flex_1().w_full().child(main.child(list)).into_any_element()
     }
 }

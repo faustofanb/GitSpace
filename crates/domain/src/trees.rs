@@ -82,11 +82,21 @@ fn component(s: &str) -> String {
 }
 
 /// 固定的模板语法不支持命令、环境插值或任意文件变量。
-fn expand(key: &str, s: &str, repo: &str, id: &str, round: u64) -> Result<String, String> {
+fn expand(
+    key: &str,
+    s: &str,
+    repo: &str,
+    id: &str,
+    round: u64,
+    slug: &str,
+    date: &str,
+) -> Result<String, String> {
     let name = s
         .replace("{repo}", &component(repo))
         .replace("{id}", &component(id))
-        .replace("{round}", &round.to_string());
+        .replace("{round}", &round.to_string())
+        .replace("{slug}", &component(if slug.is_empty() { id } else { slug }))
+        .replace("{date}", &component(date));
     if !safe_relative(&name) || key == "task.branch" && !branch_name(&name) {
         return Err(format!("{key} 不安全或包含未知变量"));
     }
@@ -95,7 +105,7 @@ fn expand(key: &str, s: &str, repo: &str, id: &str, round: u64) -> Result<String
 
 /// 策略发布前校验模板，执行时还需验证展开后的结果。
 pub(crate) fn pattern(key: &str, value: &str) -> Result<(), String> {
-    expand(key, value, "repo", "id", 1).map(|_| ())
+    expand(key, value, "repo", "id", 1, "slug", "20260101").map(|_| ())
 }
 
 /// 安装和显式初始化命令分开留据。复制与链接永不并用到同一文件。
@@ -131,12 +141,28 @@ impl Layout {
             let raw = values(key)?
                 .first()
                 .ok_or_else(|| format!("{key} 已关闭或清空"))?;
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let z = secs.div_euclid(86_400) + 719_468;
+            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+            let doe = (z - era * 146_097) as u64;
+            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+            let y = yoe as i64 + era * 400;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let year = if m <= 2 { y + 1 } else { y };
+            let date = format!("{year:04}{m:02}{d:02}");
             expand(
                 key,
                 raw,
                 if repo == "." { "root" } else { repo },
                 &task.key.id,
                 task.round,
+                &task.key.id,
+                &date,
             )
         };
         let path = PathBuf::from(name("task.path")?);

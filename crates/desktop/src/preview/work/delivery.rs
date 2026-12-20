@@ -151,7 +151,7 @@ enum Apply {
 
 impl WorkspacePreview {
     /// 重入时从需求原文装配，过滤器只存在于本次打开的仓。
-    pub(super) fn open_delivery(&mut self, repo: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn open_delivery(&mut self, repo: String, w: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = &self.board else { return };
         let Some(page) = b.page().cloned() else {
             return;

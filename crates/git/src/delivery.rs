@@ -340,6 +340,29 @@ fn execute(
     Ok(())
 }
 
+/// 单仓只提交当前索引。消息走标准输入，不拼到命令行，也不暂存工作文件。
+pub(crate) fn commit_index(root: &Path, message: &str) -> io::Result<()> {
+    execute(root, &["commit", "--file=-"], &[], Some(message), true)
+}
+
+/// 修补尚未推送的末次提交。留空则沿用原说明，非空则经标准输入更新说明并一并合入已暂存内容。
+pub(crate) fn amend_commit(root: &Path, message: &str) -> io::Result<()> {
+    if message.len() > 4096 || message.chars().any(|c| c.is_control() && c != '\n') {
+        return Err(io::Error::other("提交说明不能包含控制字符且最多 4096 字节"));
+    }
+    if message.trim().is_empty() {
+        execute(root, &["commit", "--amend", "--no-edit"], &[], None, true)
+    } else {
+        execute(
+            root,
+            &["commit", "--amend", "--file=-"],
+            &[],
+            Some(message),
+            true,
+        )
+    }
+}
+
 /// 已核准的任务树动作，最后核对批准对象、索引与实际工作目录。
 pub fn on_task(root: &Path, branch: &str, head: &Oid, action: &Command) -> io::Result<()> {
     let (git, _, actual) = super::trees::linked(root, branch)?;

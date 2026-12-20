@@ -138,10 +138,12 @@ impl Library {
                             .map(|(to, _)| to)
                     });
                 let Some(to) = target.filter(|to| *to != id) else {
-                    result.issues.insert(
-                        page.path.clone(),
-                        format!("目标未在本区唯一登记或为自身 · {}", reference.target),
-                    );
+                    if reference.kind != Relation::Wiki {
+                        result.issues.insert(
+                            page.path.clone(),
+                            format!("目标未在本区唯一登记或为自身 · {}", reference.target),
+                        );
+                    }
                     continue;
                 };
                 result.edges.insert(Edge {

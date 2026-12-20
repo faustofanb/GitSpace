@@ -133,6 +133,11 @@ impl Comparison {
     }
 }
 
+/// 局部暂存只对未改名且没有内容转换的普通工作文件开放。
+pub fn can_stage_parts(change: &Change, normal: bool) -> bool {
+    normal && change.side == Side::Working && change.code == 'M' && change.previous.is_none()
+}
+
 /// 已暂存与未暂存混合时不能用整文件覆盖原索引。二进制或改名不能当作普通文本切分。
 pub fn stage_allowed(
     change: &Change,
@@ -147,11 +152,7 @@ pub fn stage_allowed(
         if mixed {
             return Err("同文件已有暂存内容，请逐块或逐行核对".into());
         }
-    } else if !normal
-        || change.side != Side::Working
-        || change.code != 'M'
-        || change.previous.is_some()
-    {
+    } else if !can_stage_parts(change, normal) {
         return Err("此变化只允许整项处理".into());
     }
     Ok(())

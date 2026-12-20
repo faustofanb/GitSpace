@@ -31,6 +31,8 @@ pub(super) struct Grant {
     pub(super) replies: bool,
     pub(super) edits: bool,
     pub(super) days: u64,
+    pub(super) timeout_secs: u64,
+    pub(super) allowed_tools: Option<std::collections::BTreeSet<String>>,
     pub(super) requests: Mutex<Queue>,
     pub(super) debug: Mutex<Session>,
     token: Uuid,
@@ -56,7 +58,8 @@ impl Grant {
     }
     /// 到期或用户关闭后，已建立连接也不再获得调用结果。
     pub(super) fn live(&self) -> bool {
-        self.enabled.load(Ordering::SeqCst) && self.created.elapsed() < Duration::from_secs(3600)
+        self.enabled.load(Ordering::SeqCst)
+            && self.created.elapsed() < Duration::from_secs(self.timeout_secs)
     }
     /// 在同一连接内依次解析请求和通知。任何失败均不记录入参。
     fn serve(&self, mut socket: UnixStream) -> io::Result<()> {
@@ -190,10 +193,35 @@ impl Server {
             .and_then(|s| s.parse().ok())
             .filter(|n| (1..=365).contains(n))
             .ok_or_else(|| io::Error::other("审计留存未启用，拒绝开放"))?;
+        let timeout_mins: u64 = current
+            .policy
+            .fields
+            .get("mcp.timeout_minutes")
+            .filter(|v| !v.disabled && v.conflict.is_none())
+            .and_then(|v| v.values.first())
+            .and_then(|s| s.parse().ok())
+            .filter(|n| (5..=480).contains(n))
+            .unwrap_or(60);
+        let allowed_tools = current
+            .policy
+            .fields
+            .get("mcp.tools")
+            .filter(|v| v.conflict.is_none())
+            .and_then(|v| {
+                if v.disabled {
+                    Some(std::collections::BTreeSet::new())
+                } else if v.values.is_empty() {
+                    None
+                } else {
+                    Some(v.values.iter().cloned().collect())
+                }
+            });
         let debug = Mutex::new(Session::new(current.scope.clone(), replies).with_edits(edits));
         let grant = Arc::new(Grant {
             edits,
             days,
+            timeout_secs: timeout_mins * 60,
+            allowed_tools,
             debug,
             requests: Mutex::default(),
             db,
@@ -273,7 +301,8 @@ impl Server {
                 "只读"
             },
             self.grant.sockets.lock().map_or(0, |v| v.len()),
-            60 - self.grant.created.elapsed().as_secs() / 60
+            (self.grant.timeout_secs / 60)
+                .saturating_sub(self.grant.created.elapsed().as_secs() / 60)
         )
     }
     /// 只响应明确的本机复制动作，禁止在调试输出或审计中显示配置内容。

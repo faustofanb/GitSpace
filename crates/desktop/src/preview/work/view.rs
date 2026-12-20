@@ -24,7 +24,12 @@ impl WorkspacePreview {
     /// 只构造可见行，详情伸缩时复用滚动位置。
     fn work_list(&self, b: &Board, cx: &Context<Self>) -> Div {
         let busy = self.busy() || self.editing_work();
-        let mut pills = h_flex().gap_1().px_2().pb_2();
+        let mut pills = h_flex()
+            .gap_1()
+            .px_2()
+            .pb_2()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.7));
         for (id, label, kind) in [
             ("all-work", "全部", Filter::All),
             ("pending", "进行中", Filter::Pending),
@@ -43,9 +48,7 @@ impl WorkspacePreview {
                     })),
             );
         }
-        let mut panel = shell::panel(cx)
-            .w(px(260.))
-            .flex_shrink_0()
+        let mut panel = shell::pane(cx)
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(format!("需求  {}", b.entries.len())))
@@ -97,7 +100,7 @@ impl WorkspacePreview {
                             .filter_map(|i| {
                                 let entry = b.entries.get(i)?;
                                 let target = entry.focus.clone();
-                                let selected = b.current.as_ref() == Some(&target);
+                                let selected = b.active_focus().as_ref() == Some(&target);
                                 Some(
                                     shell::row(
                                         ("work", i),
@@ -106,16 +109,16 @@ impl WorkspacePreview {
                                         cx,
                                     )
                                     .child(shell::text(("work-title", i), entry.title.clone()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if entry.state == "待核实" {
-                                                cx.theme().danger
-                                            } else {
-                                                cx.theme().muted_foreground
-                                            })
-                                            .child(entry.state),
-                                    )
+                                    .child({
+                                        let tone = match entry.state {
+                                            "待核实" => shell::Tone::Danger,
+                                            "完成" => shell::Tone::Success,
+                                            "草稿" => shell::Tone::Warning,
+                                            "进行中" => shell::Tone::Primary,
+                                            _ => shell::Tone::Neutral,
+                                        };
+                                        shell::badge(entry.state, tone, cx)
+                                    })
                                     .when(busy, |row| row.cursor_default().opacity(0.7))
                                     .when(!busy, |row| {
                                         row.on_click(cx.listener(move |v, _, w, cx| {
@@ -134,7 +137,7 @@ impl WorkspacePreview {
             );
         }
         panel.child(
-            shell::toolbar(cx)
+            shell::footer_bar(cx)
                 .child(
                     Button::new("policy")
                         .small()
@@ -293,8 +296,7 @@ impl WorkspacePreview {
                 body = body.child(line);
             }
         }
-        shell::panel(cx)
-            .flex_1()
+        shell::pane(cx)
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(if close {
@@ -330,9 +332,94 @@ impl WorkspacePreview {
             .child(body)
     }
 
+    /// 渲染需求关联的活跃工作树列表卡片，提供 Git、运维与终端一键直达入口。
+    fn render_linked_worktrees(&self, links: &[WorktreeLink], cx: &Context<Self>) -> Div {
+        let busy = self.busy();
+        let mut card = v_flex()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(shell::section_header("关联工作树", Some(links.len()), cx));
+        for (idx, wt) in links.iter().enumerate() {
+            let co_git = wt.checkout.clone();
+            let repo_ops = wt.repo.clone();
+            let path_ops = wt.path.clone();
+            let path_term = wt.path.clone();
+            let repo_term = wt.repo.clone();
+            let br_term = wt.branch.clone();
+            card = card.child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .when(idx > 0, |r| {
+                        r.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                    })
+                    .child(shell::badge(wt.repo.clone(), shell::Tone::Primary, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(wt.branch.clone()),
+                    )
+                    .child(
+                        Button::new(("wt-to-git", idx))
+                            .xsmall()
+                            .outline()
+                            .disabled(busy)
+                            .icon(shell::icon("git-branch").size(px(12.)))
+                            .label("Git")
+                            .tooltip("在 Git 视图打开该工作树")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_git(crate::preview::git::Query::new(co_git.clone()), w, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("wt-to-ops", idx))
+                            .xsmall()
+                            .outline()
+                            .disabled(busy)
+                            .icon(shell::icon("cpu").size(px(12.)))
+                            .label("运维")
+                            .tooltip("在运维视图切换至该仓库与工作树执行命令")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_ops_for_checkout(repo_ops.clone(), path_ops.clone(), w, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(("wt-to-term", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("square-terminal").size(px(12.)))
+                            .label("终端")
+                            .tooltip("在外部默认终端打开该工作树目录")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.open_path_in_external(
+                                    path_term.clone(),
+                                    &repo_term,
+                                    Some(&br_term),
+                                    None,
+                                    true,
+                                    cx,
+                                )
+                            })),
+                    ),
+            );
+        }
+        card
+    }
+
     /// 只读声明须先核对凭据，不能单凭 YAML 已写 done 显示业务完成。
     fn work_reader(&self, b: &Board, cx: &Context<Self>) -> Div {
-        let panel = shell::panel(cx).flex_1();
+        let panel = shell::pane(cx);
         let mut bar = shell::toolbar(cx);
         let mut body = v_flex()
             .id("work-content")
@@ -370,17 +457,109 @@ impl WorkspacePreview {
                         .label("需求策略")
                         .on_click(cx.listener(|v, _, w, cx| v.review_work(w, cx))),
                 );
-                body = body.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "{}   ·   第 {} 轮   ·   {} 仓",
-                            work.workflow.label(),
-                            doc.round.unwrap_or_default(),
-                            work.repositories.len()
-                        )),
-                );
+                let mut meta = h_flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(shell::badge(work.workflow.label(), shell::Tone::Primary, cx))
+                    .child(shell::badge(
+                        format!("第 {} 轮", doc.round.unwrap_or_default()),
+                        shell::Tone::Neutral,
+                        cx,
+                    ))
+                    .child(shell::badge(
+                        format!("{} 仓", work.repositories.len()),
+                        shell::Tone::Neutral,
+                        cx,
+                    ));
+                if let Some(state) = doc.state.as_deref() {
+                    let (label, tone) = match state {
+                        "done" => ("已完成", shell::Tone::Success),
+                        "new" => ("待准备", shell::Tone::Warning),
+                        other => (other, shell::Tone::Primary),
+                    };
+                    meta = meta.child(shell::badge(label, tone, cx));
+                }
+                body = body.child(meta);
+                // 工作流步骤进度条：直观展示当前所处阶段与下一步。
+                let steps: Vec<(&str, u8)> = if work.workflow == Workflow::Investigation {
+                    vec![("1 拆解", 1), ("2 立项调查", 2), ("3 结论结案", 3)]
+                } else {
+                    vec![
+                        ("1 拆解", 1),
+                        ("2 立项", 2),
+                        ("3 建树", 3),
+                        ("4 变更", 4),
+                        ("5 审阅", 5),
+                        ("6 验收", 6),
+                        ("7 交付", 7),
+                        ("8 清理", 8),
+                    ]
+                };
+                let current_step: u8 = if work.workflow == Workflow::Investigation {
+                    if work.closure.is_some() || doc.state.as_deref() == Some("done") {
+                        4
+                    } else {
+                        2
+                    }
+                } else if doc.state.as_deref() == Some("done") {
+                    9
+                } else if work
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|f| f.repos.values().any(|r| r.finish.is_some()))
+                {
+                    8
+                } else if work
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|f| f.repos.values().any(|r| !r.targets.is_empty()))
+                {
+                    7
+                } else if work
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|f| f.repos.values().any(|r| !r.evidence.is_empty()))
+                {
+                    6
+                } else if doc.state.as_deref() == Some("verifying") {
+                    5
+                } else if doc.state.as_deref() == Some("new") {
+                    3
+                } else {
+                    4
+                };
+                let mut stepper = h_flex()
+                    .flex_wrap()
+                    .flex_shrink_0()
+                    .p_2()
+                    .gap_1()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.22));
+                for (idx, (label, step_no)) in steps.into_iter().enumerate() {
+                    let done = step_no < current_step;
+                    let active = step_no == current_step;
+                    let tone = if done {
+                        shell::Tone::Success
+                    } else if active {
+                        shell::Tone::Primary
+                    } else {
+                        shell::Tone::Neutral
+                    };
+                    if idx > 0 {
+                        stepper = stepper.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("→"),
+                        );
+                    }
+                    stepper = stepper.child(shell::badge(label, tone, cx));
+                }
+                body = body.child(stepper);
                 if let Some(c) = &work.closure {
                     for (name, value) in [
                         ("调查结论", &c.conclusion),
@@ -449,36 +628,128 @@ impl WorkspacePreview {
                     );
                 }
                 if let Some(flow) = &work.delivery {
-                    for note in flow.log.iter().rev().take(12) {
-                        body = body.child(div().text_xs().child(note.clone()))
-                    }
-                    for (repo, data) in &flow.repos {
-                        if let Some(done) = &data.finish {
-                            body = body.child(field(
-                                "交付保留点",
-                                div().child(format!(
-                                    "{repo} · {} · {} · {}",
-                                    done.branch,
-                                    done.head.as_str(),
-                                    done.reason
-                                )),
-                                cx,
-                            ))
+                    let has_logs = !flow.log.is_empty()
+                        || flow.repos.values().any(|d| d.finish.is_some());
+                    if has_logs {
+                        let section = v_flex()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(shell::section_header("交付记录", None, cx));
+                        let mut rows = v_flex().p_2().gap_1();
+                        for note in flow.log.iter().rev().take(12) {
+                            rows = rows.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(note.clone()),
+                            );
                         }
+                        for (repo, data) in &flow.repos {
+                            if let Some(done) = &data.finish {
+                                rows = rows.child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .items_center()
+                                        .pt_1()
+                                        .border_t_1()
+                                        .border_color(cx.theme().border.opacity(0.6))
+                                        .child(shell::badge(repo.clone(), shell::Tone::Success, cx))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    done.branch,
+                                                    done.head.short()
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(done.reason.clone()),
+                                        ),
+                                );
+                            }
+                        }
+                        body = body.child(section.child(rows));
                     }
                 }
-                for item in &work.repositories {
-                    body = body.child(field(
-                        "仓库分工",
-                        div().child(format!("{}   ·   {}", item.repo, item.item)),
-                        cx,
-                    ));
+                if !work.repositories.is_empty() {
+                    let group = v_flex()
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(shell::section_header(
+                            "仓库分工",
+                            Some(work.repositories.len()),
+                            cx,
+                        ));
+                    let mut items = v_flex().p_1().gap(px(2.));
+                    for item in &work.repositories {
+                        items = items.child(
+                            h_flex()
+                                .px_2()
+                                .py_1()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    shell::icon("git-branch")
+                                        .size(px(14.))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(item.repo.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(item.item.clone()),
+                                ),
+                        );
+                    }
+                    body = body.child(group.child(items));
                 }
-            } else if doc.project.is_none()
-                && doc.state.as_deref() == Some("new")
-                && doc.round == Some(1)
-            {
-                action = Some("补充立项")
+            } else if doc.project.is_none() {
+                let doc_id_for_edit = doc.key.id.clone();
+                bar = bar
+                    .child(
+                        Button::new("open-req-in-docs")
+                            .small()
+                            .outline()
+                            .icon(shell::icon("book-open").size(px(13.)))
+                            .label("在文档中编辑")
+                            .disabled(self.busy())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_document_by_id(doc_id_for_edit.clone(), w, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("open-req-in-git")
+                            .small()
+                            .outline()
+                            .icon(shell::icon("git-branch").size(px(13.)))
+                            .label("前往 Git 开发")
+                            .disabled(self.busy())
+                            .on_click(cx.listener(|v, _, w, cx| v.restore_or_pick_git(w, cx))),
+                    );
+                if doc.state.as_deref() != Some("done") {
+                    action = Some("补充立项");
+                }
             } else {
                 body = body.child(
                     div()
@@ -486,14 +757,75 @@ impl WorkspacePreview {
                         .child("声明与证据不符 · 请核对主记录及确认收据"),
                 );
             }
+            if let Some(req) = b.data.worktree_reqs.get(&doc.key.id)
+                && !req.worktrees.is_empty()
+            {
+                body = body.child(self.render_linked_worktrees(&req.worktrees, cx));
+            }
             body = body.child(self.relations(b, page, cx));
             body = body.child(
                 div()
+                    .w_full()
+                    .max_w(px(760.))
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .pt_3()
-                    .child(page.body().to_owned()),
+                    .child(crate::preview::documents::render_markdown_preview(
+                        page.body(),
+                        cx,
+                    )),
             );
+        } else if let Some(req) = b.worktree_req() {
+            bar = bar.child(shell::title(req.title.clone()));
+            let req_id = req.id.clone();
+            let req_title = req.title.clone();
+            let req_repos: Vec<String> = req.worktrees.iter().map(|w| w.repo.clone()).collect();
+            let ws_key = b.data.book.workspace;
+            bar = bar.child(
+                Button::new("create-doc-from-wt")
+                    .small()
+                    .primary()
+                    .disabled(self.busy())
+                    .icon(shell::icon("plus").size(px(12.)))
+                    .label("补建需求文档")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        let mut draft = Proposal::new(ws_key);
+                        draft.id = req_id.clone();
+                        draft.title = req_title.clone();
+                        if let Some(profile) = &v.session.profile {
+                            for co in &profile.repositories {
+                                let name = co.relative_path.display().to_string();
+                                if req_repos.contains(&name)
+                                    && let Ok(input) = TaskInput::for_checkout(co)
+                                {
+                                    draft.tasks.insert(name, input);
+                                }
+                            }
+                        }
+                        v.edit_proposal(draft, w, cx);
+                    })),
+            );
+            body = body
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .items_center()
+                        .child(shell::badge(req.id.clone(), shell::Tone::Primary, cx))
+                        .child(shell::badge("工作树自动识别 · 尚未建档", shell::Tone::Warning, cx))
+                        .child(shell::badge(
+                            format!("{} 个关联工作树", req.worktrees.len()),
+                            shell::Tone::Neutral,
+                            cx,
+                        )),
+                )
+                .child(self.render_linked_worktrees(&req.worktrees, cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("该需求已存在本地活跃工作树，但文档库中尚未创建对应 Markdown。可直接点击上方按钮进入 Git、运维或终端继续开发，也可点击「补建需求文档」纳入完整需求工作流。"),
+                );
         } else {
             return panel
                 .child(bar.child(shell::title("需求工作流")))
@@ -646,76 +978,104 @@ impl WorkspacePreview {
         if let Some(Review::Delivery(p)) = &b.review {
             return self.delivery_body(p, cx).into_any_element();
         }
-        let mut body = h_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .gap_2()
-            .child(self.work_list(b, cx));
-        if let Some(review) = &b.review {
-            body = body.child(self.work_review(b, review, window, cx));
+        let docked = self.docked(window) && b.review.is_none() && b.form.is_none();
+        let center = if let Some(review) = &b.review {
+            self.work_review(b, review, window, cx)
         } else if let Some(form) = &b.form {
-            body = body.child(self.work_editor(form, cx));
+            self.work_editor(form, cx)
         } else {
-            body = body.child(self.work_reader(b, cx));
-            if self.docked(window) {
-                let mut details = v_flex()
-                    .id("work-details")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+            self.work_reader(b, cx)
+        };
+        let mut group = h_resizable("work-columns")
+            .with_state(&b.panes)
+            .child(
+                resizable_panel()
+                    .size(px(264.))
+                    .flex_grow_0()
+                    .size_range(px(210.)..px(420.))
+                    .child(self.work_list(b, cx)),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(340.)..Pixels::MAX)
+                    .child(center),
+            );
+        if docked {
+            let mut details = v_flex()
+                .id("work-details")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(shell::field(
+                    0,
+                    "文档根",
+                    b.data.vault.root().display().to_string(),
+                    cx,
+                ));
+            if let Some(page) = b.page() {
+                details = details
+                    .child(shell::field(1, "需求 ID", page.document.key.id.clone(), cx))
                     .child(shell::field(
-                        0,
-                        "文档根",
-                        b.data.vault.root().display().to_string(),
+                        2,
+                        "主记录",
+                        page.path.display().to_string(),
                         cx,
-                    ));
-                if let Some(page) = b.page() {
-                    details = details
-                        .child(shell::field(1, "需求 ID", page.document.key.id.clone(), cx))
-                        .child(shell::field(
-                            2,
-                            "主记录",
-                            page.path.display().to_string(),
-                            cx,
-                        ))
-                        .child(shell::field(3, "Obsidian 双链", page.wiki(), cx));
-                }
-                if let Some(profile) = &self.session.profile {
-                    details = details.child(shell::field(
+                    ))
+                    .child(shell::field(3, "Obsidian 双链", page.wiki(), cx));
+            }
+            if let Some(profile) = &self.session.profile {
+                details = details
+                    .child(shell::field(
                         4,
                         "客户目录",
                         profile.workspace.root.path.display().to_string(),
                         cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .py_2()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("发现与策略配置"),
+                            )
+                            .child(
+                                Button::new("work-open-settings")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("settings").size(px(13.)))
+                                    .label("前往设置")
+                                    .on_click(cx.listener(|v, _, w, cx| v.open_settings(w, cx))),
+                            ),
+                    );
+                for (i, row) in profile.repositories.iter().enumerate() {
+                    details = details.child(shell::field(
+                        6 + i,
+                        "已登记仓",
+                        row.relative_path.display().to_string(),
+                        cx,
                     ));
-                    if let Ok(db) = &self.registry {
-                        details = details.child(shell::field(
-                            5,
-                            "可选发现配置",
-                            db.settings_path(profile.workspace.key)
-                                .display()
-                                .to_string(),
-                            cx,
-                        ));
-                    }
-                    for (i, row) in profile.repositories.iter().enumerate() {
-                        details = details.child(shell::field(
-                            6 + i,
-                            "已登记仓",
-                            row.relative_path.display().to_string(),
-                            cx,
-                        ));
-                    }
                 }
-                body = body.child(
-                    shell::panel(cx)
-                        .w(px(264.))
-                        .flex_shrink_0()
-                        .child(shell::toolbar(cx).child(shell::title("详情")))
-                        .child(details),
-                );
             }
+            group = group.child(
+                resizable_panel()
+                    .size(px(268.))
+                    .flex_grow_0()
+                    .size_range(px(210.)..px(460.))
+                    .child(
+                        shell::pane(cx)
+                            .child(shell::toolbar(cx).child(shell::title("详情")))
+                            .child(details),
+                    ),
+            );
         }
-        body.into_any_element()
+        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
     }
 }

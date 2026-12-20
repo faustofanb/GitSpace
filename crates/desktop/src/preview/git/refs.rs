@@ -1,0 +1,1126 @@
+//! 引用导航。折叠目录只影响左栏，眼睛控制历史起点，单击名称单独查看。
+use super::*;
+use gitspace_domain::Head;
+use gitspace_workspace::ActionRecord;
+use gpui_kit::{ListAlignment, ListState, component::tooltip::Tooltip, list};
+
+/// 默认左侧分组键与中文名称。
+pub(in crate::preview) const DEFAULT_REF_GROUPS: &[(&str, &str)] = &[
+    ("refs/heads/", "本地分支"),
+    ("refs/remotes/", "远端"),
+    ("refs/tags/", "标签"),
+    ("trees/", "工作树"),
+    ("stash/", "储藏"),
+    ("log/", "引用日志"),
+    ("recent/", "最近操作"),
+];
+
+/// 拖拽左侧顶层分组时的载荷。
+#[derive(Clone)]
+struct DragRefSection {
+    key: String,
+    label: String,
+}
+
+/// 拖拽分组时跟随指针的轻量预览。
+struct DragRefSectionPreview {
+    label: String,
+}
+
+impl Render for DragRefSectionPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .px_2()
+            .h(px(24.))
+            .gap_1()
+            .rounded(px(5.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .text_xs()
+            .text_color(cx.theme().foreground)
+            .child(self.label.clone())
+    }
+}
+
+/// 每个目录及叶子保留独立的完整路径，防止不同类型的同名引用互相覆盖。
+pub(in crate::preview) struct TreeRow {
+    label: String,
+    hint: String,
+    key: String,
+    icon: &'static str,
+    depth: usize,
+    count: Option<usize>,
+    current: bool,
+    target: Option<Anchor>,
+    worktree_path: Option<PathBuf>,
+}
+
+impl TreeRow {
+    /// 默认只展开本地与当前分支路径，远端与日志按需展开。
+    fn group(key: &str, label: &str, icon: &'static str, count: usize) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            icon,
+            count: Some(count),
+            depth: 0,
+            current: false,
+            hint: label.into(),
+            target: None,
+            worktree_path: None,
+        }
+    }
+
+    /// 引用是否作为历史的显式入口。多个分支共用的祖先仍会保留。
+    fn shown(&self, q: &Query) -> bool {
+        self.target.as_ref().is_some_and(|a| {
+            if q.anchors.is_empty() {
+                self.key.starts_with("refs/")
+            } else {
+                q.anchors.contains(a)
+            }
+        })
+    }
+}
+
+/// 按分组顺序、显隐与排序策略重组已生成的引用树，零 Git 开销即时生效。
+pub(super) fn apply_tree_prefs(rows: Vec<TreeRow>, prefs: &WorkspaceUiState) -> Vec<TreeRow> {
+    let mut sections: BTreeMap<String, Vec<TreeRow>> = BTreeMap::new();
+    let mut current_key: Option<String> = None;
+    for row in rows {
+        if row.depth == 0 {
+            let k = row.key.clone();
+            current_key = Some(k.clone());
+            sections.entry(k).or_default().push(row);
+        } else if let Some(k) = &current_key {
+            sections.entry(k.clone()).or_default().push(row);
+        }
+    }
+    let sort_mode = prefs.git_ref_sort.as_str();
+    for (key, group) in &mut sections {
+        if key.starts_with("refs/") && group.len() > 1 {
+            // 仅对同级无子目录的平铺叶子或子组按需重排（保持树形结构合法）。
+            if sort_mode == "current_first" {
+                let mut header = group.remove(0);
+                // 若存在深度 1 的当前分支，仅把该完整子树提前到本组顶部。
+                let mut blocks: Vec<(bool, String, Vec<TreeRow>)> = vec![];
+                for item in std::mem::take(group) {
+                    if item.depth == 1 {
+                        blocks.push((item.current, item.label.clone(), vec![item]));
+                    } else if let Some(last) = blocks.last_mut() {
+                        last.0 |= item.current;
+                        last.2.push(item);
+                    }
+                }
+                blocks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                group.push(std::mem::replace(&mut header, TreeRow::group("", "", "folder", 0)));
+                for (_, _, mut items) in blocks {
+                    group.append(&mut items);
+                }
+            } else if sort_mode == "name_desc" {
+                let header = group.remove(0);
+                let mut blocks: Vec<(String, Vec<TreeRow>)> = vec![];
+                for item in std::mem::take(group) {
+                    if item.depth == 1 {
+                        blocks.push((item.label.clone(), vec![item]));
+                    } else if let Some(last) = blocks.last_mut() {
+                        last.1.push(item);
+                    }
+                }
+                blocks.sort_by(|a, b| b.0.cmp(&a.0));
+                group.push(header);
+                for (_, mut items) in blocks {
+                    group.append(&mut items);
+                }
+            }
+        }
+    }
+    let mut ordered_keys: Vec<String> = vec![];
+    for k in &prefs.git_ref_order {
+        if sections.contains_key(k) && !ordered_keys.contains(k) {
+            ordered_keys.push(k.clone());
+        }
+    }
+    for (k, _) in DEFAULT_REF_GROUPS {
+        let key = (*k).to_owned();
+        if sections.contains_key(&key) && !ordered_keys.contains(&key) {
+            ordered_keys.push(key);
+        }
+    }
+    for k in sections.keys() {
+        if !ordered_keys.contains(k) {
+            ordered_keys.push(k.clone());
+        }
+    }
+    let mut out = Vec::new();
+    for k in ordered_keys {
+        if prefs.git_ref_hidden.contains(&k) {
+            continue;
+        }
+        if let Some(mut group) = sections.remove(&k) {
+            out.append(&mut group);
+        }
+    }
+    out
+}
+
+/// 按真实的斜杠分段组织本地、远端与标签并应用用户分组排序与显隐设置。
+pub(super) fn tree_with_prefs(
+    h: &History,
+    records: Vec<ActionRecord>,
+    prefs: &WorkspaceUiState,
+) -> Vec<TreeRow> {
+    apply_tree_prefs(tree(h, records), prefs)
+}
+
+/// 按真实的斜杠分段组织本地、远端与标签，按名称排序，与引用角色及业务命名无关。
+pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
+    let mut rows = vec![];
+    for (prefix, name, icon) in [
+        ("refs/heads/", "本地分支", "git-branch"),
+        ("refs/remotes/", "远端", "cloud"),
+        ("refs/tags/", "标签", "tag"),
+    ] {
+        let mut entries = BTreeMap::new();
+        let mut count = 0;
+        for r in h.refs.iter().filter(|r| r.name.starts_with(prefix)) {
+            count += 1;
+            let current =
+                prefix == "refs/heads/" && matches!(&h.head, Head::Branch(b) if b == r.short());
+            let mut key = prefix.to_owned();
+            let mut path = r.short().split('/').peekable();
+            let mut depth = 1;
+            while let Some(part) = path.next() {
+                key.push_str(part);
+                if path.peek().is_some() {
+                    key.push('/');
+                    let group = entries.entry(key.clone()).or_insert_with(|| {
+                        let mut row = TreeRow::group(&key, part, "folder", 0);
+                        row.depth = depth;
+                        row.hint = key.clone();
+                        row
+                    });
+                    group.current |= current;
+                    *group.count.get_or_insert(0) += 1;
+                } else {
+                    let upstream = r
+                        .symbolic
+                        .as_ref()
+                        .or(r.upstream.as_ref())
+                        .map(|s| format!("\n→ {s}"))
+                        .unwrap_or_default();
+                    entries.insert(
+                        key.clone(),
+                        TreeRow {
+                            label: part.into(),
+                            key: r.name.clone(),
+                            depth,
+                            current,
+                            count: None,
+                            hint: format!("{}{}\n{}", r.name, upstream, r.oid.as_str()),
+                            icon: if current { "check" } else { icon },
+                            target: r.commit.clone().map(|oid| Anchor {
+                                name: r.name.clone(),
+                                oid,
+                            }),
+                            worktree_path: None,
+                        },
+                    );
+                }
+                depth += 1;
+            }
+        }
+        rows.push(TreeRow::group(prefix, name, icon, count));
+        rows.extend(entries.into_values());
+    }
+    rows.push(TreeRow::group(
+        "trees/",
+        "工作树",
+        "panels-top-left",
+        h.occupied.len(),
+    ));
+    for (i, t) in h.occupied.iter().enumerate() {
+        let label = t
+            .head
+            .as_ref()
+            .map(head)
+            .unwrap_or_else(|| "未知引用".into());
+        let state = if t.prunable {
+            "待核实"
+        } else if t.locked {
+            "锁定"
+        } else {
+            "占用"
+        };
+        rows.push(TreeRow {
+            key: format!("trees/{i}"),
+            label: format!("{label} · {state}"),
+            hint: t.path.display().to_string(),
+            icon: "folder-git-2",
+            depth: 1,
+            target: None,
+            current: false,
+            count: None,
+            worktree_path: (!t.prunable).then(|| t.path.clone()),
+        });
+    }
+    for (key, name, icon, logs) in [
+        ("stash/", "储藏", "archive", &h.stashes),
+        ("log/", "引用日志", "clock-arrow-left", &h.reflog),
+    ] {
+        rows.push(TreeRow::group(key, name, icon, logs.len()));
+        for r in logs {
+            rows.push(TreeRow {
+                key: format!("{key}{}", r.selector),
+                label: format!("{}  {}", r.selector, r.subject),
+                hint: format!("{}   {}\n{}", r.oid.as_str(), r.time, r.subject),
+                icon,
+                depth: 1,
+                current: false,
+                count: None,
+                target: Some(Anchor {
+                    name: r.selector.clone(),
+                    oid: r.oid.clone(),
+                }),
+                worktree_path: None,
+            });
+        }
+    }
+    if !records.is_empty() {
+        let pending = records.iter().filter(|r| r.pending).count();
+        let mut group = vec![TreeRow::group(
+            "recent/",
+            &format!("最近操作 · 待核 {pending}"),
+            "receipt",
+            records.len(),
+        )];
+        for (i, r) in records.into_iter().enumerate() {
+            group.push(TreeRow {
+                key: format!("recent/{i}"),
+                label: r.title,
+                hint: r.detail,
+                depth: 1,
+                icon: if r.pending {
+                    "circle-alert"
+                } else {
+                    "circle-check"
+                },
+                count: None,
+                target: None,
+                current: false,
+                worktree_path: None,
+            });
+        }
+        if pending > 0 {
+            group.append(&mut rows);
+            return group;
+        }
+        rows.extend(group);
+    }
+    rows
+}
+
+/// 同一仓库刷新、分页、切换引用时沿用搜索、折叠与滚动位置。
+pub(super) struct Navigator {
+    search: Entity<InputState>,
+    _events: Subscription,
+    folded: BTreeSet<String>,
+    visible: Vec<usize>,
+    scroll: ListState,
+}
+
+impl Navigator {
+    /// 只在首次进入检出位置设置默认折叠，自动露出当前分支。
+    pub(super) fn new(
+        tree: &[TreeRow],
+        w: &mut Window,
+        cx: &mut Context<WorkspacePreview>,
+    ) -> Self {
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder("过滤分支、标签、日志"));
+        let events = cx.subscribe(&search, |v, src, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(p) = &mut v.git
+                && src == p.nav.search
+            {
+                p.nav.filter(&p.tree, cx);
+                p.nav.scroll.scroll_to_reveal_item(0);
+                cx.notify();
+            }
+        });
+        let folded = tree
+            .iter()
+            .filter(|r| {
+                r.count.is_some()
+                    && !r.current
+                    && !matches!(r.key.as_str(), "refs/heads/" | "recent/")
+            })
+            .map(|r| r.key.clone())
+            .collect();
+        Self {
+            search,
+            _events: events,
+            folded,
+            visible: vec![],
+            scroll: ListState::new(0, ListAlignment::Top, px(200.)),
+        }
+    }
+
+    /// 检索时直接展开命中叶子的祖先，清空搜索复原手工折叠状态。
+    pub(super) fn filter(&mut self, tree: &[TreeRow], cx: &App) {
+        let q = self.search.read(cx).value().trim().to_lowercase();
+        self.visible.clear();
+        let mut chain = vec![];
+        for (i, r) in tree.iter().enumerate() {
+            chain.truncate(r.depth);
+            if q.is_empty() {
+                if chain
+                    .iter()
+                    .all(|&j: &usize| !self.folded.contains(&tree[j].key))
+                {
+                    self.visible.push(i);
+                }
+            } else if r.count.is_none()
+                && [&r.hint, &r.label, &r.key]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&q))
+            {
+                self.visible.extend(&chain);
+                self.visible.push(i);
+            }
+            if r.count.is_some() {
+                chain.push(i);
+            }
+        }
+        if !q.is_empty() {
+            self.visible.sort_unstable();
+            self.visible.dedup();
+        }
+        self.scroll.reset(self.visible.len());
+    }
+}
+
+impl WorkspacePreview {
+    /// 只改变查询视角，不执行 checkout。全选下关掉一项会保留其余分支。
+    fn select_ref(&mut self, index: usize, toggle: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.git else { return };
+        let Some(r) = p.tree.get(index) else { return };
+        let mut query = p.query.clone();
+        if !toggle {
+            let Some(a) = r.target.clone() else { return };
+            query.anchors = vec![a];
+        } else {
+            if query.anchors.is_empty() {
+                query.anchors = p
+                    .tree
+                    .iter()
+                    .filter(|x| x.shown(&p.query))
+                    .filter_map(|x| x.target.clone())
+                    .collect();
+            }
+            let targets = if r.count.is_some() {
+                p.tree
+                    .iter()
+                    .filter(|x| x.key.starts_with(&r.key))
+                    .filter_map(|x| x.target.clone())
+                    .collect::<Vec<_>>()
+            } else {
+                r.target.clone().into_iter().collect()
+            };
+            if targets.is_empty() {
+                return;
+            }
+            let members = targets
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let mut selected = query
+                .anchors
+                .iter()
+                .map(|a| a.name.clone())
+                .collect::<BTreeSet<_>>();
+            if members.iter().all(|name| selected.contains(*name)) {
+                query.anchors.retain(|a| !members.contains(a.name.as_str()));
+            } else {
+                query.anchors.extend(
+                    targets
+                        .into_iter()
+                        .filter(|a| selected.insert(a.name.clone())),
+                );
+            }
+        }
+        query.limit = 200;
+        self.open_git(query, w, cx);
+    }
+
+    /// 定位当前分支时只展开相应路径，不改变历史范围。
+    pub(super) fn locate_head(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.git else { return };
+        p.nav.search.update(cx, |s, cx| s.set_value("", w, cx));
+        for r in p
+            .tree
+            .iter()
+            .filter(|r| r.current || r.key == "refs/heads/")
+        {
+            p.nav.folded.remove(&r.key);
+        }
+        p.nav.filter(&p.tree, cx);
+        if let Some(at) = p
+            .nav
+            .visible
+            .iter()
+            .position(|i| p.tree[*i].current && p.tree[*i].count.is_none())
+        {
+            p.nav.scroll.scroll_to_reveal_item(at);
+        }
+        cx.notify();
+    }
+
+    /// 占用和操作收据只提供详情，不能作为分支切换或 Git 写操作的输入。
+    pub(super) fn reference_bar(&self, p: &GitPage, cx: &Context<Self>) -> Div {
+        let busy = self.busy();
+        let all = p.query.anchors.is_empty();
+        let mut q = p.query.clone();
+        q.anchors.clear();
+        q.limit = 200;
+        let searching = !p.nav.search.read(cx).value().trim().is_empty();
+        let collapse = p
+            .tree
+            .iter()
+            .any(|r| r.count.is_some() && !p.nav.folded.contains(&r.key));
+        let title = if all {
+            "所有引用".to_owned()
+        } else {
+            format!("已选 {}", p.query.anchors.len())
+        };
+        let owner_bar = cx.weak_entity();
+        let current_sort = self.ui_state.git_ref_sort.clone();
+        let hidden_now = self.ui_state.git_ref_hidden.clone();
+        let wrap_wt = self.ui_state.git_worktree_wrap;
+        let owner_wrap = owner_bar.clone();
+        let bar = shell::toolbar(cx)
+            .px_2()
+            .gap_1()
+            .child(
+                Button::new("all-refs")
+                    .small()
+                    .ghost()
+                    .label(title)
+                    .tooltip("重置为所有引用 · 名称可单独查看，眼睛可增减分支")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |v, _, w, cx| v.open_git(q.clone(), w, cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("ref-panel-prefs")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("sliders-horizontal").size(px(14.)))
+                    .tooltip("分栏排序与显隐（可拖拽分组标题排序）")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.label("排序方式");
+                        for (mode, label) in [
+                            ("", "默认（按名称升序）"),
+                            ("current_first", "当前分支置顶"),
+                            ("name_desc", "按名称降序"),
+                        ] {
+                            let o = owner_bar.clone();
+                            let m = mode.to_owned();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(current_sort == mode)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o.update(cx, |v, cx| {
+                                            v.ui_state.git_ref_sort = m.clone();
+                                            v.persist_ui_state(cx);
+                                            v.rebuild_ref_tree(w, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu = menu.separator().label("显示分组");
+                        for (key, label) in DEFAULT_REF_GROUPS {
+                            let o = owner_bar.clone();
+                            let k = (*key).to_owned();
+                            let visible = !hidden_now.contains(&k);
+                            menu = menu.item(
+                                PopupMenuItem::new(*label)
+                                    .checked(visible)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o.update(cx, |v, cx| {
+                                            if let Some(pos) = v
+                                                .ui_state
+                                                .git_ref_hidden
+                                                .iter()
+                                                .position(|x| x == &k)
+                                            {
+                                                v.ui_state.git_ref_hidden.remove(pos);
+                                            } else {
+                                                v.ui_state.git_ref_hidden.push(k.clone());
+                                            }
+                                            v.persist_ui_state(cx);
+                                            v.rebuild_ref_tree(w, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        let o_wrap = owner_wrap.clone();
+                        menu = menu.separator().item(
+                            PopupMenuItem::new("工作树名称换行")
+                                .checked(wrap_wt)
+                                .on_click(move |_, _, cx| {
+                                    let _ = o_wrap.update(cx, |v, cx| {
+                                        v.ui_state.git_worktree_wrap = !v.ui_state.git_worktree_wrap;
+                                        v.persist_ui_state(cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                        let o_reset = owner_bar.clone();
+                        menu.separator().item(
+                            PopupMenuItem::new("恢复默认顺序与显示")
+                                .icon(shell::icon("rotate-ccw"))
+                                .on_click(move |_, w, cx| {
+                                    let _ = o_reset.update(cx, |v, cx| {
+                                        v.ui_state.git_ref_order.clear();
+                                        v.ui_state.git_ref_hidden.clear();
+                                        v.ui_state.git_ref_sort.clear();
+                                        v.persist_ui_state(cx);
+                                        v.rebuild_ref_tree(w, cx);
+                                    });
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                shell::tool("locate-head", "locate-fixed", "定位当前检出分支")
+                    .disabled(!p.tree.iter().any(|r| r.current))
+                    .on_click(cx.listener(|v, _, w, cx| v.locate_head(w, cx))),
+            )
+            .child(
+                shell::tool(
+                    "fold-refs",
+                    if collapse {
+                        "chevrons-down-up"
+                    } else {
+                        "chevrons-up-down"
+                    },
+                    "全部折叠或展开",
+                )
+                .disabled(searching)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if let Some(p) = &mut v.git {
+                        p.nav.folded = p
+                            .tree
+                            .iter()
+                            .filter(|r| collapse && r.count.is_some())
+                            .map(|r| r.key.clone())
+                            .collect();
+                        p.nav.filter(&p.tree, cx);
+                        cx.notify();
+                    }
+                })),
+            );
+        let panel = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(bar)
+            .child(
+                div().flex_shrink_0().p_2().child(
+                    Input::new(&p.nav.search)
+                        .small()
+                        .prefix(shell::icon("search"))
+                        .cleanable(true),
+                ),
+            );
+        if p.nav.visible.is_empty() {
+            return panel.child(shell::empty(
+                "search",
+                "没有匹配的引用",
+                "可按路径、分支或对象号过滤。",
+                cx,
+            ));
+        }
+        #[derive(Clone)]
+        struct RowSnap {
+            idx: usize,
+            label: String,
+            hint: String,
+            key: String,
+            icon: &'static str,
+            depth: usize,
+            count: Option<usize>,
+            current: bool,
+            folded: bool,
+            shown: bool,
+            selected: bool,
+            has_group_targets: bool,
+            target: Option<Anchor>,
+            worktree_path: Option<PathBuf>,
+        }
+        let snaps: Arc<Vec<RowSnap>> = Arc::new(
+            p.nav
+                .visible
+                .iter()
+                .filter_map(|&i| {
+                    let r = p.tree.get(i)?;
+                    let shown = r.shown(&p.query);
+                    let selected = shown && !p.query.anchors.is_empty();
+                    let folded = !searching && p.nav.folded.contains(&r.key);
+                    let group_visible =
+                        all || p.query.anchors.iter().any(|a| a.name.starts_with(&r.key));
+                    let has_group_targets = r.count.is_some_and(|c| {
+                        c > 0
+                            && r.key.starts_with("refs/")
+                            && !searching
+                            && p.tree
+                                .iter()
+                                .skip(i + 1)
+                                .take_while(|x| x.depth > r.depth)
+                                .any(|x| x.target.is_some())
+                    });
+                    Some(RowSnap {
+                        idx: i,
+                        label: r.label.clone(),
+                        hint: r.hint.clone(),
+                        key: r.key.clone(),
+                        icon: r.icon,
+                        depth: r.depth,
+                        count: r.count,
+                        current: r.current,
+                        folded,
+                        shown: if r.count.is_some() {
+                            group_visible
+                        } else {
+                            shown
+                        },
+                        selected,
+                        has_group_targets,
+                        target: r.target.clone(),
+                        worktree_path: r.worktree_path.clone(),
+                    })
+                })
+                .collect(),
+        );
+        let owner_list = cx.weak_entity();
+        let ticket = self.ticket;
+        let state = p.nav.scroll.clone();
+        panel.child(
+            list(state, move |n, _, cx| {
+                let Some(r) = snaps.get(n) else {
+                    return div().into_any_element();
+                };
+                let i = r.idx;
+                let indent = 6. + r.depth.min(4) as f32 * 12.;
+                let hint = r.hint.clone();
+                let is_wt = r.worktree_path.is_some();
+                let row = h_flex()
+                    .id(("ref", i))
+                    .w_full()
+                    .when(is_wt && wrap_wt, |e| e.min_h(px(28.)).py_1().items_start())
+                    .when(!(is_wt && wrap_wt), |e| e.h(px(28.)).items_center())
+                    .rounded(px(5.))
+                    .gap_1()
+                    .pl(px(indent))
+                    .pr_1()
+                    .text_size(px(12.));
+                if let Some(count) = r.count {
+                    let folded = r.folded;
+                    let visible = r.shown;
+                    let section_key = r.key.clone();
+                    let section_label = r.label.clone();
+                    let is_top = r.depth == 0;
+                    let owner_eye = owner_list.clone();
+                    let owner_fold = owner_list.clone();
+                    let owner_sec = owner_list.clone();
+                    let owner_drop = owner_list.clone();
+                    let fold_key = section_key.clone();
+                    let g = row
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            shell::icon(if folded {
+                                "chevron-right"
+                            } else {
+                                "chevron-down"
+                            })
+                            .size(px(13.)),
+                        )
+                        .child(
+                            shell::icon(if folded || r.depth == 0 {
+                                r.icon
+                            } else {
+                                "folder-open"
+                            })
+                            .size(px(15.)),
+                        )
+                                .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
+                                .child(shell::count_badge(count, cx))
+                                .when(r.key == "trees/", |e| {
+                                    let o_add = owner_eye.clone();
+                                    let o_prune = owner_eye.clone();
+                                    e.child(
+                                        Button::new("wt-add-btn")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("plus").size(px(13.)))
+                                            .tooltip("创建工作树")
+                                            .on_click(move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                let _ = o_add.update(cx, |v, cx| {
+                                                    v.choose_action(
+                                                        GitAction::WorktreeAdd,
+                                                        None,
+                                                        None,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("wt-prune-btn")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("trash").size(px(12.)))
+                                            .tooltip("清理失效工作树")
+                                            .on_click(move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                let _ = o_prune.update(cx, |v, cx| {
+                                                    v.choose_action(
+                                                        GitAction::WorktreePrune,
+                                                        None,
+                                                        None,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                })
+                        .when(r.has_group_targets, |e| {
+                            let o = owner_eye.clone();
+                            e.child(
+                                Button::new(("show-group", i))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(busy)
+                                    .icon(
+                                        shell::icon(if visible { "eye" } else { "eye-off" })
+                                            .size(px(14.)),
+                                    )
+                                    .tooltip("显示整组或从历史移除整组，最后一组移除后恢复全部")
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        let _ = o.update(cx, |v, cx| {
+                                            v.select_ref(i, true, w, cx);
+                                        });
+                                    }),
+                            )
+                        })
+                        .when(!searching && count > 0, |e| {
+                            let o = owner_fold.clone();
+                            let key = fold_key.clone();
+                            e.cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().list_hover))
+                                .on_click(move |_, _, cx| {
+                                    let _ = o.update(cx, |v, cx| {
+                                        if let Some(p) = &mut v.git {
+                                            if !p.nav.folded.remove(&key) {
+                                                p.nav.folded.insert(key.clone());
+                                            }
+                                            p.nav.filter(&p.tree, cx);
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                        });
+                    if is_top && !searching {
+                        let drag_key = section_key.clone();
+                        let drag_label = section_label.clone();
+                        let drop_key = section_key.clone();
+                        return g
+                            .on_drag(
+                                DragRefSection {
+                                    key: drag_key,
+                                    label: drag_label,
+                                },
+                                |drag, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.new(|_| DragRefSectionPreview {
+                                        label: drag.label.clone(),
+                                    })
+                                },
+                            )
+                            .drag_over::<DragRefSection>(|style, _, _, cx| {
+                                style.border_t_2().border_color(cx.theme().primary)
+                            })
+                            .on_drop(move |drag: &DragRefSection, w, cx| {
+                                let from = drag.key.clone();
+                                let to = drop_key.clone();
+                                let _ = owner_drop.update(cx, |v, cx| {
+                                    v.reorder_ref_section(&from, &to, w, cx);
+                                });
+                            })
+                            .context_menu(move |menu, _, _| {
+                                let o_up = owner_sec.clone();
+                                let o_down = owner_sec.clone();
+                                let o_hide = owner_sec.clone();
+                                let k_up = section_key.clone();
+                                let k_down = section_key.clone();
+                                let k_hide = section_key.clone();
+                                menu.item(
+                                    PopupMenuItem::new("上移分组")
+                                        .icon(shell::icon("arrow-up"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_up.update(cx, |v, cx| {
+                                                v.move_ref_section(&k_up, -1, w, cx);
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("下移分组")
+                                        .icon(shell::icon("arrow-down"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_down.update(cx, |v, cx| {
+                                                v.move_ref_section(&k_down, 1, w, cx);
+                                            });
+                                        }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("隐藏此分组")
+                                        .icon(shell::icon("eye-off"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_hide.update(cx, |v, cx| {
+                                                if !v.ui_state.git_ref_hidden.contains(&k_hide) {
+                                                    v.ui_state
+                                                        .git_ref_hidden
+                                                        .push(k_hide.clone());
+                                                    v.persist_ui_state(cx);
+                                                    v.rebuild_ref_tree(w, cx);
+                                                }
+                                            });
+                                        }),
+                                )
+                            })
+                            .into_any_element();
+                    }
+                    return g.into_any_element();
+                }
+                if let Some(wt_path) = r.worktree_path.clone() {
+                    let open_click = wt_path.clone();
+                    let open_btn = wt_path.clone();
+                    let open_menu = wt_path.clone();
+                    let copy_path = wt_path.display().to_string();
+                    let o_btn = owner_list.clone();
+                    let o_click = owner_list.clone();
+                    let o_menu = owner_list.clone();
+                    let label_el = div().flex_1().min_w_0().child(r.label.clone());
+                    let label_el = if wrap_wt {
+                        label_el.whitespace_normal().line_height(px(17.))
+                    } else {
+                        label_el.truncate()
+                    };
+                    return row
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .child(
+                            shell::icon(r.icon)
+                                .size(px(15.))
+                                .when(wrap_wt, |e| e.mt(px(2.)))
+                                .text_color(cx.theme().link),
+                        )
+                        .child(label_el)
+                        .child(
+                            Button::new(("open-wt", i))
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("folder-open").size(px(13.)))
+                                .tooltip("打开工作树")
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    let _ = o_btn.update(cx, |v, cx| {
+                                        v.open_worktree(open_btn.clone(), w, cx);
+                                    });
+                                }),
+                        )
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(format!("{hint}\n双击打开此工作树")).build(w, cx)
+                        })
+                        .on_click(move |event: &ClickEvent, w, cx| {
+                            if event.click_count() >= 2 {
+                                let _ = o_click.update(cx, |v, cx| {
+                                    v.open_worktree(open_click.clone(), w, cx);
+                                });
+                            }
+                        })
+                        .context_menu(move |menu, _, _| {
+                            let o = o_menu.clone();
+                            let p_open = open_menu.clone();
+                            let p_copy = copy_path.clone();
+                            menu.item(
+                                PopupMenuItem::new("打开工作树")
+                                    .icon(shell::icon("folder-open"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o.update(cx, |v, cx| {
+                                            v.open_worktree(p_open.clone(), w, cx);
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("用默认编辑器打开")
+                                    .icon(shell::icon("code"))
+                                    .on_click({
+                                        let o = o_menu.clone();
+                                        let dir = wt_path.clone();
+                                        move |_, _, cx| {
+                                            let _ = o.update(cx, |v, cx| {
+                                                let rel = v.repo_rel_for_dir(&dir);
+                                                v.open_path_in_external(
+                                                    dir.clone(),
+                                                    &rel,
+                                                    None,
+                                                    None,
+                                                    false,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("在默认终端打开")
+                                    .icon(shell::icon("square-terminal"))
+                                    .on_click({
+                                        let o = o_menu.clone();
+                                        let dir = wt_path.clone();
+                                        move |_, _, cx| {
+                                            let _ = o.update(cx, |v, cx| {
+                                                let rel = v.repo_rel_for_dir(&dir);
+                                                v.open_path_in_external(
+                                                    dir.clone(),
+                                                    &rel,
+                                                    None,
+                                                    None,
+                                                    true,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("复制路径")
+                                    .icon(shell::icon("copy"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            p_copy.clone(),
+                                        ));
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("移除干净工作树")
+                                    .icon(shell::icon("folder-minus"))
+                                    .on_click({
+                                        let o = o_menu.clone();
+                                        let rm = wt_path.display().to_string();
+                                        move |_, w, cx| {
+                                            let _ = o.update(cx, |v, cx| {
+                                                v.choose_action(
+                                                    GitAction::WorktreeRemove,
+                                                    None,
+                                                    Some(&rm),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }),
+                            )
+                        })
+                        .into_any_element();
+                }
+                let shown = r.shown;
+                let selected = r.selected;
+                let has_target = r.target.is_some();
+                let o_sel = owner_list.clone();
+                let row = row
+                    .when(selected, |e| e.bg(cx.theme().list_active))
+                    .when(!selected && !busy, |e| {
+                        e.hover(|s| s.bg(cx.theme().list_hover))
+                    })
+                    .child(shell::icon(r.icon).size(px(15.)).text_color(if r.current {
+                        cx.theme().success
+                    } else {
+                        cx.theme().muted_foreground
+                    }))
+                    .child(
+                        div()
+                            .id(("ref-name", i))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(r.label.clone())
+                            .when(r.current, |e| e.font_weight(FontWeight::SEMIBOLD))
+                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                            .when(!busy && has_target, |e| {
+                                e.cursor_pointer().on_click(move |_, w, cx| {
+                                    let _ = o_sel.update(cx, |v, cx| {
+                                        v.select_ref(i, false, w, cx);
+                                    });
+                                })
+                            }),
+                    );
+                let Some(a) = &r.target else {
+                    return row.into_any_element();
+                };
+                let o_eye = owner_list.clone();
+                let row = row
+                    .when(r.current, |e| {
+                        e.child(shell::badge("当前", shell::Tone::Success, cx))
+                    })
+                    .child(
+                        Button::new(("show-ref", i))
+                            .xsmall()
+                            .ghost()
+                            .disabled(busy)
+                            .icon(
+                                shell::icon(if shown { "eye" } else { "eye-off" }).size(px(14.)),
+                            )
+                            .tooltip(if shown {
+                                "从历史起点移除 · 最后一项恢复全部"
+                            } else {
+                                "加入当前历史范围"
+                            })
+                            .on_click(move |_, w, cx| {
+                                let _ = o_eye.update(cx, |v, cx| {
+                                    v.select_ref(i, true, w, cx);
+                                });
+                            }),
+                    );
+                let anchor = a.clone();
+                let owner_ctx = owner_list.clone();
+                row.context_menu(move |menu, _, cx| {
+                    super::commands::object_menu(
+                        menu,
+                        owner_ctx.clone(),
+                        ticket,
+                        anchor.oid.clone(),
+                        Some(anchor.name.clone()),
+                        cx,
+                    )
+                })
+                .into_any_element()
+            })
+            .min_h_0()
+            .flex_1()
+            .mx_1(),
+        )
+    }
+}

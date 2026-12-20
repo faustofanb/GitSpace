@@ -40,6 +40,9 @@ impl Panel {
                     .await;
                 let keep = cx.update(|_, cx| {
                     owner.update(cx, |v, cx| {
+                        if !v.is_active_view(PrimaryView::Work) {
+                            return true;
+                        }
                         if let Some(p) = v.change_panel()
                             && !p.dirty()
                         {
@@ -153,7 +156,7 @@ impl WorkspacePreview {
     }
 
     /// 先按任务归属重新核对，再装配视图与监听器。
-    pub(super) fn open_changes(
+    pub(in crate::preview) fn open_changes(
         &mut self,
         repo: String,
         wanted: Option<Change>,

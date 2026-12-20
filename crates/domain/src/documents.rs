@@ -29,6 +29,21 @@ pub struct Layout {
     pub review: String,
     /// 逻辑属性到物理键名的单项覆盖。
     pub fields: BTreeMap<String, String>,
+    /// 新建需求 ID 建议前缀（如 `REQ`）。留空不自动加前缀。
+    #[serde(default)]
+    pub id_prefix: String,
+    /// 需求目录或知识文件命名模板（留空默认 `{id}__{slug}`，须含 `{id}`）。
+    #[serde(default)]
+    pub folder_pattern: String,
+    /// 归档子目录名（留空默认 `归档`）。
+    #[serde(default)]
+    pub archive_dir: String,
+    /// 新建需求文档的默认 Markdown 正文模板。
+    #[serde(default)]
+    pub requirement_template: String,
+    /// 新建知识文档的默认 Markdown 正文模板。
+    #[serde(default)]
+    pub knowledge_template: String,
 }
 
 impl Default for Layout {
@@ -40,6 +55,11 @@ impl Default for Layout {
             primary: "需求.md".into(),
             review: "review-notes.md".into(),
             fields: BTreeMap::new(),
+            id_prefix: String::new(),
+            folder_pattern: String::new(),
+            archive_dir: String::new(),
+            requirement_template: String::new(),
+            knowledge_template: String::new(),
         }
     }
 }
@@ -80,6 +100,18 @@ impl Layout {
         self.fields.get(key).map(String::as_str).unwrap_or(key)
     }
 
+    /// 展开目录或文件主干名称，默认 `{id}__{slug}`。
+    pub fn stem(&self, id: &str, slug: &str, year: i16) -> String {
+        if self.folder_pattern.trim().is_empty() {
+            format!("{id}__{slug}")
+        } else {
+            self.folder_pattern
+                .replace("{id}", id)
+                .replace("{slug}", slug)
+                .replace("{year}", &year.to_string())
+        }
+    }
+
     /// 目录及所有受管属性应一一对应，不能覆盖未知业务字段。
     pub fn validate(&self) -> Result<(), String> {
         const KEYS: &[&str] = &[
@@ -115,10 +147,20 @@ impl Layout {
         {
             return Err("文档布局存在越界目录、重复属性或未知映射".into());
         }
+        if (!self.id_prefix.is_empty() && !valid_id(&self.id_prefix))
+            || (!self.folder_pattern.is_empty()
+                && (!self.folder_pattern.contains("{id}")
+                    || !safe_name(&self.stem("id", "slug", 2026))))
+            || (!self.archive_dir.is_empty() && !safe_name(&self.archive_dir))
+            || self.requirement_template.len() > 16_384
+            || self.knowledge_template.len() > 16_384
+        {
+            return Err("文档前缀、命名模板、归档目录或正文模板不合法".into());
+        }
         Ok(())
     }
 
-    /// 仅认可本区的两类正文，批注和其他文件留给各自的工作包。
+    /// 认可 GitSpace 原生布局与常见 Obsidian/Markdown 目录结构，排除隐藏项与批注文件。
     pub fn kind(&self, path: &Path) -> Option<Kind> {
         if path.to_str()?.split('/').any(|s| !safe_name(s)) || path.extension()? != "md" {
             return None;
@@ -130,19 +172,41 @@ impl Layout {
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
-        match parts.as_slice() {
-            [dir, year, folder, file]
-                if *dir == self.requirements
-                    && year.len() == 4
-                    && year.bytes().all(|c| c.is_ascii_digit())
-                    && folder.contains("__")
-                    && *file == self.primary =>
-            {
-                Some(Kind::Requirement)
-            }
-            [dir, _, ..] if *dir == self.knowledge => Some(Kind::Knowledge),
-            _ => None,
+        let file = *parts.last()?;
+        if crate::trees::folded(file) == crate::trees::folded(&self.review) {
+            return None;
         }
+        if parts.first().copied() == Some(self.requirements.as_str()) {
+            // 原生标准布局：[需求, YYYY, id__slug, 需求.md]
+            if let [_, year, folder, f] = parts.as_slice()
+                && year.len() == 4
+                && year.bytes().all(|c| c.is_ascii_digit())
+                && folder.contains("__")
+                && *f == self.primary
+            {
+                return Some(Kind::Requirement);
+            }
+            // 目录型需求（父目录含 "__"，如 需求/2026/11/REQ-xxx__标题/00-需求总览.md）：
+            // 仅把主入口识别为 Requirement，其余子文档归入 Knowledge，避免需求列表刷屏。
+            if parts.len() >= 3
+                && let Some(parent) = parts.get(parts.len() - 2)
+                && parent.contains("__")
+            {
+                let is_overview = file == self.primary
+                    || file == "00-需求总览.md"
+                    || file.eq_ignore_ascii_case("README.md")
+                    || file.eq_ignore_ascii_case("index.md");
+                return Some(if is_overview {
+                    Kind::Requirement
+                } else {
+                    Kind::Knowledge
+                });
+            }
+            // 单文件型需求（如 需求/2026/标题__REQ-xxx.md）
+            return Some(Kind::Requirement);
+        }
+        // 其余位于文档根或子目录下的 Markdown 统一作为知识文档。
+        Some(Kind::Knowledge)
     }
 }
 
@@ -220,6 +284,16 @@ impl Draft {
         uuid::Uuid::new_v4().simple().to_string()
     }
 
+    /// 结合布局中的前缀建议新文档 ID。
+    pub fn suggested_id_for(layout: &Layout) -> String {
+        let base = Self::suggested_id();
+        if layout.id_prefix.is_empty() {
+            base
+        } else {
+            format!("{}-{}", layout.id_prefix, &base[..8])
+        }
+    }
+
     /// 首次命名使用标题的安全简称。后续编辑不移动目录。
     pub fn render(
         &self,
@@ -245,7 +319,10 @@ impl Draft {
         put("id", frontmatter::quoted(&self.id)?);
         put("workspace", frontmatter::quoted(&workspace.0.to_string())?);
         put("title", frontmatter::quoted(self.title.trim())?);
-        let stem = format!("{}__{slug}", self.id);
+        let stem = layout.stem(&self.id, &slug, year);
+        if !safe_name(&stem) {
+            return Err("展开后的文档命名包含非法字符".into());
+        }
         let path = match self.kind {
             Kind::Requirement => {
                 put("slug", frontmatter::quoted(&slug)?);
@@ -286,11 +363,9 @@ pub enum Property {
 
 impl Document {
     /// YAML 允许直接编辑标题、正文及自定义属性，禁止绕过应用改写受管工作流或身份。
+    /// 普通 Obsidian/Markdown 文档无 YAML 头时允许直接编辑正文，但禁止伪造受管字段。
     pub fn check_edit(original: &str, local: &str, layout: &Layout) -> Result<(), String> {
-        let props = |raw: &str| frontmatter::properties(frontmatter::split(raw)?.0);
-        let a = props(original)?;
-        let b = props(local)?;
-        for field in [
+        const MANAGED: &[&str] = &[
             "schema_version",
             "workspace",
             "id",
@@ -306,14 +381,29 @@ impl Document {
             "delivery",
             "history",
             "review",
-        ] {
+        ];
+        if crate::editor::unresolved(local) {
+            return Err("尚有未处理的合并标记".into());
+        }
+        let props = |raw: &str| frontmatter::properties(frontmatter::split(raw)?.0);
+        let Ok(a) = props(original) else {
+            // 原文无 YAML frontmatter：若编辑后新增了 YAML，禁止写入受管字段。
+            if let Ok(b) = props(local) {
+                for field in ["schema_version", "workspace", "opened_by", "workflow", "delivery", "closure"] {
+                    let k = layout.field(field);
+                    if b.contains_key(k) {
+                        return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let b = props(local)?;
+        for field in MANAGED {
             let k = layout.field(field);
             if a.get(k) != b.get(k) {
                 return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
             }
-        }
-        if crate::editor::unresolved(local) {
-            return Err("尚有未处理的合并标记".into());
         }
         Ok(())
     }
@@ -341,11 +431,23 @@ impl Document {
     /// 编辑正文时沿用原文的换行格式，混合换行的全文编辑交回编辑器处理。
     pub fn edit(source: &str, layout: &Layout, changes: &Changes) -> Result<String, String> {
         let mut output = match &changes.title {
-            Some(title) => Self::replace_property(source, layout, Property::Title, title)?,
+            Some(title) if frontmatter::split(source).is_ok() => {
+                Self::replace_property(source, layout, Property::Title, title)?
+            }
+            Some(_) => return Err("当前文档无 YAML 属性头，请在原文模式修改标题".into()),
             None => source.to_owned(),
         };
         if let Some(body) = &changes.body {
-            let (_, start) = frontmatter::split(&output)?;
+            let start = match frontmatter::split(&output) {
+                Ok((_, s)) => s,
+                Err(_) => {
+                    if output.starts_with('\u{feff}') {
+                        '\u{feff}'.len_utf8()
+                    } else {
+                        0
+                    }
+                }
+            };
             let old = &output[start..];
             let normalized = body.replace("\r\n", "\n");
             if normalized != old.replace("\r\n", "\n") {

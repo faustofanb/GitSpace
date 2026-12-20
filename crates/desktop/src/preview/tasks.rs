@@ -1,0 +1,342 @@
+//! 细粒度异步任务调度与有界并发限制器。只读查询按资源通道独立取消与去重，写操作严格串行且不随切页中止。
+
+use gitspace_workspace::CancelToken;
+use gpui_kit::Task;
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
+};
+
+/// 后台读取通道。每个通道独立追踪加载状态与取消令牌，避免局部读取阻塞全窗交互。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Lane {
+    /// 需求列表与主记录读取。
+    Work,
+    /// 文档根核对与索引刷新。
+    Documents,
+    /// 单仓 Git 快照与引用树读取。
+    GitRepo,
+    /// 提交历史增量分页。
+    GitPageMore,
+    /// 提交变更文件列表读取。
+    GitCommit,
+    /// 单文件差异与冲突侧读取。
+    GitDiff,
+    /// 逐行作者（Blame）读取。
+    GitBlame,
+    /// 历史路径与内容检索。
+    GitSearch,
+    /// 仓库全部文件树读取。
+    GitTree,
+    /// 仓库单文件只读预览。
+    GitFile,
+    /// 运维任务与进程视图读取。
+    Ops,
+    /// MCP 授权分工与审计读取。
+    Mcp,
+    /// 策略预览求值。
+    Policy,
+    /// 客户目录扫描。
+    Scan,
+}
+
+/// 并发限制器内部状态。活动工作区优先获取槽位，后台任务在有高优等待者时让步。
+#[derive(Default)]
+struct LimiterState {
+    active: usize,
+    waiting_high: usize,
+}
+
+/// 全局共享的只读并发门禁，约束同时执行的 Git 与磁盘读取数量以匹配 16 GB 本机内存预算。
+pub(super) struct ReadLimiter {
+    max_concurrent: usize,
+    state: Arc<(Mutex<LimiterState>, Condvar)>,
+}
+
+/// 高优等待计数守卫，确保取消或异常退出时正确回收等待计数。
+struct HighWaitGuard<'a> {
+    state: &'a (Mutex<LimiterState>, Condvar),
+}
+
+impl Drop for HighWaitGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.waiting_high = guard.waiting_high.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
+/// 已获得的并发槽位凭证，销毁时自动释放并唤醒等待任务。
+pub(super) struct ReadPermit {
+    state: Arc<(Mutex<LimiterState>, Condvar)>,
+}
+
+impl Drop for ReadPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active = guard.active.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
+impl ReadLimiter {
+    /// 创建带并发上限的只读门禁。下限固定为 1。
+    pub(super) fn new(max_concurrent: usize) -> Self {
+        Self {
+            max_concurrent: max_concurrent.max(1),
+            state: Arc::default(),
+        }
+    }
+
+    /// 阻塞等待可用槽位；若等待期间收到取消令牌则立即退出。
+    pub(super) fn acquire(&self, high_priority: bool, cancel: &CancelToken) -> io::Result<ReadPermit> {
+        cancel.check()?;
+        let (lock, cvar) = &*self.state;
+        // 快路径：无争用时直接获取槽位，避免无谓增减 waiting_high。
+        {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let blocked_by_high = !high_priority && guard.waiting_high > 0;
+            if guard.active < self.max_concurrent && !blocked_by_high {
+                guard.active += 1;
+                return Ok(ReadPermit {
+                    state: self.state.clone(),
+                });
+            }
+            if high_priority {
+                guard.waiting_high += 1;
+            }
+        }
+        // `_high` 必须声明在 `guard` 之前，确保函数返回或展开时先释放互斥锁再回收 waiting_high。
+        let _high = high_priority.then_some(HighWaitGuard { state: &self.state });
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
+            }
+            let blocked_by_high = !high_priority && guard.waiting_high > 0;
+            if guard.active < self.max_concurrent && !blocked_by_high {
+                guard.active += 1;
+                return Ok(ReadPermit {
+                    state: self.state.clone(),
+                });
+            }
+            let (next, _) = cvar
+                .wait_timeout(guard, Duration::from_millis(25))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+    }
+}
+
+/// 单个读取通道的在途任务槽位。
+struct ReadSlot {
+    epoch: u64,
+    label: &'static str,
+    dedup: Option<String>,
+    cancel: CancelToken,
+    _task: Option<Task<()>>,
+}
+
+/// 串行写操作槽位。切换工作区标签或刷新视图不得中止已发起的写入。
+struct WriteOp {
+    id: u64,
+    label: &'static str,
+}
+
+/// 单工作区独占的异步任务管理器。
+#[derive(Default)]
+pub(super) struct TaskHub {
+    reads: BTreeMap<Lane, ReadSlot>,
+    next_gen: u64,
+    write: Option<WriteOp>,
+}
+
+impl TaskHub {
+    /// 判断本工作区是否正在执行串行写操作。
+    pub(super) fn is_writing(&self) -> bool {
+        self.write.is_some()
+    }
+
+    /// 返回当前写操作的可读提示文案。
+    pub(super) fn write_label(&self) -> Option<&'static str> {
+        self.write.as_ref().map(|w| w.label)
+    }
+
+    /// 判断指定读取通道是否仍在执行。
+    pub(super) fn is_loading(&self, lane: Lane) -> bool {
+        self.reads.contains_key(&lane)
+    }
+
+    /// 判断是否存在任意在途读取任务。
+    pub(super) fn any_loading(&self) -> bool {
+        !self.reads.is_empty()
+    }
+
+    /// 按优先级顺序返回首个正在执行的读取通道提示。
+    pub(super) fn loading_label_for(&self, lanes: &[Lane]) -> Option<&'static str> {
+        lanes
+            .iter()
+            .find_map(|lane| self.reads.get(lane).map(|slot| slot.label))
+    }
+
+    /// 在指定通道启动新读取。若同通道已有完全相同的去重键在途则返回 `None` 合并重复请求。
+    pub(super) fn begin_read(
+        &mut self,
+        lane: Lane,
+        label: &'static str,
+        dedup: Option<String>,
+    ) -> Option<(u64, CancelToken)> {
+        if let Some(existing) = self.reads.get(&lane)
+            && dedup.is_some()
+            && existing.dedup == dedup
+        {
+            return None;
+        }
+        if let Some(previous) = self.reads.remove(&lane) {
+            previous.cancel.cancel();
+        }
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let epoch = self.next_gen;
+        let cancel = CancelToken::new();
+        self.reads.insert(
+            lane,
+            ReadSlot {
+                epoch,
+                label,
+                dedup,
+                cancel: cancel.clone(),
+                _task: None,
+            },
+        );
+        Some((epoch, cancel))
+    }
+
+    /// 绑定异步任务句柄至对应代次槽位；若已被新请求取代则直接丢弃。
+    pub(super) fn attach_read_task(&mut self, lane: Lane, epoch: u64, task: Task<()>) {
+        if let Some(slot) = self.reads.get_mut(&lane)
+            && slot.epoch == epoch
+        {
+            slot._task = Some(task);
+        }
+    }
+
+    /// 结束指定代次的读取任务。仅当槽位仍属于该代次时返回 `true`。
+    pub(super) fn finish_read(&mut self, lane: Lane, epoch: u64) -> bool {
+        if self.reads.get(&lane).is_some_and(|slot| slot.epoch == epoch) {
+            self.reads.remove(&lane);
+            return true;
+        }
+        false
+    }
+
+    /// 主动取消单个读取通道并尝试终止其只读子进程。
+    pub(super) fn cancel_lane(&mut self, lane: Lane) {
+        if let Some(slot) = self.reads.remove(&lane) {
+            slot.cancel.cancel();
+        }
+    }
+
+    /// 取消全部只读通道，但绝不中止已开始的串行写操作。
+    pub(super) fn cancel_all_reads(&mut self) {
+        for (_, slot) in std::mem::take(&mut self.reads) {
+            slot.cancel.cancel();
+        }
+    }
+
+    /// 启动串行写操作；已有写入在途时拒绝并发启动。
+    pub(super) fn begin_write(&mut self, label: &'static str) -> Option<u64> {
+        if self.write.is_some() {
+            return None;
+        }
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let id = self.next_gen;
+        self.write = Some(WriteOp { id, label });
+        Some(id)
+    }
+
+    /// 结束对应 ID 的写操作并返回是否匹配。
+    pub(super) fn finish_write(&mut self, id: u64) -> bool {
+        if self.write.as_ref().is_some_and(|w| w.id == id) {
+            self.write = None;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证并发门禁在满载时会阻塞低优/新请求，高优争用与取消唤醒均不死锁。
+    #[test]
+    fn limiter_enforces_cap_and_respects_cancel() {
+        let limiter = Arc::new(ReadLimiter::new(1));
+        let ok_token = CancelToken::new();
+        let permit = limiter.acquire(true, &ok_token);
+        assert!(permit.is_ok());
+
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            limiter.acquire(false, &cancelled).err().map(|e| e.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+
+        let waiter_limiter = limiter.clone();
+        let waiter_token = ok_token.clone();
+        let handle = std::thread::spawn(move || waiter_limiter.acquire(true, &waiter_token));
+        std::thread::sleep(Duration::from_millis(10));
+        drop(permit);
+        assert!(handle.join().is_ok_and(|res| res.is_ok()));
+    }
+
+    /// 验证通道相互独立、同键去重、新请求取消旧令牌，以及取消全部读取不中断写操作。
+    #[test]
+    fn task_hub_isolates_lanes_dedups_and_preserves_write() {
+        let mut hub = TaskHub::default();
+        let first_diff = hub.begin_read(Lane::GitDiff, "diff", Some("a".into()));
+        assert!(first_diff.is_some());
+        // 相同去重键合并。
+        assert!(hub.begin_read(Lane::GitDiff, "diff", Some("a".into())).is_none());
+        // 不同通道独立并发。
+        let commit = hub.begin_read(Lane::GitCommit, "commit", Some("c1".into()));
+        assert!(commit.is_some());
+        assert!(hub.is_loading(Lane::GitDiff));
+        assert!(hub.is_loading(Lane::GitCommit));
+
+        // 新 diff 请求取消旧 diff 令牌。
+        let (old_gen, old_tok) = match first_diff {
+            Some(pair) => pair,
+            None => return,
+        };
+        let second_diff = hub.begin_read(Lane::GitDiff, "diff", Some("b".into()));
+        assert!(second_diff.is_some());
+        assert!(old_tok.is_cancelled());
+        assert!(!hub.finish_read(Lane::GitDiff, old_gen));
+
+        // 写操作不受 cancel_all_reads 影响。
+        let write_id = hub.begin_write("write");
+        assert!(write_id.is_some());
+        assert!(hub.begin_write("second").is_none());
+        hub.cancel_all_reads();
+        assert!(!hub.any_loading());
+        assert!(hub.is_writing());
+        if let Some(id) = write_id {
+            assert!(hub.finish_write(id));
+        }
+        assert!(!hub.is_writing());
+    }
+}

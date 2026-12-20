@@ -39,11 +39,14 @@ impl Console {
                         .timer(Duration::from_millis(850))
                         .await;
                     let Ok(work) = owner.update(cx, |v, _| {
+                        if !v.is_active_view(PrimaryView::Ops) {
+                            return None;
+                        }
                         let p = v.ops.as_ref()?;
                         if p.mode != Mode::Services || v.busy() {
                             return None;
                         }
-                        let db = v.registry.as_ref().ok()?.clone();
+                        let db = v.workspace_db().ok()?;
                         let items = v
                             .console
                             .visible(p)
@@ -424,7 +427,7 @@ impl WorkspacePreview {
             }
             main = main.child(panels)
         }
-        main.into_any_element()
+        shell::panel(cx).flex_1().w_full().child(main).into_any_element()
     }
 
     /// 展示原目录和归属，缺原身份时禁止代输或结束。
@@ -454,6 +457,41 @@ impl WorkspacePreview {
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(format!("{label} · {}", it.name)))
+                    .when_some(it.port, |bar, port| {
+                        bar.child(
+                            Button::new(("svc-open-url", i))
+                                .small()
+                                .ghost()
+                                .icon(shell::icon("globe").size(px(12.)))
+                                .label(format!(":{port}"))
+                                .tooltip("在浏览器打开本地服务地址")
+                                .on_click(move |_, _, _| {
+                                    let _ = std::process::Command::new("open")
+                                        .arg(format!("http://127.0.0.1:{port}"))
+                                        .spawn();
+                                }),
+                        )
+                    })
+                    .when_some(cwd.clone(), |bar, dir| {
+                        let repo = it.owner.repo.clone();
+                        bar.child(
+                            Button::new(("svc-open-term", i))
+                                .small()
+                                .ghost()
+                                .icon(shell::icon("square-terminal").size(px(12.)))
+                                .tooltip("在默认终端打开此服务工作目录")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.open_path_in_external(
+                                        PathBuf::from(&dir),
+                                        &repo,
+                                        None,
+                                        None,
+                                        true,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(("keep", i))
                             .small()

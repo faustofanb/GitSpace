@@ -1,37 +1,49 @@
-//! 原有工作区窗口。选择、预览、确认、恢复和切换共用一个带请求序号的后台入口。
+//! 工作区会话实体。每个已打开的工作区拥有独立的视图状态、异步任务通道、缓存和受限登记句柄。
 
+mod cache;
 mod documents;
 mod git;
+mod host;
 mod mcp;
 mod ops;
+mod openers;
 mod policy;
+mod settings;
+mod tasks;
 mod work;
+
+use cache::GitCache;
 use gitspace_application::policy::{Audit, PolicyPlan, Source};
 use gitspace_application::{
-    RegistrationPlan, Session, confirm_registration, prepare_registration, preview_rule,
-    preview_workspace, reconcile_candidates, restore, switch_workspace,
+    Catalog, Registration, RegistrationPlan, Session, WorkspaceRef, confirm_registration,
+    prepare_registration, preview_rule, preview_workspace, reconcile_candidates,
 };
 use gitspace_domain::{Preview, WorkspaceKey};
-use gitspace_workspace::{LocalRegistry, LocalWorkspace};
+use gitspace_workspace::{CancelToken, LocalRegistry, LocalWorkspace, WorkspaceUiState};
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Sizable, Theme, ThemeMode, TitleBar, WindowExt,
+        ActiveTheme, Disableable, Sizable, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants},
         dialog::DialogFooter,
         h_flex,
         menu::{DropdownMenu, PopupMenuItem},
+        resizable::ResizableState,
+        spinner::Spinner,
         v_flex,
     },
     prelude::FluentBuilder,
     *,
 };
+pub(crate) use host::AppShell;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
     io,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
+use tasks::{Lane, ReadLimiter, TaskHub};
 
 use crate::{repositories::Selection, shell};
 
@@ -46,8 +58,40 @@ gpui_kit::actions!(
         ToggleDetails,
         /// 定位本次扫描的搜索框。
         FindRepository,
+        /// 在 Git 页定位可用操作。
+        GitCommands,
+        /// 在当前文件清单定位路径。
+        GitFiles,
         /// 切换明暗主题。
-        ChangeTheme
+        ChangeTheme,
+        /// 打开工作区快速切换与新建标签面板。
+        NewWorkspaceTab,
+        /// 关闭当前工作区标签页。
+        CloseWorkspaceTab,
+        /// 切换至下一个工作区标签页。
+        NextWorkspaceTab,
+        /// 切换至上一个工作区标签页。
+        PrevWorkspaceTab,
+        /// 切换至第 1 个工作区标签页。
+        SelectTab1,
+        /// 切换至第 2 个工作区标签页。
+        SelectTab2,
+        /// 切换至第 3 个工作区标签页。
+        SelectTab3,
+        /// 切换至第 4 个工作区标签页。
+        SelectTab4,
+        /// 切换至第 5 个工作区标签页。
+        SelectTab5,
+        /// 切换至第 6 个工作区标签页。
+        SelectTab6,
+        /// 切换至第 7 个工作区标签页。
+        SelectTab7,
+        /// 切换至第 8 个工作区标签页。
+        SelectTab8,
+        /// 切换至第 9 个工作区标签页。
+        SelectTab9,
+        /// 打开应用与工作区设置页面。
+        OpenSettings
     ]
 );
 
@@ -57,9 +101,175 @@ pub(super) fn register_actions(cx: &mut App) {
         KeyBinding::new("cmd-o", ChooseRoot, Some("GitSpace")),
         KeyBinding::new("cmd-r", RefreshWorkspace, Some("GitSpace")),
         KeyBinding::new("cmd-shift-d", ToggleDetails, Some("GitSpace")),
+        KeyBinding::new("cmd-k", GitCommands, Some("GitSpace")),
+        KeyBinding::new("cmd-p", GitFiles, Some("GitSpace")),
         KeyBinding::new("cmd-f", FindRepository, Some("GitSpace")),
         KeyBinding::new("cmd-shift-l", ChangeTheme, Some("GitSpace")),
+        KeyBinding::new("cmd-t", NewWorkspaceTab, Some("GitSpace")),
+        KeyBinding::new("cmd-w", CloseWorkspaceTab, Some("GitSpace")),
+        KeyBinding::new("ctrl-tab", NextWorkspaceTab, Some("GitSpace")),
+        KeyBinding::new("cmd-alt-right", NextWorkspaceTab, Some("GitSpace")),
+        KeyBinding::new("ctrl-shift-tab", PrevWorkspaceTab, Some("GitSpace")),
+        KeyBinding::new("cmd-alt-left", PrevWorkspaceTab, Some("GitSpace")),
+        KeyBinding::new("cmd-1", SelectTab1, Some("GitSpace")),
+        KeyBinding::new("cmd-2", SelectTab2, Some("GitSpace")),
+        KeyBinding::new("cmd-3", SelectTab3, Some("GitSpace")),
+        KeyBinding::new("cmd-4", SelectTab4, Some("GitSpace")),
+        KeyBinding::new("cmd-5", SelectTab5, Some("GitSpace")),
+        KeyBinding::new("cmd-6", SelectTab6, Some("GitSpace")),
+        KeyBinding::new("cmd-7", SelectTab7, Some("GitSpace")),
+        KeyBinding::new("cmd-8", SelectTab8, Some("GitSpace")),
+        KeyBinding::new("cmd-9", SelectTab9, Some("GitSpace")),
+        KeyBinding::new("cmd-,", OpenSettings, Some("GitSpace")),
     ]);
+}
+
+/// 一级视图标识。每个工作区独立保留最后访问的视图而不互相销毁。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PrimaryView {
+    /// 需求工作流（默认首页）。
+    #[default]
+    Work,
+    /// 单仓 Git 客户端。
+    Git,
+    /// 本地任务、服务与流水线运维。
+    Ops,
+    /// 本区独立文档与受管源码编辑。
+    Documents,
+    /// 外部 AI MCP 授权与审计。
+    Mcp,
+    /// 应用与工作区设置。
+    Settings,
+}
+
+impl PrimaryView {
+    /// 映射到持久化字段名。
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Work => "work",
+            Self::Git => "git",
+            Self::Ops => "ops",
+            Self::Documents => "documents",
+            Self::Mcp => "mcp",
+            Self::Settings => "settings",
+        }
+    }
+
+    /// 从持久化字段恢复视图；未知取值安全回退至需求首页。
+    pub(super) fn from_str(raw: &str) -> Self {
+        match raw {
+            "git" => Self::Git,
+            "ops" => Self::Ops,
+            "documents" => Self::Documents,
+            "mcp" => Self::Mcp,
+            "settings" => Self::Settings,
+            _ => Self::Work,
+        }
+    }
+
+    /// 映射到左侧导轨下标。
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::Work => 0,
+            Self::Git => 1,
+            Self::Ops => 2,
+            Self::Documents => 3,
+            Self::Mcp => 4,
+            Self::Settings => 5,
+        }
+    }
+}
+
+/// 工作区会话向窗口壳层 `AppShell` 发出的轻量协调事件。
+pub(super) enum WorkspaceEvent {
+    /// 新工作区登记或重登记已发布，携带最新全局目录及该工作区会话。
+    Registered(Session),
+    /// 用户取消了新建登记引导页签。
+    CancelOnboarding,
+    /// 工作区的可持久化界面布局状态发生变更。
+    UiStateChanged(WorkspaceKey, WorkspaceUiState),
+    /// 暂存草稿已完成，通知壳层继续关闭对应标签或整个窗口。
+    DraftSavedForClose {
+        /// 发起暂存的工作区键。
+        workspace: Option<WorkspaceKey>,
+        /// 为 `true` 时关闭整个原生窗口，否则仅关闭该工作区标签。
+        close_window: bool,
+    },
+    /// 标题栏徽标或状态发生变化，需要刷新窗口顶栏。
+    ChromeChanged,
+}
+
+/// 顶栏标签页显示用的轻量状态摘要。
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TabBadge {
+    /// 是否存在在途读取任务。
+    pub(super) loading: bool,
+    /// 是否存在在途串行写操作。
+    pub(super) writing: bool,
+    /// 是否存在未保存表单或编辑状态。
+    pub(super) dirty: bool,
+    /// 当前工作区待人工审批的 MCP 请求数。
+    pub(super) pending_approvals: usize,
+}
+
+/// 关闭标签或窗口前的保护检查结果。
+#[derive(Clone, Debug, Default)]
+pub(super) struct CloseGuards {
+    /// 正在执行的串行写入描述。
+    pub(super) writing: Option<&'static str>,
+    /// 是否存在运行中的运维任务。
+    pub(super) running_job: bool,
+    /// 是否有未保存的需求表单。
+    pub(super) unsaved_work: bool,
+    /// 是否有未暂存的文档或源码编辑。
+    pub(super) unsaved_docs: bool,
+    /// 当前工作区开放中的 MCP 授权连接数。
+    pub(super) mcp_servers: usize,
+    /// 当前工作区待人工审批的 MCP 请求数。
+    pub(super) pending_approvals: usize,
+    /// 当前工作区由本机托管且仍在运行的服务/终端数。
+    pub(super) owned_services: usize,
+}
+
+impl CloseGuards {
+    /// 无写入、无草稿且无活跃协作时可直接关闭。
+    pub(super) fn is_clean(&self) -> bool {
+        self.writing.is_none()
+            && !self.running_job
+            && !self.unsaved_work
+            && !self.unsaved_docs
+            && self.mcp_servers == 0
+            && self.pending_approvals == 0
+            && self.owned_services == 0
+    }
+
+    /// 存在需先完成或明确确认的警告项。
+    pub(super) fn has_hard_block(&self) -> bool {
+        self.writing.is_some() || self.running_job
+    }
+}
+
+/// 从 Git 受管工作树跳往需求工作流的动作类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum WorkJumpKind {
+    /// 打开对应需求详情。
+    View,
+    /// 打开对应需求审阅与暂存。
+    Changes,
+    /// 打开对应需求验收与分轨提交。
+    Delivery,
+}
+
+/// 跨视图跳转至指定需求与分工仓的待执行请求。
+#[derive(Clone, Debug)]
+pub(super) struct WorkJump {
+    /// 目标需求 ID（可选，为空时仅切至需求首页）。
+    pub(super) req_id: Option<String>,
+    /// 目标分工仓相对路径（可选）。
+    pub(super) repo: Option<String>,
+    /// 目标子视图。
+    pub(super) kind: WorkJumpKind,
 }
 
 /// 后台任务只能返回对应的会话、预览或待确认计划。
@@ -77,96 +287,516 @@ enum Outcome {
     Rule(usize, PathBuf, String),
 }
 
-/// 显式保存可取消扫描的句柄。已批准的持久化不允许通过切换 UI 静默取消。
-struct Pending {
-    message: &'static str,
-    scan: Option<LocalWorkspace>,
-}
-
-/// 同一窗口仅保留一个工作区的业务状态。
+/// 单工作区独占的业务状态实体。跨工作区绝不共享可变缓存、搜索词、选区或审批队列。
 pub(super) struct WorkspacePreview {
     registry: Result<LocalRegistry, String>,
+    global_catalog: Catalog,
     session: Session,
+    active_view: PrimaryView,
+    tab_active: bool,
+    onboarding: bool,
+    pending_close_window: bool,
+    limiter: Arc<ReadLimiter>,
+    tasks: TaskHub,
+    scan_handle: Option<LocalWorkspace>,
+    git_cache: GitCache,
+    ui_state: WorkspaceUiState,
     board: Option<work::Board>,
+    pending_work_jump: Option<WorkJump>,
+    pending_doc_id: Option<String>,
     ops: Option<ops::Ops>,
+    ops_panes: Entity<ResizableState>,
     mcp: Option<mcp::Panel>,
+    mcp_panes: Entity<ResizableState>,
     servers: Vec<gitspace_workspace::mcp::Server>,
     console: ops::services::Console,
     verification: Option<LocalWorkspace>,
     desk: Option<documents::Desk>,
     git: Option<git::GitPage>,
     policy: Option<policy::PolicyPage>,
+    settings: Option<settings::SettingsPage>,
     receipt: Option<String>,
     pub(super) selection: Option<Selection>,
     pub(super) focus: FocusHandle,
     pub(super) pinned: Option<bool>,
-    busy: Option<Pending>,
     error: Option<String>,
     ticket: u64,
     loaded: bool,
 }
 
+impl EventEmitter<WorkspaceEvent> for WorkspacePreview {}
+
 impl WorkspacePreview {
-    /// 启动时恢复当前登记和已绑定的本区资料，不自动触碰 Git。
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// 为已核验的工作区创建独立会话，仅按需加载最后访问的一级视图。
+    #[allow(clippy::too_many_arguments)]
+    fn for_workspace(
+        registry: LocalRegistry,
+        catalog: Catalog,
+        profile: Registration,
+        ui_state: WorkspaceUiState,
+        limiter: Arc<ReadLimiter>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let key = profile.workspace.key;
+        let scoped_catalog = catalog.scoped(key).unwrap_or_else(|_| Catalog {
+            active: Some(key),
+            workspaces: vec![profile.workspace.clone()],
+        });
+        let active_view = PrimaryView::from_str(&ui_state.view);
         let focus = cx.focus_handle();
-        window.focus(&focus, cx);
+        let ops_panes = cx.new(|_| ResizableState::default());
+        let mcp_panes = cx.new(|_| ResizableState::default());
         let mut view = Self {
-            registry: LocalRegistry::for_user().map_err(|e| e.to_string()),
-            session: Session::default(),
+            registry: Ok(registry),
+            global_catalog: catalog,
+            session: Session {
+                catalog: scoped_catalog,
+                profile: Some(profile),
+            },
+            active_view,
+            tab_active: true,
+            onboarding: false,
+            pending_close_window: false,
+            limiter,
+            tasks: TaskHub::default(),
+            scan_handle: None,
+            git_cache: GitCache::default(),
+            pinned: ui_state.pinned,
+            ui_state,
             board: None,
+            pending_work_jump: None,
+            pending_doc_id: None,
             ops: None,
+            ops_panes,
             mcp: None,
+            mcp_panes,
             servers: vec![],
             console: Default::default(),
             verification: None,
             desk: None,
             git: None,
             policy: None,
+            settings: None,
+            receipt: None,
+            selection: None,
+            focus,
+            error: None,
+            ticket: 0,
+            loaded: true,
+        };
+        view.focus_if_active(window, cx);
+        // 仅按需恢复当前激活的一级视图，绝不在启动或切区时全量预读所有模块。
+        match active_view {
+            PrimaryView::Work => view.read_work(false, window, cx),
+            PrimaryView::Git => view.restore_or_pick_git(window, cx),
+            PrimaryView::Ops => view.open_ops(window, cx),
+            PrimaryView::Documents => view.open_documents(window, cx),
+            PrimaryView::Mcp => view.open_mcp(window, cx),
+            PrimaryView::Settings => view.open_settings(window, cx),
+        }
+        view
+    }
+
+    /// 创建临时的目录扫描与勾选登记引导会话。确认前不写入任何工作区数据。
+    fn for_onboarding(
+        registry: LocalRegistry,
+        catalog: Catalog,
+        limiter: Arc<ReadLimiter>,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let ops_panes = cx.new(|_| ResizableState::default());
+        let mcp_panes = cx.new(|_| ResizableState::default());
+        let mut view = Self {
+            registry: Ok(registry),
+            global_catalog: catalog.clone(),
+            session: Session {
+                catalog,
+                profile: None,
+            },
+            active_view: PrimaryView::Work,
+            tab_active: true,
+            onboarding: true,
+            pending_close_window: false,
+            limiter,
+            tasks: TaskHub::default(),
+            scan_handle: None,
+            git_cache: GitCache::default(),
+            ui_state: WorkspaceUiState::default(),
+            board: None,
+            pending_work_jump: None,
+            pending_doc_id: None,
+            ops: None,
+            ops_panes,
+            mcp: None,
+            mcp_panes,
+            servers: vec![],
+            console: Default::default(),
+            verification: None,
+            desk: None,
+            git: None,
+            policy: None,
+            settings: None,
             receipt: None,
             selection: None,
             focus,
             pinned: None,
-            busy: None,
             error: None,
             ticket: 0,
-            loaded: false,
+            loaded: true,
         };
-        let owner = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            owner
-                .update(cx, |view, cx| {
-                    if view.busy()
-                        && (view.board.as_ref().is_some_and(|b| b.review.is_some())
-                            || view.ops.is_some()
-                            || view.git.is_some()
-                            || view.mcp.is_some())
-                    {
-                        view.error = Some("正在复核操作结果，请稍候再关闭".into());
-                        cx.notify();
-                        return false;
-                    }
-                    if view.editing_work() && view.board.as_ref().is_some_and(|b| b.has_form()) {
-                        if !view.busy() && !window.has_active_dialog(cx) {
-                            view.save_work_draft(true, window, cx);
-                        }
-                        return false;
-                    }
-                    if view.desk.is_some() && view.editing() {
-                        if !view.busy() && !window.has_active_dialog(cx) {
-                            view.keep_drafts(true, window, cx);
-                        }
-                        return false;
-                    }
-                    true
-                })
-                .unwrap_or(true)
-        });
-        view.reload(window, cx);
+        view.focus_if_active(window, cx);
+        view.scan(root, window, cx);
         view
     }
 
-    /// 串行启动本窗口命令。取消或关闭后，旧结果只会被丢弃。
+    /// 返回本会话绑定的工作区键。
+    pub(super) fn workspace_key(&self) -> Option<WorkspaceKey> {
+        self.session.profile.as_ref().map(|p| p.workspace.key)
+    }
+
+    /// 返回本会话绑定的登记引用（含快照版本与目录身份）。
+    pub(super) fn workspace_ref(&self) -> Option<&WorkspaceRef> {
+        self.session.profile.as_ref().map(|p| &p.workspace)
+    }
+
+    /// 获取绑定到当前工作区快照版本的受限登记句柄。切到其他标签页不会使此句柄失效。
+    pub(super) fn workspace_db(&self) -> Result<LocalRegistry, String> {
+        let Some(profile) = &self.session.profile else {
+            return Err("请先完成工作区登记".into());
+        };
+        self.registry
+            .as_ref()
+            .map(|db| db.scoped(profile.workspace.clone()))
+            .map_err(Clone::clone)
+    }
+
+    /// 当另一个标签页完成登记或重登记时同步只读目录清单，保持本标签自己的活动投影不变。
+    pub(super) fn sync_catalog(&mut self, catalog: Catalog) {
+        self.global_catalog = catalog.clone();
+        if let Some(key) = self.workspace_key() {
+            if let Ok(scoped) = catalog.scoped(key) {
+                self.session.catalog = scoped;
+            }
+        } else {
+            self.session.catalog = catalog;
+        }
+    }
+
+    /// 更新本标签是否当前可见；恢复可见时还原焦点并刷新壳层状态。
+    pub(super) fn set_tab_active(
+        &mut self,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_active == active {
+            if active {
+                window.focus(&self.focus, cx);
+            }
+            return;
+        }
+        self.tab_active = active;
+        if active {
+            window.focus(&self.focus, cx);
+            if self.active_view == PrimaryView::Git
+                && let Some(page) = &mut self.git
+            {
+                page.reflow(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 仅在当前工作区标签可见且处于指定一级视图时才允许后台轮询继续拉取。
+    pub(super) fn is_active_view(&self, view: PrimaryView) -> bool {
+        self.tab_active && self.active_view == view
+    }
+
+    /// 仅在本标签页当前可见时转移键盘焦点，避免后台响应抢夺焦点。
+    pub(super) fn focus_if_active(&self, window: &mut Window, cx: &mut App) {
+        if self.tab_active {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// 是否允许顶栏显示「取消扫描 / 取消预览」动作。
+    pub(super) fn can_cancel_overlay(&self) -> bool {
+        self.is_scanning()
+            || ((self.selection.is_some() || self.policy.is_some()) && !self.busy())
+    }
+
+    /// 是否存在详情面板停靠开关。
+    pub(super) fn has_details_panel(&self) -> bool {
+        self.selection.is_some() || self.session.profile.is_some()
+    }
+
+    /// 统计当前工作区待人工审批的 MCP 请求数量。
+    pub(super) fn pending_approvals_count(&self) -> usize {
+        let Some(key) = self.workspace_key() else {
+            return 0;
+        };
+        self.servers
+            .iter()
+            .filter(|s| s.scope().workspace == key)
+            .map(|s| s.pending().len())
+            .sum()
+    }
+
+    /// 返回顶栏标签渲染用的轻量状态摘要。
+    pub(super) fn tab_badge(&self) -> TabBadge {
+        TabBadge {
+            loading: self.tasks.any_loading(),
+            writing: self.tasks.is_writing(),
+            dirty: self.editing(),
+            pending_approvals: self.pending_approvals_count(),
+        }
+    }
+
+    /// 汇总本工作区关闭标签或关闭窗口前需要保护的活跃状态。
+    pub(super) fn close_guards(&self) -> CloseGuards {
+        let key = self.workspace_key();
+        let mcp_servers = key
+            .map(|k| {
+                self.servers
+                    .iter()
+                    .filter(|s| s.scope().workspace == k)
+                    .count()
+            })
+            .unwrap_or(0);
+        let owned_services = self
+            .ops
+            .as_ref()
+            .map(|o| o.owned_count())
+            .unwrap_or(0);
+        CloseGuards {
+            writing: self.tasks.write_label(),
+            running_job: self.ops.as_ref().is_some_and(|o| o.running.is_some()),
+            unsaved_work: self.editing_work() && self.board.as_ref().is_some_and(|b| b.has_form()),
+            unsaved_docs: self.desk.is_some() && self.editing() && !self.editing_work(),
+            mcp_servers,
+            pending_approvals: self.pending_approvals_count(),
+            owned_services,
+        }
+    }
+
+    /// 由壳层在确认关闭前发起草稿暂存。`close_window` 区分关闭整个窗口还是仅关闭本标签。
+    pub(super) fn save_drafts_for_close(
+        &mut self,
+        close_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_close_window = close_window;
+        if self.editing_work() && self.board.as_ref().is_some_and(|b| b.has_form()) {
+            self.save_work_draft(true, window, cx);
+        } else if self.desk.is_some() && self.editing() {
+            self.keep_drafts(true, window, cx);
+        } else {
+            self.finish_saved_close(true, window, cx);
+        }
+    }
+
+    /// 暂存完成后的统一收尾回调，不再直接销毁原生窗口。
+    pub(super) fn finish_saved_close(
+        &mut self,
+        close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if close {
+            let close_window = self.pending_close_window;
+            self.pending_close_window = false;
+            cx.emit(WorkspaceEvent::DraftSavedForClose {
+                workspace: self.workspace_key(),
+                close_window,
+            });
+        } else {
+            self.focus_if_active(window, cx);
+        }
+    }
+
+    /// 更新当前一级视图并持久化至本区 `ui-state.json`。
+    pub(super) fn set_active_view(&mut self, view: PrimaryView, cx: &mut Context<Self>) {
+        if self.active_view != view {
+            self.active_view = view;
+            self.persist_ui_state(cx);
+        }
+    }
+
+    /// 将当前布局与 Git 页签选择发往壳层异步落盘。
+    pub(super) fn persist_ui_state(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.workspace_key() else {
+            return;
+        };
+        self.ui_state.schema_version = 1;
+        self.ui_state.view = self.active_view.as_str().into();
+        self.ui_state.pinned = self.pinned;
+        if let Some(page) = &self.git {
+            page.save_ui_prefs(&mut self.ui_state);
+        }
+        cx.emit(WorkspaceEvent::UiStateChanged(key, self.ui_state.clone()));
+    }
+
+    /// 跳转到当前工作区 MCP 视图，供顶栏待审批角标复用。
+    pub(super) fn open_mcp_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_view(PrimaryView::Mcp.index(), window, cx);
+    }
+
+    /// 在指定资源通道启动可取消、可去重的只读后台任务。
+    fn run_read(
+        &mut self,
+        lane: Lane,
+        message: &'static str,
+        dedup: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(LocalRegistry, CancelToken) -> io::Result<Outcome> + Send + 'static,
+    ) {
+        let db = match self.workspace_db() {
+            Ok(db) => db,
+            Err(err) => {
+                self.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let expected = self.workspace_ref().cloned();
+        let Some((epoch, cancel)) = self.tasks.begin_read(lane, message, dedup) else {
+            return;
+        };
+        let limiter = self.limiter.clone();
+        let high_priority = self.tab_active;
+        let bg_cancel = cancel.clone();
+        let task = cx.background_spawn(async move {
+            let _permit = limiter.acquire(high_priority, &bg_cancel)?;
+            work(db, bg_cancel)
+        });
+        cx.emit(WorkspaceEvent::ChromeChanged);
+        cx.notify();
+        let handle = cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    if !view.tasks.finish_read(lane, epoch) {
+                        return;
+                    }
+                    if view.workspace_ref() != expected.as_ref() {
+                        return;
+                    }
+                    if let Err(e) = &result
+                        && e.kind() == io::ErrorKind::Interrupted
+                    {
+                        cx.emit(WorkspaceEvent::ChromeChanged);
+                        cx.notify();
+                        return;
+                    }
+                    view.apply_outcome(message, result, window, cx);
+                    cx.emit(WorkspaceEvent::ChromeChanged);
+                    cx.notify();
+                })
+            });
+        });
+        self.tasks.attach_read_task(lane, epoch, handle);
+    }
+
+    /// 串行启动绑定到当前工作区受限句柄的写操作。切换标签页或视图不会中止写入。
+    fn run_write(
+        &mut self,
+        message: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(LocalRegistry) -> io::Result<Outcome> + Send + 'static,
+    ) {
+        let db = match self.workspace_db() {
+            Ok(db) => db,
+            Err(err) => {
+                self.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let expected = self.workspace_ref().cloned();
+        let Some(id) = self.tasks.begin_write(message) else {
+            return;
+        };
+        self.ticket += 1;
+        self.error = None;
+        self.receipt = None;
+        cx.emit(WorkspaceEvent::ChromeChanged);
+        cx.notify();
+        let task = cx.background_spawn(async move { work(db) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    if !view.tasks.finish_write(id) {
+                        return;
+                    }
+                    view.verification = None;
+                    if let Some(p) = &mut view.ops {
+                        p.running = None;
+                    }
+                    if view.workspace_ref() != expected.as_ref() {
+                        return;
+                    }
+                    view.apply_outcome(message, result, window, cx);
+                    cx.emit(WorkspaceEvent::ChromeChanged);
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    /// 仅供目录扫描、规则原文预览与确认登记使用全局未受限句柄。
+    fn run_global(
+        &mut self,
+        message: &'static str,
+        scan: Option<LocalWorkspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(LocalRegistry) -> io::Result<Outcome> + Send + 'static,
+    ) {
+        let db = match &self.registry {
+            Ok(db) => db.clone(),
+            Err(err) => {
+                self.error = Some(err.clone());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(id) = self.tasks.begin_write(message) else {
+            return;
+        };
+        self.ticket += 1;
+        self.scan_handle = scan;
+        self.error = None;
+        self.receipt = None;
+        cx.emit(WorkspaceEvent::ChromeChanged);
+        cx.notify();
+        let task = cx.background_spawn(async move { work(db) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    if !view.tasks.finish_write(id) {
+                        return;
+                    }
+                    view.scan_handle = None;
+                    view.apply_outcome(message, result, window, cx);
+                    cx.emit(WorkspaceEvent::ChromeChanged);
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    /// 兼容各业务子模块既有的写操作调度入口，自动路由至当前工作区受限句柄。
     fn run(
         &mut self,
         message: &'static str,
@@ -175,191 +805,108 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
         work: impl FnOnce(LocalRegistry) -> io::Result<Outcome> + Send + 'static,
     ) {
-        if self.busy.is_some() {
-            return;
+        if scan.is_some() {
+            self.run_global(message, scan, window, cx, work);
+        } else {
+            self.run_write(message, window, cx, work);
         }
-        let db = match &self.registry {
-            Ok(db) => db.clone(),
-            Err(message) => {
-                self.error = Some(message.clone());
-                cx.notify();
-                return;
+    }
+
+    /// 统一分发后台返回结果。
+    fn apply_outcome(
+        &mut self,
+        message: &'static str,
+        result: io::Result<Outcome>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(Outcome::Mcp(reply)) => self.show_mcp(*reply, window, cx),
+            Ok(Outcome::Ops(response)) => self.show_ops(*response, window, cx),
+            Ok(Outcome::Git(response)) => self.show_git(*response, window, cx),
+            Ok(Outcome::Work(response)) => self.show_work(*response, window, cx),
+            Ok(Outcome::Documents(response)) => self.show_documents(*response, window, cx),
+            Ok(Outcome::Active(session)) => {
+                // 登记确认后同步通知窗口壳层更新全局目录、推广标签并刷新其他标签。
+                self.tasks.cancel_all_reads();
+                self.git_cache.clear_all();
+                self.loaded = true;
+                self.onboarding = false;
+                self.selection = None;
+                self.policy = None;
+                self.pinned = self.ui_state.pinned;
+                self.global_catalog = session.catalog.clone();
+                self.session = Session {
+                    catalog: session
+                        .profile
+                        .as_ref()
+                        .and_then(|p| session.catalog.scoped(p.workspace.key).ok())
+                        .unwrap_or_else(|| session.catalog.clone()),
+                    profile: session.profile.clone(),
+                };
+                self.active_view = PrimaryView::Work;
+                cx.emit(WorkspaceEvent::Registered(session));
+                self.focus_if_active(window, cx);
+                self.read_work(false, window, cx);
             }
-        };
-        self.ticket += 1;
-        let request = self.ticket;
-        self.busy = Some(Pending { message, scan });
-        self.error = None;
-        self.receipt = None;
-        cx.notify();
-        let task = cx.background_spawn(async move { work(db) });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = task.await;
-            // 首次渲染前实体可能尚未记录所属窗口，直接更新发起任务的原窗口。
-            let _ = cx.update(|window, cx| {
-                view.update(cx, |view, cx| {
-                    if request != view.ticket {
-                        return;
-                    }
-                    view.busy = None;
-                    view.verification = None;
-                    if let Some(p) = &mut view.ops {
-                        p.running = None;
-                    }
-                    match result {
-                        Ok(Outcome::Mcp(reply)) => view.show_mcp(*reply, window, cx),
-                        Ok(Outcome::Ops(response)) => view.show_ops(*response, window, cx),
-                        Ok(Outcome::Git(response)) => view.show_git(*response, window, cx),
-                        Ok(Outcome::Work(response)) => view.show_work(*response, window, cx),
-                        Ok(Outcome::Documents(response)) => {
-                            view.show_documents(*response, window, cx)
-                        }
-                        Ok(Outcome::Active(session)) => {
-                            view.mcp = None;
-                            view.git = None;
-                            view.ops = None;
-                            view.desk = None;
-                            view.board = None;
-                            view.loaded = true;
-                            view.session = session;
-                            view.selection = None;
-                            view.policy = None;
-                            view.pinned = None;
-                            window.focus(&view.focus, cx);
-                            view.read_work(false, window, cx);
-                        }
-                        Ok(Outcome::Preview(snapshot, previous)) => {
-                            view.mcp = None;
-                            view.git = None;
-                            view.ops = None;
-                            view.desk = None;
-                            view.policy = None;
-                            view.selection = Some(Selection::new(snapshot, previous, window, cx));
-                            view.pinned = None;
-                            window.focus(&view.focus, cx);
-                        }
-                        Ok(Outcome::Policy(plan)) => {
-                            view.show_policy(*plan, window, cx);
-                        }
-                        Ok(Outcome::Applied(audit)) => {
-                            view.policy = None;
-                            view.pinned = None;
-                            view.receipt = Some(format!(
-                                "策略已启用 · 影响 {} 仓 · 审计 {} · 未执行 Git 或安装",
-                                audit.affected, audit.operation
-                            ));
-                            window.focus(&view.focus, cx);
-                        }
-                        Ok(Outcome::Review(plan)) => view.review(*plan, window, cx),
-                        Ok(Outcome::Rule(row, path, text)) => {
-                            if view
-                                .selection
-                                .as_ref()
-                                .is_some_and(|s| s.current == Some(row))
-                            {
-                                let text = SharedString::from(text);
-                                window.open_dialog(cx, move |dialog, _, cx| {
-                                    dialog
-                                        .w(px(690.))
-                                        .title("规则原文 · 只读")
-                                        .child(shell::field(
-                                            0,
-                                            "来源",
-                                            path.display().to_string(),
-                                            cx,
-                                        ))
-                                        .child(
-                                            div()
-                                                .id("rule-text")
-                                                .max_h(px(290.))
-                                                .overflow_y_scroll()
-                                                .text_sm()
-                                                .child(text.clone()),
-                                        )
-                                });
-                            }
-                        }
-                        Err(e) => view.error = Some(format!("{message}失败 · {e}")),
-                    }
-                    cx.notify();
-                })
-            });
-        })
-        .detach();
-    }
-
-    /// 仅加载新版注册表，失败保留明确的重试入口。
-    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing() {
-            return;
+            Ok(Outcome::Preview(snapshot, previous)) => {
+                self.policy = None;
+                self.selection = Some(Selection::new(snapshot, previous, window, cx));
+                self.pinned = None;
+                self.focus_if_active(window, cx);
+            }
+            Ok(Outcome::Policy(plan)) => {
+                self.show_policy(*plan, window, cx);
+            }
+            Ok(Outcome::Applied(audit)) => {
+                self.policy = None;
+                self.pinned = None;
+                self.receipt = Some(format!(
+                    "策略已启用 · 影响 {} 仓 · 审计 {} · 未执行 Git 或安装",
+                    audit.affected, audit.operation
+                ));
+                self.focus_if_active(window, cx);
+            }
+            Ok(Outcome::Review(plan)) => self.review(*plan, window, cx),
+            Ok(Outcome::Rule(row, path, text)) => {
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.current == Some(row))
+                {
+                    let text = SharedString::from(text);
+                    window.open_dialog(cx, move |dialog, _, cx| {
+                        dialog
+                            .w(px(690.))
+                            .title("规则原文 · 只读")
+                            .child(shell::field(
+                                0,
+                                "来源",
+                                path.display().to_string(),
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("rule-text")
+                                    .max_h(px(290.))
+                                    .overflow_y_scroll()
+                                    .text_sm()
+                                    .child(text.clone()),
+                            )
+                    });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => self.error = Some(format!("{message}失败 · {e}")),
         }
-        if self.registry.is_err() {
-            self.registry = LocalRegistry::for_user().map_err(|e| e.to_string());
-        }
-        self.run("读取登记", None, window, cx, |db| {
-            restore(&db).map(Outcome::Active)
-        });
-    }
-
-    /// 只允许本窗口当前目录列表中的身份参与切换。
-    fn switch(&mut self, key: WorkspaceKey, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing() {
-            return;
-        }
-        let catalog = self.session.catalog.clone();
-        self.run("切换工作区", None, window, cx, move |db| {
-            switch_workspace(&db, &catalog, key).map(Outcome::Active)
-        });
-    }
-
-    /// 目录选择器取消时不改先前的预览或勾选。
-    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.loaded || self.busy.is_some() || self.editing() || window.has_active_dialog(cx) {
-            return;
-        }
-        self.ticket += 1;
-        let request = self.ticket;
-        self.busy = Some(Pending {
-            message: "选择客户目录",
-            scan: None,
-        });
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("扫描此目录".into()),
-        });
-        cx.notify();
-        cx.spawn_in(window, async move |view, cx| {
-            let result = picker.await;
-            let _ = cx.update(|window, cx| {
-                view.update(cx, |view, cx| {
-                    if view.ticket != request {
-                        return;
-                    }
-                    view.busy = None;
-                    match result {
-                        Ok(Ok(paths)) => {
-                            if let Some(root) = paths.and_then(|p| p.into_iter().next()) {
-                                view.scan(root, window, cx);
-                            }
-                        }
-                        Ok(Err(e)) => view.error = Some(format!("无法选择目录 · {e}")),
-                        Err(_) => view.error = Some("目录选择器已关闭".into()),
-                    }
-                    cx.notify();
-                })
-            });
-        })
-        .detach();
     }
 
     /// 首次扫描全不勾选，原区仅恢复与磁盘身份完全符合的仓。
-    fn scan(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn scan(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(db) = &self.registry else { return };
-        let catalog = self.session.catalog.clone();
+        let catalog = self.global_catalog.clone();
         let reader = LocalWorkspace::new(db.clone(), catalog.clone());
-        self.run("扫描目录", Some(reader.clone()), window, cx, move |db| {
+        self.run_global("扫描目录", Some(reader.clone()), window, cx, move |db| {
             let mut snapshot = preview_workspace(&reader, &root)
                 .map_err(|e| io::Error::new(e.kind(), format!("{} · {e}", root.display())))?;
             let previous = reconcile_candidates(&db, &catalog, &mut snapshot)?;
@@ -367,32 +914,49 @@ impl WorkspacePreview {
         });
     }
 
-    /// 同一命令既用于首页核对登记，也用于重新取得失败后的新快照。
+    /// 同一命令既用于首页核对登记，也用于重新取得当前视图的新快照。
     pub(super) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.busy() && !window.has_active_dialog(cx) && self.change_panel().is_some() {
             return self.reload_changes(window, cx);
         }
-        if self.busy.is_some() || self.editing_work() || window.has_active_dialog(cx) {
+        if self.busy() || self.editing_work() || window.has_active_dialog(cx) {
             return;
         }
-        if self.mcp.is_some() {
-            self.open_mcp(window, cx)
-        } else if self.ops.is_some() {
-            self.open_ops(window, cx)
-        } else if let Some(page) = &self.git {
-            self.open_git(page.query.clone(), window, cx);
-        } else if self.desk.is_some() {
-            self.refresh_documents(true, false, window, cx);
-        } else if let Some(page) = &self.policy {
+        if let Some(page) = &self.policy {
             self.load_policy(page.plan.source(), window, cx);
-        } else if let Some(selection) = &self.selection {
+            return;
+        }
+        if let Some(selection) = &self.selection {
             self.scan(selection.snapshot.root.path.clone(), window, cx);
-        } else if self.board.is_some() {
-            self.read_work(false, window, cx);
-        } else if let Some(profile) = &self.session.profile {
-            self.scan(profile.workspace.root.path.clone(), window, cx);
-        } else {
-            self.reload(window, cx);
+            return;
+        }
+        match self.active_view {
+            PrimaryView::Mcp => self.open_mcp(window, cx),
+            PrimaryView::Ops => self.open_ops(window, cx),
+            PrimaryView::Git => {
+                if let Some(page) = &self.git {
+                    let query = page.query.clone();
+                    self.git_cache.clear_checkout(&query.checkout);
+                    self.open_git(query, window, cx);
+                } else {
+                    self.restore_or_pick_git(window, cx);
+                }
+            }
+            PrimaryView::Documents => {
+                if self.desk.is_some() {
+                    self.refresh_documents(true, false, window, cx);
+                } else {
+                    self.open_documents(window, cx);
+                }
+            }
+            PrimaryView::Settings => self.open_settings(window, cx),
+            PrimaryView::Work => {
+                if self.board.is_some() {
+                    self.read_work(false, window, cx);
+                } else if let Some(profile) = &self.session.profile {
+                    self.scan(profile.workspace.root.path.clone(), window, cx);
+                }
+            }
         }
     }
 
@@ -409,7 +973,7 @@ impl WorkspacePreview {
         };
         let snapshot = selection.snapshot.clone();
         let catalog = self.session.catalog.clone();
-        self.run("读取规则", None, window, cx, move |db| {
+        self.run_global("读取规则", None, window, cx, move |db| {
             let reader = LocalWorkspace::new(db, catalog);
             let (path, text) = preview_rule(&reader, &snapshot, row, rule)?;
             Ok(Outcome::Rule(row, path, text))
@@ -423,8 +987,8 @@ impl WorkspacePreview {
         };
         let snapshot = selection.snapshot.clone();
         let selected = selection.checked.clone();
-        let catalog = self.session.catalog.clone();
-        self.run("核对登记范围", None, window, cx, move |db| {
+        let catalog = self.global_catalog.clone();
+        self.run_global("核对登记范围", None, window, cx, move |db| {
             prepare_registration(&db, &catalog, &snapshot, &selected)
                 .map(|p| Outcome::Review(Box::new(p)))
         });
@@ -438,22 +1002,16 @@ impl WorkspacePreview {
         let target = plan.proposed();
         let root = target.workspace.root.path.display().to_string();
         let paths = target.paths();
-        let mut lines: Vec<_> = paths
+        let added: Vec<String> = paths
             .iter()
-            .map(|p| format!("登记   {}", p.display()))
+            .map(|p| p.display().to_string())
             .collect();
-        lines.extend(
-            selection
-                .previous
-                .difference(&paths)
-                .map(|p| format!("移出登记   {}", p.display())),
-        );
+        let removed: Vec<String> = selection
+            .previous
+            .difference(&paths)
+            .map(|p| p.display().to_string())
+            .collect();
         let count = paths.len();
-        let directory = self
-            .registry
-            .as_ref()
-            .map(|db| db.directory().display().to_string())
-            .unwrap_or_default();
         let pending = Rc::new(RefCell::new(Some(plan)));
         let view = cx.weak_entity();
         let request = self.ticket;
@@ -464,7 +1022,6 @@ impl WorkspacePreview {
                 .small()
                 .label("返回核对")
                 .on_click(|_, window, cx| window.close_dialog(cx));
-            // Kit 的默认 Confirm 动作也可由回车触发。只有专门的按钮持有一次性计划。
             let save = Button::new("confirm-registration")
                 .small()
                 .primary()
@@ -480,26 +1037,95 @@ impl WorkspacePreview {
                         }
                     });
                 });
-            let path_list = v_flex()
+            let mut list = v_flex()
                 .id("confirmed-paths")
-                .max_h(px(215.))
+                .max_h(px(260.))
                 .overflow_y_scroll()
-                .gap_1()
-                .text_sm()
-                .children(lines.iter().cloned().map(|s| div().child(s)));
-            let note =
-                format!("仅更新 {directory} 的登记与当前选择。不会修改 Git、运行脚本或删除仓库。");
-            dialog
-                .width(px(520.))
-                .title("确认保存工作区")
-                .description(root.clone())
-                .child(path_list)
+                .p_1()
+                .gap(px(2.));
+            for (i, path) in added.iter().enumerate() {
+                list = list.child(
+                    h_flex()
+                        .px_2()
+                        .h(px(28.))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(5.))
+                        .child(
+                            shell::icon("folder-git-2")
+                                .size(px(14.))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(path.clone()),
+                        )
+                        .child(shell::badge("登记", shell::Tone::Success, cx))
+                        .id(("reg-add", i)),
+                );
+            }
+            for (i, path) in removed.iter().enumerate() {
+                list = list.child(
+                    h_flex()
+                        .px_2()
+                        .h(px(28.))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(5.))
+                        .child(
+                            shell::icon("folder-minus")
+                                .size(px(14.))
+                                .text_color(cx.theme().danger),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(path.clone()),
+                        )
+                        .child(shell::badge("移出", shell::Tone::Danger, cx))
+                        .id(("reg-del", i)),
+                );
+            }
+            let content = v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(cx.theme().muted.opacity(0.4))
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .truncate()
+                        .child(root.clone()),
+                )
+                .child(
+                    div()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .child(list),
+                )
                 .child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(note),
-                )
+                        .child("仅保存工作区登记清单，不修改仓库代码或 Git 状态。"),
+                );
+            dialog
+                .width(px(520.))
+                .title("确认保存工作区")
+                .child(content)
                 .footer(DialogFooter::new().child(back).child(save))
         });
     }
@@ -508,50 +1134,59 @@ impl WorkspacePreview {
     fn confirm(&mut self, plan: RegistrationPlan, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(db) = &self.registry else { return };
         let reader = LocalWorkspace::new(db.clone(), self.session.catalog.clone());
-        self.run("复核并保存登记", None, window, cx, move |db| {
+        self.run_global("复核并保存登记", None, window, cx, move |db| {
             confirm_registration(&db, &reader, plan).map(Outcome::Active)
         });
     }
 
-    /// 取消扫描会使旧请求失效，退出预览会释放该区的搜索、详情和选项。
-    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy.is_none()
+    /// 取消扫描或退回需求首页，保留已加载的其他一级视图缓存以避免重复扫描。
+    pub(super) fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy()
             && let Some(board) = &mut self.board
             && (board.changes.take().is_some() || board.review.take().is_some())
         {
             self.error = None;
-            window.focus(&self.focus, cx);
+            self.focus_if_active(window, cx);
             cx.notify();
             return;
         }
         if self.editing() {
             return;
         }
-        let return_home = self.mcp.is_some()
-            || self.ops.is_some()
-            || self.git.is_some()
-            || self.desk.is_some()
-            || (self.selection.is_some() && self.board.is_none());
-        if let Some(pending) = &self.busy {
-            let Some(reader) = &pending.scan else { return };
+        if let Some(reader) = self.scan_handle.take() {
             reader.cancel();
-            self.busy = None;
-        } else {
-            self.selection = None;
-            self.mcp = None;
-            self.desk = None;
-            self.git = None;
-            self.ops = None;
-            self.policy = None;
-            self.pinned = None;
+            self.tasks.cancel_all_reads();
+            self.error = None;
+            if self.onboarding && self.selection.is_none() {
+                cx.emit(WorkspaceEvent::CancelOnboarding);
+            }
+            cx.emit(WorkspaceEvent::ChromeChanged);
+            cx.notify();
+            return;
         }
-        self.ticket += 1;
-        self.error = None;
-        window.focus(&self.focus, cx);
-        if return_home {
-            self.read_work(false, window, cx);
+        if self.onboarding {
+            cx.emit(WorkspaceEvent::CancelOnboarding);
+            return;
         }
-        cx.notify();
+        if self.selection.take().is_some() || self.policy.take().is_some() {
+            self.pinned = self.ui_state.pinned;
+            self.error = None;
+            self.focus_if_active(window, cx);
+            if self.board.is_none() && self.active_view == PrimaryView::Work {
+                self.read_work(false, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if self.active_view != PrimaryView::Work {
+            self.set_active_view(PrimaryView::Work, cx);
+            self.error = None;
+            self.focus_if_active(window, cx);
+            if self.board.is_none() {
+                self.read_work(false, window, cx);
+            }
+            cx.notify();
+        }
     }
 
     /// 窄屏优先收起详情。用户明确停靠时保留列表实体。
@@ -561,13 +1196,17 @@ impl WorkspacePreview {
     }
 
     /// 按钮和键盘统一切换详情，不改变筛选与滚动位置。
-    fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.git {
+            p.restore_columns();
+        }
         self.pinned = Some(!self.docked(window));
+        self.persist_ui_state(cx);
         cx.notify();
     }
 
     /// 所有控件读取 Kit 主题，切换不重建工作区。
-    fn theme(window: &mut Window, cx: &mut App) {
+    pub(super) fn theme(window: &mut Window, cx: &mut App) {
         let next = if cx.theme().is_dark() {
             ThemeMode::Light
         } else {
@@ -576,177 +1215,76 @@ impl WorkspacePreview {
         Theme::change(next, Some(window), cx);
     }
 
-    /// 仅暴露活动请求的锁定状态，避免 UI 对正在准备的计划继续勾选。
+    /// 是否正在执行目录扫描。
+    pub(super) fn is_scanning(&self) -> bool {
+        self.scan_handle.is_some()
+    }
+
+    /// 指定读取通道是否正在加载。
+    fn is_loading(&self, lane: Lane) -> bool {
+        self.tasks.is_loading(lane)
+    }
+
+    /// 仅在存在串行写操作或扫描时返回忙碌，避免普通只读查询锁死整个窗口交互。
     pub(super) fn busy(&self) -> bool {
-        self.busy.is_some()
+        self.tasks.is_writing()
     }
 
-    /// 顶栏客户选择器只列工作区身份。重名时全路径可辨。
-    fn switcher(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(profile) = &self.session.profile else {
-            return div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("GitSpace")
-                .into_any_element();
-        };
-        let catalog = self.session.catalog.clone();
-        let active = profile.workspace.key;
-        let switch = cx.weak_entity();
-        let choose = cx.listener(|view, _, window, cx| view.choose(window, cx));
-        let choose = Rc::new(choose);
-        Button::new("workspace")
-            .small()
-            .ghost()
-            .disabled(self.busy() || self.editing())
-            .icon(shell::icon("layers"))
-            .label(short_name(&profile.workspace.root.path))
-            .tooltip(profile.workspace.root.path.display().to_string())
-            .child(shell::icon("chevron-down"))
-            .dropdown_menu(move |mut menu, _, _| {
-                for item in &catalog.workspaces {
-                    let key = item.key;
-                    let view = switch.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(item.root.path.display().to_string())
-                            .checked(key == active)
-                            .disabled(key == active)
-                            .on_click(move |_, window, cx| {
-                                let _ = view.update(cx, |view, cx| view.switch(key, window, cx));
-                            }),
-                    );
+    /// 供命令面板和全局快捷键定位当前页面的搜索框。
+    pub(super) fn focus_current_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.is_some() {
+            self.focus_search(window, cx);
+            return;
+        }
+        match self.active_view {
+            PrimaryView::Git => {
+                if let Some(page) = &self.git {
+                    if page.in_history() {
+                        page.focus_search(window, cx);
+                    }
                 }
-                let choose = choose.clone();
-                let reload = switch.clone();
-                menu.max_w(px(620.))
-                    .scrollable(true)
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("重新加载登记")
-                            .icon(shell::icon("refresh-cw"))
-                            .on_click(move |_, window, cx| {
-                                let _ = reload.update(cx, |view, cx| view.reload(window, cx));
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("添加工作区…")
-                            .icon(shell::icon("folder-plus"))
-                            .on_click(move |event, window, cx| choose(event, window, cx)),
-                    )
-            })
-            .into_any_element()
+            }
+            PrimaryView::Documents => {
+                if let Some(desk) = &self.desk {
+                    desk.focus_search(window, cx);
+                }
+            }
+            PrimaryView::Settings => {}
+            PrimaryView::Work => {
+                if let Some(board) = &self.board
+                    && self.policy.is_none()
+                {
+                    board.focus_search(window, cx);
+                }
+            }
+            PrimaryView::Ops | PrimaryView::Mcp => {}
+        }
     }
 
-    /// 共享标题栏同时保留当前客户、预览根和取消入口。
-    fn header(&self, window: &Window, cx: &Context<Self>) -> TitleBar {
-        let dark = cx.theme().is_dark();
-        let scanning = self.busy.as_ref().is_some_and(|job| job.scan.is_some());
-        let has_details = self.selection.is_some() || self.session.profile.is_some();
-        TitleBar::new().bg(cx.theme().sidebar).child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .pr_2()
-                .gap_2()
-                .child(self.switcher(cx))
-                .child(div().text_color(cx.theme().muted_foreground).child("/"))
-                .child(shell::text(
-                    "context",
-                    self.selection
-                        .as_ref()
-                        .map(|s| format!("仓库登记   ·   {}", s.snapshot.root.path.display()))
-                        .or_else(|| self.mcp.as_ref().map(|_| "MCP".into()))
-                        .or_else(|| self.ops.as_ref().map(|_| "运维".into()))
-                        .or_else(|| self.git.as_ref().map(|page| page.title()))
-                        .or_else(|| self.desk.as_ref().map(|_| "文档".into()))
-                        .or_else(|| self.policy.as_ref().map(|_| "需求   /   策略预览".into()))
-                        .unwrap_or_else(|| "需求".into()),
-                ))
-                .when(
-                    scanning
-                        || ((self.selection.is_some() || self.policy.is_some()) && !self.busy()),
-                    |bar| {
-                        bar.child(
-                            Button::new("back")
-                                .small()
-                                .ghost()
-                                .label(if scanning {
-                                    "取消扫描"
-                                } else {
-                                    "取消预览"
-                                })
-                                .on_click(
-                                    cx.listener(|view, _, window, cx| view.cancel(window, cx)),
-                                ),
-                        )
-                    },
-                )
-                .when(has_details, |bar| {
-                    bar.child(
-                        shell::tool(
-                            "dock",
-                            "panel-right",
-                            if self.docked(window) {
-                                "收起详情   ⌘⇧D"
-                            } else {
-                                "停靠详情   ⌘⇧D"
-                            },
-                        )
-                        .on_click(cx.listener(|view, _, window, cx| view.toggle_panel(window, cx))),
-                    )
-                })
-                .child(
-                    shell::tool(
-                        "theme",
-                        if dark { "sun" } else { "moon" },
-                        if dark {
-                            "切换浅色   ⌘⇧L"
-                        } else {
-                            "切换深色   ⌘⇧L"
-                        },
-                    )
-                    .on_click(|_, window, cx| Self::theme(window, cx)),
-                ),
-        )
+    /// 触发当前激活视图的 Git 命令面板或文件定位面板。
+    pub(super) fn trigger_git_palette(
+        &mut self,
+        files: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_view == PrimaryView::Git {
+            self.git_palette(files, window, cx);
+        }
     }
 
     /// 未登记时引导选区，已登记时只显示本区真实需求及草稿。
     fn home(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let Some(profile) = &self.session.profile else {
-            let mut empty = if !self.loaded {
-                shell::empty("layers", "工作区登记", "启动时仅读取本机新版索引。", cx)
-            } else {
-                shell::empty(
+            return shell::panel(cx)
+                .flex_1()
+                .child(shell::toolbar(cx).child(shell::title("需求工作流")))
+                .child(shell::empty(
                     "folder-open",
                     "选择客户目录",
                     "只读扫描根目录和直属子目录，勾选后再确认登记。",
                     cx,
-                )
-            };
-            if !self.busy() {
-                empty = empty.child(
-                    div().mt_2().child(
-                        Button::new("start")
-                            .small()
-                            .primary()
-                            .label(if self.loaded {
-                                "选择目录…"
-                            } else {
-                                "重新读取"
-                            })
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                if view.loaded {
-                                    view.choose(window, cx);
-                                } else {
-                                    view.reload(window, cx);
-                                }
-                            })),
-                    ),
-                );
-            }
-            return shell::panel(cx)
-                .flex_1()
-                .child(shell::toolbar(cx).child(shell::title("需求工作流")))
-                .child(empty)
+                ))
                 .into_any_element();
         };
         if let Some(board) = &self.board {
@@ -754,6 +1292,7 @@ impl WorkspacePreview {
         }
         let root = &profile.workspace.root.path;
         let count = profile.repositories.len();
+        let loading_work = self.is_loading(Lane::Work);
         let mut body = h_flex()
             .flex_1()
             .min_w_0()
@@ -769,14 +1308,14 @@ impl WorkspacePreview {
                                 .small()
                                 .primary()
                                 .label("新建")
-                                .disabled(self.busy())
+                                .disabled(self.busy() || loading_work)
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.read_work(true, window, cx)
                                 })),
                         ),
                     )
                     .child(div().p_3().text_color(cx.theme().muted_foreground).child(
-                        if self.busy() {
+                        if loading_work {
                             "正在核对本区需求…"
                         } else if self.error.is_some() {
                             "请核对底部提示"
@@ -823,22 +1362,36 @@ impl WorkspacePreview {
                     )),
             );
         if self.docked(window) {
-            let mut info = v_flex()
+            let info = v_flex()
                 .id("registered")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(shell::field(0, "客户目录", root.display().to_string(), cx));
-            if let Ok(db) = &self.registry {
-                info = info.child(shell::field(
-                    1,
-                    "可选发现配置",
-                    db.settings_path(profile.workspace.key)
-                        .display()
-                        .to_string(),
-                    cx,
-                ));
-            }
+                .child(shell::field(0, "客户目录", root.display().to_string(), cx))
+                .child(
+                    h_flex()
+                        .px_3()
+                        .py_2()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("发现与策略配置"),
+                        )
+                        .child(
+                            Button::new("empty-open-settings")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("settings").size(px(13.)))
+                                .label("前往设置")
+                                .on_click(cx.listener(|v, _, w, cx| v.open_settings(w, cx))),
+                        ),
+                );
             let paths: Vec<_> = profile
                 .repositories
                 .iter()
@@ -879,8 +1432,26 @@ impl WorkspacePreview {
 
     /// 读取中、出错和零结果都保持各自独立的状态。
     fn status(&self) -> String {
-        if let Some(job) = &self.busy {
-            return format!("{}…", job.message);
+        if let Some(label) = self.tasks.write_label() {
+            return format!("{label}…");
+        }
+        if let Some(label) = self.tasks.loading_label_for(&[
+            Lane::GitRepo,
+            Lane::GitPageMore,
+            Lane::GitCommit,
+            Lane::GitDiff,
+            Lane::GitBlame,
+            Lane::GitSearch,
+            Lane::GitTree,
+            Lane::GitFile,
+            Lane::Work,
+            Lane::Documents,
+            Lane::Ops,
+            Lane::Mcp,
+            Lane::Policy,
+            Lane::Scan,
+        ]) {
+            return format!("{label}…");
         }
         if let Some(error) = &self.error {
             return error.clone();
@@ -888,43 +1459,47 @@ impl WorkspacePreview {
         if let Some(receipt) = &self.receipt {
             return receipt.clone();
         }
-        if self.mcp.is_some() {
-            return "仅本区 · 本机 stdio · 配置含短期凭据，请勿转发或提交".into();
-        }
-        if let Some(page) = &self.git {
-            return page.status();
-        }
-        if let Some(ops) = &self.ops {
-            return ops.status();
-        }
-        if let Some(desk) = &self.desk {
-            return desk.status();
+        if let Some(selection) = &self.selection {
+            return selection.status();
         }
         if let Some(page) = &self.policy {
             return page.status();
         }
-        if let Some(selection) = &self.selection {
-            return selection.status();
+        match self.active_view {
+            PrimaryView::Mcp => "仅本区 · 本机连接 · 配置含短期凭据，请勿转发".into(),
+            PrimaryView::Settings => "设置 · 外观、布局、发现、策略与文档库配置".into(),
+            PrimaryView::Git => self
+                .git
+                .as_ref()
+                .map_or_else(|| "Git · 选择仓库或工作树".into(), git::GitPage::status),
+            PrimaryView::Ops => self
+                .ops
+                .as_ref()
+                .map_or_else(|| "运维 · 正在核对".into(), ops::Ops::status),
+            PrimaryView::Documents => self
+                .desk
+                .as_ref()
+                .map_or_else(|| "文档 · 正在核对".into(), documents::Desk::status),
+            PrimaryView::Work => self
+                .board
+                .as_ref()
+                .map(work::Board::status)
+                .or_else(|| {
+                    self.session.profile.as_ref().map(|p| {
+                        format!(
+                            "{}   ·   已登记 {} 仓   ·   Git 实况待核对",
+                            p.workspace.root.path.display(),
+                            p.repositories.len()
+                        )
+                    })
+                })
+                .unwrap_or_else(|| "工作区未选择   ·   ⌘O 选择目录".into()),
         }
-        if let Some(board) = &self.board {
-            return board.status();
-        }
-        self.session
-            .profile
-            .as_ref()
-            .map(|p| {
-                format!(
-                    "{}   ·   已登记 {} 仓   ·   Git 实况待核对",
-                    p.workspace.root.path.display(),
-                    p.repositories.len()
-                )
-            })
-            .unwrap_or_else(|| "工作区未选择   ·   ⌘O 选择目录".into())
     }
 }
 
-/// 超长客户名在顶栏截短，菜单和详情保留完整路径。
-fn short_name(path: &Path) -> String {
+/// 超长客户名在顶栏标签截短，菜单和提示保留完整路径。
+pub(super) fn short_name(path: &Path) -> String {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
@@ -937,72 +1512,151 @@ fn short_name(path: &Path) -> String {
 }
 
 impl Render for WorkspacePreview {
-    /// 原生壳层统一分配导航、工作区、详情和底部状态。
+    /// 渲染单个工作区的主体（左导轨 + 当前激活一级视图 + 底部状态栏）。顶栏由 `AppShell` 统一渲染。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.weak_entity();
-        let body = if let Some(panel) = &self.mcp {
-            self.mcp_body(panel, window, cx)
-        } else if let Some(ops) = &self.ops {
-            self.ops_body(ops, window, cx)
-        } else if let Some(page) = &self.git {
-            self.git_body(page, window, cx)
-        } else if let Some(desk) = &self.desk {
-            self.document_body(desk, window, cx)
+        if self.active_view == PrimaryView::Git
+            && let Some(p) = &mut self.git
+        {
+            p.reflow(window, cx);
+        }
+        let body = if self.selection.is_some() {
+            self.repositories(window, cx)
         } else if let Some(page) = &self.policy {
             self.policy_body(page, window, cx)
-        } else if self.selection.is_some() {
-            self.repositories(window, cx)
         } else {
-            self.home(window, cx)
+            match self.active_view {
+                PrimaryView::Mcp => self
+                    .mcp
+                    .as_ref()
+                    .map(|panel| self.mcp_body(panel, window, cx))
+                    .unwrap_or_else(|| {
+                        shell::panel(cx)
+                            .flex_1()
+                            .child(
+                                shell::toolbar(cx)
+                                    .child(Spinner::new().xsmall())
+                                    .child(shell::title("MCP · 正在读取本区授权与分工…")),
+                            )
+                            .child(shell::skeleton_list(6, cx))
+                            .into_any_element()
+                    }),
+                PrimaryView::Ops => self
+                    .ops
+                    .as_ref()
+                    .map(|ops| self.ops_body(ops, window, cx))
+                    .unwrap_or_else(|| {
+                        shell::panel(cx)
+                            .flex_1()
+                            .child(
+                                shell::toolbar(cx)
+                                    .child(Spinner::new().xsmall())
+                                    .child(shell::title("运维 · 正在读取本区任务与服务…")),
+                            )
+                            .child(shell::skeleton_list(6, cx))
+                            .into_any_element()
+                    }),
+                PrimaryView::Git => self
+                    .git
+                    .as_ref()
+                    .map(|page| self.git_body(page, window, cx))
+                    .unwrap_or_else(|| {
+                        shell::panel(cx)
+                            .flex_1()
+                            .child(
+                                shell::toolbar(cx)
+                                    .child(shell::title("Git"))
+                                    .child(
+                                        Button::new("git-open-picker")
+                                            .small()
+                                            .primary()
+                                            .icon(shell::icon("folder-git-2"))
+                                            .label("选择仓库或工作树")
+                                            .on_click(cx.listener(|v, _, w, cx| {
+                                                v.pick_checkout(w, cx)
+                                            })),
+                                    ),
+                            )
+                            .child(shell::empty(
+                                "git-branch",
+                                "单仓 Git",
+                                "选择已登记主仓或受管工作树开始浏览。",
+                                cx,
+                            ))
+                            .into_any_element()
+                    }),
+                PrimaryView::Documents => self
+                    .desk
+                    .as_ref()
+                    .map(|desk| self.document_body(desk, window, cx))
+                    .unwrap_or_else(|| {
+                        shell::panel(cx)
+                            .flex_1()
+                            .child(
+                                shell::toolbar(cx)
+                                    .child(Spinner::new().xsmall())
+                                    .child(shell::title("文档 · 正在核对本区文档根…")),
+                            )
+                            .child(shell::skeleton_list(6, cx))
+                            .into_any_element()
+                    }),
+                PrimaryView::Settings => self
+                    .settings
+                    .as_ref()
+                    .map(|page| self.settings_body(page, window, cx))
+                    .unwrap_or_else(|| {
+                        shell::panel(cx)
+                            .flex_1()
+                            .child(
+                                shell::toolbar(cx)
+                                    .child(Spinner::new().xsmall())
+                                    .child(shell::title("设置 · 正在读取配置…")),
+                            )
+                            .child(shell::skeleton_list(6, cx))
+                            .into_any_element()
+                    }),
+                PrimaryView::Work => self.home(window, cx),
+            }
         };
+        let rail_index = if self.selection.is_some() || self.policy.is_some() {
+            0
+        } else {
+            self.active_view.index()
+        };
+        let hints: &[(&'static str, &'static str)] = if self.active_view == PrimaryView::Git {
+            &[("⌘K", "命令"), ("⌘P", "文件"), ("⌘⇧D", "详情")]
+        } else {
+            &[("⌘T", "工作区"), ("⌘R", "刷新"), ("⌘⇧D", "详情")]
+        };
+        let loading = self.tasks.any_loading() || self.tasks.is_writing();
         v_flex()
             .size_full()
-            .key_context("GitSpace")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|view, _: &ChooseRoot, window, cx| view.choose(window, cx)))
-            .on_action(
-                cx.listener(|view, _: &RefreshWorkspace, window, cx| view.refresh(window, cx)),
-            )
-            .on_action(
-                cx.listener(|view, _: &ToggleDetails, window, cx| view.toggle_panel(window, cx)),
-            )
-            .on_action(cx.listener(|view, _: &FindRepository, window, cx| {
-                if let Some(page) = &view.git {
-                    page.focus_search(window, cx);
-                } else if let Some(desk) = &view.desk {
-                    desk.focus_search(window, cx);
-                } else if let Some(board) = &view.board
-                    && view.selection.is_none()
-                    && view.policy.is_none()
-                {
-                    board.focus_search(window, cx);
-                } else {
-                    view.focus_search(window, cx);
-                }
-            }))
-            .on_action(|_: &ChangeTheme, window, cx| Self::theme(window, cx))
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
                     view.cancel(window, cx);
-                } else if view.focus.is_focused(window) && view.git.is_some() {
-                    view.navigate_git(&event.keystroke.key, window, cx);
-                } else if view.focus.is_focused(window) && view.desk.is_some() {
-                    view.navigate_documents(&event.keystroke.key, window, cx);
+                } else if view.focus.is_focused(window)
+                    && view.selection.is_none()
+                    && view.policy.is_none()
+                {
+                    match view.active_view {
+                        PrimaryView::Git if view.git.is_some() => {
+                            view.navigate_git(&event.keystroke.key, window, cx);
+                        }
+                        PrimaryView::Documents if view.desk.is_some() => {
+                            view.navigate_documents(&event.keystroke.key, window, cx);
+                        }
+                        PrimaryView::Work if view.board.is_some() => {
+                            view.navigate_work(&event.keystroke.key, window, cx);
+                        }
+                        _ => {}
+                    }
                 } else if view.focus.is_focused(window) && view.policy.is_some() {
                     view.navigate_policy(&event.keystroke.key, window, cx);
-                } else if view.focus.is_focused(window)
-                    && view.board.is_some()
-                    && view.selection.is_none()
-                {
-                    view.navigate_work(&event.keystroke.key, window, cx);
                 } else if view.focus.is_focused(window) {
                     view.navigate(&event.keystroke.key, window, cx);
                 }
             }))
-            .bg(cx.theme().sidebar)
-            .text_color(cx.theme().foreground)
-            .text_size(px(13.))
-            .child(self.header(window, cx))
             .child(
                 h_flex()
                     .flex_1()
@@ -1011,26 +1665,26 @@ impl Render for WorkspacePreview {
                     .pt_1()
                     .pr_2()
                     .child(shell::rail(
-                        if self.mcp.is_some() {
-                            4
-                        } else if self.ops.is_some() {
-                            2
-                        } else if self.git.is_some() {
-                            1
-                        } else if self.desk.is_some() {
-                            3
-                        } else {
-                            0
-                        },
+                        rail_index,
                         self.may_switch_view(),
+                        self.pending_approvals_count(),
                         move |index, window, cx| {
                             let _ =
                                 owner.update(cx, |view, cx| view.navigate_view(index, window, cx));
                         },
                         cx,
                     ))
-                    .child(body),
+                    .child(shell::enter_fade(
+                        ("view-stage", rail_index),
+                        h_flex().flex_1().min_w_0().min_h_0().h_full().child(body),
+                    )),
             )
-            .child(shell::feedback(self.status(), self.error.is_some(), cx))
+            .child(shell::status_bar(
+                self.status(),
+                loading,
+                self.error.is_some(),
+                hints,
+                cx,
+            ))
     }
 }

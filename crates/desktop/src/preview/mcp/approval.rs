@@ -10,14 +10,18 @@ impl WorkspacePreview {
         cx.spawn(async move |owner, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                let Ok(Some(db)) = owner.update(cx, |v, _| {
-                    v.registry
-                        .as_ref()
+                let Ok(db_opt) = owner.update(cx, |v, _| {
+                    if !v.is_active_view(PrimaryView::Mcp) {
+                        return None;
+                    }
+                    v.workspace_db()
                         .ok()
-                        .cloned()
                         .filter(|_| v.session.catalog.active == Some(key))
                 }) else {
                     break;
+                };
+                let Some(db) = db_opt else {
+                    continue;
                 };
                 let result = cx
                     .background_spawn(async move { db.mcp_history(key) })

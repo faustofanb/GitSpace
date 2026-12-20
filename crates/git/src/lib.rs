@@ -1,10 +1,12 @@
 //! 系统 Git 只读适配器。每次调用固定目标目录，禁止向父仓回溯。
 
 pub mod actions;
+pub mod cancel;
 pub mod delivery;
 pub mod history;
 pub mod review;
 pub mod trees;
+pub use cancel::CancelToken;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -30,6 +32,17 @@ pub struct GitSnapshot {
 /// 固定主检出位置后核对分支与注册，拒绝探测过程中发生的引用错位。
 pub fn inspect(root: &Path) -> io::Result<GitSnapshot> {
     inspect_checkout(root, true)
+}
+
+/// 核验已注册工作树的公共目录与独立控制目录，用于安全只读打开关联工作树。
+pub fn inspect_linked(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let snapshot = inspect_checkout(root, false)?;
+    let dir = query(root, &["rev-parse", "--path-format=absolute", "--git-dir"])?;
+    if !dir.status.success() {
+        return Err(io::Error::other("无法核对工作树控制目录，请检查仓库权限"));
+    }
+    let git_dir = parse_path(dir.stdout.strip_suffix(b"\n").unwrap_or(&dir.stdout))?;
+    Ok((snapshot.common_dir, git_dir))
 }
 
 /// 已有可信绑定时才允许选择同一 common dir 下的其他检出位置。
@@ -271,6 +284,139 @@ fn parse_detached(bytes: &[u8]) -> io::Result<Head> {
         ));
     }
     Ok(Head::Detached(oid.to_owned()))
+}
+
+/// 列出指定仓库的所有本地分支短名（排序去重，不包含远端与标签）。
+pub fn local_branches(root: &Path) -> io::Result<Vec<String>> {
+    let out = query(
+        root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )?;
+    if !out.status.success() {
+        return Err(io::Error::other("无法读取本地分支列表"));
+    }
+    let text = String::from_utf8(out.stdout)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "本地分支列表不是有效 UTF-8"))?;
+    let mut branches: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .collect();
+    branches.sort();
+    branches.dedup();
+    Ok(branches)
+}
+
+/// 读取当前目录的分支/游离 HEAD、完整提交 OID 以及是否存在未提交变更。
+pub fn head_status(root: &Path) -> io::Result<(String, Option<String>, bool)> {
+    let head = read_head(root).ok();
+    let oid_out = query(root, &["rev-parse", "--verify", "HEAD"])?;
+    let oid = if oid_out.status.success() {
+        let s = output_line(&oid_out.stdout)?;
+        if matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(s.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let branch_label = match head {
+        Some(Head::Branch(name)) => name,
+        Some(Head::Detached(d)) => format!("游离 {}", &d[..d.len().min(8)]),
+        None => oid
+            .as_deref()
+            .map(|d| format!("游离 {}", &d[..d.len().min(8)]))
+            .unwrap_or_else(|| "未知引用".into()),
+    };
+    let status_out = query(root, &["status", "--porcelain", "--untracked-files=normal"])?;
+    let dirty = if status_out.status.success() {
+        !status_out.stdout.is_empty()
+    } else {
+        false
+    };
+    Ok((branch_label, oid, dirty))
+}
+
+/// 为隔离构建准备安全 Git 命令，禁用网络、钩子与交互提示。
+fn worktree_cmd(repo_root: &Path, args: &[&str]) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("LC_ALL", "C")
+        .args([
+            "--no-pager",
+            "--no-replace-objects",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            if cfg!(windows) {
+                "core.hooksPath=NUL"
+            } else {
+                "core.hooksPath=/dev/null"
+            },
+        ])
+        .args(args)
+        .stdin(Stdio::null());
+    git
+}
+
+/// 在指定临时目录为本地分支创建游离工作树，用于隔离打包构建而不切换用户工作树。
+pub fn add_detached_worktree(repo_root: &Path, target_dir: &Path, branch: &str) -> io::Result<String> {
+    if branch.is_empty() || branch.chars().any(char::is_control) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效的本地分支名"));
+    }
+    let full_ref = format!("refs/heads/{branch}");
+    let oid_out = query(repo_root, &["rev-parse", "--verify", &full_ref])?;
+    if !oid_out.status.success() {
+        return Err(io::Error::other(format!("本地分支不存在 · {branch}")));
+    }
+    let oid = output_line(&oid_out.stdout)?.to_owned();
+    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::other("无法解析分支提交号"));
+    }
+    if let Some(parent) = target_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let target_str = target_dir
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "临时工作树路径非 UTF-8"))?;
+    let add_out = worktree_cmd(repo_root, &["worktree", "add", "--detach", target_str, &oid])
+        .output()?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
+        return Err(io::Error::other(if stderr.is_empty() {
+            "创建隔离构建工作树失败".to_owned()
+        } else {
+            format!("创建隔离构建工作树失败 · {stderr}")
+        }));
+    }
+    Ok(oid)
+}
+
+/// 移除由 CI/CD 自身创建的临时游离工作树，避免残留占用。
+pub fn remove_detached_worktree(repo_root: &Path, target_dir: &Path) -> io::Result<()> {
+    let target_str = target_dir
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "临时工作树路径非 UTF-8"))?;
+    let out = worktree_cmd(repo_root, &["worktree", "remove", "--force", target_str]).output()?;
+    if !out.status.success() {
+        if target_dir.exists() {
+            let _ = std::fs::remove_dir_all(target_dir);
+        }
+        let _ = worktree_cmd(repo_root, &["worktree", "prune"]).output();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

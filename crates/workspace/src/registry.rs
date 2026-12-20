@@ -31,6 +31,175 @@ pub struct LocalRegistry {
     pinned: Option<WorkspaceRef>,
 }
 
+/// 窗口级工作区标签页持久化状态，仅保存稳定工作区键与排列顺序，不包含敏感路径或业务数据。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowTabs {
+    /// 配置结构版本。
+    pub schema_version: u32,
+    /// 已打开的工作区标签顺序（无重复）。
+    pub tabs: Vec<WorkspaceKey>,
+    /// 最后聚焦的工作区标签。
+    pub active: Option<WorkspaceKey>,
+}
+
+/// 文档库设置文件的镜像结构，供桌面设置表单与 `documents.json` 无损往返。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocSettingsDraft {
+    /// 配置结构版本。
+    pub schema_version: u32,
+    /// 可选自定义文档根路径（留空使用 `<工作区>/.gitspace-vault`）。
+    pub root: Option<String>,
+    /// 目录与文件名布局约定。
+    #[serde(default)]
+    pub layout: gitspace_domain::documents::Layout,
+}
+
+impl Default for DocSettingsDraft {
+    /// 返回默认文档库布局配置。
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            root: None,
+            layout: gitspace_domain::documents::Layout::default(),
+        }
+    }
+}
+
+/// 单工作区可持久化的界面布局与视图偏好，严格隔离存储于 `<workspace_uid>/ui-state.json`，不含审批或正文。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceUiState {
+    /// 结构版本。
+    pub schema_version: u32,
+    /// 最后访问的一级视图：work | git | ops | documents | mcp。
+    pub view: String,
+    /// 详情栏停靠覆盖。
+    pub pinned: Option<bool>,
+    /// Git 页打开的检出相对路径顺序。
+    pub git_tabs: Vec<String>,
+    /// Git 页最后聚焦的检出相对路径。
+    pub git_active: Option<String>,
+    /// Git 引用树显隐覆盖。
+    pub git_refs_visible: Option<bool>,
+    /// Git 差异并排/统一覆盖。
+    pub git_split: Option<bool>,
+    /// Git 差异自动换行。
+    pub git_wrap: Option<bool>,
+    /// Git 差异完整上下文。
+    pub git_full: Option<bool>,
+    /// Git 文件面板是否采用树形展示。
+    pub git_file_tree: bool,
+    /// Git 变动详情是否停靠在下方（默认停靠右侧）。
+    #[serde(default)]
+    pub git_detail_bottom: bool,
+    /// Git 左侧引用分栏分组顺序。
+    #[serde(default)]
+    pub git_ref_order: Vec<String>,
+    /// Git 左侧引用分栏隐藏的分组键。
+    #[serde(default)]
+    pub git_ref_hidden: Vec<String>,
+    /// Git 左侧引用分组排序方式：current_first | name | name_desc。
+    #[serde(default)]
+    pub git_ref_sort: String,
+    /// Git 左侧工作树名称是否允许自动换行显示。
+    #[serde(default = "default_true")]
+    pub git_worktree_wrap: bool,
+    /// Git 提交历史是否显示作者列。
+    #[serde(default = "default_true")]
+    pub git_show_author: bool,
+    /// Git 提交历史是否显示日期列。
+    #[serde(default = "default_true")]
+    pub git_show_date: bool,
+    /// Git 提交历史是否显示提交号列。
+    #[serde(default = "default_true")]
+    pub git_show_sha: bool,
+    /// Git 差异与文件预览是否启用语法高亮。
+    #[serde(default = "default_true")]
+    pub git_syntax_highlight: bool,
+    /// 启动工作区时默认打开的一级视图。
+    #[serde(default = "default_view_name")]
+    pub default_view: String,
+    /// Git 提交历史每页加载条数（50..=1000）。
+    #[serde(default = "default_page_size")]
+    pub git_page_size: usize,
+    /// Git 提交时间是否使用相对时间格式（如「3 小时前」）。
+    #[serde(default)]
+    pub git_relative_time: bool,
+    /// 差异视图中 Tab 展开宽度（2/4/8）。
+    #[serde(default = "default_tab_width")]
+    pub git_tab_width: u8,
+    /// 只读补丁缓存字节预算（MiB）。
+    #[serde(default = "default_cache_mb")]
+    pub cache_budget_mb: usize,
+    /// 后台并发读取槽位上限（2..=6）。
+    #[serde(default = "default_concurrency")]
+    pub read_concurrency: usize,
+    /// 用户自定义快捷键显示映射（动作键 → 组合键）。
+    #[serde(default)]
+    pub custom_shortcuts: std::collections::BTreeMap<String, String>,
+}
+
+/// 供 `WorkspaceUiState` 默认启用的布尔开关复用。
+fn default_true() -> bool {
+    true
+}
+
+fn default_view_name() -> String {
+    "work".into()
+}
+
+fn default_page_size() -> usize {
+    200
+}
+
+fn default_tab_width() -> u8 {
+    4
+}
+
+fn default_cache_mb() -> usize {
+    12
+}
+
+fn default_concurrency() -> usize {
+    3
+}
+
+impl Default for WorkspaceUiState {
+    /// 新建工作区默认进入需求首页并开启差异自动换行。
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            view: "work".into(),
+            pinned: None,
+            git_tabs: vec![],
+            git_active: None,
+            git_refs_visible: None,
+            git_split: None,
+            git_wrap: Some(true),
+            git_full: None,
+            git_file_tree: false,
+            git_detail_bottom: false,
+            git_ref_order: vec![],
+            git_ref_hidden: vec![],
+            git_ref_sort: String::new(),
+            git_worktree_wrap: true,
+            git_show_author: true,
+            git_show_date: true,
+            git_show_sha: true,
+            git_syntax_highlight: true,
+            default_view: default_view_name(),
+            git_page_size: default_page_size(),
+            git_relative_time: false,
+            git_tab_width: default_tab_width(),
+            cache_budget_mb: default_cache_mb(),
+            read_concurrency: default_concurrency(),
+            custom_shortcuts: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
 /// 入口文件的格式标识，意外重名、未知字段及未来版本均不得覆写。
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,13 +242,307 @@ impl LocalRegistry {
         &self.directory
     }
 
+    /// 返回绑定到单一工作区快照版本的受限句柄。切到其他标签页不会令本句柄失效。
+    pub fn scoped(&self, entry: WorkspaceRef) -> Self {
+        Self {
+            directory: self.directory.clone(),
+            pinned: Some(entry),
+        }
+    }
+
+    /// 轻量核验指定工作区登记与磁盘身份，不启动 Git 或扫描子仓。
+    pub fn verify_workspace(&self, entry: &WorkspaceRef) -> io::Result<Registration> {
+        let profile = self.read(entry)?;
+        match crate::identity(&entry.root.path) {
+            Ok(current) if current == entry.root => Ok(profile),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "同路径的目录身份已变化，禁止自动接管同名目录，请核对原卷或重新扫描 · {}",
+                    entry.root.path.display()
+                ),
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "工作区目录不存在或外置卷未挂载，请重新挂载后重试（不会自动绑定同名目录） · {}",
+                    entry.root.path.display()
+                ),
+            )),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("无法核对工作区目录 · {} · {e}", entry.root.path.display()),
+            )),
+        }
+    }
+
+    /// 读取窗口级标签页顺序与最后聚焦工作区；损坏或缺失时回退至全局活动区。
+    pub fn load_window_tabs(&self, catalog: &Catalog) -> io::Result<WindowTabs> {
+        let fallback = || WindowTabs {
+            schema_version: 1,
+            tabs: catalog.active.into_iter().collect(),
+            active: catalog.active,
+        };
+        if require_directory(&self.directory).is_err() {
+            return Ok(fallback());
+        }
+        let raw: WindowTabs = match read_json::<WindowTabs>(&self.directory.join("tabs.json")) {
+            Ok(value) if value.schema_version == 1 => value,
+            Ok(_) | Err(_) => return Ok(fallback()),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let tabs: Vec<WorkspaceKey> = raw
+            .tabs
+            .into_iter()
+            .filter(|key| catalog.workspaces.iter().any(|w| w.key == *key))
+            .filter(|key| seen.insert(*key))
+            .collect();
+        let active = raw
+            .active
+            .filter(|key| tabs.contains(key))
+            .or_else(|| catalog.active.filter(|key| tabs.contains(key)))
+            .or_else(|| tabs.first().copied());
+        if tabs.is_empty() && catalog.active.is_some() {
+            return Ok(fallback());
+        }
+        Ok(WindowTabs {
+            schema_version: 1,
+            tabs,
+            active,
+        })
+    }
+
+    /// 保存窗口级标签页顺序。受限句柄与未初始化数据目录均拒绝写入。
+    pub fn save_window_tabs(&self, tabs: &WindowTabs) -> io::Result<()> {
+        if self.pinned.is_some() {
+            return Err(io::Error::other("受限句柄不可修改窗口标签状态"));
+        }
+        if tabs.schema_version != 1 {
+            return Err(io::Error::other("不支持的标签状态版本"));
+        }
+        match require_directory(&self.directory) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let clean_tabs: Vec<WorkspaceKey> = tabs
+            .tabs
+            .iter()
+            .copied()
+            .filter(|key| seen.insert(*key))
+            .collect();
+        let active = tabs.active.filter(|key| clean_tabs.contains(key));
+        let clean = WindowTabs {
+            schema_version: 1,
+            tabs: clean_tabs,
+            active,
+        };
+        write_json(&self.directory.join("tabs.json"), &clean, true)
+    }
+
+    /// 读取单工作区界面布局状态；缺失或损坏时回退默认值，不阻断工作区打开。
+    pub fn load_ui_state(&self, key: WorkspaceKey) -> io::Result<WorkspaceUiState> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        if require_directory(&dir).is_err() {
+            return Ok(WorkspaceUiState::default());
+        }
+        match read_json::<WorkspaceUiState>(&dir.join("ui-state.json")) {
+            Ok(state) if state.schema_version == 1 => Ok(state),
+            Ok(_) | Err(_) => Ok(WorkspaceUiState::default()),
+        }
+    }
+
+    /// 保存单工作区界面布局状态。仅写入该工作区独立数据目录。
+    pub fn save_ui_state(&self, key: WorkspaceKey, state: &WorkspaceUiState) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        if state.schema_version != 1 {
+            return Err(io::Error::other("不支持的界面状态版本"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        write_json(&dir.join("ui-state.json"), state, true)
+    }
+
     /// 每个工作区只读取自身的可选差量，不使用客户目录中的历史清单。
     pub fn settings_path(&self, key: WorkspaceKey) -> PathBuf {
         self.folder(key).join("discovery.json")
     }
 
+    /// 读取指定工作区配置文件原文（缺失时返回默认模板）。
+    fn read_optional_config(&self, key: WorkspaceKey, path: PathBuf, fallback: &str) -> io::Result<String> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        match read_regular(&path, 512 * 1024) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "配置文件不是有效 UTF-8")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(fallback.to_owned()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 读取本区发现配置（`discovery.json`）文本，缺失时返回默认 JSON。
+    pub fn read_discovery_text(&self, key: WorkspaceKey) -> io::Result<String> {
+        let default = serde_json::to_string_pretty(&DiscoveryConfig::default())
+            .unwrap_or_else(|_| "{\n  \"schema_version\": 1\n}\n".into());
+        self.read_optional_config(key, self.settings_path(key), &default)
+    }
+
+    /// 校验并原子保存本区发现配置（`discovery.json`）。
+    pub fn save_discovery_text(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        let trimmed = raw.trim();
+        let config: DiscoveryConfig = if trimmed.is_empty() {
+            DiscoveryConfig::default()
+        } else {
+            serde_json::from_str(trimmed)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("发现配置格式错误 · {e}")))?
+        };
+        config.validate().map_err(io::Error::other)?;
+        write_json(&self.settings_path(key), &config, true)
+    }
+
+    /// 读取本区策略草稿（`policy.json`）文本，缺失时返回最小合法草稿。
+    pub fn read_policy_draft_text(&self, key: WorkspaceKey) -> io::Result<String> {
+        let fallback = "{\n  \"schema_version\": 1\n}\n";
+        self.read_optional_config(key, self.policy_path(key), fallback)
+    }
+
+    /// 校验 JSON 对象并原子保存策略草稿（不直接启用，仍须通过策略预览与确认）。
+    pub fn save_policy_draft_text(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        let value: serde_json::Value = serde_json::from_str(raw.trim())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("策略草稿格式错误 · {e}")))?;
+        if !value.is_object() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "策略草稿必须是 JSON 对象"));
+        }
+        write_json(&self.policy_path(key), &value, true)
+    }
+
+    /// 读取本区文档库设置（`documents.json`）文本，缺失时返回默认模板。
+    pub fn read_documents_settings_text(&self, key: WorkspaceKey) -> io::Result<String> {
+        let fallback = "{\n  \"schema_version\": 1\n}\n";
+        self.read_optional_config(key, self.document_settings(key), fallback)
+    }
+
+    /// 校验并原子保存本区文档库设置（`documents.json`）。
+    pub fn save_documents_settings_text(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        let settings: documents::Settings = serde_json::from_str(raw.trim())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("文档设置格式错误 · {e}")))?;
+        if settings.schema_version != 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "不支持的文档设置结构"));
+        }
+        write_json(&self.document_settings(key), &settings, true)
+    }
+
+    /// 供桌面端设置表单使用的发现配置解析与校验。
+    pub fn parse_discovery(raw: &str) -> io::Result<DiscoveryConfig> {
+        let cfg: DiscoveryConfig = serde_json::from_str(raw.trim()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("发现配置 JSON 语法错误 · {e}"),
+            )
+        })?;
+        cfg.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(cfg)
+    }
+
+    /// 供桌面端设置表单使用的发现配置格式化。
+    pub fn format_discovery(cfg: &DiscoveryConfig) -> String {
+        serde_json::to_string_pretty(cfg)
+            .map(|mut s| {
+                s.push('\n');
+                s
+            })
+            .unwrap_or_else(|_| "{\n  \"schema_version\": 1\n}\n".into())
+    }
+
+    /// 供桌面端设置表单使用的策略配置解析与校验。
+    pub fn parse_policy(raw: &str) -> io::Result<gitspace_domain::policy::Policy> {
+        let pol: gitspace_domain::policy::Policy =
+            serde_json::from_str(raw.trim()).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("策略配置 JSON 语法错误 · {e}"),
+                )
+            })?;
+        pol.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(pol)
+    }
+
+    /// 供桌面端设置表单使用的策略配置格式化。
+    pub fn format_policy(pol: &gitspace_domain::policy::Policy) -> String {
+        serde_json::to_string_pretty(pol)
+            .map(|mut s| {
+                s.push('\n');
+                s
+            })
+            .unwrap_or_else(|_| "{\n  \"schema_version\": 1\n}\n".into())
+    }
+
+    /// 供桌面端设置表单使用的文档库配置解析与校验。
+    pub fn parse_documents_settings(raw: &str) -> io::Result<DocSettingsDraft> {
+        let doc: DocSettingsDraft = serde_json::from_str(raw.trim()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("文档库配置 JSON 语法错误 · {e}"),
+            )
+        })?;
+        if doc.schema_version != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "不支持的文档库设置版本",
+            ));
+        }
+        doc.layout
+            .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(doc)
+    }
+
+    /// 供桌面端设置表单使用的文档库配置格式化。
+    pub fn format_documents_settings(doc: &DocSettingsDraft) -> String {
+        serde_json::to_string_pretty(doc)
+            .map(|mut s| {
+                s.push('\n');
+                s
+            })
+            .unwrap_or_else(|_| "{\n  \"schema_version\": 1\n}\n".into())
+    }
+
     /// 稳定身份决定目录，名称和仓路径都不能拼进用户数据路径。
-    fn folder(&self, key: WorkspaceKey) -> PathBuf {
+    /// 检查受限句柄是否允许访问指定工作区。
+    pub(crate) fn check_scope(&self, key: WorkspaceKey) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn folder(&self, key: WorkspaceKey) -> PathBuf {
         self.directory.join(key.0.to_string())
     }
 
@@ -254,7 +717,7 @@ impl Registry for LocalRegistry {
 }
 
 /// 子目录拒绝符号链接和特殊文件。
-fn require_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn require_directory(path: &Path) -> io::Result<()> {
     if !path.symlink_metadata()?.is_dir() {
         return Err(io::Error::other(format!(
             "登记位置不是独立目录 · {}",
@@ -276,7 +739,7 @@ fn private_directory(path: &Path) -> io::Result<()> {
 }
 
 /// 有界读取受管普通文件。JSON 诊断不显示原始配置内容。
-fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     let bytes = read_regular(path, 8 * 1024 * 1024)?;
     serde_json::from_slice(&bytes).map_err(|e| {
         io::Error::new(
@@ -326,7 +789,7 @@ pub(crate) fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 /// 文件和临时文件同卷。先同步版本，再更新目录项，保留所有先前引用的版本。
-fn write_json<T: Serialize>(path: &Path, value: &T, replace: bool) -> io::Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T, replace: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("登记目录无效"))?;
@@ -634,6 +1097,137 @@ mod tests {
         drop(lock);
         db.publish(&before, &next, Some(&profile))?;
         assert_eq!(db.load()?, next);
+        Ok(())
+    }
+
+    /// 受限句柄在全局活动区切换后仍锁定原工作区，越区读取、发布与重登记均被拦截。
+    #[test]
+    fn scoped_registry_isolates_workspaces_and_survives_active_switch() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(temp.path().join("native"));
+        let a = synthetic(&temp.path().join("甲"));
+        let b = synthetic(&temp.path().join("乙"));
+        let mut catalog = Catalog::default();
+        for profile in [&a, &b] {
+            let before = catalog.clone();
+            catalog.active = Some(profile.workspace.key);
+            catalog.workspaces.push(profile.workspace.clone());
+            db.publish(&before, &catalog, Some(profile))?;
+        }
+        // 全局 active 当前为乙，但受限句柄仍应投影甲为活动区。
+        let db_a = db.scoped(a.workspace.clone());
+        assert_eq!(db_a.load()?.active, Some(a.workspace.key));
+        assert_eq!(db_a.read(&a.workspace)?, a);
+        assert!(db_a.read(&b.workspace).is_err());
+        assert!(db_a.publish(&catalog, &catalog, None).is_err());
+        assert!(db_a.save_window_tabs(&WindowTabs {
+            schema_version: 1,
+            tabs: vec![a.workspace.key],
+            active: Some(a.workspace.key),
+        }).is_err());
+
+        // 重登记甲至新版本后，旧受限句柄必须失效。
+        let mut a_v2 = a.clone();
+        a_v2.workspace.version = Uuid::new_v4();
+        let before = catalog.clone();
+        catalog.active = Some(a.workspace.key);
+        if let Some(entry) = catalog.workspaces.iter_mut().find(|w| w.key == a.workspace.key) {
+            *entry = a_v2.workspace.clone();
+        }
+        db.publish(&before, &catalog, Some(&a_v2))?;
+        assert!(db_a.load().is_err());
+        Ok(())
+    }
+
+    /// 窗口标签去重、过滤失效键，以及每区 UI 布局状态独立持久化。
+    #[test]
+    fn window_tabs_and_ui_state_persist_and_isolate() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(temp.path().join("native"));
+        let a = synthetic(&temp.path().join("甲"));
+        let b = synthetic(&temp.path().join("乙"));
+        let mut catalog = Catalog::default();
+        for profile in [&a, &b] {
+            let before = catalog.clone();
+            catalog.active = Some(profile.workspace.key);
+            catalog.workspaces.push(profile.workspace.clone());
+            db.publish(&before, &catalog, Some(profile))?;
+        }
+        let missing = WorkspaceKey(Uuid::new_v4());
+        db.save_window_tabs(&WindowTabs {
+            schema_version: 1,
+            tabs: vec![b.workspace.key, missing, a.workspace.key, b.workspace.key],
+            active: Some(missing),
+        })?;
+        let loaded = db.load_window_tabs(&catalog)?;
+        assert_eq!(loaded.tabs, vec![b.workspace.key, a.workspace.key]);
+        assert_eq!(loaded.active, Some(b.workspace.key));
+
+        let ui_a = WorkspaceUiState {
+            view: "git".into(),
+            git_file_tree: true,
+            git_tabs: vec!["backend".into()],
+            git_active: Some("backend".into()),
+            ..WorkspaceUiState::default()
+        };
+        db.save_ui_state(a.workspace.key, &ui_a)?;
+        assert_eq!(db.load_ui_state(a.workspace.key)?, ui_a);
+        assert_eq!(db.load_ui_state(b.workspace.key)?, WorkspaceUiState::default());
+        assert!(db.scoped(a.workspace.clone()).save_ui_state(b.workspace.key, &ui_a).is_err());
+        Ok(())
+    }
+
+    /// 离线目录与同路径被替换的目录均明确报错，绝不自动绑定同名目录。
+    #[test]
+    fn verify_workspace_detects_offline_and_replaced_directory() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(temp.path().join("native"));
+        let root = temp.path().join("client");
+        fs::create_dir(&root)?;
+        let real_id = crate::identity(&root)?;
+        let key = WorkspaceKey(Uuid::new_v4());
+        let entry = WorkspaceRef {
+            key,
+            root: real_id,
+            version: Uuid::new_v4(),
+        };
+        let git_dir = root.join("backend/.git");
+        let profile = Registration {
+            workspace: entry.clone(),
+            repositories: vec![CheckoutIdentity {
+                repo: RepoKey {
+                    workspace: key,
+                    common: DirectoryIdentity {
+                        path: git_dir.clone(),
+                        inode: 1,
+                        created: None,
+                    },
+                },
+                git_dir,
+                relative_path: "backend".into(),
+            }],
+        };
+        let catalog = Catalog {
+            active: Some(key),
+            workspaces: vec![entry.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        assert_eq!(db.verify_workspace(&entry)?, profile);
+
+        // 模拟目录离线。
+        let moved = temp.path().join("client-moved");
+        fs::rename(&root, &moved)?;
+        assert_eq!(
+            db.verify_workspace(&entry).err().map(|e| e.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+
+        // 模拟同名新目录替换（不同 inode）。
+        fs::create_dir(&root)?;
+        assert_eq!(
+            db.verify_workspace(&entry).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
         Ok(())
     }
 }

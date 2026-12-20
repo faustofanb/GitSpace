@@ -147,6 +147,13 @@ impl Effective {
                         | "delivery.targets"
                         | "delivery.tests"
                         | "delivery.private"
+                        | "mcp.tools"
+                        | "workflow.skip"
+                        | "cicd.build"
+                        | "cicd.extra_build"
+                        | "cicd.deploy_cmd"
+                        | "cicd.precheck"
+                        | "open.apps"
                 ) || key.starts_with("job.")
                     || key.starts_with("needs.")
                     || key.starts_with("pipeline.")
@@ -218,6 +225,29 @@ impl Effective {
                         value.parse::<usize>().is_ok_and(|n| n <= 1024 * 1024)
                     }
                     "mcp.audit_days" => value.parse::<u16>().is_ok_and(|n| (1..=365).contains(&n)),
+                    "mcp.timeout_minutes" => {
+                        value.parse::<u16>().is_ok_and(|n| (5..=480).contains(&n))
+                    }
+                    "mcp.tools" => r.values.iter().all(|t| {
+                        matches!(
+                            t.as_str(),
+                            "request"
+                                | "policy"
+                                | "review"
+                                | "diff"
+                                | "codegraph"
+                                | "reply"
+                                | "propose"
+                                | "proposal_status"
+                                | "cancel"
+                        )
+                    }),
+                    "mcp.prompt" => value.len() <= 2048,
+                    "workflow.mode" => matches!(value.as_str(), "standard" | "lite" | "strict"),
+                    "workflow.skip" => r.values.iter().all(|s| valid_id(s)),
+                    _ if key.starts_with("branch.pattern.") => {
+                        !value.is_empty() && value.len() <= 160
+                    }
                     "sync.method" => method(value).is_some(),
                     "template.path" => fixed_path(value, repo).is_some(),
                     "template.placement" => matches!(
@@ -231,6 +261,16 @@ impl Effective {
                         r.values.iter().all(|s| crate::trees::safe_relative(s))
                     }
                     "task.path" | "task.branch" => crate::trees::pattern(key, value).is_ok(),
+                    "cicd.build" | "cicd.extra_build" | "cicd.deploy_cmd" | "cicd.precheck" => {
+                        crate::jobs::command(&r.values)
+                    }
+                    "cicd.artifact" | "cicd.extra_artifact" => crate::trees::safe_relative(value),
+                    "cicd.remote_dir" | "cicd.key" => !value.is_empty() && value.len() <= 260,
+                    "cicd.host" | "cicd.user" | "open.editor" | "open.terminal" => {
+                        !value.is_empty() && value.len() <= 160
+                    }
+                    "cicd.port" => value.parse::<u16>().is_ok_and(|p| p > 0),
+                    "open.apps" => r.values.iter().all(|v| !v.is_empty() && v.len() <= 260),
                     _ if key.starts_with("role.") => branch_name(value),
                     _ => valid_id(value),
                 };

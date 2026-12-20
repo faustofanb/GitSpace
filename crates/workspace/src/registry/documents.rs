@@ -34,10 +34,10 @@ pub use watch::DocumentWatch;
 const LIMIT: u64 = 4 * 1024 * 1024;
 
 /// 初始化前可选的本区命名和新根位置。现有目录不予接管。
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
-    schema_version: u32,
+pub(super) struct Settings {
+    pub(super) schema_version: u32,
     root: Option<PathBuf>,
     #[serde(default)]
     layout: Layout,
@@ -163,21 +163,25 @@ impl LocalRegistry {
 
     /// 只对照注册表中的目录预留信息，绝不遍历其他工作区的文档或挂载卷。
     fn check_vault_scope(&self, entry: &WorkspaceRef, path: &Path) -> io::Result<()> {
-        let managed = entry.root.path.join(".gitspace-v2/vault");
         if !path.is_absolute()
             || path.starts_with(self.directory())
             || self.directory().starts_with(path)
         {
             return Err(io::Error::other("文档根必须与登记数据目录分离"));
         }
+        if path == entry.root.path {
+            return Err(io::Error::other("文档根不能直接设为工作区根目录"));
+        }
         for other in self.load()?.workspaces {
-            if (path != managed && path.starts_with(&other.root.path))
-                || other.root.path.starts_with(path)
-            {
-                return Err(io::Error::other("自选文档根不能与客户目录重叠"));
-            }
             if other.key == entry.key {
+                // 允许当前工作区自身内的子目录（如 .gitspace-vault、knowledge 或自选子目录）。
+                if other.root.path.starts_with(path) {
+                    return Err(io::Error::other("文档根不能包含工作区根目录"));
+                }
                 continue;
+            }
+            if path.starts_with(&other.root.path) || other.root.path.starts_with(path) {
+                return Err(io::Error::other("自选文档根不能与其他客户目录重叠"));
             }
             let folder = self.folder(other.key);
             require_directory(&folder)?;
@@ -195,12 +199,99 @@ impl LocalRegistry {
         Ok(())
     }
 
-    /// 只查本机绑定和根身份，不读取既有未知位置的任何原文。
+    /// 绑定工作区内或自选位置上的已有文档目录（如 `knowledge/`），绝不改写其下任何文件。
+    pub fn bind_existing_vault(
+        &self,
+        entry: &WorkspaceRef,
+        path: PathBuf,
+        mut layout: Layout,
+    ) -> io::Result<LocalVault> {
+        let _guard = self.lock_registry()?;
+        self.bind_existing_vault_locked(entry, path, &mut layout)
+    }
+
+    /// 持有登记锁时执行的绑定实现。
+    fn bind_existing_vault_locked(
+        &self,
+        entry: &WorkspaceRef,
+        path: PathBuf,
+        layout: &mut Layout,
+    ) -> io::Result<LocalVault> {
+        self.check_entry(entry)?;
+        require_directory(&path)?;
+        if path.canonicalize()? != path {
+            return Err(io::Error::other("文档根含软链或路径不规范，已拒绝绑定"));
+        }
+        self.check_vault_scope(entry, &path)?;
+        if layout.id_prefix.is_empty() {
+            layout.id_prefix = "REQ".into();
+        }
+        layout.validate().map_err(io::Error::other)?;
+        let folder = self.folder(entry.key);
+        let binding = Binding {
+            schema_version: 1,
+            workspace: entry.key,
+            location: identity(&path)?,
+            layout: layout.clone(),
+        };
+        if binding.location.path != path {
+            return Err(io::Error::other("文档根实际路径已改变"));
+        }
+        let vault_path = folder.join("vault.json");
+        let replace = vault_path.exists();
+        write_json(&vault_path, &binding, replace)?;
+        // 同步记录到 document-settings.json，方便设置页展示与编辑。
+        let settings_path = self.document_settings(entry.key);
+        let settings = Settings {
+            schema_version: 1,
+            root: Some(path),
+            layout: layout.clone(),
+        };
+        let replace_settings = settings_path.exists();
+        let _ = write_json(&settings_path, &settings, replace_settings);
+        // 删除旧查询索引以强制干净重建。
+        let idx = folder.join("documents-index.sqlite3");
+        match fs::remove_file(&idx) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let vault = LocalVault {
+            registry: self.clone(),
+            entry: entry.clone(),
+            binding,
+        };
+        vault.check()?;
+        Ok(vault)
+    }
+
+    /// 只查本机绑定和根身份，自动识别空 `.gitspace-vault` 并平滑切换至含文档的 `<workspace>/knowledge`。
     pub fn inspect_vault(&self, entry: &WorkspaceRef) -> io::Result<VaultStatus> {
         self.check_entry(entry)?;
         let folder = self.folder(entry.key);
+        let default_managed = entry.root.path.join(".gitspace-vault");
+        let legacy_managed = entry.root.path.join(".gitspace-v2/vault");
+        let knowledge_dir = entry.root.path.join("knowledge");
+        let has_knowledge_md = dir_has_markdown(&knowledge_dir);
+
         match read_json::<Binding>(&folder.join("vault.json")) {
             Ok(binding) => {
+                // 若当前绑定的是空的默认库（含 .gitspace-v2/vault）且工作区下存在含 Markdown 的 `knowledge/`，自动关联过去。
+                let is_empty_managed = (binding.location.path == default_managed
+                    || binding.location.path == legacy_managed)
+                    && !dir_has_markdown(&binding.location.path);
+                if is_empty_managed && has_knowledge_md {
+                    let mut layout = binding.layout.clone();
+                    if let Ok(_guard) = self.lock_registry()
+                        && let Ok(vault) = self.bind_existing_vault_locked(
+                            entry,
+                            knowledge_dir.clone(),
+                            &mut layout,
+                        )
+                    {
+                        return Ok(VaultStatus::Ready(vault));
+                    }
+                }
                 self.check_vault_scope(entry, &binding.location.path)?;
                 let vault = LocalVault {
                     registry: self.clone(),
@@ -214,6 +305,26 @@ impl LocalRegistry {
             Err(e) => return Err(e),
         }
         let (settings, settings_version) = Settings::read(&self.document_settings(entry.key))?;
+        if let Some(custom) = &settings.root
+            && require_directory(custom).is_ok()
+            && custom.canonicalize().is_ok_and(|c| c == *custom)
+        {
+            let mut layout = settings.layout.clone();
+            if let Ok(_guard) = self.lock_registry()
+                && let Ok(vault) = self.bind_existing_vault_locked(entry, custom.clone(), &mut layout)
+            {
+                return Ok(VaultStatus::Ready(vault));
+            }
+        }
+        if settings.root.is_none() && has_knowledge_md {
+            let mut layout = settings.layout.clone();
+            if let Ok(_guard) = self.lock_registry()
+                && let Ok(vault) =
+                    self.bind_existing_vault_locked(entry, knowledge_dir.clone(), &mut layout)
+            {
+                return Ok(VaultStatus::Ready(vault));
+            }
+        }
         let (path, parent) = if let Some(path) = &settings.root {
             let parent = path
                 .parent()
@@ -224,17 +335,13 @@ impl LocalRegistry {
                 || path
                     .components()
                     .any(|part| matches!(part, Component::ParentDir))
-                || path.starts_with(&entry.root.path)
             {
-                return Err(io::Error::other(
-                    "自选文档根必须是工作区与数据目录之外的独立新位置",
-                ));
+                return Err(io::Error::other("自选文档根路径无效"));
             }
             (path.clone(), identity(parent)?)
         } else {
-            let managed = entry.root.path.join(".gitspace-v2");
-            missing(&managed)?;
-            (managed.join("vault"), entry.root.clone())
+            missing(&default_managed)?;
+            (default_managed, entry.root.clone())
         };
         self.check_vault_scope(entry, &path)?;
         missing(&path)?;
@@ -253,9 +360,6 @@ impl LocalRegistry {
         if !matches!(self.inspect_vault(&plan.workspace)?,VaultStatus::Proposed(current) if current==plan)
         {
             return Err(io::Error::other("文档根或配置已变化，请重新预览"));
-        }
-        if plan.settings.root.is_none() {
-            private_directory(&plan.workspace.root.path.join(".gitspace-v2"))?;
         }
         private_directory(&plan.path)?;
         for name in [
@@ -287,6 +391,43 @@ impl LocalRegistry {
         vault.check()?;
         Ok(vault)
     }
+}
+
+/// 有界探测目录（含子目录）是否至少包含一个非隐藏 Markdown 文件，跳过软链。
+fn dir_has_markdown(root: &Path) -> bool {
+    if require_directory(root).is_err() || root.canonicalize().ok().as_deref() != Some(root) {
+        return false;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            seen += 1;
+            if seen > 256 {
+                return false;
+            }
+            if item.file_name().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            let Ok(ty) = item.file_type() else {
+                continue;
+            };
+            if ty.is_symlink() {
+                continue;
+            }
+            let p = item.path();
+            if ty.is_file() && p.extension().is_some_and(|ext| ext == "md") {
+                return true;
+            }
+            if ty.is_dir() && p.components().count() <= 32 {
+                stack.push(p);
+            }
+        }
+    }
+    false
 }
 
 /// symlink_metadata 也能发现断链。权限错误不等于空目录。
@@ -337,9 +478,6 @@ impl LocalVault {
             ));
         }
         current.layout.validate().map_err(io::Error::other)?;
-        for name in [&current.layout.requirements, &current.layout.knowledge] {
-            require_directory(&self.root().join(name))?;
-        }
         Ok(())
     }
 
@@ -399,38 +537,45 @@ impl LocalVault {
         Ok(text)
     }
 
-    /// 只枚举布局声明的目录。任何不可读子树均禁止作为批量删除依据。
+    /// 从文档库根目录遍历全部非隐藏 Markdown 文件；安全跳过软链与超深嵌套。
     fn paths(&self) -> io::Result<BTreeSet<PathBuf>> {
-        let mut dirs = vec![
-            PathBuf::from(&self.layout().requirements),
-            PathBuf::from(&self.layout().knowledge),
-        ];
+        let mut dirs = vec![PathBuf::new()];
         let mut paths = BTreeSet::new();
         while let Some(relative) = dirs.pop() {
-            let dir = self.root().join(&relative);
-            require_directory(&dir)?;
-            if dir.canonicalize()? != dir {
-                return Err(io::Error::other("文档目录越界"));
+            let dir = if relative.as_os_str().is_empty() {
+                self.root().to_path_buf()
+            } else {
+                self.root().join(&relative)
+            };
+            if require_directory(&dir).is_err() || dir.canonicalize().ok().as_deref() != Some(dir.as_path()) {
+                continue;
             }
-            for entry in fs::read_dir(&dir)? {
-                let entry = entry?;
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd {
+                let Ok(entry) = entry else {
+                    continue;
+                };
                 if entry.file_name().as_encoded_bytes().starts_with(b".") {
                     continue;
                 }
-                let path = relative.join(entry.file_name());
-                let ty = entry.file_type()?;
+                let path = if relative.as_os_str().is_empty() {
+                    PathBuf::from(entry.file_name())
+                } else {
+                    relative.join(entry.file_name())
+                };
+                let Ok(ty) = entry.file_type() else {
+                    continue;
+                };
                 if ty.is_symlink() {
-                    return Err(io::Error::other("文档目录含软链，已保留上次有效索引"));
+                    continue;
                 }
                 if ty.is_dir() {
-                    if path.components().count() > 32 {
-                        return Err(io::Error::other("文档嵌套超过 32 层，保留已有索引"));
+                    if path.components().count() <= 32 {
+                        dirs.push(path);
                     }
-                    dirs.push(path);
-                } else if self.layout().kind(&path).is_some() {
-                    if !ty.is_file() {
-                        return Err(io::Error::other("文档位置是链接或特殊文件"));
-                    }
+                } else if ty.is_file() && self.layout().kind(&path).is_some() {
                     paths.insert(path);
                 }
             }
@@ -438,7 +583,7 @@ impl LocalVault {
         Ok(paths)
     }
 
-    /// 监听按路径合并。确认写入、首次打开、溢出与手动重建时核对全体原文。
+    /// 监听按路径合并。单文件读取异常记录为 issue，不阻断整库加载。
     pub(super) fn collect(
         &self,
         previous: Option<&Shelf>,
@@ -458,7 +603,11 @@ impl LocalVault {
                     sources.remove(&path);
                     continue;
                 }
-                result => result?,
+                Ok(text) => text,
+                Err(e) => {
+                    sources.insert(path, Err(e.to_string()));
+                    continue;
+                }
             };
             let parsed = match previous.and_then(|old| old.sources.get(&path)) {
                 Some(Ok(page)) if raw == page.raw => Ok(page.clone()),

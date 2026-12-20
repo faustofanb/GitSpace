@@ -1,0 +1,438 @@
+//! 开箱即用的工作区自动配置与发现预设。
+//! 仅根据真实磁盘清单与本地 Git 分支事实自动装配规则，不硬编码任何客户名、内网地址或私有分支。
+
+use crate::cicd::{CicdWorkspaceConfig, seed_cicd_targets};
+use gitspace_domain::{
+    discovery::{DiscoveryConfig, Layer, Override, Provider},
+    policy::{Pack, Policy},
+};
+use std::path::{Path, PathBuf};
+
+/// 内置场景预设类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetProfile {
+    /// 全栈多仓 · 固定模板（推荐：JVM + pnpm Web + UniApp/Pad/PDA 固定模板树 + 离线依赖安装 + 本地 CI/CD）。
+    FullstackFixedTemplate,
+    /// 全栈多仓 · 多发布线交付（在固定模板基础上自动识别 release/prod 候选发布线）。
+    MultiLineDelivery,
+    /// 通用单/多仓 · 直取开发线（无固定模板树，直接从当前开发分支派生任务树）。
+    LightweightDirect,
+    /// 主干开发 · 仅快进（适合小团队高频迭代，默认主干仅快进同步）。
+    TrunkFastForward,
+}
+
+impl PresetProfile {
+    /// 全部内置场景预设（按推荐顺序）。
+    pub const ALL: &'static [Self] = &[
+        Self::FullstackFixedTemplate,
+        Self::MultiLineDelivery,
+        Self::LightweightDirect,
+        Self::TrunkFastForward,
+    ];
+
+    /// 简短中文标题。
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::FullstackFixedTemplate => "全栈多仓 · 固定模板",
+            Self::MultiLineDelivery => "全栈多仓 · 多发布线",
+            Self::LightweightDirect => "通用 · 直取开发线",
+            Self::TrunkFastForward => "主干开发 · 仅快进",
+        }
+    }
+
+    /// 推荐徽章。
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            Self::FullstackFixedTemplate => Some("推荐"),
+            Self::MultiLineDelivery => Some("多线交付"),
+            _ => None,
+        }
+    }
+
+    /// 一句话场景说明。
+    pub fn desc(self) -> &'static str {
+        match self {
+            Self::FullstackFixedTemplate => {
+                "自动识别 Maven/pnpm/UniApp/Rust/Go 仓库，装配固定模板树、离线安装、最小编译与构建打包。"
+            }
+            Self::MultiLineDelivery => {
+                "继承固定模板全套规则，并自动从各仓本地分支中提取 release/prod 候选发布目标线。"
+            }
+            Self::LightweightDirect => {
+                "免建固定模板树，直接基于各仓上游开发分支派生任务树并装配工具链与构建任务。"
+            }
+            Self::TrunkFastForward => {
+                "采用主干开发策略，同步方式限定仅快进，适合高频小步提交的仓库。"
+            }
+        }
+    }
+}
+
+/// 一键套用预设后生成的完整三件套配置。
+#[derive(Clone, Debug)]
+pub struct GeneratedPreset {
+    /// 发现配置（`discovery.json`）。
+    pub discovery: DiscoveryConfig,
+    /// 策略草稿（`policy.json`）。
+    pub policy: Policy,
+    /// 本地 CI/CD 配置（`cicd-config.json`）。
+    pub cicd: CicdWorkspaceConfig,
+    /// 给用户展示的中文装配摘要。
+    pub summary: String,
+}
+
+/// 只读检测单仓 `package.json` 是否包含指定 script 键（零进程调用）。
+fn has_package_script(root: &Path, name: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(root.join("package.json")) else {
+        return false;
+    };
+    let needle = format!("\"{name}\"");
+    raw.contains(&needle)
+}
+
+/// 构造通用的多仓排除目录与工具链自动发现配置。
+fn build_discovery() -> DiscoveryConfig {
+    let mut cfg = DiscoveryConfig::default();
+    cfg.providers = vec![
+        Provider {
+            id: "auto-maven".into(),
+            field: "tool.jvm".into(),
+            requires: ["pom.xml".into()].into_iter().collect(),
+            priority: 10,
+            values: vec!["maven".into()],
+        },
+        Provider {
+            id: "auto-pnpm".into(),
+            field: "tool.node".into(),
+            requires: ["package.json".into(), "pnpm-lock.yaml".into()]
+                .into_iter()
+                .collect(),
+            priority: 10,
+            values: vec!["pnpm".into()],
+        },
+        Provider {
+            id: "auto-rust".into(),
+            field: "tool.rust".into(),
+            requires: ["Cargo.toml".into()].into_iter().collect(),
+            priority: 10,
+            values: vec!["cargo".into()],
+        },
+        Provider {
+            id: "auto-go".into(),
+            field: "tool.go".into(),
+            requires: ["go.mod".into()].into_iter().collect(),
+            priority: 10,
+            values: vec!["go".into()],
+        },
+    ];
+    cfg.workspace.insert(
+        "scan.exclude".into(),
+        Override::Set(vec![
+            "node_modules".into(),
+            "target".into(),
+            "dist".into(),
+            "vendor".into(),
+            "build".into(),
+            "__pycache__".into(),
+            ".worktree".into(),
+            ".worktrees".into(),
+            "deploy".into(),
+            "logs".into(),
+            "outputs".into(),
+            "artifacts".into(),
+            "db-backups".into(),
+        ]),
+    );
+    cfg
+}
+
+/// 根据选定预设与已登记仓库的真实特征/本地分支，生成开箱即用的发现、策略与本地 CI/CD 配置。
+///
+/// `repos` 元素为 `(相对路径, 绝对路径, 当前主检出分支名, 本地分支清单)`。
+pub fn generate_workspace_preset(
+    kind: PresetProfile,
+    workspace_root: &Path,
+    repos: &[(String, PathBuf, Option<String>, Vec<String>)],
+) -> GeneratedPreset {
+    let discovery = build_discovery();
+    let mut policy = Policy {
+        schema_version: 1,
+        pack: match kind {
+            PresetProfile::FullstackFixedTemplate | PresetProfile::MultiLineDelivery => Pack::Fixed,
+            PresetProfile::LightweightDirect => Pack::General,
+            PresetProfile::TrunkFastForward => Pack::TrunkBased,
+        },
+        providers: vec![Provider {
+            id: "offline-pnpm".into(),
+            field: "installer".into(),
+            requires: ["package.json".into(), "pnpm-lock.yaml".into()]
+                .into_iter()
+                .collect(),
+            priority: 10,
+            values: vec![
+                "pnpm".into(),
+                "install".into(),
+                "--offline".into(),
+                "--frozen-lockfile".into(),
+            ],
+        }],
+        ..Policy::default()
+    };
+
+    // 工作区层通用规则
+    match kind {
+        PresetProfile::FullstackFixedTemplate | PresetProfile::MultiLineDelivery => {
+            policy.workspace.insert(
+                "template.placement".into(),
+                Override::Set(vec!["fixed_tree".into()]),
+            );
+            policy.workspace.insert(
+                "template.path".into(),
+                Override::Set(vec![".worktrees/.templates/{repo}".into()]),
+            );
+            policy.workspace.insert(
+                "task.path".into(),
+                Override::Set(vec![".worktrees/{id}__{slug}/{repo}".into()]),
+            );
+            policy.workspace.insert(
+                "task.branch".into(),
+                Override::Set(vec!["feature/{id}__{slug}".into()]),
+            );
+            policy.workspace.insert(
+                "sync.when".into(),
+                Override::Set(vec!["before_create".into()]),
+            );
+            policy.workspace.insert(
+                "sync.method".into(),
+                Override::Set(vec!["merge".into()]),
+            );
+        }
+        PresetProfile::LightweightDirect => {
+            policy.workspace.insert(
+                "template.placement".into(),
+                Override::Set(vec!["upstream".into()]),
+            );
+            policy.workspace.insert(
+                "task.path".into(),
+                Override::Set(vec![".worktrees/{id}__{slug}/{repo}".into()]),
+            );
+            policy.workspace.insert(
+                "task.branch".into(),
+                Override::Set(vec!["task/{id}--{round}".into()]),
+            );
+        }
+        PresetProfile::TrunkFastForward => {
+            policy.workspace.insert(
+                "template.placement".into(),
+                Override::Set(vec!["upstream".into()]),
+            );
+            policy.workspace.insert(
+                "sync.method".into(),
+                Override::Set(vec!["ff_only".into()]),
+            );
+        }
+    }
+    policy.workspace.insert(
+        "delivery.commit".into(),
+        Override::Set(vec!["human".into()]),
+    );
+
+    let mut matched_repos = 0usize;
+    let mut release_lines_total = 0usize;
+    let mut env_copies = 0usize;
+
+    for (rel, root, head_branch, branches) in repos {
+        let mut layer = Layer::new();
+        let has = |name: &str| root.join(name).exists();
+
+        if let Some(br) = head_branch.as_deref().filter(|s| !s.is_empty()) {
+            layer.insert("role.upstream".into(), Override::Set(vec![br.to_owned()]));
+        }
+        if matches!(
+            kind,
+            PresetProfile::FullstackFixedTemplate | PresetProfile::MultiLineDelivery
+        ) && branches.iter().any(|b| b == "local")
+        {
+            layer.insert("role.template".into(), Override::Set(vec!["local".into()]));
+        }
+
+        // 根据技术栈清单自动装配最小编译与构建命令
+        if has("pom.xml") {
+            layer.insert(
+                "job.compile".into(),
+                Override::Set(vec![
+                    "compile".into(),
+                    "mvn".into(),
+                    "-q".into(),
+                    "-DskipTests".into(),
+                    "compile".into(),
+                ]),
+            );
+            layer.insert(
+                "cicd.build".into(),
+                Override::Set(vec![
+                    "mvn".into(),
+                    "-B".into(),
+                    "clean".into(),
+                    "package".into(),
+                    "-Dmaven.compile.fork=true".into(),
+                    "-Dmaven.test.skip=true".into(),
+                ]),
+            );
+            matched_repos += 1;
+        } else if has("package.json") {
+            let is_uniapp = has("pages.config.ts")
+                || has("manifest.config.ts")
+                || root.join("src/manifest.json").exists();
+            let is_pnpm = has("pnpm-lock.yaml");
+            if is_uniapp {
+                if has_package_script(root, "type-check") {
+                    layer.insert(
+                        "job.compile".into(),
+                        Override::Set(vec![
+                            "compile".into(),
+                            if is_pnpm { "pnpm" } else { "npm" }.into(),
+                            "run".into(),
+                            "type-check".into(),
+                        ]),
+                    );
+                }
+                layer.insert(
+                    "cicd.build".into(),
+                    Override::Set(vec![
+                        if is_pnpm { "pnpm" } else { "npm" }.into(),
+                        "run".into(),
+                        "build".into(),
+                    ]),
+                );
+                layer.insert(
+                    "cicd.artifact".into(),
+                    Override::Set(vec!["dist/build/dist.zip".into()]),
+                );
+                if has_package_script(root, "build:app-android") {
+                    layer.insert(
+                        "cicd.extra_build".into(),
+                        Override::Set(vec![
+                            if is_pnpm { "pnpm" } else { "npm" }.into(),
+                            "run".into(),
+                            "build:app-android".into(),
+                        ]),
+                    );
+                    layer.insert(
+                        "cicd.extra_artifact".into(),
+                        Override::Set(vec!["dist/build/app".into()]),
+                    );
+                }
+            } else {
+                // Web 工程：仅在本地存在对应 .env.development 时建议复制
+                let mut copies = Vec::new();
+                for candidate in [
+                    "apps/web-shell/.env.development",
+                    "apps/web-antd/.env.development",
+                    ".env.development.local",
+                ] {
+                    if root.join(candidate).is_file() {
+                        copies.push(candidate.to_owned());
+                    }
+                }
+                if !copies.is_empty() {
+                    env_copies += copies.len();
+                    layer.insert("init.copy".into(), Override::Set(copies));
+                }
+                if has_package_script(root, "check:type") {
+                    layer.insert(
+                        "job.compile".into(),
+                        Override::Set(vec![
+                            "compile".into(),
+                            if is_pnpm { "pnpm" } else { "npm" }.into(),
+                            "run".into(),
+                            "check:type".into(),
+                        ]),
+                    );
+                } else if has_package_script(root, "typecheck") {
+                    layer.insert(
+                        "job.compile".into(),
+                        Override::Set(vec![
+                            "compile".into(),
+                            if is_pnpm { "pnpm" } else { "npm" }.into(),
+                            "run".into(),
+                            "typecheck".into(),
+                        ]),
+                    );
+                }
+                layer.insert(
+                    "cicd.build".into(),
+                    Override::Set(vec![
+                        if is_pnpm { "pnpm" } else { "npm" }.into(),
+                        "run".into(),
+                        "build".into(),
+                    ]),
+                );
+                layer.insert("cicd.artifact".into(), Override::Set(vec!["dist".into()]));
+            }
+            matched_repos += 1;
+        } else if has("Cargo.toml") {
+            layer.insert(
+                "job.compile".into(),
+                Override::Set(vec!["compile".into(), "cargo".into(), "check".into()]),
+            );
+            layer.insert(
+                "cicd.build".into(),
+                Override::Set(vec!["cargo".into(), "build".into(), "--release".into()]),
+            );
+            matched_repos += 1;
+        } else if has("go.mod") {
+            layer.insert(
+                "job.compile".into(),
+                Override::Set(vec!["compile".into(), "go".into(), "build".into(), "./...".into()]),
+            );
+            matched_repos += 1;
+        }
+
+        // 多发布线预设：只读提取名称包含 release/ 或 prod 的本地分支作为候选目标线
+        if kind == PresetProfile::MultiLineDelivery {
+            let targets: Vec<String> = branches
+                .iter()
+                .filter(|b| {
+                    let low = b.to_ascii_lowercase();
+                    low.contains("release/") || low.ends_with("/prod") || low == "prod"
+                })
+                .take(8)
+                .cloned()
+                .collect();
+            if !targets.is_empty() {
+                release_lines_total += targets.len();
+                layer.insert("delivery.targets".into(), Override::Set(targets));
+            }
+        }
+
+        if !layer.is_empty() {
+            policy.repositories.insert(rel.clone(), layer);
+        }
+    }
+
+    let repo_pairs: Vec<(String, PathBuf)> = repos
+        .iter()
+        .map(|(rel, path, _, _)| (rel.clone(), path.clone()))
+        .collect();
+    let cicd = seed_cicd_targets(workspace_root, &repo_pairs, Some(&policy));
+
+    let mut summary = format!(
+        "已套用「{}」：自动识别并配置 {matched_repos}/{} 个仓库",
+        kind.title(),
+        repos.len()
+    );
+    if env_copies > 0 {
+        summary.push_str(&format!("，含 {env_copies} 处环境文件复制建议"));
+    }
+    if release_lines_total > 0 {
+        summary.push_str(&format!("，识别 {release_lines_total} 条候选发布线"));
+    }
+
+    GeneratedPreset {
+        discovery,
+        policy,
+        cicd,
+        summary,
+    }
+}

@@ -160,28 +160,81 @@ pub fn permutation(input: &str, ids: &[Oid]) -> io::Result<Vec<Oid>> {
     }
     Ok(order)
 }
-/// 仅对 Git 生成的原 pick 行换序，不保留任何可执行扩展行。
-fn todo(raw: &str, order: &[Oid]) -> io::Result<String> {
+/// 仅接受完整排列或受限 `op:oid,...` 变基计划（禁止 `exec` 与遗漏/重复）。
+pub fn parse_rebase_plan(input: &str, ids: &[Oid]) -> io::Result<Vec<(String, Oid)>> {
+    let trimmed = input.trim();
+    if trimmed.contains(':') {
+        let mut plan = vec![];
+        let mut seen = std::collections::BTreeSet::new();
+        for token in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (op, raw_id) = token.split_once(':').ok_or_else(denied)?;
+            if !matches!(op, "pick" | "squash" | "fixup" | "drop") {
+                return Err(denied());
+            }
+            let oid = Oid::parse(raw_id).ok_or_else(denied)?;
+            if !ids.contains(&oid) || !seen.insert(oid.clone()) {
+                return Err(denied());
+            }
+            plan.push((op.to_owned(), oid));
+        }
+        if plan.len() != ids.len() || !(1..=32).contains(&plan.len()) {
+            return Err(denied());
+        }
+        let first_kept = plan.iter().find(|(op, _)| op != "drop");
+        if first_kept.is_none()
+            || matches!(first_kept.map(|(op, _)| op.as_str()), Some("squash" | "fixup"))
+        {
+            return Err(io::Error::other("变基计划至少保留一笔且首笔不能是合并/压缩"));
+        }
+        let unchanged = plan
+            .iter()
+            .zip(ids.iter())
+            .all(|((op, id), orig)| op == "pick" && id == orig);
+        if unchanged {
+            return Err(io::Error::other("变基计划未发生任何顺序或动作变化"));
+        }
+        return Ok(plan);
+    }
+    let order = permutation(trimmed, ids)?;
+    Ok(order.into_iter().map(|id| ("pick".to_owned(), id)).collect())
+}
+
+/// 仅对 Git 生成的原 pick 行按批准计划改写（仅允许 pick/squash/fixup/drop）。
+fn todo_plan(raw: &str, plan: &[(String, Oid)]) -> io::Result<String> {
     let mut seen = std::collections::BTreeSet::new();
+    let expected: Vec<&Oid> = plan.iter().map(|(_, id)| id).collect();
     for line in raw.lines().filter(|s| !s.is_empty() && !s.starts_with('#')) {
         let mut parts = line.split_whitespace();
         if parts.next() != Some("pick") {
             return Err(denied());
         }
         let prefix = parts.next().filter(|s| s.len() >= 7).ok_or_else(denied)?;
-        let mut matches = order.iter().filter(|id| id.as_str().starts_with(prefix));
+        let mut matches = expected
+            .iter()
+            .copied()
+            .filter(|id| id.as_str().starts_with(prefix));
         let id = matches.next().ok_or_else(denied)?;
         if matches.next().is_some() || !seen.insert(id) {
             return Err(denied());
         }
     }
-    if seen.len() != order.len() || !(2..=32).contains(&seen.len()) {
+    if seen.len() != plan.len() || !(1..=32).contains(&seen.len()) {
         return Err(denied());
     }
-    Ok(order
+    Ok(plan
         .iter()
-        .map(|id| format!("pick {}\n", id.as_str()))
+        .map(|(op, id)| format!("{op} {}\n", id.as_str()))
         .collect())
+}
+
+/// 仅对 Git 生成的原 pick 行换序，不保留任何可执行扩展行。
+#[cfg(test)]
+fn todo(raw: &str, order: &[Oid]) -> io::Result<String> {
+    let plan: Vec<(String, Oid)> = order
+        .iter()
+        .map(|id| ("pick".to_owned(), id.clone()))
+        .collect();
+    todo_plan(raw, &plan)
 }
 /// 仅 Git 调起。原地打开本次变基的独占清单，拒绝重定向和硬链接。
 pub fn sequence_editor(path: &Path) -> io::Result<()> {
@@ -194,10 +247,16 @@ pub fn sequence_editor(path: &Path) -> io::Result<()> {
     {
         return Err(denied());
     }
-    let order = std::env::var("GITSPACE_SEQUENCE")
+    let plan = std::env::var("GITSPACE_SEQUENCE")
         .map_err(|_| denied())?
         .split(',')
-        .map(|s| Oid::parse(s).ok_or_else(denied))
+        .map(|s| {
+            let (op, raw) = s.split_once(':').unwrap_or(("pick", s));
+            if !matches!(op, "pick" | "squash" | "fixup" | "drop") {
+                return Err(denied());
+            }
+            Ok((op.to_owned(), Oid::parse(raw).ok_or_else(denied)?))
+        })
         .collect::<io::Result<Vec<_>>>()?;
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -214,7 +273,7 @@ pub fn sequence_editor(path: &Path) -> io::Result<()> {
     }
     let mut text = String::new();
     f.read_to_string(&mut text)?;
-    let checked = todo(&text, &order)?;
+    let checked = todo_plan(&text, &plan)?;
     f.rewind()?;
     f.write_all(checked.as_bytes())?;
     f.set_len(checked.len() as u64)?;
@@ -243,16 +302,68 @@ pub fn execute(
     order: &[Oid],
 ) -> io::Result<()> {
     use GitAction::*;
-    if !blockers(h, i).is_empty()
-        || h.checkout.git_dir != h.checkout.repo.common.path
-        || root.join(".git") != h.checkout.git_dir
-    {
+    let dot_git = root.join(".git");
+    let valid_checkout =
+        dot_git == h.checkout.git_dir || (dot_git.is_file() && h.checkout.git_dir.is_dir());
+    if !blockers(h, i).is_empty() || !valid_checkout {
         return Err(denied());
     }
     let name = i.parameter.as_str();
     let selected = || i.commit.as_ref().map(Oid::as_str).ok_or_else(denied);
     let mut cmd = checked_command(root, matches!(i.action, Merge | Pick | Revert | Rebase))?;
     let args = match i.action {
+        // 暂存必须通过索引锁下的候选发布入口执行。
+        Stage | Unstage => return Err(denied()),
+        StageAll => vec!["add", "-A"],
+        UnstageAll => {
+            if h.oid.is_some() {
+                vec!["reset", "-q", "HEAD", "--"]
+            } else {
+                vec!["rm", "-r", "--cached", "--", "."]
+            }
+        }
+        DiscardFile => {
+            let rel = Path::new(name);
+            if !gitspace_domain::history::work_path(rel) {
+                return Err(denied());
+            }
+            let has_working = h
+                .status
+                .changes
+                .iter()
+                .any(|c| c.path == rel && c.side == gitspace_domain::history::Side::Working);
+            if has_working {
+                vec!["checkout", "--", name]
+            } else {
+                let is_new = h
+                    .status
+                    .changes
+                    .iter()
+                    .any(|c| c.path == rel && c.side == gitspace_domain::history::Side::New);
+                if !is_new {
+                    return Err(denied());
+                }
+                let root_canon = root.canonicalize()?;
+                let target = root.join(rel);
+                if let Some(parent) = target.parent() {
+                    let parent_canon = parent.canonicalize()?;
+                    if !parent_canon.starts_with(&root_canon) {
+                        return Err(denied());
+                    }
+                }
+                let meta = std::fs::symlink_metadata(&target)?;
+                if meta.file_type().is_symlink() || meta.file_type().is_file() {
+                    std::fs::remove_file(&target)?;
+                } else if meta.file_type().is_dir() {
+                    std::fs::remove_dir_all(&target)?;
+                } else {
+                    return Err(denied());
+                }
+                return Ok(());
+            }
+        }
+        CommitIndex => return super::delivery::commit_index(root, name),
+        AmendCommit => return super::delivery::amend_commit(root, name),
         Fetch | Push | Pull => return transmit(root, h, i, address.ok_or_else(denied)?),
         NewBranch => vec!["branch", "--no-track", "--", name, selected()?],
         DeleteBranch => vec!["branch", "-d", "--", name],
@@ -270,19 +381,39 @@ pub fn execute(
         ApplyStash => vec!["stash", "apply", name],
         PopStash => vec!["stash", "pop", name],
         DropStash => vec!["stash", "drop", name],
+        WorktreeAdd => {
+            let (rel, branch) = name.split_once('|').ok_or_else(denied)?;
+            let target = root.join(rel.trim());
+            let mut wt_cmd = checked_command(root, false)?;
+            return perform(wt_cmd.args([
+                "worktree",
+                "add",
+                "-b",
+                branch.trim(),
+                "--",
+                target.to_str().ok_or_else(denied)?,
+            ]));
+        }
+        WorktreeRemove => {
+            let mut wt_cmd = checked_command(root, false)?;
+            return perform(wt_cmd.args(["worktree", "remove", "--", name.trim()]));
+        }
+        WorktreePrune => vec!["worktree", "prune"],
         Rebase => {
-            if !(2..=32).contains(&order.len()) {
-                return Err(denied());
-            }
+            let sequence = if i.parameter.trim().contains(':') {
+                i.parameter.trim().to_owned()
+            } else {
+                if !(2..=32).contains(&order.len()) {
+                    return Err(denied());
+                }
+                order.iter().map(Oid::as_str).collect::<Vec<_>>().join(",")
+            };
             cmd.env(
                 "GIT_SEQUENCE_EDITOR",
                 r#""$GITSPACE_EXECUTABLE" --gitspace-sequence"#,
             )
             .env("GITSPACE_EXECUTABLE", std::env::current_exe()?)
-            .env(
-                "GITSPACE_SEQUENCE",
-                order.iter().map(Oid::as_str).collect::<Vec<_>>().join(","),
-            );
+            .env("GITSPACE_SEQUENCE", sequence);
             vec![
                 "-c",
                 "rebase.abbreviateCommands=false",
@@ -300,6 +431,34 @@ pub fn execute(
         }
     };
     perform(cmd.args(args))
+}
+
+/// 单文件受控冲突处置：`ours` / `theirs` 检出对应侧并暂存，`mark` 仅在无冲突标记后暂存。
+pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> {
+    let rel = path.to_str().ok_or_else(denied)?;
+    match mode {
+        "ours" | "theirs" => {
+            let flag = if mode == "ours" { "--ours" } else { "--theirs" };
+            perform(checked_command(root, false)?.args(["checkout", flag, "--", rel]))?;
+            perform(checked_command(root, false)?.args(["add", "--", rel]))
+        }
+        "mark" => {
+            let full = root.join(path);
+            let bytes = std::fs::read(&full)?;
+            if bytes.len() > 2 * 1024 * 1024 {
+                return Err(io::Error::other("文件超过 2 MiB，请人工确认"));
+            }
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| io::Error::other("非 UTF-8 文件，无法自动检查冲突标记"))?;
+            if text.lines().any(|l| {
+                l.starts_with("<<<<<<<") || l.starts_with("=======") || l.starts_with(">>>>>>>")
+            }) {
+                return Err(io::Error::other("文件仍包含未清理的冲突标记，禁止标记已解决"));
+            }
+            perform(checked_command(root, false)?.args(["add", "--", rel]))
+        }
+        _ => Err(denied()),
+    }
 }
 
 #[cfg(test)]

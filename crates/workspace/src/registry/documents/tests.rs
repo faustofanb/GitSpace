@@ -219,7 +219,7 @@ fn custom_root_reserves_an_independent_namespace() -> io::Result<()> {
         "schema_version":1,"root": root, "layout": {"requirements":"任务", "primary":"记录.md", "fields":{"title":"标题"}}
     }).to_string())?;
     assert!(db.enable_vault(standard).is_err());
-    assert!(!first.root.path.join(".gitspace-v2").exists());
+    assert!(!first.root.path.join(".gitspace-vault").exists());
     let VaultStatus::Proposed(plan) = db.inspect_vault(&first)? else {
         return Err(io::Error::other("需要确认新位置"));
     };
@@ -319,7 +319,7 @@ fn settings_version_binds_the_exact_preview() -> io::Result<()> {
     assert!(plan.overrides().is_empty());
     fs::write(settings, r#"{"schema_version": 1}"#)?;
     assert!(db.enable_vault(plan).is_err());
-    assert!(!entry.root.path.join(".gitspace-v2").exists());
+    assert!(!entry.root.path.join(".gitspace-vault").exists());
     Ok(())
 }
 

@@ -1,17 +1,234 @@
-//! 五个视图共用的窗口部件。只在这里定义面板、行状态、间距与主题语义。
+//! 五个视图共用的窗口部件。只在这里定义面板、行状态、动效、骨架屏与主题语义。
 
 use gpui_kit::{
     component::{
         ActiveTheme, Icon, Sizable,
+        animation::{EffectTransition, ease_out_cubic},
         button::{Button, ButtonVariants},
         clipboard::Clipboard,
         h_flex,
+        kbd::Kbd,
+        skeleton::Skeleton,
+        spinner::Spinner,
         tooltip::Tooltip,
         v_flex,
     },
     prelude::FluentBuilder,
     *,
 };
+use std::time::Duration;
+
+/// 徽章与状态指示共用的语义色调。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// 中性辅助信息。
+    Neutral,
+    /// 当前选中或进行中。
+    Primary,
+    /// 已通过、已就绪或在线。
+    Success,
+    /// 待核对、受保护或草稿。
+    Warning,
+    /// 错误、冲突或待审批。
+    Danger,
+}
+
+impl Tone {
+    fn color(self, cx: &App) -> Hsla {
+        let t = cx.theme();
+        match self {
+            Tone::Neutral => t.muted_foreground,
+            Tone::Primary => t.link,
+            Tone::Success => t.success,
+            Tone::Warning => t.warning,
+            Tone::Danger => t.danger,
+        }
+    }
+}
+
+/// 紧凑语义徽章。中性态使用静音底色，其余色调使用低透明语义底托。
+pub fn badge(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
+    let fg = tone.color(cx);
+    let bg = match tone {
+        Tone::Neutral => cx.theme().muted.opacity(0.85),
+        _ => fg.opacity(0.12),
+    };
+    div()
+        .flex_shrink_0()
+        .h(px(19.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(11.))
+        .line_height(px(19.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(label.into())
+}
+
+/// 静音圆角计数徽标，用于目录与分组右侧数量。
+pub fn count_badge(count: usize, cx: &App) -> Div {
+    div()
+        .flex_shrink_0()
+        .h(px(17.))
+        .min_w(px(17.))
+        .px(px(5.))
+        .rounded_full()
+        .bg(cx.theme().muted)
+        .text_color(cx.theme().muted_foreground)
+        .text_size(px(10.))
+        .line_height(px(17.))
+        .text_center()
+        .child(count.to_string())
+}
+
+/// 工具栏内分组之间的垂直细分隔线。
+pub fn divider_v(cx: &App) -> Div {
+    div()
+        .w(px(1.))
+        .h(px(16.))
+        .mx(px(2.))
+        .flex_shrink_0()
+        .bg(cx.theme().border)
+}
+
+/// 侧栏或主面板底部操作条，统一使用上边框和轻量衬底。
+pub fn footer_bar(cx: &App) -> Div {
+    h_flex()
+        .h(px(34.))
+        .flex_shrink_0()
+        .px_2()
+        .gap_2()
+        .items_center()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().muted.opacity(0.28))
+}
+
+/// 列表内分组标题行，替代沉重的二级工具栏嵌套。
+pub fn section_header(title: impl Into<SharedString>, count: Option<usize>, cx: &App) -> Div {
+    h_flex()
+        .h(px(28.))
+        .flex_shrink_0()
+        .px_3()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(cx.theme().border.opacity(0.65))
+        .bg(cx.theme().muted.opacity(0.2))
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .child(div().flex_1().min_w_0().truncate().child(title.into()))
+        .when_some(count, |row, n| row.child(count_badge(n, cx)))
+}
+
+/// 底部或空态使用的键盘提示组合。
+pub fn kbd_hint(keys: &'static str, caption: &'static str, cx: &App) -> Div {
+    h_flex()
+        .flex_shrink_0()
+        .gap_1()
+        .items_center()
+        .child(Kbd::label(keys))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(cx.theme().muted_foreground)
+                .child(caption),
+        )
+}
+
+/// 克制的呼吸圆点，仅用于实时连接或待审批提醒，自动遵循系统减少动态效果设置。
+pub fn pulse_dot(id: impl Into<ElementId>, color: Hsla) -> AnyElement {
+    div()
+        .size(px(6.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(color)
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(1600))
+                .repeat()
+                .with_easing(pulsating_between(0.42, 1.0)),
+            |el, alpha| el.opacity(alpha),
+        )
+        .into_any_element()
+}
+
+/// 切换工作区或视图时的轻淡入过渡（130ms，ease-out-cubic）。
+pub fn enter_fade(id: impl Into<ElementId>, element: Div) -> AnyElement {
+    EffectTransition::new(Duration::from_millis(130))
+        .ease(ease_out_cubic)
+        .fade(0.86, 1.0)
+        .apply(element, id)
+        .into_any_element()
+}
+
+/// 条件工具栏或提示条展开时的微位移淡入（150ms，ease-out-cubic）。
+pub fn enter_slide(id: impl Into<ElementId>, element: Div) -> AnyElement {
+    EffectTransition::new(Duration::from_millis(150))
+        .ease(ease_out_cubic)
+        .slide_y(px(-6.), px(0.))
+        .fade(0.0, 1.0)
+        .apply(element, id)
+        .into_any_element()
+}
+
+/// 列表异步读取时的温和骨架占位，避免白屏或突兀跳动。
+pub fn skeleton_list(rows: usize, _cx: &App) -> Div {
+    let widths = [0.68, 0.52, 0.82, 0.60, 0.74, 0.46];
+    let mut list = v_flex().flex_1().min_h_0().p_3().gap_3();
+    for i in 0..rows {
+        let ratio = widths[i % widths.len()];
+        list = list.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(Skeleton::new().size(px(16.)).rounded(px(4.)).flex_shrink_0())
+                .child(
+                    Skeleton::new()
+                        .h(px(13.))
+                        .w(relative(ratio))
+                        .rounded(px(4.)),
+                ),
+        );
+    }
+    list
+}
+
+/// 休眠工作区标签唤醒时呈现的两栏结构骨架。
+pub fn skeleton_workbench(cx: &App) -> Div {
+    h_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(
+            v_flex()
+                .w(px(220.))
+                .h_full()
+                .flex_shrink_0()
+                .border_r_1()
+                .border_color(cx.theme().border)
+                .child(skeleton_list(7, cx)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p_4()
+                .gap_4()
+                .child(Skeleton::new().h(px(22.)).w(relative(0.36)).rounded(px(6.)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Skeleton::new().h(px(18.)).w(px(64.)).rounded(px(5.)))
+                        .child(Skeleton::new().h(px(18.)).w(px(56.)).rounded(px(5.)))
+                        .child(Skeleton::new().h(px(18.)).w(px(72.)).rounded(px(5.))),
+                )
+                .child(skeleton_list(5, cx)),
+        )
+}
 
 /// Kit 内置 24 单位、2 单位描边的 SVG，按 18 px 展示为 1.5 px 线条。
 pub fn icon(name: &'static str) -> Icon {
@@ -24,6 +241,7 @@ pub fn icon(name: &'static str) -> Icon {
 pub fn rail(
     current: usize,
     available: bool,
+    approvals: usize,
     switch: impl Fn(usize, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Div {
@@ -42,20 +260,23 @@ pub fn rail(
         let selected = i == current;
         let enabled = !selected && available;
         let switch = switch.clone();
+        let show_pulse = i == 4 && approvals > 0;
         rail = rail.child(
             v_flex()
                 .id(("view", i))
+                .relative()
                 .items_center()
                 .justify_center()
                 .w(px(46.))
-                .h(px(52.))
-                .gap_1()
+                .h(px(48.))
+                .gap(px(3.))
                 .rounded(px(8.))
                 .text_size(px(11.))
                 .text_color(cx.theme().muted_foreground)
                 .when(selected, |e| {
                     e.bg(cx.theme().sidebar_accent)
                         .text_color(cx.theme().sidebar_accent_foreground)
+                        .font_weight(FontWeight::MEDIUM)
                 })
                 .when(enabled, |e| {
                     e.cursor_pointer()
@@ -71,10 +292,87 @@ pub fn rail(
                     })
                     .build(window, cx)
                 })
-                .child(icon(glyph))
+                .when(selected, |e| {
+                    e.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .w(px(3.))
+                            .rounded_r(px(2.))
+                            .bg(cx.theme().primary)
+                            .with_animation(
+                                ("rail-pill", current),
+                                Animation::new(Duration::from_millis(150))
+                                    .with_easing(ease_out_cubic),
+                                |bar, t| bar.h(px(6. + 14. * t)).opacity(0.4 + 0.6 * t),
+                            ),
+                    )
+                })
+                .when(show_pulse, |e| {
+                    e.child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .right(px(6.))
+                            .child(pulse_dot("rail-mcp-pulse", cx.theme().danger)),
+                    )
+                })
+                .child(icon(glyph).size(px(17.)))
                 .child(name),
         );
     }
+    let settings_selected = current == 5;
+    let settings_enabled = !settings_selected && available;
+    rail = rail.child(div().flex_1().min_h_0()).child(
+        v_flex()
+            .id(("view", 5usize))
+            .relative()
+            .mb_1()
+            .items_center()
+            .justify_center()
+            .w(px(46.))
+            .h(px(46.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .text_size(px(11.))
+            .text_color(cx.theme().muted_foreground)
+            .when(settings_selected, |e| {
+                e.bg(cx.theme().sidebar_accent)
+                    .text_color(cx.theme().sidebar_accent_foreground)
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .when(settings_enabled, |e| {
+                e.cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(move |_, window, cx| switch(5, window, cx))
+            })
+            .when(!settings_selected && !settings_enabled, |e| e.opacity(0.65))
+            .tooltip(move |window, cx| {
+                Tooltip::new(if settings_selected || settings_enabled {
+                    "设置   ⌘,".to_owned()
+                } else {
+                    "请先完成登记或当前操作".to_owned()
+                })
+                .build(window, cx)
+            })
+            .when(settings_selected, |e| {
+                e.child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .w(px(3.))
+                        .rounded_r(px(2.))
+                        .bg(cx.theme().primary)
+                        .with_animation(
+                            ("rail-pill", 5usize),
+                            Animation::new(Duration::from_millis(150)).with_easing(ease_out_cubic),
+                            |bar, t| bar.h(px(6. + 14. * t)).opacity(0.4 + 0.6 * t),
+                        ),
+                )
+            })
+            .child(icon("settings").size(px(17.)))
+            .child("设置"),
+    );
     rail
 }
 
@@ -91,11 +389,98 @@ pub fn panel(cx: &App) -> Div {
         .bg(cx.theme().background)
 }
 
+/// 内部齐平无边框分栏容器，避免与 `h_resizable` / `v_resizable` 拖拽手柄叠加成双线。
+pub fn pane(cx: &App) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .overflow_hidden()
+        .bg(cx.theme().background)
+}
+
+/// 根据文件路径扩展名返回已验证存在于 `gpui-kit-assets` 的 SVG 图标名。
+pub fn file_icon(path: &std::path::Path) -> &'static str {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "cargo.lock" | "pnpm-lock.yaml" | "package-lock.json" | "yarn.lock" | "go.sum"
+    ) {
+        return "file-cog";
+    }
+    if name.starts_with(".env") || name == "dockerfile" || name == "makefile" {
+        return "file-cog";
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" | "java" | "kt" | "kts" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py"
+        | "go" | "c" | "cc" | "cpp" | "h" | "hpp" | "sh" | "zsh" | "bash" | "vue" | "svelte"
+        | "html" | "htm" | "css" | "scss" | "less" | "xml" | "gradle" | "groovy" | "swift" => {
+            "file-code"
+        }
+        "sql" => "database",
+        "json" | "jsonc" | "toml" | "yaml" | "yml" => "file-braces",
+        "md" | "markdown" | "txt" | "rst" | "adoc" => "file-text",
+        "lock" | "ini" | "cfg" | "conf" | "env" | "properties" => "file-cog",
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" => "file-image",
+        "zip" | "tar" | "gz" | "tgz" | "jar" | "war" => "file-archive",
+        _ => "file",
+    }
+}
+
+/// 紧凑分段控件外托，呈现 macOS / GeeTree 风格的互斥视图切换。
+pub fn segmented_wrap(cx: &App) -> Div {
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(7.))
+        .bg(cx.theme().muted.opacity(0.72))
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.55))
+}
+
+/// 紧凑分段控件单项。选中项使用主题背景托起，未选中项仅在悬停时轻高亮。
+pub fn segmented_item(id: impl Into<ElementId>, active: bool, cx: &App) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(23.))
+        .px_2()
+        .gap_1()
+        .items_center()
+        .rounded(px(5.))
+        .text_xs()
+        .when(active, |e| {
+            e.bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.75))
+                .text_color(cx.theme().foreground)
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!active, |e| {
+            e.cursor_pointer()
+                .text_color(cx.theme().muted_foreground)
+                .hover(|s| s.bg(cx.theme().background.opacity(0.55)))
+        })
+}
+
 /// 每栏固定标题基线，把当前对象和主操作留在一行。
 pub fn toolbar(cx: &App) -> Div {
     h_flex()
         .h(px(38.))
         .flex_shrink_0()
+        .items_center()
         .px_3()
         .gap_2()
         .border_b_1()
@@ -149,7 +534,7 @@ pub fn pill(id: &'static str, text: String, active: bool) -> Button {
     }
 }
 
-/// 空状态只写事实和下一步，避免用示例数据填充。
+/// 空状态只写事实和下一步，图标包裹在柔和圆徽中以增强层次。
 pub fn empty(glyph: &'static str, label: &'static str, note: &'static str, cx: &App) -> Div {
     v_flex()
         .flex_1()
@@ -157,16 +542,28 @@ pub fn empty(glyph: &'static str, label: &'static str, note: &'static str, cx: &
         .items_center()
         .justify_center()
         .gap_2()
-        .px_3()
+        .px_4()
         .text_color(cx.theme().muted_foreground)
-        .child(icon(glyph))
         .child(
             div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(40.))
+                .rounded_full()
+                .bg(cx.theme().muted.opacity(0.65))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.6))
+                .child(icon(glyph).size(px(18.))),
+        )
+        .child(
+            div()
+                .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().foreground)
                 .child(label),
         )
-        .child(div().text_xs().text_center().child(note))
+        .child(div().max_w(px(360.)).text_xs().text_center().child(note))
 }
 
 /// 文字仅在行内截断，悬停可见原文。
@@ -180,8 +577,16 @@ pub fn text(id: impl Into<ElementId>, value: String) -> Stateful<Div> {
         .tooltip(move |window, cx| Tooltip::new(value.clone()).build(window, cx))
 }
 
+/// 判断字段值是否为路径、标识符或摘要等适合等宽显示的文本。
+fn is_mono_value(value: &str) -> bool {
+    value.starts_with('/')
+        || value.contains("::")
+        || (value.len() >= 16 && value.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// 路径、证据及错误均可复制原值。ID 由所属详情面板按行提供。
 pub fn field(index: usize, label: &str, value: String, cx: &App) -> Div {
+    let mono = is_mono_value(&value);
     v_flex()
         .flex_shrink_0()
         .gap_1()
@@ -190,13 +595,19 @@ pub fn field(index: usize, label: &str, value: String, cx: &App) -> Div {
         .child(
             div()
                 .text_xs()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().muted_foreground)
                 .child(label.to_owned()),
         )
         .child(
             h_flex()
                 .gap_1()
-                .child(text(("value", index), value.clone()))
+                .items_center()
+                .child(
+                    text(("value", index), value.clone())
+                        .text_xs()
+                        .when(mono, |el| el.font_family(cx.theme().mono_font_family.clone())),
+                )
                 .child(
                     Clipboard::new(("copy", index))
                         .value(value)
@@ -205,7 +616,7 @@ pub fn field(index: usize, label: &str, value: String, cx: &App) -> Div {
         )
 }
 
-/// 底部使用一行轻提示，错误不占用主操作位置。
+/// 底部行内轻提示，用于表单或列表内的局部错误展示。
 pub fn feedback(message: String, error: bool, cx: &App) -> Div {
     h_flex()
         .h(px(28.))
@@ -213,19 +624,62 @@ pub fn feedback(message: String, error: bool, cx: &App) -> Div {
         .pl(px(64.))
         .pr_2()
         .gap_2()
+        .items_center()
         .text_xs()
         .text_color(if error {
             cx.theme().danger
         } else {
             cx.theme().muted_foreground
         })
-        .when(error, |bar| bar.child(icon("circle-alert")))
+        .when(error, |bar| bar.child(icon("circle-alert").size(px(14.))))
         .child(text("feedback", message.clone()))
         .when(error, |bar| {
             bar.child(
                 Clipboard::new("copy-error")
                     .value(message)
                     .tooltip("复制错误信息"),
+            )
+        })
+}
+
+/// 窗口底部状态栏，整合加载旋转指示、错误复制与右侧键盘提示。
+pub fn status_bar(
+    message: String,
+    loading: bool,
+    error: bool,
+    hints: &[(&'static str, &'static str)],
+    cx: &App,
+) -> Div {
+    h_flex()
+        .h(px(28.))
+        .flex_shrink_0()
+        .pl(px(64.))
+        .pr_2()
+        .gap_2()
+        .items_center()
+        .text_xs()
+        .text_color(if error {
+            cx.theme().danger
+        } else {
+            cx.theme().muted_foreground
+        })
+        .when(loading && !error, |bar| bar.child(Spinner::new().xsmall()))
+        .when(error, |bar| bar.child(icon("circle-alert").size(px(14.))))
+        .child(text("feedback", message.clone()))
+        .when(error, |bar| {
+            bar.child(
+                Clipboard::new("copy-error")
+                    .value(message)
+                    .tooltip("复制错误信息"),
+            )
+        })
+        .when(!hints.is_empty(), |bar| {
+            bar.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .items_center()
+                    .children(hints.iter().map(|(keys, cap)| kbd_hint(keys, cap, cx))),
             )
         })
 }

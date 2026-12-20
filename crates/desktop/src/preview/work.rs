@@ -13,10 +13,125 @@ use gitspace_application::{
         prepare_work, project_policy,
     },
 };
-use gitspace_domain::documents::{Kind, Workflow};
+use gitspace_domain::{CheckoutIdentity, documents::{Kind, Workflow}};
 use gitspace_workspace::{LocalVault, Shelf, VaultPlan, VaultStatus};
-use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::{
+    input::{InputEvent, InputState, TextareaState},
+    resizable::{ResizableState, h_resizable, resizable_panel},
+};
 use std::{collections::BTreeMap, sync::Arc};
+
+/// 活跃工作树与需求关联项（指向真实 Git 检出身份，不依赖先建档）。
+#[derive(Clone, Debug)]
+pub(super) struct WorktreeLink {
+    /// 主检出相对路径（如 `backend`）。
+    pub(super) repo: String,
+    /// 当前分支名或游离提交标签。
+    pub(super) branch: String,
+    /// 工作树磁盘绝对路径。
+    pub(super) path: PathBuf,
+    /// 解析后的真实工作树检出身份。
+    pub(super) checkout: CheckoutIdentity,
+}
+
+/// 从本地活跃工作树聚合出的需求条目（可已建档或尚未建档）。
+#[derive(Clone, Debug)]
+pub(super) struct DiscoveredReq {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) worktrees: Vec<WorktreeLink>,
+}
+
+/// 从工作树分支名或目录路径中提取通用需求编号与可读标题（零客户硬编码）。
+pub(super) fn extract_req_from_worktree(branch: &str, path: &Path) -> Option<(String, String)> {
+    let is_req_id = |s: &str| {
+        s.len() >= 5
+            && s.len() <= 64
+            && s.is_ascii()
+            && s.bytes().any(|b| b.is_ascii_digit())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && s.contains('-')
+    };
+    fn clean_branch(b: &str) -> &str {
+        let mut s = b.trim();
+        for pfx in ["feature/", "feat/", "task/", "fix/", "hotfix/", "praxis/"] {
+            if let Some(rest) = s.strip_prefix(pfx) {
+                s = rest;
+                break;
+            }
+        }
+        s
+    }
+    let parse_segment = |seg: &str| -> Option<(String, String)> {
+        let mut parts = seg.split("__").filter(|p| !p.is_empty());
+        let first = parts.next()?;
+        let second = parts.next()?;
+        if is_req_id(first) {
+            Some((first.to_owned(), second.to_owned()))
+        } else if is_req_id(second) {
+            Some((second.to_owned(), first.to_owned()))
+        } else {
+            None
+        }
+    };
+
+    let br = clean_branch(branch);
+    if !br.is_empty()
+        && let Some(hit) = parse_segment(br)
+    {
+        return Some(hit);
+    }
+    for comp in path.components().rev().take(2) {
+        if let Some(name) = comp.as_os_str().to_str()
+            && let Some(hit) = parse_segment(name)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// 扫描当前工作区全部已登记仓库的活跃关联工作树，按需求编号聚合（只读、零副作用）。
+fn scan_worktree_reqs(
+    db: &LocalRegistry,
+    catalog: &gitspace_application::Catalog,
+    profile: &gitspace_application::Registration,
+) -> BTreeMap<String, DiscoveredReq> {
+    let port = LocalWorkspace::new(db.clone(), catalog.clone());
+    let mut map: BTreeMap<String, DiscoveredReq> = BTreeMap::new();
+    for primary in &profile.repositories {
+        let repo_rel = primary.relative_path.display().to_string();
+        let Ok(options) = port.repo_checkout_options(primary) else {
+            continue;
+        };
+        for opt in options {
+            if opt.is_primary {
+                continue;
+            }
+            let Some((id, title)) = extract_req_from_worktree(&opt.branch, &opt.path) else {
+                continue;
+            };
+            let Ok(checkout) = port.resolve_worktree(primary, &opt.path) else {
+                continue;
+            };
+            let entry = map.entry(id.clone()).or_insert_with(|| DiscoveredReq {
+                id,
+                title: title.clone(),
+                worktrees: Vec::new(),
+            });
+            if !entry.worktrees.iter().any(|w| w.path == opt.path) {
+                entry.worktrees.push(WorktreeLink {
+                    repo: repo_rel.clone(),
+                    branch: opt.branch,
+                    path: opt.path,
+                    checkout,
+                });
+            }
+        }
+    }
+    map
+}
 
 /// 后台快照，不含其他区的任务、搜索词或凭据。
 pub(super) struct Snapshot {
@@ -24,11 +139,25 @@ pub(super) struct Snapshot {
     shelf: Arc<Shelf>,
     approved: BTreeSet<String>,
     book: Notebook,
+    worktree_reqs: BTreeMap<String, DiscoveredReq>,
 }
 
 /// 首页只读取已绑定的主记录。通过独立凭据核实已声明状态，无需访问 Git。
 pub(super) fn load(vault: LocalVault, new: bool) -> io::Result<Outcome> {
     Ok(Response::Loaded(snapshot(vault)?, new).outcome())
+}
+
+/// 读取需求主记录并同步聚合各仓库活跃关联工作树，打通需求 ↔ 工作树 ↔ 运维。
+fn load_with_worktrees(
+    vault: LocalVault,
+    new: bool,
+    db: &LocalRegistry,
+    catalog: &gitspace_application::Catalog,
+    profile: &gitspace_application::Registration,
+) -> io::Result<Outcome> {
+    let mut data = snapshot(vault)?;
+    data.worktree_reqs = scan_worktree_reqs(db, catalog, profile);
+    Ok(Response::Loaded(data, new).outcome())
 }
 
 /// 流转后同一窗口重新核准主记录与立项凭据，再恢复需求选择。
@@ -46,6 +175,7 @@ fn snapshot(vault: LocalVault) -> io::Result<Snapshot> {
         shelf,
         approved,
         book,
+        worktree_reqs: BTreeMap::new(),
     })
 }
 
@@ -198,9 +328,16 @@ impl Form {
     }
 }
 
-/// 列表展示真实文档、业务状态和多份未发布的草稿。
+/// 列表项焦点：既支持已保存的文档/草稿，也支持由活跃工作树自动聚合出的未建档需求。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ItemFocus {
+    Saved(Focus),
+    Worktree(String),
+}
+
+/// 列表展示真实文档、多份未发布的草稿以及仅存在于活跃工作树的需求。
 struct Entry {
-    focus: Focus,
+    focus: ItemFocus,
     title: String,
     id: String,
     state: &'static str,
@@ -221,9 +358,12 @@ pub(super) struct Board {
     search: Entity<InputState>,
     _changes: Subscription,
     scroll: UniformListScrollHandle,
+    panes: Entity<ResizableState>,
+    _sizing: Subscription,
     filter: Filter,
     entries: Vec<Entry>,
     current: Option<Focus>,
+    selected_worktree: Option<String>,
     form: Option<Form>,
     pub(super) review: Option<Review>,
     pub(super) changes: Option<changes::Panel>,
@@ -231,18 +371,64 @@ pub(super) struct Board {
 }
 
 impl Board {
+    /// 只读访问当前需求库中已加载的文档页，供 Git 视图关联受管工作树。
+    pub(super) fn pages(&self) -> impl Iterator<Item = &Arc<Page>> {
+        self.data.shelf.library.pages.values()
+    }
+
+    /// 当前列表高亮焦点（统一映射文档/草稿与工作树聚合需求）。
+    fn active_focus(&self) -> Option<ItemFocus> {
+        if let Some(id) = &self.selected_worktree {
+            Some(ItemFocus::Worktree(id.clone()))
+        } else {
+            self.current.clone().map(ItemFocus::Saved)
+        }
+    }
+
+    /// 当前选中的仅工作树需求（未建档）。
+    fn worktree_req(&self) -> Option<&DiscoveredReq> {
+        let id = self.selected_worktree.as_deref()?;
+        self.data.worktree_reqs.get(id)
+    }
+
+    /// 定位并选中指定需求 ID（优先已建档文档，其次活跃工作树聚合需求）。
+    pub(super) fn select_id(&mut self, id: &str, cx: &App) -> bool {
+        if let Some(page) = self.data.shelf.library.pages.get(id) {
+            let round = page.document.round.unwrap_or(1);
+            self.filter = Filter::All;
+            self.selected_worktree = None;
+            self.current = Some(Focus::Page(id.to_owned(), round));
+            self.form = None;
+            self.review = None;
+            self.changes = None;
+            self.update(cx);
+            true
+        } else if self.data.worktree_reqs.contains_key(id) {
+            self.filter = Filter::All;
+            self.current = None;
+            self.selected_worktree = Some(id.to_owned());
+            self.form = None;
+            self.review = None;
+            self.changes = None;
+            self.update(cx);
+            true
+        } else {
+            false
+        }
+    }
+
     /// 只读策略核对不持有未保存的表单。
     pub(super) fn has_form(&self) -> bool {
         self.form.is_some()
     }
 
-    /// 搜索与状态过滤共用同一可见集合。重开页面时只有相同轮次才会恢复。
+    /// 搜索与状态过滤共用同一可见集合，自动合并仅存于活跃工作树的需求。
     fn update(&mut self, cx: &App) {
         let key = self.search.read(cx).value().to_lowercase();
         let mut rows = vec![];
         for draft in self.data.book.drafts.values() {
             rows.push(Entry {
-                focus: Focus::Draft(draft.token),
+                focus: ItemFocus::Saved(Focus::Draft(draft.token)),
                 title: if draft.title.trim().is_empty() {
                     "未命名草稿".into()
                 } else {
@@ -252,32 +438,57 @@ impl Board {
                 state: "草稿",
             });
         }
+        let mut seen_ids = BTreeSet::new();
+        let mut req_rows = vec![];
         for (id, p) in &self.data.shelf.library.pages {
             let d = &p.document;
             if d.kind != Kind::Requirement {
                 continue;
             }
-            let state =
-                if d.project.is_none() && d.state.as_deref() == Some("new") && d.round == Some(1) {
-                    "待立项"
-                } else if !self.data.approved.contains(id) {
-                    "待核实"
-                } else {
-                    match d.state.as_deref() {
-                        Some("new") => "新建",
-                        Some("active") => "实施中",
-                        Some("done") => "完成",
-                        Some("review") => "验收中",
-                        _ => "待核实",
-                    }
-                };
-            rows.push(Entry {
-                focus: Focus::Page(id.clone(), d.round.unwrap_or_default()),
+            seen_ids.insert(id.clone());
+            let has_wt = self.data.worktree_reqs.contains_key(id);
+            let state = if d.project.is_none() {
+                match d.state.as_deref() {
+                    Some("done") => "完成",
+                    Some("review") => "验收中",
+                    Some("active") => "进行中",
+                    _ if has_wt => "进行中",
+                    _ => "待立项",
+                }
+            } else if !self.data.approved.contains(id) {
+                "待核实"
+            } else {
+                match d.state.as_deref() {
+                    Some("new") if has_wt => "进行中",
+                    Some("new") => "新建",
+                    Some("active") => "进行中",
+                    Some("done") => "完成",
+                    Some("review") => "验收中",
+                    _ => "待核实",
+                }
+            };
+            req_rows.push(Entry {
+                focus: ItemFocus::Saved(Focus::Page(id.clone(), d.round.unwrap_or_default())),
                 title: d.title.clone(),
                 id: id.clone(),
                 state,
             });
         }
+        // 将尚无文档的活跃工作树需求直接并入需求列表，避免 Git 跳需求报「未登记」。
+        for (id, req) in &self.data.worktree_reqs {
+            if seen_ids.contains(id) {
+                continue;
+            }
+            req_rows.push(Entry {
+                focus: ItemFocus::Worktree(id.clone()),
+                title: req.title.clone(),
+                id: id.clone(),
+                state: "进行中",
+            });
+        }
+        // 最新编号排在最前，方便直接继续当前需求。
+        req_rows.sort_by(|a, b| b.id.cmp(&a.id));
+        rows.extend(req_rows);
         rows.retain(|e| {
             (key.is_empty()
                 || e.title.to_lowercase().contains(&key)
@@ -289,8 +500,22 @@ impl Board {
                     Filter::Closed => e.state == "完成",
                 }
         });
-        if !rows.iter().any(|r| Some(&r.focus) == self.current.as_ref()) {
-            self.current = rows.first().map(|r| r.focus.clone());
+        let cur = self.active_focus();
+        if !rows.iter().any(|r| Some(&r.focus) == cur.as_ref()) {
+            match rows.first().map(|r| &r.focus) {
+                Some(ItemFocus::Saved(f)) => {
+                    self.current = Some(f.clone());
+                    self.selected_worktree = None;
+                }
+                Some(ItemFocus::Worktree(id)) => {
+                    self.current = None;
+                    self.selected_worktree = Some(id.clone());
+                }
+                None => {
+                    self.current = None;
+                    self.selected_worktree = None;
+                }
+            }
         }
         self.entries = rows;
         self.locate();
@@ -298,10 +523,11 @@ impl Board {
 
     /// 保留同一对象在列表中的位置。
     fn locate(&self) {
+        let cur = self.active_focus();
         if let Some(i) = self
             .entries
             .iter()
-            .position(|r| Some(&r.focus) == self.current.as_ref())
+            .position(|r| Some(&r.focus) == cur.as_ref())
         {
             self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
         }
@@ -376,6 +602,67 @@ impl WorkspacePreview {
             .is_some_and(|b| b.form.is_some() || b.review.is_some() || b.changes.is_some())
     }
 
+    /// 从其他视图（如 Git 受管工作树）直达需求详情、审阅或分轨交付。
+    pub(super) fn jump_to_work(
+        &mut self,
+        jump: WorkJump,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection = None;
+        self.policy = None;
+        self.error = None;
+        self.set_active_view(PrimaryView::Work, cx);
+        if self.board.is_some() {
+            self.apply_work_jump(jump, window, cx);
+        } else {
+            self.pending_work_jump = Some(jump);
+            self.read_work(false, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 在需求文档库已加载的前提下执行跨视图定位与子页跳转。
+    fn apply_work_jump(
+        &mut self,
+        jump: WorkJump,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(req_id) = jump.req_id else {
+            self.focus_if_active(window, cx);
+            return;
+        };
+        let found_repo = self.board.as_mut().and_then(|b| {
+            if !b.select_id(&req_id, cx) {
+                return None;
+            }
+            let repo = jump.repo.clone().or_else(|| {
+                b.page()
+                    .and_then(|p| p.document.project.as_ref())
+                    .and_then(|proj| proj.repositories.first())
+                    .map(|r| r.repo.clone())
+            });
+            Some(repo)
+        });
+        let Some(repo_opt) = found_repo else {
+            self.receipt = Some(format!("本区文档库未登记需求 {req_id}，已切至需求页"));
+            self.focus_if_active(window, cx);
+            return;
+        };
+        match (jump.kind, repo_opt) {
+            (WorkJumpKind::Changes, Some(repo)) => {
+                self.open_changes(repo, None, None, window, cx);
+            }
+            (WorkJumpKind::Delivery, Some(repo)) => {
+                self.open_delivery(repo, window, cx);
+            }
+            _ => {
+                self.focus_if_active(window, cx);
+            }
+        }
+    }
+
     /// 已有绑定恢复真实需求，无绑定只在点击新建时复用文档根确认窗口。
     pub(super) fn read_work(&mut self, new: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(profile) = &self.session.profile else {
@@ -385,15 +672,22 @@ impl WorkspacePreview {
             return;
         }
         let entry = profile.workspace.clone();
-        self.run("读取需求", None, window, cx, move |db| {
-            match db.inspect_vault(&entry)? {
-                VaultStatus::Ready(vault) => load(vault, new),
+        let catalog = self.session.catalog.clone();
+        let prof = profile.clone();
+        self.run_read(
+            Lane::Work,
+            "读取需求",
+            Some(format!("{}:{new}", entry.key.0)),
+            window,
+            cx,
+            move |db, _| match db.inspect_vault(&entry)? {
+                VaultStatus::Ready(vault) => load_with_worktrees(vault, new, &db, &catalog, &prof),
                 VaultStatus::Proposed(plan) if new => {
                     Ok(Response::Ask(plan, db.document_settings(entry.key)).outcome())
                 }
                 VaultStatus::Proposed(_) => Ok(Response::NoVault.outcome()),
-            }
-        });
+            },
+        );
     }
 
     /// 工作区结果统一还原焦点与列表。成功发布后先清掉旧确认计划再重新取主记录。
@@ -406,7 +700,13 @@ impl WorkspacePreview {
         match response {
             Response::Reopen(plan) => self.confirm_round(*plan, window, cx),
             Response::Prior(page) => self.prior_detail(&page, window, cx),
-            Response::NoVault => self.board = None,
+            Response::NoVault => {
+                self.board = None;
+                if self.pending_work_jump.take().is_some() {
+                    self.receipt =
+                        Some("本区尚未初始化需求文档库，可在需求页新建或初始化。".into());
+                }
+            }
             Response::Ask(plan, path) => self.ask_vault(plan, path, true, window, cx),
             Response::Loaded(data, new) => {
                 let workspace = data.book.workspace;
@@ -432,12 +732,17 @@ impl WorkspacePreview {
                             cx.notify();
                         }
                     });
+                    let panes = cx.new(|_| ResizableState::default());
+                    let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
                     Board {
                         current: data.book.selected.clone(),
+                        selected_worktree: None,
                         data,
                         search,
                         _changes: events,
                         scroll: UniformListScrollHandle::new(),
+                        panes,
+                        _sizing: sizing,
                         filter: Filter::All,
                         entries: vec![],
                         form: None,
@@ -450,6 +755,8 @@ impl WorkspacePreview {
                 self.board = Some(b);
                 if new {
                     self.edit_proposal(Proposal::new(workspace), window, cx)
+                } else if let Some(jump) = self.pending_work_jump.take() {
+                    self.apply_work_jump(jump, window, cx);
                 }
             }
             Response::Changed(book, close) => {
@@ -467,9 +774,9 @@ impl WorkspacePreview {
                     b.update(cx);
                 }
                 if close {
-                    window.remove_window()
+                    self.finish_saved_close(true, window, cx)
                 } else {
-                    window.focus(&self.focus, cx)
+                    self.focus_if_active(window, cx)
                 }
             }
             Response::Verify(plan) => self.confirm_jobs(None, *plan, window, cx),
@@ -479,29 +786,33 @@ impl WorkspacePreview {
                     if b.data.book.workspace != snapshot.book.workspace {
                         return;
                     }
+                    let prev_wt = std::mem::take(&mut b.data.worktree_reqs);
                     b.data = snapshot;
+                    if b.data.worktree_reqs.is_empty() {
+                        b.data.worktree_reqs = prev_wt;
+                    }
                     b.review = panel.map(Review::Delivery);
                     b.update(cx);
                 }
                 self.receipt = Some(message);
-                window.focus(&self.focus, cx)
+                self.focus_if_active(window, cx)
             }
             Response::Changes(result) => {
                 if let Some(b) = &mut self.board {
                     b.changes = Some(changes::Panel::new(*result, window, cx));
                 }
-                window.focus(&self.focus, cx);
+                self.focus_if_active(window, cx);
             }
             Response::Review(plan) => {
                 if let Some(b) = &mut self.board {
                     b.review = Some(plan);
                     b.repo = 0;
                 }
-                window.focus(&self.focus, cx);
+                self.focus_if_active(window, cx);
             }
             Response::Published(id, warning) => {
                 self.board = None;
-                window.focus(&self.focus, cx);
+                self.focus_if_active(window, cx);
                 self.read_work(false, window, cx);
                 let message = warning.map_or_else(
                     || format!("需求 {id} 已保存"),
@@ -585,7 +896,7 @@ impl WorkspacePreview {
         let Some(b) = &self.board else { return };
         let Some(form) = &b.form else {
             if close {
-                window.remove_window()
+                self.finish_saved_close(true, window, cx);
             }
             return;
         };
@@ -606,15 +917,31 @@ impl WorkspacePreview {
         self.change_book(book, false, window, cx);
     }
 
-    /// 切换需求写入 ID 和轮次，绝不保存列表下标。
-    fn pick_work(&mut self, entry: Focus, window: &mut Window, cx: &mut Context<Self>) {
+    /// 切换需求写入 ID 和轮次，或直接切换至仅存于活跃工作树的需求。
+    fn pick_work(&mut self, entry: ItemFocus, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.editing_work() {
             return;
         }
-        let Some(b) = &self.board else { return };
-        let mut book = b.data.book.clone();
-        book.selected = Some(entry);
-        self.change_book(book, false, window, cx);
+        match entry {
+            ItemFocus::Worktree(id) => {
+                if let Some(b) = &mut self.board {
+                    b.current = None;
+                    b.selected_worktree = Some(id);
+                    b.form = None;
+                    b.review = None;
+                    b.changes = None;
+                    b.locate();
+                    cx.notify();
+                }
+            }
+            ItemFocus::Saved(focus) => {
+                let Some(b) = &mut self.board else { return };
+                b.selected_worktree = None;
+                let mut book = b.data.book.clone();
+                book.selected = Some(focus);
+                self.change_book(book, false, window, cx);
+            }
+        }
     }
 
     /// 方向键同鼠标选行，回车仅进入编辑，不能发布。
@@ -626,11 +953,8 @@ impl WorkspacePreview {
             return;
         }
         let Some(b) = &self.board else { return };
-        let Some(pos) = b
-            .entries
-            .iter()
-            .position(|r| Some(&r.focus) == b.current.as_ref())
-        else {
+        let cur = b.active_focus();
+        let Some(pos) = b.entries.iter().position(|r| Some(&r.focus) == cur.as_ref()) else {
             return;
         };
         let next = match key {

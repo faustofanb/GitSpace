@@ -22,6 +22,10 @@ pub enum Pack {
     General,
     /// 提供固定模板目录建议。
     Fixed,
+    /// 经典 Git Flow 双主线分支策略预设。
+    GitFlow,
+    /// 主干开发策略预设，直取主分支且仅允许快进同步。
+    TrunkBased,
 }
 
 /// 以选中的提供方 ID 为键，依赖及互斥指向能力字段。
@@ -210,6 +214,11 @@ fn field_supported(key: &str) -> bool {
             | "init.command"
             | "review.snapshot_bytes"
             | "mcp.audit_days"
+            | "mcp.tools"
+            | "mcp.timeout_minutes"
+            | "mcp.prompt"
+            | "workflow.mode"
+            | "workflow.skip"
             | "delivery.requires"
             | "delivery.environment"
             | "delivery.targets"
@@ -221,9 +230,22 @@ fn field_supported(key: &str) -> bool {
             | "delivery.validation"
             | "delivery.cleanup"
             | "delivery.commit"
+            | "open.editor"
+            | "open.terminal"
+            | "open.apps"
+            | "cicd.build"
+            | "cicd.artifact"
+            | "cicd.extra_build"
+            | "cicd.extra_artifact"
+            | "cicd.extra_requires_primary"
+            | "cicd.deploy"
+            | "cicd.target"
+            | "cicd.workers"
+            | "cicd.node_heap_mb"
     ) || key
         .strip_prefix("role.")
         .or_else(|| key.strip_prefix("base."))
+        .or_else(|| key.strip_prefix("branch.pattern."))
         .or_else(|| key.strip_prefix("job."))
         .or_else(|| key.strip_prefix("needs."))
         .or_else(|| key.strip_prefix("pipeline."))

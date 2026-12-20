@@ -94,15 +94,50 @@ impl WorkspacePreview {
                         };
                         let repo = p.data.repo.clone();
                         let note = r.rework.as_ref().map(|n| n.note);
+                        let color = match file.code {
+                            'A' | '?' => cx.theme().success,
+                            'D' | 'U' => cx.theme().danger,
+                            'R' => cx.theme().primary,
+                            _ => cx.theme().link,
+                        };
+                        let icon_name = if file.code == 'D' {
+                            "file-minus"
+                        } else {
+                            shell::file_icon(&file.path)
+                        };
                         Some(
                             shell::row(("change", i), active, false, cx)
+                                .h(px(28.))
+                                .gap_1p5()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("{tag}  {}", file.code)),
+                                    shell::icon(icon_name)
+                                        .size(px(14.))
+                                        .flex_shrink_0()
+                                        .text_color(color),
                                 )
                                 .child(shell::text(("change-name", i), name))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(tag),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(17.))
+                                        .h(px(17.))
+                                        .rounded(px(4.))
+                                        .bg(color.opacity(0.14))
+                                        .text_color(color)
+                                        .text_center()
+                                        .line_height(px(17.))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(file.code.to_string()),
+                                )
                                 .when(!v.busy(), |row| {
                                     row.on_click(cx.listener(move |v, _, w, cx| {
                                         v.open_changes(

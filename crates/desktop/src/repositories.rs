@@ -10,6 +10,7 @@ use gpui_kit::{
         clipboard::Clipboard,
         h_flex,
         input::{Input, InputEvent, InputState},
+        resizable::{ResizableState, h_resizable, resizable_panel},
         v_flex,
     },
     prelude::FluentBuilder,
@@ -36,6 +37,9 @@ pub(super) struct Selection {
     filter: Filter,
     search: Entity<InputState>,
     scroll: UniformListScrollHandle,
+    panes: Entity<ResizableState>,
+    _sizing: Subscription,
+    show_advanced: bool,
     _events: Subscription,
 }
 
@@ -73,6 +77,8 @@ impl Selection {
                     .iter()
                     .position(|r| r.repository().is_some())
             });
+        let panes = cx.new(|_| ResizableState::default());
+        let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
         let mut selection = Self {
             snapshot: Arc::new(snapshot),
             previous,
@@ -82,6 +88,9 @@ impl Selection {
             filter: Filter::All,
             search,
             scroll: UniformListScrollHandle::new(),
+            panes,
+            _sizing: sizing,
+            show_advanced: false,
             _events: events,
         };
         selection.update_filter(cx);
@@ -280,8 +289,7 @@ impl WorkspacePreview {
         .flex_1()
         .min_h_0()
         .mx_1();
-        let mut panel = shell::panel(cx)
-            .flex_1()
+        let mut panel = shell::pane(cx)
             .child(controls)
             .child(columns(compact, cx));
         panel = if count == 0 {
@@ -294,15 +302,25 @@ impl WorkspacePreview {
         } else {
             panel.child(list)
         };
-        let mut body = h_flex().flex_1().h_full().min_w_0().gap_2().child(panel);
+        let mut group = h_resizable("repo-scan-columns")
+            .with_state(&selection.panes)
+            .child(
+                resizable_panel()
+                    .size_range(px(360.)..Pixels::MAX)
+                    .child(panel),
+            );
         if docked {
-            let width = if compact { 274. } else { 340. };
-            let mut details = shell::panel(cx)
-                .w(px(width))
-                .flex_shrink_0()
+            let width = if compact { 286. } else { 368. };
+            let mut details = shell::pane(cx)
                 .child(shell::toolbar(cx).child(shell::title("仓库详情")));
             if let Some(index) = selection.current {
-                details = details.child(evidence(&selection.snapshot, index, self.busy(), cx));
+                details = details.child(evidence(
+                    &selection.snapshot,
+                    index,
+                    self.busy(),
+                    selection.show_advanced,
+                    cx,
+                ));
             } else {
                 details = details.child(shell::empty(
                     "file-text",
@@ -311,9 +329,15 @@ impl WorkspacePreview {
                     cx,
                 ));
             }
-            body = body.child(details);
+            group = group.child(
+                resizable_panel()
+                    .size(px(width))
+                    .flex_grow_0()
+                    .size_range(px(250.)..px(560.))
+                    .child(details),
+            );
         }
-        body.into_any_element()
+        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
     }
 
     /// 勾选框只控制登记范围，行点击只聚焦详情。其他行不伪装成可选仓。
@@ -456,161 +480,345 @@ fn tools(row: &Observation) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-/// 详情列出可复制的 Git 实况、已知占用、匹配条件与逐字段覆盖链。
+/// 将内部配置字段键映射为简短清晰的中文名称。
+fn field_label_cn(key: &str) -> String {
+    match key {
+        "scan.exclude" => "忽略目录".into(),
+        "tool.node" => "前端包管理器".into(),
+        "tool.java" => "Java 构建工具".into(),
+        "tool.rust" => "Rust 工具链".into(),
+        "tool.go" => "Go 工具链".into(),
+        "tool.python" => "Python 工具链".into(),
+        "tool.flutter" => "Flutter 工具链".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// 紧凑分组键值对行，避免大量字段纵向平铺堆砌。
+fn kv_row(index: usize, label: &str, value: String, mono: bool, cx: &App) -> Div {
+    h_flex()
+        .px_3()
+        .py(px(4.))
+        .gap_2()
+        .items_center()
+        .child(
+            div()
+                .w(px(68.))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.to_owned()),
+        )
+        .child(
+            shell::text(("ev-val", index), value.clone())
+                .text_xs()
+                .when(mono, |el| el.font_family(cx.theme().mono_font_family.clone())),
+        )
+        .child(
+            Clipboard::new(("ev-copy", index))
+                .value(value)
+                .tooltip("复制全文"),
+        )
+}
+
+/// 详情按「概要 / 规则 / 工具与特征 / 工作树占用 / 高级来源」分组呈现，默认收起低频配置溯源。
 fn evidence(
     snapshot: &Preview,
     index: usize,
     busy: bool,
+    show_advanced: bool,
     cx: &Context<WorkspacePreview>,
 ) -> AnyElement {
     let row = &snapshot.entries[index];
-    let mut fields = Vec::new();
-    let mut sources = Vec::new();
     let path = snapshot.root.path.join(&row.relative_path);
-    fields.push((kind(row).to_owned(), path.display().to_string()));
-    match &row.state {
-        RepositoryState::Independent(repo) => {
-            fields.push(("当前引用".into(), reference(row)));
-            fields.push((
-                "HEAD".into(),
-                repo.oid.clone().unwrap_or_else(|| "尚无提交".into()),
-            ));
-            fields.push((
-                "Git common dir".into(),
-                repo.common.path.display().to_string(),
-            ));
-            fields.push(("Git dir".into(), repo.git_dir.display().to_string()));
-            fields.push((
-                "本地远端名称".into(),
-                if repo.remotes.is_empty() {
-                    "未配置".into()
-                } else {
-                    repo.remotes.join("、")
-                },
-            ));
-            if repo.occupied.is_empty() {
-                fields.push(("其他工作树".into(), "未发现注册占用".into()));
-            }
-            for tree in &repo.occupied {
-                let mut label = "占用".to_owned();
-                if tree.locked {
-                    label.push_str(" · 已锁定");
-                }
-                if tree.prunable {
-                    label.push_str(" · 注册待核");
-                }
-                let branch = tree
-                    .head
-                    .as_ref()
-                    .map(head)
-                    .unwrap_or_else(|| "引用未知".into());
-                fields.push((label, branch));
-                fields.push(("挂载路径 · 只读".into(), tree.path.display().to_string()));
-            }
-            let info = &repo.evidence;
-            fields.push((
-                "推荐预设".into(),
-                format!("通用 · v{}", snapshot.config.schema_version),
-            ));
-            fields.push(("工具候选 · 未执行".into(), info.tools()));
-            for feature in &info.features {
-                fields.push(("识别依据".into(), feature.clone()));
-            }
-            for warning in &info.warnings {
-                fields.push(("待核对".into(), warning.clone()));
-            }
-            if info.rules.is_empty() {
-                fields.push(("规则来源".into(), "未发现白名单规则文件".into()));
-            }
-            for (i, source) in info.rules.iter().enumerate() {
-                let path = snapshot.root.path.join(&source.path).display().to_string();
-                let scope = if source.path.components().count() == 1 {
-                    "客户根"
-                } else {
-                    "本仓"
-                };
-                let file = source
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                let open =
-                    Button::new(("rule", i))
-                        .small()
-                        .ghost()
-                        .disabled(busy)
-                        .icon(shell::icon("file-text"))
-                        .label(format!("{scope} · {file}"))
-                        .tooltip(format!("查看规则原文   {path}"))
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.show_rule(index, i, window, cx)
-                        }));
-                sources.push(
-                    h_flex()
-                        .px_2()
-                        .gap_1()
-                        .child(open)
-                        .child(div().flex_1())
-                        .child(
-                            Clipboard::new(("copy-rule", i))
-                                .value(path)
-                                .tooltip("复制规则路径"),
-                        ),
-                );
-            }
-            let mut resolved = info.fields.clone();
-            resolved.insert("scan.exclude".into(), snapshot.config.exclusions());
-            for (key, field) in resolved {
-                let final_value = if let Some(error) = field.conflict {
-                    error
-                } else if field.disabled {
-                    "已禁用".into()
-                } else if field.values.is_empty() {
-                    "已清空".into()
-                } else {
-                    field.values.join("、")
-                };
-                fields.push((format!("{key} · 生效"), final_value));
-                for trace in field.trace {
-                    fields.push(("来源".into(), trace));
-                }
-            }
-        }
-        RepositoryState::Linked(_) => fields.push(("Git 注册占用 · 不接管".into(), reference(row))),
-        RepositoryState::Indirect => fields.push((
-            "无法登记".into(),
-            "可能为其他仓的工作树或子模块，不跟随指针。".into(),
-        )),
-        RepositoryState::Directory => {
-            fields.push(("未发现独立仓".into(), "此目录没有 Git 标记。".into()))
-        }
-        RepositoryState::Duplicate(original) => {
-            fields.push(("公共目录已出现".into(), original.display().to_string()))
-        }
-        RepositoryState::Unavailable(reason) => fields.push(("无法登记".into(), reason.clone())),
-    }
-    v_flex()
+    let mut list = v_flex()
         .id(("evidence", index))
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .py_1()
-        .when(!sources.is_empty(), |list| {
-            list.child(
+        .pb_3();
+
+    // 概要区
+    let mut summary = v_flex()
+        .child(shell::section_header("概要", None, cx))
+        .child(kv_row(1, "类型", kind(row).to_owned(), false, cx))
+        .child(kv_row(2, "路径", path.display().to_string(), true, cx));
+
+    match &row.state {
+        RepositoryState::Independent(repo) => {
+            let short_oid = repo
+                .oid
+                .as_deref()
+                .map(|s| s.chars().take(10).collect::<String>())
+                .unwrap_or_else(|| "尚无提交".into());
+            summary = summary
+                .child(kv_row(3, "当前分支", reference(row), false, cx))
+                .child(kv_row(4, "当前提交", short_oid, true, cx))
+                .child(kv_row(
+                    5,
+                    "远端名称",
+                    if repo.remotes.is_empty() {
+                        "未配置".into()
+                    } else {
+                        repo.remotes.join("、")
+                    },
+                    false,
+                    cx,
+                ))
+                .child(kv_row(6, "推荐预设", "通用预设".into(), false, cx));
+            list = list.child(summary);
+
+            // 规则来源区
+            let info = &repo.evidence;
+            if !info.rules.is_empty() {
+                let mut rule_box = v_flex()
+                    .mt_2()
+                    .child(shell::section_header(
+                        "规则文件",
+                        Some(info.rules.len()),
+                        cx,
+                    ));
+                for (i, source) in info.rules.iter().enumerate() {
+                    let rule_path = snapshot.root.path.join(&source.path).display().to_string();
+                    let scope = if source.path.components().count() == 1 {
+                        "客户根"
+                    } else {
+                        "本仓"
+                    };
+                    let file = source
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    rule_box = rule_box.child(
+                        h_flex()
+                            .px_2()
+                            .py(px(2.))
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(("rule", i))
+                                    .small()
+                                    .ghost()
+                                    .disabled(busy)
+                                    .icon(shell::icon("file-text").size(px(14.)))
+                                    .label(file)
+                                    .tooltip(format!("查看规则原文 · {rule_path}"))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.show_rule(index, i, window, cx)
+                                    })),
+                            )
+                            .child(shell::badge(scope, shell::Tone::Neutral, cx))
+                            .child(div().flex_1())
+                            .child(
+                                Clipboard::new(("copy-rule", i))
+                                    .value(rule_path)
+                                    .tooltip("复制规则路径"),
+                            ),
+                    );
+                }
+                list = list.child(rule_box);
+            }
+
+            // 工具与特征区
+            let mut feat_box = v_flex()
+                .mt_2()
+                .child(shell::section_header("工具与识别特征", None, cx))
+                .child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(shell::badge(info.tools(), shell::Tone::Primary, cx))
+                        .children(
+                            info.features
+                                .iter()
+                                .map(|f| shell::badge(f.clone(), shell::Tone::Neutral, cx)),
+                        ),
+                );
+            for warning in &info.warnings {
+                feat_box = feat_box.child(
+                    div()
+                        .px_3()
+                        .py(px(2.))
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .child(warning.clone()),
+                );
+            }
+            list = list.child(feat_box);
+
+            // 工作树占用区
+            if !repo.occupied.is_empty() {
+                let mut wt_box = v_flex()
+                    .mt_2()
+                    .child(shell::section_header(
+                        "工作树占用",
+                        Some(repo.occupied.len()),
+                        cx,
+                    ));
+                for (i, tree) in repo.occupied.iter().enumerate() {
+                    let branch = tree
+                        .head
+                        .as_ref()
+                        .map(head)
+                        .unwrap_or_else(|| "引用未知".into());
+                    let tag = if tree.prunable {
+                        ("待核", shell::Tone::Warning)
+                    } else if tree.locked {
+                        ("锁定", shell::Tone::Warning)
+                    } else {
+                        ("占用", shell::Tone::Neutral)
+                    };
+                    wt_box = wt_box.child(
+                        h_flex()
+                            .px_3()
+                            .py(px(3.))
+                            .gap_2()
+                            .items_center()
+                            .child(shell::badge(tag.0, tag.1, cx))
+                            .child(shell::text(("wt-branch", i), branch).text_xs())
+                            .child(
+                                Clipboard::new(("wt-copy", i))
+                                    .value(tree.path.display().to_string())
+                                    .tooltip("复制路径"),
+                            ),
+                    );
+                }
+                list = list.child(wt_box);
+            }
+
+            // 可折叠高级与配置来源区
+            let mut resolved = info.fields.clone();
+            resolved.insert("scan.exclude".into(), snapshot.config.exclusions());
+            let mut adv = v_flex().mt_2().child(
+                h_flex()
+                    .id("toggle-ev-advanced")
+                    .h(px(28.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .border_y_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .bg(cx.theme().muted.opacity(0.2))
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(s) = &mut view.selection {
+                            s.show_advanced = !s.show_advanced;
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        shell::icon(if show_advanced {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        })
+                        .size(px(13.)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("高级与配置来源"),
+                    ),
+            );
+            if show_advanced {
+                adv = adv
+                    .child(kv_row(
+                        100,
+                        "公共目录",
+                        repo.common.path.display().to_string(),
+                        true,
+                        cx,
+                    ))
+                    .child(kv_row(
+                        101,
+                        "仓库目录",
+                        repo.git_dir.display().to_string(),
+                        true,
+                        cx,
+                    ));
+                for (n, (key, field)) in resolved.into_iter().enumerate() {
+                    let final_value = if let Some(error) = field.conflict {
+                        error
+                    } else if field.disabled {
+                        "已禁用".into()
+                    } else if field.values.is_empty() {
+                        "已清空".into()
+                    } else {
+                        field.values.join("、")
+                    };
+                    let label = field_label_cn(&key);
+                    adv = adv.child(kv_row(200 + n, &label, final_value, false, cx));
+                    for trace in field.trace {
+                        adv = adv.child(
+                            div()
+                                .pl(px(80.))
+                                .pr_3()
+                                .pb(px(3.))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(trace),
+                        );
+                    }
+                }
+            }
+            list = list.child(adv);
+        }
+        RepositoryState::Linked(_) => {
+            list = list.child(summary).child(kv_row(
+                10,
+                "占用引用",
+                reference(row),
+                false,
+                cx,
+            ));
+        }
+        RepositoryState::Indirect => {
+            list = list.child(summary).child(
                 div()
                     .px_3()
-                    .py_1()
+                    .py_2()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("规则来源 · 点击查看原文"),
-            )
-        })
-        .children(sources)
-        .children(
-            fields
-                .into_iter()
-                .enumerate()
-                .map(|(i, (label, value))| shell::field(i, &label, value, cx)),
-        )
-        .into_any_element()
+                    .child("可能是其他仓库的工作树或子模块，不自动跟随指针。"),
+            );
+        }
+        RepositoryState::Directory => {
+            list = list.child(summary).child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("此目录不是独立 Git 仓库。"),
+            );
+        }
+        RepositoryState::Duplicate(original) => {
+            list = list.child(summary).child(kv_row(
+                11,
+                "重复来源",
+                original.display().to_string(),
+                true,
+                cx,
+            ));
+        }
+        RepositoryState::Unavailable(reason) => {
+            list = list.child(summary).child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(reason.clone()),
+            );
+        }
+    }
+    list.into_any_element()
 }

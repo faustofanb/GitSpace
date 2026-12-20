@@ -146,6 +146,15 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// 返回仅投影指定工作区为活动区的视图，用于多标签页隔离执行用例而不改变全局索引。
+    pub fn scoped(&self, key: WorkspaceKey) -> io::Result<Self> {
+        self.find(key)?;
+        Ok(Self {
+            active: Some(key),
+            workspaces: self.workspaces.clone(),
+        })
+    }
+
     /// 按稳定 ID 查找，显示名不能用来切换。
     pub fn find(&self, id: WorkspaceKey) -> io::Result<&WorkspaceRef> {
         self.workspaces

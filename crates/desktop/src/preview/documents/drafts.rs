@@ -55,7 +55,7 @@ impl WorkspacePreview {
                 d.code = None
             }
             if close {
-                w.remove_window()
+                self.finish_saved_close(true, w, cx);
             }
             cx.notify();
             return;
@@ -203,7 +203,7 @@ impl WorkspacePreview {
                     d.editor = None;
                     d.code = None;
                     if close {
-                        w.remove_window()
+                        self.finish_saved_close(true, w, cx);
                     } else {
                         self.refresh_documents(true, false, w, cx)
                     }
