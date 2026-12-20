@@ -312,6 +312,164 @@ impl Server {
         }
         Ok(json!({"mcpServers":{"gitspace":{"command":std::env::current_exe()?.to_str().ok_or_else(denied)?,"args":["--mcp-stdio",self.id],"env":{(TOKEN):self.grant.token}}}}).to_string())
     }
+
+    /// 将当前有效的临时 MCP 会话一键同步写入本机已存在的 Antigravity / Claude Code / Codex 配置。
+    /// 仅更新 `gitspace` 项，保留其余所有 MCP 服务与设置，强制原子替换并保持 Unix `0600` 权限。
+    pub fn sync_client_configs(&self) -> io::Result<Vec<String>> {
+        if !self.grant.live() {
+            return Err(denied());
+        }
+        let exe = std::env::current_exe()?
+            .to_str()
+            .ok_or_else(denied)?
+            .to_owned();
+        let session_id = self.id.to_string();
+        let token = self.grant.token.to_string();
+        let home = dirs::home_dir()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位用户主目录"))?;
+        let mut updated = Vec::new();
+
+        // 1. Antigravity (~/.gemini/config/mcp_config.json)
+        let agy_path = home.join(".gemini/config/mcp_config.json");
+        if agy_path.is_file() {
+            let entry = json!({
+                "command": exe,
+                "args": ["--mcp-stdio", session_id],
+                "env": { (TOKEN): token }
+            });
+            update_json_mcp_server(&agy_path, entry)?;
+            updated.push("Antigravity".to_owned());
+        }
+
+        // 2. Claude Code (~/.claude.json)
+        let claude_path = home.join(".claude.json");
+        if claude_path.is_file() {
+            let entry = json!({
+                "type": "stdio",
+                "command": exe,
+                "args": ["--mcp-stdio", session_id],
+                "env": { (TOKEN): token }
+            });
+            update_json_mcp_server(&claude_path, entry)?;
+            updated.push("Claude Code".to_owned());
+        }
+
+        // 3. Codex (~/.codex/config.toml)
+        let codex_path = home.join(".codex/config.toml");
+        if codex_path.is_file() {
+            update_codex_toml_mcp(&codex_path, &exe, &session_id, &token)?;
+            updated.push("Codex".to_owned());
+        }
+
+        if updated.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "未发现 Antigravity / Claude Code / Codex 配置文件，请使用「复制含凭据配置」",
+            ));
+        }
+        Ok(updated)
+    }
+}
+
+/// 原子更新 JSON 文件中的 `mcpServers.gitspace` 条目并保持 `0600` 权限，错误消息绝不包含凭据。
+fn update_json_mcp_server(path: &std::path::Path, entry: Value) -> io::Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut root: Value = serde_json::from_str(&raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "客户端 JSON 配置解析失败"))?;
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "客户端配置顶层不是对象"))?;
+    let servers = obj
+        .entry("mcpServers".to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let servers_obj = servers
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mcpServers 不是对象"))?;
+    servers_obj.insert("gitspace".to_owned(), entry);
+    let bytes = serde_json::to_vec_pretty(&root)
+        .map_err(|_| io::Error::other("客户端 JSON 序列化失败"))?;
+    write_private_atomic(path, &bytes)
+}
+
+/// TOML 基本字符串转义。
+fn toml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// 安全替换或追加 Codex `config.toml` 中的 `[mcp_servers.gitspace]` 段落。
+fn update_codex_toml_mcp(
+    path: &std::path::Path,
+    exe: &str,
+    session_id: &str,
+    token: &str,
+) -> io::Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let block = format!(
+        "[mcp_servers.gitspace]\ncommand = {}\nargs = [\"--mcp-stdio\", {}]\n\n[mcp_servers.gitspace.env]\n{TOKEN} = {}\n",
+        toml_quote(exe),
+        toml_quote(session_id),
+        toml_quote(token),
+    );
+    let mut kept = Vec::new();
+    let mut skipping = false;
+    let mut replaced = false;
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
+            if header == "mcp_servers.gitspace" || header == "mcp_servers.gitspace.env" {
+                if !replaced {
+                    kept.push(block.clone());
+                    kept.push("\n".to_owned());
+                    replaced = true;
+                }
+                skipping = true;
+                continue;
+            }
+            skipping = false;
+        }
+        if !skipping {
+            kept.push(line.to_owned());
+        }
+    }
+    let mut out = kept.concat();
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&block);
+    }
+    write_private_atomic(path, out.as_bytes())
+}
+
+/// 同目录临时文件原子写入并设置 Unix `0600` 权限。
+fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("配置文件缺少父目录"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600))?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 impl Drop for Server {
     fn drop(&mut self) {

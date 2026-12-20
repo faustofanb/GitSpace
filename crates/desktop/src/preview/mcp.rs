@@ -441,6 +441,30 @@ impl WorkspacePreview {
                     })),
             )
             .child(
+                Button::new(("sync-mcp", i))
+                    .small()
+                    .outline()
+                    .label("同步客户端")
+                    .tooltip("将本次临时 MCP 凭据写入本机 Antigravity / Claude Code / Codex 配置")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(s) = v.servers.get(i).filter(|s| {
+                            s.scope().workspace == key && s.scope().checkout == checkout
+                        }) {
+                            match s.sync_client_configs() {
+                                Ok(list) => {
+                                    v.error = None;
+                                    v.receipt = Some(format!(
+                                        "已同步 MCP 配置至：{}（在客户端重载或重连即可生效）",
+                                        list.join("、")
+                                    ));
+                                }
+                                Err(e) => v.error = Some(format!("同步 MCP 配置失败 · {e}")),
+                            }
+                            cx.notify()
+                        }
+                    })),
+            )
+            .child(
                 Button::new(("close", i))
                     .small()
                     .ghost()
