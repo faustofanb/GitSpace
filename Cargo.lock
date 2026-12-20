@@ -1905,7 +1905,7 @@ checksum = "1033caf0b349c518623b5396bfb2cf0bddf44f0306d543a250e5743297aafd10"
 
 [[package]]
 name = "gitspace-application"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "gitspace-domain",
  "serde",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "gitspace-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "gitspace-application",
  "gitspace-domain",
@@ -1926,7 +1926,7 @@ dependencies = [
 
 [[package]]
 name = "gitspace-domain"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "icu_normalizer",
  "markdown",
@@ -1939,14 +1939,14 @@ dependencies = [
 
 [[package]]
 name = "gitspace-git"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "gitspace-domain",
 ]
 
 [[package]]
 name = "gitspace-workspace"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "dirs 6.0.0",
  "gitspace-application",
