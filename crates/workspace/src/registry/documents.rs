@@ -10,7 +10,7 @@ use super::{
     LocalRegistry, Registry, WorkspaceRef, private_directory, read_json, read_regular,
     require_directory, write_json,
 };
-use crate::identity;
+use crate::{CancelToken, identity};
 use gitspace_application::{
     documents::{DocumentStore, Library, Page, SaveError, Sources, WritePlan},
     policy::Fingerprint,
@@ -21,11 +21,12 @@ use gitspace_domain::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::Arc,
+    time::UNIX_EPOCH,
 };
 use uuid::Uuid;
 pub use watch::DocumentWatch;
@@ -457,6 +458,51 @@ fn missing(path: &Path) -> io::Result<()> {
     }
 }
 
+/// 文件元数据轻量指纹，用于在全量扫描时零读取复用未改动文档。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    size: u64,
+    modified_ns: i128,
+    inode: u64,
+}
+
+impl FileStamp {
+    /// 从普通文件元数据提取字节数、修改时间戳与 Unix inode。
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .map(|t| match t.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_nanos() as i128,
+                Err(e) => -(e.duration().as_nanos() as i128),
+            })
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        #[cfg(not(unix))]
+        let inode = 0;
+        Self {
+            size: meta.len(),
+            modified_ns,
+            inode,
+        }
+    }
+}
+
+/// 读取首部最多 8 KiB 检测是否含 NUL 字节，快速跳过伪装为 `.md` 的二进制文件。
+fn is_probably_binary(head: &[u8]) -> bool {
+    head.contains(&0)
+}
+
+/// 文档读取结果，区分超大/二进制快跳与正常 UTF-8 原文。
+enum RawRead {
+    Text(Arc<str>),
+    SkippedLargeOrBinary,
+}
+
 /// 不可变本区投影。缓存异常时原文仍可查看与搜索。
 #[derive(Clone, Debug)]
 pub struct Shelf {
@@ -464,6 +510,11 @@ pub struct Shelf {
     pub library: Library,
     /// 缓存未能发布的原因。原文保存与缓存更新分别报告。
     pub warning: Option<String>,
+    /// 本次索引因超过 4 MiB 上限或包含二进制内容而快速跳过的文件数。
+    pub skipped_large: usize,
+    /// 本次刷新通过元数据指纹直接复用内存解析结果的文档数。
+    pub reused_cached: usize,
+    pub(crate) stamps: BTreeMap<PathBuf, FileStamp>,
     sources: Sources,
     revision: Fingerprint,
 }
@@ -566,20 +617,58 @@ impl LocalVault {
         Ok(self.root().join(relative))
     }
 
-    /// 原文读取不依赖缓存。拒绝跨目录硬链接和不可无损表示的文件。
-    fn raw(&self, path: &Path) -> io::Result<Arc<str>> {
+    /// 安全校验文件路径与硬链接边界，并按需跳过超大/二进制文件（供大库按需索引复用）。
+    fn raw_checked(&self, path: &Path, skip_large_or_binary: bool) -> io::Result<(RawRead, FileStamp)> {
         let file = self.location(path, false)?;
+        let meta = file.symlink_metadata()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if file.symlink_metadata()?.nlink() != 1 {
+            if meta.nlink() != 1 {
                 return Err(io::Error::other("文档有额外硬链接，已停止读取"));
             }
         }
-        let bytes = read_regular(&file, LIMIT)?;
-        String::from_utf8(bytes)
+        if !meta.is_file() {
+            return Err(io::Error::other("目标不是普通文件"));
+        }
+        let stamp = FileStamp::from_meta(&meta);
+        if skip_large_or_binary && meta.len() > LIMIT {
+            return Ok((RawRead::SkippedLargeOrBinary, stamp));
+        }
+        let mut reader = File::open(&file)?.take(LIMIT + 1);
+        let mut head = [0u8; 8192];
+        let mut head_len = 0usize;
+        while head_len < head.len() {
+            let n = reader.read(&mut head[head_len..])?;
+            if n == 0 {
+                break;
+            }
+            head_len += n;
+        }
+        if skip_large_or_binary && is_probably_binary(&head[..head_len]) {
+            return Ok((RawRead::SkippedLargeOrBinary, stamp));
+        }
+        let mut bytes = Vec::with_capacity(head_len.min(meta.len() as usize));
+        bytes.extend_from_slice(&head[..head_len]);
+        reader.read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            if skip_large_or_binary {
+                return Ok((RawRead::SkippedLargeOrBinary, stamp));
+            }
+            return Err(io::Error::other("文件超过 4 MiB 上限"));
+        }
+        let text = String::from_utf8(bytes)
             .map(Arc::from)
-            .map_err(|_| io::Error::other("文档不是 UTF-8，请在外部核对原文"))
+            .map_err(|_| io::Error::other("文档不是 UTF-8，请在外部核对原文"))?;
+        Ok((RawRead::Text(text), stamp))
+    }
+
+    /// 原文读取不依赖缓存。拒绝跨目录硬链接和不可无损表示的文件。
+    fn raw(&self, path: &Path) -> io::Result<Arc<str>> {
+        match self.raw_checked(path, false)?.0 {
+            RawRead::Text(text) => Ok(text),
+            RawRead::SkippedLargeOrBinary => Err(io::Error::other("文件超过 4 MiB 上限")),
+        }
     }
 
     /// 诊断通道独立于索引和版本支持。无法确认归属时只提供路径，交由外部编辑器检查。
@@ -769,7 +858,12 @@ impl LocalVault {
                     return Err(io::Error::other("文档库内检测到符号链接，已停止索引"));
                 }
                 if ty.is_dir() {
-                    if path.components().count() <= 32 {
+                    let name = entry.file_name();
+                    let excluded = name.to_str().is_some_and(|n| {
+                        self.layout().is_excluded_dir(n)
+                            || PROJECT_SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(n))
+                    });
+                    if !excluded && path.components().count() <= 32 {
                         dirs.push(path);
                     }
                 } else if ty.is_file() && self.layout().kind(&path).is_some() {
@@ -787,72 +881,190 @@ impl LocalVault {
         previous: Option<&Shelf>,
         changed: Option<&BTreeSet<PathBuf>>,
     ) -> io::Result<Sources> {
+        Ok(self
+            .collect_cancellable(previous, changed, &CancelToken::new())?
+            .0)
+    }
+
+    /// 可取消的文档收集：每 64 个文件检查取消令牌，基于文件元数据指纹零读取复用未改文档，并快速跳过超大或二进制文件。
+    pub(crate) fn collect_cancellable(
+        &self,
+        previous: Option<&Shelf>,
+        changed: Option<&BTreeSet<PathBuf>>,
+        cancel: &CancelToken,
+    ) -> io::Result<(Sources, BTreeMap<PathBuf, FileStamp>, usize, usize)> {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
+        }
         self.check()?;
         let mut sources = Sources::new();
+        let mut stamps = BTreeMap::new();
+        let mut skipped_large = 0usize;
+        let mut reused_cached = 0usize;
         let paths = if let (Some(old), Some(paths)) = (previous, changed) {
             sources = old.sources.clone();
+            stamps = old.stamps.clone();
             paths.clone()
         } else {
             self.paths()?
         };
-        for path in paths {
+        for (idx, path) in paths.into_iter().enumerate() {
+            if idx.is_multiple_of(64) && cancel.is_cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
+            }
             let project = is_project_path(&path);
-            let raw = match self.raw(&path) {
+            let located = self.location(&path, false);
+            let meta = located.and_then(|f| f.symlink_metadata());
+            let stamp = match meta {
                 Err(_) if project => {
                     sources.remove(&path);
+                    stamps.remove(&path);
                     continue;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound && changed.is_some() => {
                     sources.remove(&path);
+                    stamps.remove(&path);
                     continue;
                 }
-                Ok(text) => text,
+                Ok(ref m) if m.is_file() => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if m.nlink() != 1 {
+                            if project {
+                                sources.remove(&path);
+                                stamps.remove(&path);
+                            } else {
+                                sources.insert(path.clone(), Err("文档有额外硬链接，已停止读取".into()));
+                                stamps.remove(&path);
+                            }
+                            continue;
+                        }
+                    }
+                    FileStamp::from_meta(m)
+                }
+                Ok(_) => {
+                    if project {
+                        sources.remove(&path);
+                    } else {
+                        sources.insert(path.clone(), Err("目标不是普通文件".into()));
+                    }
+                    stamps.remove(&path);
+                    continue;
+                }
                 Err(e) => {
-                    sources.insert(path, Err(e.to_string()));
+                    sources.insert(path.clone(), Err(e.to_string()));
+                    stamps.remove(&path);
+                    continue;
+                }
+            };
+            // 元数据未变且上一版已成功解析时，直接复用 Arc<Page>，零磁盘内容读取。
+            if let Some(old) = previous
+                && old.stamps.get(&path) == Some(&stamp)
+                && let Some(Ok(page)) = old.sources.get(&path)
+            {
+                sources.insert(path.clone(), Ok(page.clone()));
+                stamps.insert(path, stamp);
+                reused_cached += 1;
+                continue;
+            }
+            if stamp.size > LIMIT {
+                skipped_large += 1;
+                sources.remove(&path);
+                stamps.remove(&path);
+                continue;
+            }
+            let (raw, actual_stamp) = match self.raw_checked(&path, true) {
+                Ok((RawRead::SkippedLargeOrBinary, _)) => {
+                    skipped_large += 1;
+                    sources.remove(&path);
+                    stamps.remove(&path);
+                    continue;
+                }
+                Ok((RawRead::Text(text), s)) => (text, s),
+                Err(_) if project => {
+                    sources.remove(&path);
+                    stamps.remove(&path);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound && changed.is_some() => {
+                    sources.remove(&path);
+                    stamps.remove(&path);
+                    continue;
+                }
+                Err(e) => {
+                    sources.insert(path.clone(), Err(e.to_string()));
+                    stamps.remove(&path);
                     continue;
                 }
             };
             let parsed = match previous.and_then(|old| old.sources.get(&path)) {
-                Some(Ok(page)) if raw == page.raw => Ok(page.clone()),
+                Some(Ok(page)) if raw == page.raw => {
+                    reused_cached += 1;
+                    Ok(page.clone())
+                }
                 _ => Page::parse(self.workspace(), self.layout(), path.clone(), raw).map(Arc::new),
             };
             if project && parsed.is_err() {
                 sources.remove(&path);
+                stamps.remove(&path);
                 continue;
             }
+            stamps.insert(path.clone(), actual_stamp);
             sources.insert(path, parsed);
         }
         self.check()?;
-        Ok(sources)
+        Ok((sources, stamps, skipped_large, reused_cached))
     }
 
     /// 核对全部文件。强制重建只替换验证通过的临时索引。
     pub fn refresh(&self, old: Option<&Shelf>, rebuild: bool) -> io::Result<Shelf> {
-        self.update(old, None, rebuild)
+        self.update_cancellable(old, None, rebuild, &CancelToken::new())
     }
 
-    /// 扫描和索引发布共用工作区锁。离线或登记漂移直接失败，调用方保留旧界面。
-    fn update(
+    /// 可取消的全量文档核对，支持超大/二进制快跳与元数据指纹复用。
+    pub fn refresh_cancellable(
+        &self,
+        old: Option<&Shelf>,
+        rebuild: bool,
+        cancel: &CancelToken,
+    ) -> io::Result<Shelf> {
+        self.update_cancellable(old, None, rebuild, cancel)
+    }
+
+    /// 可取消的文档扫描与索引发布实现。
+    fn update_cancellable(
         &self,
         old: Option<&Shelf>,
         paths: Option<&BTreeSet<PathBuf>>,
         rebuild: bool,
+        cancel: &CancelToken,
     ) -> io::Result<Shelf> {
         if old.is_some_and(|s| s.library.workspace != self.workspace()) {
             return Err(io::Error::other("不允许跨区增量更新"));
         }
         let _lock = self.registry.lock_registry()?;
-        let sources = self.collect(old, paths)?;
+        let (sources, stamps, skipped_large, reused_cached) =
+            self.collect_cancellable(old, paths, cancel)?;
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
+        }
         let library = Library::assemble(self.workspace(), &sources);
         let revision = library.fingerprint()?;
         let mut shelf = Shelf {
             library,
             sources,
+            stamps,
+            skipped_large,
+            reused_cached,
             revision,
             warning: None,
         };
         if shelf.library.issues.is_empty() {
-            if let Err(error) = self.project(&shelf, rebuild) {
+            if let Err(error) = self.project_cancellable(&shelf, rebuild, cancel) {
+                if error.kind() == io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
                 shelf.warning = Some(format!("索引未更新，改用原文查询 · {error}"));
             }
         } else {

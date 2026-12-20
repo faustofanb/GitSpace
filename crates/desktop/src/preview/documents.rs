@@ -816,10 +816,10 @@ impl WorkspacePreview {
             "核对文档"
         };
         let dedup = Some(format!("{full}:{rebuild}"));
-        self.run_read(Lane::Documents, message, dedup, window, cx, move |_, _| {
+        self.run_read(Lane::Documents, message, dedup, window, cx, move |_, cancel| {
             let result = match watch {
-                Some(watch) if !rebuild => watch.refresh(&shelf, full),
-                _ => vault.refresh(Some(&shelf), rebuild),
+                Some(watch) if !rebuild => watch.refresh_cancellable(&shelf, full, &cancel),
+                _ => vault.refresh_cancellable(Some(&shelf), rebuild, &cancel),
             };
             Ok(Response::Updated(result.map(Arc::new), None).outcome())
         });

@@ -1,6 +1,6 @@
 //! 可丢弃的单区 SQLite 查询投影。缓存只接收已校验过的本区记录。
 
-use super::{DocumentStore, File, LocalVault, Path, PathBuf, Shelf, io};
+use super::{CancelToken, DocumentStore, File, LocalVault, Path, PathBuf, Shelf, io};
 use gitspace_application::documents::Library;
 use rusqlite::{Connection, OpenFlags, params};
 use std::collections::BTreeMap;
@@ -32,7 +32,9 @@ fn open(path: &Path, read: bool) -> io::Result<Connection> {
         path,
         mode | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     ))?;
-    sql(conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;"))?;
+    sql(conn.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-16000;",
+    ))?;
     Ok(conn)
 }
 
@@ -108,8 +110,13 @@ impl LocalVault {
         self.data().join("documents-index.sqlite3")
     }
 
-    /// 增量对账先删除旧路径，再插入新路径。同一 ID 改名不生成第二条记录。
-    fn sync_index(&self, db: &mut Connection, shelf: &Shelf) -> io::Result<()> {
+    /// 增量对账先删除旧路径，再插入新路径。支持取消令牌与预编译语句缓存，取消时事务自动回滚。
+    fn sync_index_cancellable(
+        &self,
+        db: &mut Connection,
+        shelf: &Shelf,
+        cancel: &CancelToken,
+    ) -> io::Result<()> {
         let key = self.workspace().0.to_string();
         let tx = sql(db.transaction())?;
         let current = revision(&tx, &key)?;
@@ -119,49 +126,66 @@ impl LocalVault {
         let old = records(&tx)?;
         let pages = &shelf.library.pages;
         let mut unchanged = std::collections::BTreeSet::new();
-        for (id, (path, digest)) in &old {
-            if pages
-                .get(id)
-                .is_some_and(|p| p.path == Path::new(path) && p.version.0 == *digest)
-            {
-                unchanged.insert(id);
-                continue;
-            }
-            sql(tx.execute(
+        {
+            let mut ins_tomb = sql(tx.prepare_cached(
                 "INSERT OR REPLACE INTO tombstones VALUES (?1,?2,?3)",
-                params![path, id, digest],
             ))?;
-            sql(tx.execute(
+            let mut del_fts = sql(tx.prepare_cached(
                 "DELETE FROM contents WHERE rowid=(SELECT rowid FROM docs WHERE id=?1)",
-                [id],
             ))?;
-            sql(tx.execute("DELETE FROM docs WHERE id=?1", [id]))?;
-        }
-        for (id, page) in pages {
-            if unchanged.contains(id) {
-                continue;
+            let mut del_doc = sql(tx.prepare_cached("DELETE FROM docs WHERE id=?1"))?;
+            for (idx, (id, (path, digest))) in old.iter().enumerate() {
+                if idx.is_multiple_of(256) && cancel.is_cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
+                }
+                if pages
+                    .get(id)
+                    .is_some_and(|p| p.path == Path::new(path) && p.version.0 == *digest)
+                {
+                    unchanged.insert(id);
+                    continue;
+                }
+                sql(ins_tomb.execute(params![path, id, digest]))?;
+                sql(del_fts.execute([id]))?;
+                sql(del_doc.execute([id]))?;
             }
-            let path = page
-                .path
-                .to_str()
-                .ok_or_else(|| io::Error::other("路径无法表示"))?;
-            sql(tx.execute(
-                "INSERT INTO docs VALUES (?1,?2,?3,?4)",
-                params![id, path, page.version.0, page.document.title],
-            ))?;
-            sql(tx.execute(
-                "INSERT INTO contents(rowid,id,text) VALUES (?1,?2,?3)",
-                params![tx.last_insert_rowid(), id, page.raw.to_lowercase()],
-            ))?;
-            sql(tx.execute("DELETE FROM tombstones WHERE path=?1", [path]))?;
+        }
+        {
+            let mut ins_doc = sql(tx.prepare_cached("INSERT INTO docs VALUES (?1,?2,?3,?4)"))?;
+            let mut ins_fts = sql(
+                tx.prepare_cached("INSERT INTO contents(rowid,id,text) VALUES (?1,?2,?3)"),
+            )?;
+            let mut del_tomb = sql(tx.prepare_cached("DELETE FROM tombstones WHERE path=?1"))?;
+            for (idx, (id, page)) in pages.iter().enumerate() {
+                if idx.is_multiple_of(256) && cancel.is_cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
+                }
+                if unchanged.contains(id) {
+                    continue;
+                }
+                let path = page
+                    .path
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("路径无法表示"))?;
+                sql(ins_doc.execute(params![id, path, page.version.0, page.document.title]))?;
+                sql(ins_fts.execute(params![
+                    tx.last_insert_rowid(),
+                    id,
+                    page.raw.to_lowercase()
+                ]))?;
+                sql(del_tomb.execute([path]))?;
+            }
         }
         // 标题或路径的修改会改变其他文档双链的解析，始终以新关系集合为准。
         sql(tx.execute("DELETE FROM edges", []))?;
-        for e in &shelf.library.edges {
-            sql(tx.execute(
-                "INSERT INTO edges VALUES (?1,?2,?3)",
-                params![e.from, e.to, format!("{:?}", e.kind)],
-            ))?;
+        {
+            let mut ins_edge = sql(tx.prepare_cached("INSERT INTO edges VALUES (?1,?2,?3)"))?;
+            for (idx, e) in shelf.library.edges.iter().enumerate() {
+                if idx.is_multiple_of(256) && cancel.is_cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
+                }
+                sql(ins_edge.execute(params![e.from, e.to, format!("{:?}", e.kind)]))?;
+            }
         }
         sql(tx.execute("UPDATE scope SET digest=?1", [&shelf.revision.0]))?;
         verify(&tx, &shelf.library)?;
@@ -169,14 +193,21 @@ impl LocalVault {
         sql(tx.commit())
     }
 
-    /// 全量重建使用同目录临时新库。只有再次核实磁盘记录及绑定后才切换。
-    pub(super) fn project(&self, shelf: &Shelf, rebuild: bool) -> io::Result<()> {
+    /// 全量重建使用同目录临时新库。支持取消令牌，只有再次核实磁盘记录及绑定后才切换。
+    pub(super) fn project_cancellable(
+        &self,
+        shelf: &Shelf,
+        rebuild: bool,
+        cancel: &CancelToken,
+    ) -> io::Result<()> {
         let path = self.cache_path();
         match path.symlink_metadata() {
             Ok(meta) if !meta.is_file() => {
                 return Err(io::Error::other("请核对索引路径，不能替换链接或目录"));
             }
-            Ok(_) if !rebuild => return self.sync_index(&mut open(&path, false)?, shelf),
+            Ok(_) if !rebuild => {
+                return self.sync_index_cancellable(&mut open(&path, false)?, shelf, cancel);
+            }
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
@@ -184,13 +215,17 @@ impl LocalVault {
         {
             let mut db = open(pending.path(), false)?;
             initialize(&db, &self.workspace().0.to_string())?;
-            self.sync_index(&mut db, shelf)?;
+            self.sync_index_cancellable(&mut db, shelf, cancel)?;
             sql(db.execute(
                 "INSERT INTO contents(contents) VALUES('integrity-check')",
                 [],
             ))?;
         }
-        let verified = Library::assemble(self.workspace(), &self.collect(Some(shelf), None)?);
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
+        }
+        let (sources, _, _, _) = self.collect_cancellable(Some(shelf), None, cancel)?;
+        let verified = Library::assemble(self.workspace(), &sources);
         if !verified.issues.is_empty() || verified.fingerprint()? != shelf.revision {
             return Err(io::Error::other("重建期间原文已变化，请重新核对"));
         }
