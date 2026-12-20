@@ -549,6 +549,35 @@ impl Document {
         frontmatter::replace(source, layout.field(key), value)
     }
 
+    /// 写入或更新顶层状态属性；若现有 frontmatter 缺少该键则追加，无 frontmatter 时补齐最小头。
+    pub fn upsert_state(source: &str, layout: &Layout, value: &str) -> Result<String, String> {
+        if value.trim().is_empty() || value.chars().any(char::is_control) || !valid_id(value) {
+            return Err("状态不能为空或包含非法字符".into());
+        }
+        let key = layout.field("state");
+        if let Ok((yaml, _)) = frontmatter::split(source) {
+            let props = frontmatter::properties(yaml)?;
+            if props.contains_key(key) {
+                frontmatter::replace(source, key, value)
+            } else {
+                work::append_fields(
+                    source,
+                    layout,
+                    &[("state", serde_json::Value::String(value.into()))],
+                )
+            }
+        } else {
+            let eol = if source.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let bom_len = source.len() - source.trim_start_matches('\u{feff}').len();
+            let (bom, rest) = source.split_at(bom_len);
+            Ok(format!("{bom}---{eol}{key}: {value}{eol}---{eol}{rest}"))
+        }
+    }
+
     /// 编辑正文时沿用原文的换行格式，混合换行的全文编辑交回编辑器处理。
     pub fn edit(source: &str, layout: &Layout, changes: &Changes) -> Result<String, String> {
         let mut output = match &changes.title {

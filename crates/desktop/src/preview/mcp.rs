@@ -408,7 +408,90 @@ impl WorkspacePreview {
                             ),
                     ),
             );
-        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
+        let ws_card = h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .px_3()
+            .py_2()
+            .gap_3()
+            .items_center()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.28))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(shell::title("工作区级常驻 MCP"))
+                            .child(shell::badge(
+                                "常驻工作区模式 · 12 个工具",
+                                shell::Tone::Primary,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("支持 AI 客户端直接通过 GitSpace 管理需求、状态流转、知识文档与隔离工作树（含全量审计，不开放自动提交/推送）。"),
+                    ),
+            )
+            .child(
+                Button::new("copy-ws-mcp")
+                    .small()
+                    .outline()
+                    .icon(shell::icon("copy").size(px(12.)))
+                    .label("复制常驻配置")
+                    .tooltip("复制 --mcp-workspace 模式配置 JSON（无需临时令牌）")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        match gitspace_workspace::mcp::workspace_mcp_config() {
+                            Ok(cfg) => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(cfg));
+                                v.error = None;
+                                v.receipt = Some(
+                                    "已复制工作区级常驻 MCP 配置，粘贴到客户端即可接入".into(),
+                                );
+                            }
+                            Err(e) => v.error = Some(format!("生成常驻 MCP 配置失败 · {e}")),
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("sync-ws-mcp")
+                    .small()
+                    .primary()
+                    .icon(shell::icon("terminal").size(px(12.)))
+                    .label("一键接入客户端")
+                    .tooltip("将 --mcp-workspace 常驻配置写入本机 Antigravity / Claude Code / Codex")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        match gitspace_workspace::mcp::sync_workspace_client_configs() {
+                            Ok(list) => {
+                                v.error = None;
+                                v.receipt = Some(format!(
+                                    "已将工作区级常驻 MCP 写入：{}（重载客户端即可生效）",
+                                    list.join("、")
+                                ));
+                            }
+                            Err(e) => v.error = Some(format!("接入客户端失败 · {e}")),
+                        }
+                        cx.notify();
+                    })),
+            );
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap_2()
+            .child(ws_card)
+            .child(shell::panel(cx).flex_1().w_full().child(group))
+            .into_any_element()
     }
 }
 

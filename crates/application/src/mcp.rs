@@ -1,6 +1,7 @@
 //! 仅处理本地 MCP 的协议和上下文。连接身份、策略上限由服务端交给本会话。
 pub mod approval;
 pub mod index;
+pub mod workspace;
 use crate::{invalid, policy::Fingerprint};
 use gitspace_domain::WorkspaceKey;
 use serde::Serialize;

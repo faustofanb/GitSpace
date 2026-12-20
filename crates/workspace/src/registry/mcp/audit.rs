@@ -149,6 +149,41 @@ pub(super) fn summary(response: &Value) -> &str {
         .filter(|s| s.len() <= 48 && s.bytes().all(|c| c.is_ascii_uppercase() || c == b'_'))
         .unwrap_or("denied")
 }
+
+/// 记录工作区级常驻 MCP 调用审计（不要求目标工作区是桌面当前活动区，绝不落盘正文或密钥）。
+pub(super) fn record_workspace_event(
+    db: &LocalRegistry,
+    key: WorkspaceKey,
+    client: Uuid,
+    command: &str,
+    state: &str,
+    millis: u128,
+) -> io::Result<()> {
+    let dir = db.folder(key);
+    require_directory(&dir)?;
+    let _lock = LocalRegistry::exclusive(&dir.join("mcp-audit.lock"))?;
+    let mut events: Vec<Event> = match read_json(&dir.join("mcp-audit.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+        r => r?,
+    };
+    events.retain(Event::retain);
+    events.insert(
+        0,
+        Event {
+            at: SystemTime::now(),
+            days: 30,
+            scope: Fingerprint::of(&key)?,
+            operation: Uuid::new_v4(),
+            client,
+            source: "mcp-workspace".into(),
+            command: command.to_owned(),
+            state: state.to_owned(),
+            millis,
+        },
+    );
+    events.truncate(512);
+    write_json(&dir.join("mcp-audit.json"), &events, true)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

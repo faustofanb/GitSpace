@@ -458,6 +458,115 @@ fn update_codex_toml_mcp(
     write_private_atomic(path, out.as_bytes())
 }
 
+/// 生成工作区级常驻 MCP 客户端配置 JSON（无需临时令牌）。
+pub fn workspace_mcp_config() -> io::Result<String> {
+    let exe = std::env::current_exe()?
+        .to_str()
+        .ok_or_else(denied)?
+        .to_owned();
+    Ok(json!({
+        "mcpServers": {
+            "gitspace": {
+                "command": exe,
+                "args": ["--mcp-workspace"]
+            }
+        }
+    })
+    .to_string())
+}
+
+/// 将常驻工作区级 MCP 配置一键写入本机已存在的 Antigravity / Claude Code / Codex 配置。
+/// 仅替换 `gitspace` 条目，保留其他所有 MCP 服务与设置，原子写入并保持 Unix `0600` 权限。
+pub fn sync_workspace_client_configs() -> io::Result<Vec<String>> {
+    let exe = std::env::current_exe()?
+        .to_str()
+        .ok_or_else(denied)?
+        .to_owned();
+    let home = dirs::home_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位用户主目录"))?;
+    let mut updated = Vec::new();
+
+    // 1. Antigravity (~/.gemini/config/mcp_config.json)
+    let agy_path = home.join(".gemini/config/mcp_config.json");
+    if agy_path.is_file() {
+        let entry = json!({
+            "command": exe,
+            "args": ["--mcp-workspace"]
+        });
+        update_json_mcp_server(&agy_path, entry)?;
+        updated.push("Antigravity".to_owned());
+    }
+
+    // 2. Claude Code (~/.claude.json)
+    let claude_path = home.join(".claude.json");
+    if claude_path.is_file() {
+        let entry = json!({
+            "type": "stdio",
+            "command": exe,
+            "args": ["--mcp-workspace"]
+        });
+        update_json_mcp_server(&claude_path, entry)?;
+        updated.push("Claude Code".to_owned());
+    }
+
+    // 3. Codex (~/.codex/config.toml)
+    let codex_path = home.join(".codex/config.toml");
+    if codex_path.is_file() {
+        update_codex_toml_workspace_mcp(&codex_path, &exe)?;
+        updated.push("Codex".to_owned());
+    }
+
+    if updated.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "未发现 Antigravity / Claude Code / Codex 配置文件，请使用「复制常驻配置」",
+        ));
+    }
+    Ok(updated)
+}
+
+/// 安全替换或追加 Codex `config.toml` 中的 `[mcp_servers.gitspace]` 为常驻工作区模式（移除旧 env 令牌段）。
+fn update_codex_toml_workspace_mcp(path: &std::path::Path, exe: &str) -> io::Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let block = format!(
+        "[mcp_servers.gitspace]\ncommand = {}\nargs = [\"--mcp-workspace\"]\n",
+        toml_quote(exe),
+    );
+    let mut kept = Vec::new();
+    let mut skipping = false;
+    let mut replaced = false;
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
+            if header == "mcp_servers.gitspace" || header == "mcp_servers.gitspace.env" {
+                if !replaced {
+                    kept.push(block.clone());
+                    kept.push("\n".to_owned());
+                    replaced = true;
+                }
+                skipping = true;
+                continue;
+            }
+            skipping = false;
+        }
+        if !skipping {
+            kept.push(line.to_owned());
+        }
+    }
+    let mut out = kept.concat();
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&block);
+    }
+    write_private_atomic(path, out.as_bytes())
+}
+
 /// 同目录临时文件原子写入并设置 Unix `0600` 权限。
 fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path
