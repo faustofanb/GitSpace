@@ -11,7 +11,7 @@ use gitspace_domain::{
 };
 use std::{
     io::{self, Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -236,14 +236,47 @@ fn todo(raw: &str, order: &[Oid]) -> io::Result<String> {
         .collect();
     todo_plan(raw, &plan)
 }
-/// 仅 Git 调起。原地打开本次变基的独占清单，拒绝重定向和硬链接。
+/// 解析主仓 `.git/` 目录或关联工作树 `.git` 文件中的真实 `gitdir`（拒绝符号链接 `.git`）。
+fn resolve_git_dir(root: &Path) -> io::Result<PathBuf> {
+    let dot = root.join(".git");
+    let meta = dot.symlink_metadata()?;
+    if meta.file_type().is_symlink() {
+        return Err(denied());
+    }
+    if meta.is_dir() {
+        return dot.canonicalize();
+    }
+    if !meta.is_file() || meta.len() > 4096 {
+        return Err(denied());
+    }
+    let raw = std::fs::read_to_string(&dot)?;
+    let first = raw.lines().next().unwrap_or("").trim_end_matches('\r');
+    let target = first.strip_prefix("gitdir:").map(str::trim).unwrap_or("");
+    if target.is_empty() || target.chars().any(char::is_control) {
+        return Err(denied());
+    }
+    let candidate = Path::new(target);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let canonical = resolved.canonicalize()?;
+    if !canonical.is_dir() {
+        return Err(denied());
+    }
+    Ok(canonical)
+}
+
+/// 仅 Git 调起。原地打开本次变基的独占清单，支持主仓与关联工作树，拒绝重定向和硬链接。
 pub fn sequence_editor(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let root = std::env::current_dir()?;
-    let allowed = root.join(".git/rebase-merge/git-rebase-todo");
+    let git_dir = resolve_git_dir(&root)?;
+    let allowed = git_dir.join("rebase-merge/git-rebase-todo");
     if path.canonicalize()? != allowed
         || !allowed.symlink_metadata()?.is_file()
-        || !root.join(".git/rebase-merge/orig-head").is_file()
+        || !git_dir.join("rebase-merge/orig-head").is_file()
     {
         return Err(denied());
     }
@@ -479,5 +512,56 @@ mod tests {
         assert!(line.starts_with("pick bbbbb"));
         assert!(todo("pick aaaaaaa a\nexec invalid\n", &order).is_err());
         Ok(())
+    }
+
+    /// 验证 `resolve_git_dir` 支持主仓目录与关联工作树指针文件，并拒绝符号链接 `.git`。
+    #[test]
+    fn resolve_git_dir_handles_primary_linked_and_rejects_symlink() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-gitdir-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            // 1. 主仓 `.git/` 目录
+            let primary = base.join("primary");
+            std::fs::create_dir_all(primary.join(".git"))?;
+            assert_eq!(resolve_git_dir(&primary)?, primary.join(".git").canonicalize()?);
+
+            // 2. 关联工作树 `.git` 文件（相对路径与绝对路径）
+            let common_wt = primary.join(".git/worktrees/wt1");
+            std::fs::create_dir_all(&common_wt)?;
+            let linked_abs = base.join("linked-abs");
+            std::fs::create_dir_all(&linked_abs)?;
+            std::fs::write(
+                linked_abs.join(".git"),
+                format!("gitdir: {}\n", common_wt.display()),
+            )?;
+            assert_eq!(resolve_git_dir(&linked_abs)?, common_wt.canonicalize()?);
+
+            let linked_rel = base.join("linked-rel");
+            std::fs::create_dir_all(&linked_rel)?;
+            std::fs::write(
+                linked_rel.join(".git"),
+                "gitdir: ../primary/.git/worktrees/wt1\n",
+            )?;
+            assert_eq!(resolve_git_dir(&linked_rel)?, common_wt.canonicalize()?);
+
+            // 3. 符号链接 `.git` 必须被拒绝
+            #[cfg(unix)]
+            {
+                let linked_sym = base.join("linked-sym");
+                std::fs::create_dir_all(&linked_sym)?;
+                std::os::unix::fs::symlink(primary.join(".git"), linked_sym.join(".git"))?;
+                assert!(resolve_git_dir(&linked_sym).is_err());
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
     }
 }
