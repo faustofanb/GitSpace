@@ -70,3 +70,74 @@ fn detects_cycles_but_allows_related_links() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// 项目文档支持 `[[docs/xx]]` 与唯一短名双向链接，歧义短名不误连，且写入用例强制只读。
+#[test]
+fn resolves_project_wiki_links_and_blocks_writes() -> Result<(), String> {
+    struct NoopStore(WorkspaceKey, Layout);
+    impl DocumentStore for NoopStore {
+        fn workspace(&self) -> WorkspaceKey {
+            self.0
+        }
+        fn layout(&self) -> &Layout {
+            &self.1
+        }
+        fn year(&self) -> i16 {
+            2026
+        }
+        fn publish_document(&self, _plan: WritePlan) -> Result<(), SaveError> {
+            Err(invalid("不应触发持久化").into())
+        }
+    }
+
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let arch = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("@project/docs/02-架构与交互设计.md"),
+        "# 架构与交互设计\n\n正文\n".into(),
+    )?);
+    assert_eq!(arch.wiki(), "[[docs/02-架构与交互设计|架构与交互设计]]");
+    let dup1 = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("@project/backend/README.md"),
+        "# backend\n".into(),
+    )?);
+    let dup2 = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("@project/web/README.md"),
+        "# web\n".into(),
+    )?);
+    let note = page(key, "NOTE", "[[02-架构与交互设计]] [[docs/02-架构与交互设计]] [[README]]")?;
+
+    let sources = Sources::from([
+        (arch.path.clone(), Ok(arch.clone())),
+        (dup1.path.clone(), Ok(dup1)),
+        (dup2.path.clone(), Ok(dup2)),
+        (note.path.clone(), Ok(note.clone())),
+    ]);
+    let library = Library::assemble(key, &sources);
+    assert!(library.issues.is_empty());
+    assert_eq!(
+        library.links(&note.document.key, false),
+        [arch.document.key.id.clone()].into()
+    );
+    assert_eq!(
+        library.links(&arch.document.key, true),
+        ["NOTE".into()].into()
+    );
+
+    let store = NoopStore(key, layout);
+    assert!(matches!(
+        save_document(&store, arch.clone(), &Changes::default()),
+        Err(SaveError::Refused(_))
+    ));
+    assert!(matches!(
+        save_raw(&store, arch, "# 尝试修改\n".into()),
+        Err(SaveError::Refused(_))
+    ));
+    Ok(())
+}

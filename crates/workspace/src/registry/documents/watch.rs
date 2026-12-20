@@ -1,6 +1,6 @@
 //! 文件事件只标记本区路径。后台合并刷新，不在通知回调中读写文件或索引。
 
-use super::{Arc, BTreeSet, LocalVault, PathBuf, Shelf, io};
+use super::{Arc, BTreeSet, Kind, LocalVault, PROJECT_PREFIX, PathBuf, Shelf, fs, io};
 use gitspace_application::documents::DocumentStore;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::sync::Mutex;
@@ -48,12 +48,14 @@ impl DocumentWatch {
 }
 
 impl LocalVault {
-    /// 只监听本次已确认的新根，忽略读取事件，不跟随目录软链。
+    /// 监听已确认文档根，并尽力监听工作区顶层 Markdown 与通用项目文档目录（失败不降级主监听）。
     pub fn watch(&self) -> io::Result<DocumentWatch> {
         self.check()?;
         let pending = Arc::new(Mutex::new(Changes::default()));
         let events = pending.clone();
         let root = self.root().to_path_buf();
+        let ws_root = self.workspace_root().to_path_buf();
+        let ws_root_for_cb = ws_root.clone();
         let layout = self.layout().clone();
         let callback = move |event: notify::Result<Event>| {
             let Ok(mut changes) = events.lock() else {
@@ -73,21 +75,33 @@ impl LocalVault {
                 if changes.rescan {
                     break;
                 }
-                let Ok(relative) = path.strip_prefix(&root) else {
+                if let Ok(relative) = path.strip_prefix(&root) {
+                    if relative
+                        .file_name()
+                        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
+                    {
+                        continue;
+                    }
+                    if layout.kind(relative).is_some() && changes.paths.len() < 1024 {
+                        changes.paths.insert(relative.to_owned());
+                    } else {
+                        // 目录的删除或改名会同时影响后代，必须重新核对 ID。
+                        changes.rescan = true;
+                    }
+                } else if let Ok(ws_rel) = path.strip_prefix(&ws_root_for_cb) {
+                    if ws_rel
+                        .components()
+                        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+                    {
+                        continue;
+                    }
+                    let virt = PathBuf::from(PROJECT_PREFIX).join(ws_rel);
+                    if layout.kind(&virt) == Some(Kind::Project) && changes.paths.len() < 1024 {
+                        changes.paths.insert(virt);
+                    }
+                } else {
                     changes.rescan = true;
                     break;
-                };
-                if relative
-                    .file_name()
-                    .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
-                {
-                    continue;
-                }
-                if layout.kind(relative).is_some() && changes.paths.len() < 1024 {
-                    changes.paths.insert(relative.to_owned());
-                } else {
-                    // 目录的删除或改名会同时影响后代，必须重新核对 ID。
-                    changes.rescan = true;
                 }
             }
         };
@@ -97,6 +111,28 @@ impl LocalVault {
         watcher
             .watch(self.root(), RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
+        let _ = watcher.watch(&ws_root, RecursiveMode::NonRecursive);
+        if let Ok(rd) = fs::read_dir(&ws_root) {
+            for entry in rd.flatten() {
+                let os_name = entry.file_name();
+                if os_name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let Some(name) = os_name.to_str() else {
+                    continue;
+                };
+                if let Ok(ty) = entry.file_type()
+                    && !ty.is_symlink()
+                    && ty.is_dir()
+                    && self.layout().is_project_doc_dir(name)
+                {
+                    let dir = entry.path();
+                    if !dir.starts_with(self.root()) {
+                        let _ = watcher.watch(&dir, RecursiveMode::Recursive);
+                    }
+                }
+            }
+        }
         Ok(DocumentWatch {
             _watcher: watcher,
             pending,

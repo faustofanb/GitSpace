@@ -3,7 +3,7 @@
 use crate::{invalid, policy::Fingerprint};
 use gitspace_domain::{
     WorkspaceKey,
-    documents::{Changes, DocKey, Document, Draft, Layout, Relation},
+    documents::{Changes, DocKey, Document, Draft, Kind, Layout, Relation, strip_project_prefix},
 };
 use serde::Serialize;
 use std::{
@@ -48,8 +48,15 @@ impl Page {
         &self.raw[self.document.body_start..]
     }
 
-    /// 生成可插入 Obsidian 的精确双链，避免多个需求主文件同名时解析错误。
+    /// 生成可插入 Obsidian 的精确双链，项目文档剥离内部 `@project/` 前缀。
     pub fn wiki(&self) -> String {
+        if let Some(rel) = strip_project_prefix(&self.path) {
+            return format!(
+                "[[{}|{}]]",
+                rel.with_extension("").display(),
+                self.document.title
+            );
+        }
         let path = self.path.with_extension("");
         format!("[[{}|{}]]", path.display(), self.document.key.id)
     }
@@ -126,6 +133,23 @@ impl Library {
             .iter()
             .map(|(id, p)| (p.path.with_extension(""), id))
             .collect();
+        // 仅在无歧义时登记项目相对路径与纯文件名索引，供 Obsidian `[[短名]]` 与 `[[docs/xx]]` 解析。
+        let mut project_paths: BTreeMap<PathBuf, Option<&String>> = BTreeMap::new();
+        let mut unique_stems: BTreeMap<String, Option<&String>> = BTreeMap::new();
+        for (id, p) in &result.pages {
+            if let Some(rel) = strip_project_prefix(&p.path) {
+                project_paths
+                    .entry(rel.with_extension(""))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(id));
+            }
+            if let Some(stem) = p.path.file_stem().and_then(|s| s.to_str()) {
+                unique_stems
+                    .entry(stem.to_owned())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(id));
+            }
+        }
         for (id, page) in &result.pages {
             for reference in &page.document.references {
                 let target = paths
@@ -136,6 +160,16 @@ impl Library {
                             .pages
                             .get_key_value(&reference.target)
                             .map(|(to, _)| to)
+                    })
+                    .or_else(|| {
+                        if reference.kind == Relation::Wiki {
+                            project_paths
+                                .get(Path::new(&reference.target))
+                                .and_then(|v| *v)
+                                .or_else(|| unique_stems.get(&reference.target).and_then(|v| *v))
+                        } else {
+                            None
+                        }
                     });
                 let Some(to) = target.filter(|to| *to != id) else {
                     if reference.kind != Relation::Wiki {
@@ -332,6 +366,9 @@ pub trait DocumentStore {
 
 /// 新建只产生初始文档，不登记任务、执行审批或建树。
 pub fn create_document(store: &impl DocumentStore, draft: &Draft) -> Result<Arc<Page>, SaveError> {
+    if draft.kind == Kind::Project {
+        return Err(invalid("项目文档为只读发现，请通过外部编辑器或源码仓库修改").into());
+    }
     let key = store.workspace();
     let layout = store.layout();
     let (path, raw) = draft.render(key, layout, store.year()).map_err(invalid)?;
@@ -353,6 +390,9 @@ pub fn save_document(
     if store.workspace() != before.document.key.workspace {
         return Err(invalid("工作区已切换，拒绝跨区写入").into());
     }
+    if before.document.kind == Kind::Project {
+        return Err(invalid("项目文档为只读发现，请通过外部编辑器或源码仓库修改").into());
+    }
     if before.document.project.is_some() && before.document.state.as_deref() == Some("done") {
         return Err(invalid("完成轮次已冻结，不能用通用文档编辑覆盖").into());
     }
@@ -371,6 +411,9 @@ pub fn save_raw(
         || before.document.project.is_some() && before.document.state.as_deref() == Some("done")
     {
         return Err(invalid("文档已冻结或当前工作区已变化").into());
+    }
+    if before.document.kind == Kind::Project {
+        return Err(invalid("项目文档为只读发现，请通过外部编辑器或源码仓库修改").into());
     }
     let layout = store.layout();
     Document::check_edit(&before.raw, &text, layout).map_err(invalid)?;

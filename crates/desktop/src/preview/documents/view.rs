@@ -1,152 +1,38 @@
 //! 文档栏、正文和可停靠的本区关系。复用工作区的标题栏、列表行、空态与反馈。
 
 use super::*;
-use crate::preview::git::syntax::{Lang, highlight_line};
+use gitspace_domain::documents::{ProjectRole, project_role};
 use gpui_kit::component::{
     clipboard::Clipboard,
     input::{Input, Textarea},
+    tooltip::Tooltip,
 };
-
-/// 轻量原生 Markdown 块级渲染：标题、引用、列表、分隔线及语法高亮代码块。
-pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    let mut out = v_flex().w_full().gap_1p5();
-    let mut in_code = false;
-    let mut code_lang = Lang::Plain;
-    let mut code_buf: Vec<String> = vec![];
-    let flush_code = |out: Div, lang: Lang, buf: &mut Vec<String>| -> Div {
-        let mut blk = v_flex()
-            .w_full()
-            .p_2p5()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().muted.opacity(0.45))
-            .font_family(cx.theme().mono_font_family.clone())
-            .text_xs()
-            .line_height(px(19.));
-        for line in buf.drain(..) {
-            if lang != Lang::Plain {
-                let hl = highlight_line(lang, &line, dark);
-                blk = blk.child(
-                    div()
-                        .whitespace_normal()
-                        .child(StyledText::new(line).with_highlights(hl)),
-                );
-            } else {
-                blk = blk.child(div().whitespace_normal().child(line));
-            }
-        }
-        out.child(blk)
-    };
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            if in_code {
-                out = flush_code(out, code_lang, &mut code_buf);
-                in_code = false;
-                code_lang = Lang::Plain;
-            } else {
-                let tag = rest.trim().split_whitespace().next().unwrap_or("");
-                code_lang = if tag.is_empty() {
-                    Lang::Plain
-                } else {
-                    Lang::from_path(Path::new(&format!("f.{tag}")))
-                };
-                in_code = true;
-            }
-            continue;
-        }
-        if in_code {
-            code_buf.push(line.to_owned());
-            continue;
-        }
-        if trimmed.is_empty() {
-            out = out.child(div().h(px(6.)));
-            continue;
-        }
-        if matches!(trimmed, "---" | "***" | "___") {
-            out = out.child(
-                div()
-                    .w_full()
-                    .h(px(1.))
-                    .my_1()
-                    .bg(cx.theme().border),
-            );
-            continue;
-        }
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
-            let content = trimmed[hashes + 1..].to_owned();
-            let sz = match hashes {
-                1 => 20.,
-                2 => 17.,
-                3 => 15.,
-                _ => 14.,
-            };
-            out = out.child(
-                div()
-                    .mt_1p5()
-                    .text_size(px(sz))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(content),
-            );
-            continue;
-        }
-        if let Some(quote) = trimmed.strip_prefix("> ") {
-            out = out.child(
-                div()
-                    .pl_3()
-                    .py_1()
-                    .border_l_2()
-                    .border_color(cx.theme().primary.opacity(0.6))
-                    .bg(cx.theme().muted.opacity(0.28))
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(quote.to_owned()),
-            );
-            continue;
-        }
-        if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            out = out.child(
-                h_flex()
-                    .gap_2()
-                    .items_start()
-                    .pl_2()
-                    .text_sm()
-                    .line_height(px(21.))
-                    .child(div().text_color(cx.theme().muted_foreground).child("•"))
-                    .child(div().flex_1().min_w_0().whitespace_normal().child(item.to_owned())),
-            );
-            continue;
-        }
-        out = out.child(
-            div()
-                .text_sm()
-                .line_height(px(22.))
-                .whitespace_normal()
-                .child(line.to_owned()),
-        );
-    }
-    if in_code && !code_buf.is_empty() {
-        out = flush_code(out, code_lang, &mut code_buf);
-    }
-    out
-}
 
 /// 同一文档类型在列表、编辑器和新建菜单使用相同的短名称。
 fn label(kind: Kind) -> &'static str {
     match kind {
         Kind::Requirement => "需求",
         Kind::Knowledge => "知识",
+        Kind::Project => "项目",
     }
 }
 
+/// 按文档类型及项目文档通用角色返回语义徽章。
+fn doc_badge(page: &Page, cx: &App) -> Div {
+    let (text, tone) = match page.document.kind {
+        Kind::Requirement => ("需求", shell::Tone::Primary),
+        Kind::Knowledge => ("知识", shell::Tone::Neutral),
+        Kind::Project => match project_role(&page.path, &page.document.title) {
+            ProjectRole::Architecture => ("架构", shell::Tone::Primary),
+            ProjectRole::Spec => ("规范", shell::Tone::Warning),
+            ProjectRole::General => ("项目", shell::Tone::Success),
+        },
+    };
+    shell::badge(text, tone, cx)
+}
+
 impl WorkspacePreview {
-    /// 跳转本区引用时解除不匹配的全文过滤，定位对应的虚拟列表行。
+    /// 跳转本区引用时解除不匹配的全文过滤，展开祖先目录并定位对应的虚拟列表行。
     fn select_page(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.editing() {
             return;
@@ -159,15 +45,16 @@ impl WorkspacePreview {
             desk.search.update(cx, |s, cx| s.set_value("", window, cx));
             desk.filter(cx);
         }
-        if let Some(pos) = desk.visible.iter().position(|s| s == id) {
-            desk.selected = Some(id.to_owned());
+        desk.selected = Some(id.to_owned());
+        desk.unfold_ancestors(id, cx);
+        if let Some(pos) = desk.doc_row_index(id) {
             desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
-            window.focus(&self.focus, cx);
-            cx.notify();
         }
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
-    /// 输入框有焦点时不接管方向键。
+    /// 输入框有焦点时不接管方向键。目录树模式下仅在文档叶子节点间上下移动。
     pub(in crate::preview) fn navigate_documents(
         &mut self,
         key: &str,
@@ -175,18 +62,34 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         let Some(desk) = &self.desk else { return };
-        let pos = desk
-            .visible
+        let doc_ids: Vec<&str> = desk
+            .tree_rows
             .iter()
-            .position(|s| Some(s) == desk.selected.as_ref())
+            .filter_map(|row| match row {
+                DocTreeRow::Doc { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        if doc_ids.is_empty() {
+            return;
+        }
+        let pos = doc_ids
+            .iter()
+            .position(|s| Some(*s) == desk.selected.as_deref())
             .unwrap_or(0);
         let next = match key {
             "up" => pos.saturating_sub(1),
-            "down" => pos + 1,
-            "enter" if desk.page().is_some() => return self.start_editor(None, window, cx),
+            "down" => (pos + 1).min(doc_ids.len() - 1),
+            "enter"
+                if desk
+                    .page()
+                    .is_some_and(|p| p.document.kind != Kind::Project) =>
+            {
+                return self.start_editor(None, window, cx);
+            }
             _ => return,
         };
-        if let Some(id) = desk.visible.get(next).cloned() {
+        if let Some(id) = doc_ids.get(next).copied().map(str::to_owned) {
             self.select_page(&id, window, cx);
         }
     }
@@ -215,14 +118,58 @@ impl WorkspacePreview {
             .into_any_element()
     }
 
-    /// 虚拟列表只构造屏幕可见项。错误路径与搜索结果分开，避免把故障展示为零篇。
+    /// 虚拟列表只构造屏幕可见项。默认按目录树分组展示项目文档与文档库。
     fn document_list(&self, desk: &Desk, cx: &Context<Self>) -> Div {
         let disabled = self.busy() || self.editing();
         let issues = &desk.opened.shelf.library.issues;
+        let tree_mode = desk.tree_mode;
         let mut list = shell::pane(cx)
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(format!("文档  {}", desk.visible.len())))
+                    .child(
+                        shell::tool(
+                            "toggle-doc-tree",
+                            if tree_mode { "list" } else { "list-tree" },
+                            if tree_mode {
+                                "切换为平铺列表"
+                            } else {
+                                "切换为目录树"
+                            },
+                        )
+                        .disabled(disabled)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(desk) = &mut view.desk {
+                                desk.tree_mode = !desk.tree_mode;
+                                desk.rebuild_tree(cx);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .when(tree_mode, |bar| {
+                        bar.child(
+                            shell::tool(
+                                "toggle-doc-fold-all",
+                                if desk.folded.is_empty() {
+                                    "chevrons-down-up"
+                                } else {
+                                    "chevrons-up-down"
+                                },
+                                if desk.folded.is_empty() {
+                                    "折叠全部子目录"
+                                } else {
+                                    "展开全部目录"
+                                },
+                            )
+                            .disabled(disabled)
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(desk) = &mut view.desk {
+                                    desk.toggle_collapse_all(cx);
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                    })
                     .child(
                         shell::tool("refresh-documents", "refresh-cw", "核对本区文档   ⌘R")
                             .disabled(disabled)
@@ -268,7 +215,7 @@ impl WorkspacePreview {
             }
             list = list.child(problems);
         }
-        if desk.visible.is_empty() {
+        if desk.tree_rows.is_empty() {
             list = list.child(shell::empty(
                 "file-search",
                 "暂无匹配文档",
@@ -279,41 +226,116 @@ impl WorkspacePreview {
             list = list.child(
                 uniform_list(
                     "documents",
-                    desk.visible.len(),
+                    desk.tree_rows.len(),
                     cx.processor(|view, range: std::ops::Range<usize>, window, cx| {
                         let Some(desk) = &view.desk else {
                             return Vec::new();
                         };
+                        let searching = !desk.search.read(cx).value().trim().is_empty();
                         range
-                            .filter_map(|index| {
-                                let id = desk.visible.get(index)?.clone();
-                                let page = desk.opened.shelf.library.pages.get(&id)?;
-                                let selected = desk.selected.as_ref() == Some(&id);
-                                let focused = selected && view.focus.is_focused(window);
-                                Some(
-                                    shell::row(("document", index), selected, focused, cx)
-                                        .child(shell::badge(
-                                            label(page.document.kind),
-                                            if page.document.kind == Kind::Requirement {
-                                                shell::Tone::Primary
-                                            } else {
-                                                shell::Tone::Neutral
-                                            },
-                                            cx,
-                                        ))
-                                        .child(shell::text(
-                                            ("doc-title", index),
-                                            page.document.title.clone(),
-                                        ))
-                                        .when(view.editing(), |row| {
-                                            row.opacity(0.6).cursor_default()
-                                        })
-                                        .when(!view.editing(), |row| {
-                                            row.on_click(cx.listener(move |view, _, window, cx| {
-                                                view.select_page(&id, window, cx)
-                                            }))
-                                        }),
-                                )
+                            .filter_map(|index| match desk.tree_rows.get(index)?.clone() {
+                                DocTreeRow::Dir {
+                                    key,
+                                    name,
+                                    depth,
+                                    count,
+                                    folded,
+                                    root_kind,
+                                } => {
+                                    let pad = px(6. + depth.min(8) as f32 * 14.);
+                                    let chevron = if folded {
+                                        "chevron-right"
+                                    } else {
+                                        "chevron-down"
+                                    };
+                                    let glyph = match root_kind {
+                                        Some(Kind::Project) => "folder-git-2",
+                                        Some(_) => "book-open",
+                                        None if folded => "folder",
+                                        None => "folder-open",
+                                    };
+                                    let mut row = shell::row(("doc-dir", index), false, false, cx)
+                                        .pl(pad)
+                                        .gap_1p5()
+                                        .child(
+                                            shell::icon(chevron)
+                                                .size(px(12.))
+                                                .flex_shrink_0()
+                                                .text_color(cx.theme().muted_foreground),
+                                        )
+                                        .child(
+                                            shell::icon(glyph)
+                                                .size(px(14.))
+                                                .flex_shrink_0()
+                                                .text_color(if root_kind.is_some() {
+                                                    cx.theme().primary
+                                                } else {
+                                                    cx.theme().muted_foreground
+                                                }),
+                                        )
+                                        .child(
+                                            shell::text(("doc-dir-name", index), name)
+                                                .text_xs()
+                                                .when(root_kind.is_some(), |el| {
+                                                    el.font_weight(FontWeight::SEMIBOLD)
+                                                }),
+                                        )
+                                        .child(shell::count_badge(count, cx));
+                                    if view.editing() || searching {
+                                        row = row.opacity(if view.editing() { 0.6 } else { 0.9 });
+                                    } else {
+                                        row = row.on_click(cx.listener(move |view, _, _, cx| {
+                                            if let Some(desk) = &mut view.desk {
+                                                desk.toggle_folder(key.clone(), cx);
+                                                cx.notify();
+                                            }
+                                        }));
+                                    }
+                                    Some(row)
+                                }
+                                DocTreeRow::Doc { id, depth } => {
+                                    let page = desk.opened.shelf.library.pages.get(&id)?;
+                                    let selected = desk.selected.as_ref() == Some(&id);
+                                    let focused = selected && view.focus.is_focused(window);
+                                    let pad = if desk.tree_mode {
+                                        px(6. + depth.min(8) as f32 * 14. + 14.)
+                                    } else {
+                                        px(8.)
+                                    };
+                                    let rel_display = strip_project_prefix(&page.path)
+                                        .unwrap_or(&page.path)
+                                        .display()
+                                        .to_string();
+                                    let tip = format!("{} · {rel_display}", page.document.title);
+                                    Some(
+                                        shell::row(("document", index), selected, focused, cx)
+                                            .pl(pad)
+                                            .gap_1p5()
+                                            .child(doc_badge(page, cx))
+                                            .child(
+                                                div()
+                                                    .id(("doc-title", index))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .child(page.document.title.clone())
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(tip.clone()).build(window, cx)
+                                                    }),
+                                            )
+                                            .when(view.editing(), |row| {
+                                                row.opacity(0.6).cursor_default()
+                                            })
+                                            .when(!view.editing(), |row| {
+                                                row.on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.select_page(&id, window, cx)
+                                                    },
+                                                ))
+                                            }),
+                                    )
+                                }
                             })
                             .collect()
                     }),
@@ -527,48 +549,69 @@ impl WorkspacePreview {
                 ));
         };
         let raw = page.raw.clone();
-        let name = page.path.display().to_string();
-        panel
+        let is_project = page.document.kind == Kind::Project;
+        let disk_path = desk.opened.vault.disk_path(page);
+        let name = if is_project {
+            disk_path.display().to_string()
+        } else {
+            page.path.display().to_string()
+        };
+        let mut bar = shell::toolbar(cx)
+            .child(doc_badge(page, cx))
+            .child(shell::title(page.document.title.clone()))
             .child(
-                shell::toolbar(cx)
-                    .child(shell::title(page.document.title.clone()))
-                    .child(
-                        Button::new("original")
-                            .small()
-                            .ghost()
-                            .label("含属性原文")
-                            .on_click(move |_, window, cx| {
-                                Self::show_raw(name.clone(), raw.clone(), window, cx)
-                            }),
-                    )
-                    .when(
-                        page.document.kind == Kind::Requirement && desk.code.is_none(),
-                        |bar| {
-                            bar.child(
-                                Button::new("archive")
-                                    .small()
-                                    .ghost()
-                                    .label("归档知识")
-                                    .disabled(self.busy() || desk.frozen.is_some())
-                                    .on_click(cx.listener(|v, _, w, cx| v.begin_archive(w, cx))),
-                            )
-                        },
-                    )
-                    .child(
-                        Button::new("edit-document")
-                            .small()
-                            .outline()
-                            .label("编辑")
-                            .disabled(
-                                self.busy()
-                                    || desk.frozen.is_some()
-                                    || page.document.state.as_deref() == Some("done"),
-                            )
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.start_editor(None, window, cx)
-                            })),
-                    ),
-            )
+                Button::new("original")
+                    .small()
+                    .ghost()
+                    .label("含属性原文")
+                    .on_click(move |_, window, cx| {
+                        Self::show_raw(name.clone(), raw.clone(), window, cx)
+                    }),
+            );
+        if is_project {
+            if let Some(parent) = disk_path.parent().map(Path::to_path_buf) {
+                let repo_rel = self.repo_rel_for_dir(&parent);
+                bar = bar.child(self.open_menu_button(
+                    "open-project-doc-dir",
+                    parent,
+                    repo_rel,
+                    None,
+                    false,
+                    cx,
+                ));
+            }
+        } else {
+            bar = bar
+                .when(
+                    page.document.kind == Kind::Requirement && desk.code.is_none(),
+                    |bar| {
+                        bar.child(
+                            Button::new("archive")
+                                .small()
+                                .ghost()
+                                .label("归档知识")
+                                .disabled(self.busy() || desk.frozen.is_some())
+                                .on_click(cx.listener(|v, _, w, cx| v.begin_archive(w, cx))),
+                        )
+                    },
+                )
+                .child(
+                    Button::new("edit-document")
+                        .small()
+                        .outline()
+                        .label("编辑")
+                        .disabled(
+                            self.busy()
+                                || desk.frozen.is_some()
+                                || page.document.state.as_deref() == Some("done"),
+                        )
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.start_editor(None, window, cx)
+                        })),
+                );
+        }
+        panel
+            .child(bar)
             .when_some(
                 page.document.project.as_ref().filter(|p| {
                     p.workflow == gitspace_domain::documents::Workflow::Development
@@ -609,7 +652,7 @@ impl WorkspacePreview {
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(760.))
+                            .max_w(px(900.))
                             .child(render_markdown_preview(page.body(), cx)),
                     ),
             )
@@ -618,38 +661,52 @@ impl WorkspacePreview {
     /// 详情按当前快照解析正向及反向引用。无对应本区 ID 的引用不能跳转。
     fn document_details(&self, desk: &Desk, cx: &Context<Self>) -> Div {
         let library = &desk.opened.shelf.library;
+        let current = desk
+            .page()
+            .filter(|_| desk.editor.as_ref().is_none_or(|e| e.before.is_some()));
+        let is_project = current.is_some_and(|p| p.document.kind == Kind::Project);
         let mut data = v_flex()
             .id("doc-details")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .py_2()
-            .gap_1()
-            .child(shell::field(
+            .gap_1();
+        if is_project {
+            data = data.child(shell::field(
                 0,
-                "文档根",
-                desk.opened.vault.root().display().to_string(),
-                cx,
-            ))
-            .child(shell::field(
-                1,
-                "工作区",
-                library.workspace.0.to_string(),
+                "来源",
+                "项目文档 · 工作区自动识别（只读）".into(),
                 cx,
             ));
-        if let Some(page) = desk
-            .page()
-            .filter(|_| desk.editor.as_ref().is_none_or(|e| e.before.is_some()))
-        {
-            let key = &page.document.key;
+            if let Some(page) = current {
+                let disk = desk.opened.vault.disk_path(page);
+                data = data.child(shell::field(1, "实际路径", disk.display().to_string(), cx));
+            }
+        } else {
             data = data
-                .child(shell::field(2, "文档 ID", key.id.clone(), cx))
                 .child(shell::field(
-                    3,
-                    "相对路径",
-                    page.path.display().to_string(),
+                    0,
+                    "文档根",
+                    desk.opened.vault.root().display().to_string(),
                     cx,
                 ))
+                .child(shell::field(
+                    1,
+                    "工作区",
+                    library.workspace.0.to_string(),
+                    cx,
+                ));
+        }
+        if let Some(page) = current {
+            let key = &page.document.key;
+            let rel_path = strip_project_prefix(&page.path)
+                .unwrap_or(&page.path)
+                .display()
+                .to_string();
+            data = data
+                .child(shell::field(2, "文档 ID", key.id.clone(), cx))
+                .child(shell::field(3, "相对路径", rel_path, cx))
                 .child(shell::field(4, "Obsidian 双链", page.wiki(), cx));
             if let (Some(state), Some(round)) = (&page.document.state, page.document.round) {
                 data = data.child(shell::field(

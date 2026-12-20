@@ -1,5 +1,8 @@
 ---
-title: GitSpace 架构与交互规范
+schema_version: 1
+id: "KNOW-20261220-002"
+workspace: "c0c198fd-20ae-422d-8c67-27a2b6d01e86"
+title: "GitSpace 架构与交互规范"
 tags: [gitspace, conventions, ui, mcp]
 ---
 # GitSpace 架构与交互规范
@@ -21,7 +24,13 @@ tags: [gitspace, conventions, ui, mcp]
   - Git 顶栏提供关联 `需求` 与当前工作树 `运维` 入口；
   - 运维「仓库命令」支持定位工作树并提供 `需求 <ID>`、`Git 工作树`、`去 CI/CD` 入口。
 
-## 3. MCP 接入流程
+## 3. 文档库位置与命名规范
+
+- **需求主记录**：`knowledge/需求/<年份>/<id>__<slug>/需求.md`（一需求一目录，首次批注按需创建同目录 `review-notes.md`）。
+- **知识文档**：`knowledge/知识/<id>__<slug>.md`（携带完整原生 Frontmatter，唯一一级标题）。
+- **项目与架构文档**：工作区根及 `docs/` 下的工程文档由 GitSpace 自动只读识别并纳入全文检索与双链图谱。
+
+## 4. MCP 接入流程
 
 1. 启动 `./target/debug/gitspace` 并切换到本工作区 `GitSpace`。
 2. 打开左侧 **MCP** 视图，签发本区受控 stdio 会话（令牌由本机审批签发并限定过期时间，不写入仓库文件）。

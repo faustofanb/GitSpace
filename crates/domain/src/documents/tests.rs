@@ -136,3 +136,78 @@ fn preserves_inline_comment_and_body_line_endings() -> Result<(), String> {
     );
     Ok(())
 }
+
+/// 项目与架构文档识别：生成 `proj-*` 确定性 ID、拒绝越界与新建，并准确归类通用角色。
+#[test]
+fn project_documents_are_parsed_readonly_and_classified() -> Result<(), String> {
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let arch_path = Path::new("@project/docs/02-架构与交互设计.md");
+    let readme_path = Path::new("@project/README.md");
+    let agents_path = Path::new("@project/AGENTS.md");
+    let escaped = Path::new("@project/../secret.md");
+
+    assert_eq!(layout.kind(arch_path), Some(Kind::Project));
+    assert_eq!(layout.kind(readme_path), Some(Kind::Project));
+    assert_eq!(layout.kind(escaped), None);
+    assert_eq!(layout.kind(Path::new("@project")), None);
+    assert!(layout.is_project_doc_dir("docs"));
+    assert!(layout.is_project_doc_dir("Architecture"));
+    assert!(!layout.is_project_doc_dir("src"));
+
+    let mut bad_layout = layout.clone();
+    bad_layout.requirements = PROJECT_PREFIX.into();
+    assert!(bad_layout.validate().is_err());
+
+    let proj_draft = Draft {
+        id: "P1".into(),
+        kind: Kind::Project,
+        title: "禁止新建".into(),
+        body: "# 禁止新建\n".into(),
+    };
+    assert!(proj_draft.render(key, &layout, 2026).is_err());
+
+    let arch_doc = Document::parse(
+        key,
+        &layout,
+        arch_path,
+        "---\ntitle: 架构设计文档\nid: custom-id\n---\n# 架构设计文档\n\n参考 [[项目总览]]\n",
+    )?;
+    assert_eq!(arch_doc.kind, Kind::Project);
+    assert!(arch_doc.key.id.starts_with("proj-"));
+    assert!(arch_doc.key.id.len() <= 80);
+    assert_eq!(arch_doc.title, "架构设计文档");
+    assert!(arch_doc.state.is_none());
+    assert!(arch_doc.round.is_none());
+    assert!(arch_doc.project.is_none());
+    assert_eq!(
+        project_role(arch_path, &arch_doc.title),
+        ProjectRole::Architecture
+    );
+
+    let readme_doc = Document::parse(key, &layout, readme_path, "# GitSpace\n\n项目说明\n")?;
+    assert_eq!(readme_doc.title, "GitSpace");
+    assert_eq!(
+        project_role(readme_path, &readme_doc.title),
+        ProjectRole::General
+    );
+
+    let agents_doc = Document::parse(key, &layout, agents_path, "# 仓库协作约定\n")?;
+    assert_eq!(
+        project_role(agents_path, &agents_doc.title),
+        ProjectRole::Spec
+    );
+
+    let nested_readme = Document::parse(key, &layout, Path::new("@project/backend/README.md"), "")?;
+    assert_eq!(nested_readme.title, "backend · README");
+
+    let long_path = format!(
+        "@project/docs/architecture-overview-section/{}.md",
+        "架构设计说明".repeat(6)
+    );
+    let long_doc = Document::parse(key, &layout, Path::new(&long_path), "# 超长标题\n")?;
+    assert!(long_doc.key.id.starts_with("proj-"));
+    assert!(long_doc.key.id.len() <= 80);
+    assert!(valid_id(&long_doc.key.id));
+    Ok(())
+}

@@ -254,6 +254,47 @@ fn derive_path_id(path: &Path) -> String {
     }
 }
 
+/// 从项目文档相对路径生成带 `proj-` 前缀且严格满足 `valid_id`（字节数 `<= 80`）的确定性 ID。
+fn derive_project_id(path: &Path) -> String {
+    let rel = super::strip_project_prefix(path).unwrap_or(path);
+    let raw = rel.with_extension("").to_string_lossy().replace('\\', "/");
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c == '/' {
+                '-'
+            } else if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let candidate = format!("proj-{sanitized}");
+    if candidate.len() <= 80 && valid_id(&candidate) {
+        return candidate;
+    }
+    let digest = fnv1a_hex8(&raw);
+    let mut prefix = String::new();
+    for ch in sanitized.chars() {
+        if prefix.len() + ch.len_utf8() > 60 {
+            break;
+        }
+        prefix.push(ch);
+    }
+    let head = prefix.trim_end_matches(['-', '_']);
+    if head.is_empty() {
+        format!("proj-{digest}")
+    } else {
+        let shortened = format!("proj-{head}-{digest}");
+        if shortened.len() <= 80 && valid_id(&shortened) {
+            shortened
+        } else {
+            format!("proj-{digest}")
+        }
+    }
+}
+
 /// 从 `a__b` 形态的文件名或目录名提取 `(疑似 ID, 疑似标题)`。
 fn split_double_underscore(name: &str) -> Option<(String, String)> {
     let (left, right) = name.split_once("__")?;
@@ -376,7 +417,9 @@ impl Document {
             properties(yaml).map(|props| (props, body_start))
         });
 
-        if let Ok((ref props, body_start)) = parsed_fm {
+        if kind != Kind::Project
+            && let Ok((ref props, body_start)) = parsed_fm
+        {
             let field = |key: &str| props.get(layout.field(key));
             let is_native = field("schema_version").is_some()
                 && field("workspace").is_some()
@@ -509,15 +552,27 @@ impl Document {
         };
         let pair = pair_from_file.or(pair_from_parent);
 
-        let id = str_prop(&[layout.field("id"), "id", "需求编号"])
-            .filter(|s| valid_id(s))
-            .or_else(|| pair.as_ref().map(|(i, _)| i.clone()))
-            .unwrap_or_else(|| derive_path_id(path));
+        let id = if kind == Kind::Project {
+            derive_project_id(path)
+        } else {
+            str_prop(&[layout.field("id"), "id", "需求编号"])
+                .filter(|s| valid_id(s))
+                .or_else(|| pair.as_ref().map(|(i, _)| i.clone()))
+                .unwrap_or_else(|| derive_path_id(path))
+        };
 
         let title = str_prop(&[layout.field("title"), "title", "需求简称", "标题"])
             .or_else(|| first_heading(&source[body_start..]))
             .or_else(|| pair.as_ref().map(|(_, t)| t.clone()).filter(|t| !t.is_empty()))
             .unwrap_or_else(|| match (kind, parent_name.as_deref()) {
+                (Kind::Project, Some(p))
+                    if !p.is_empty()
+                        && p != super::PROJECT_PREFIX
+                        && (stem.eq_ignore_ascii_case("README")
+                            || stem.eq_ignore_ascii_case("index")) =>
+                {
+                    format!("{p} · {stem}")
+                }
                 (Kind::Knowledge, Some(p)) if !p.is_empty() => format!("{p} · {stem}"),
                 _ => stem.clone(),
             });

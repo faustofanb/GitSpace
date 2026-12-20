@@ -430,3 +430,74 @@ fn editor_session_compare_and_swap_and_selection_guards() -> io::Result<()> {
     assert_eq!(vault.editor_drafts()?, saved);
     Ok(())
 }
+
+/// 工作区根与 `docs/` 下的项目文档自动识别、支持双链互引与 FTS 检索、异常文件不污染索引且强制只读。
+#[test]
+fn discovers_project_architecture_docs_readonly_and_crosslinks() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let ws_root = vault.workspace_root().to_path_buf();
+    fs::write(ws_root.join("README.md"), "# 示例项目\n\n项目入口说明\n")?;
+    let docs_dir = ws_root.join("docs");
+    fs::create_dir_all(&docs_dir)?;
+    fs::write(
+        docs_dir.join("02-架构与交互设计.md"),
+        "# 架构与交互设计\n\n分层设计说明\n",
+    )?;
+    // 非法 UTF-8 的外部项目文档不应污染文档库 issues 或阻断索引发布。
+    fs::write(docs_dir.join("broken.md"), [0xffu8, 0xfeu8, 0x80u8])?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ws_root.join("README.md"), docs_dir.join("link.md"))?;
+
+    let overview = create_document(
+        &vault,
+        &draft("OV1", Kind::Knowledge, "参见 [[02-架构与交互设计]]"),
+    )
+    .map_err(failed)?;
+    let shelf = vault.refresh(None, false)?;
+    assert!(shelf.library.issues.is_empty(), "{:?}", shelf.library.issues);
+    assert!(shelf.warning.is_none(), "{:?}", shelf.warning);
+
+    let arch_page = shelf
+        .library
+        .pages
+        .values()
+        .find(|p| p.path == Path::new("@project/docs/02-架构与交互设计.md"))
+        .cloned()
+        .ok_or_else(|| io::Error::other("未自动识别 docs/02-架构与交互设计.md"))?;
+    assert_eq!(arch_page.document.kind, Kind::Project);
+    assert!(
+        shelf
+            .library
+            .pages
+            .values()
+            .any(|p| p.path == Path::new("@project/README.md"))
+    );
+    // 文档库自身文档不得重复以 `@project/` 出现。
+    assert!(
+        !shelf
+            .library
+            .pages
+            .values()
+            .any(|p| p.path.to_string_lossy().contains(".gitspace-vault"))
+    );
+    assert_eq!(
+        shelf.library.links(&overview.document.key, false),
+        [arch_page.document.key.id.clone()].into()
+    );
+    assert_eq!(
+        shelf.library.links(&arch_page.document.key, true),
+        ["OV1".into()].into()
+    );
+    let (hits, fallback) = vault.search(&shelf, "分层设计")?;
+    assert!(!fallback);
+    assert_eq!(hits, vec![arch_page.document.key.id.clone()]);
+
+    assert!(save_document(&vault, arch_page.clone(), &Changes::default()).is_err());
+    assert!(
+        gitspace_application::documents::save_raw(&vault, arch_page, "# 覆盖\n".into()).is_err()
+    );
+    // 即使项目 docs/ 中存在损坏文件，文档库自身仍可正常新建保存。
+    create_document(&vault, &draft("K2", Kind::Knowledge, "正常保存")).map_err(failed)?;
+    Ok(())
+}

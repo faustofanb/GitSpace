@@ -15,6 +15,94 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// 工作区自动识别项目文档使用的内部虚拟前缀。
+pub const PROJECT_PREFIX: &str = "@project";
+
+/// 工作区与仓库内默认识别为项目/架构文档的常见目录名（不区分 ASCII 大小写）。
+pub const DEFAULT_PROJECT_DOC_DIRS: &[&str] = &[
+    "docs",
+    "doc",
+    "documentation",
+    "architecture",
+    "arch",
+    "adr",
+    "adrs",
+    "design",
+    "designs",
+    "spec",
+    "specs",
+    "rfc",
+    "rfcs",
+    "wiki",
+    "guides",
+    "guide",
+    "文档",
+    "架构",
+    "设计",
+    "规范",
+];
+
+/// 判断逻辑路径是否属于工作区自动识别的项目文档（以 `@project/` 开头）。
+pub fn is_project_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Normal(name)) if name == PROJECT_PREFIX
+    )
+}
+
+/// 剥离 `@project/` 虚拟前缀，返回相对于工作区根的实际路径。
+pub fn strip_project_prefix(path: &Path) -> Option<&Path> {
+    path.strip_prefix(PROJECT_PREFIX).ok()
+}
+
+/// 项目文档在导航与徽章中的通用角色分类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectRole {
+    /// 架构、设计、ADR、RFC 类文档。
+    Architecture,
+    /// 需求规格、工程规范、协作约定类文档。
+    Spec,
+    /// 其余项目入口、实施与说明文档。
+    General,
+}
+
+/// 按相对路径与标题关键字识别通用项目文档角色（零客户硬编码）。
+pub fn project_role(path: &Path, title: &str) -> ProjectRole {
+    let rel = strip_project_prefix(path).unwrap_or(path);
+    let rel_lower = rel.to_string_lossy().to_lowercase();
+    let title_lower = title.to_lowercase();
+    let has_any = |keys: &[&str]| {
+        keys.iter()
+            .any(|k| rel_lower.contains(k) || title_lower.contains(k))
+    };
+    if has_any(&[
+        "architecture",
+        "arch",
+        "adr",
+        "design",
+        "rfc",
+        "架构",
+        "设计",
+    ]) {
+        ProjectRole::Architecture
+    } else if has_any(&[
+        "spec",
+        "agents",
+        "claude",
+        "contributing",
+        "convention",
+        "norm",
+        "rule",
+        "规格",
+        "规范",
+        "约定",
+    ]) {
+        ProjectRole::Spec
+    } else {
+        ProjectRole::General
+    }
+}
+
 /// 独立文档根下的命名约定。映射只改变已知属性的名称，不决定业务权限。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -44,6 +132,9 @@ pub struct Layout {
     /// 新建知识文档的默认 Markdown 正文模板。
     #[serde(default)]
     pub knowledge_template: String,
+    /// 额外识别的项目文档目录名（位于工作区根或已登记仓根下，留空沿用内置通用目录集）。
+    #[serde(default)]
+    pub project_dirs: Vec<String>,
 }
 
 impl Default for Layout {
@@ -60,6 +151,7 @@ impl Default for Layout {
             archive_dir: String::new(),
             requirement_template: String::new(),
             knowledge_template: String::new(),
+            project_dirs: Vec::new(),
         }
     }
 }
@@ -71,6 +163,8 @@ pub enum Kind {
     Requirement,
     /// 仅有身份、标题和关系的知识文档。
     Knowledge,
+    /// 从工作区或已登记仓库自动识别的项目与架构文档（只读投影）。
+    Project,
 }
 
 /// 根目录和简称都是单段文件名，禁止把配置扩展为路径。
@@ -98,6 +192,17 @@ impl Layout {
     /// 解析映射后的属性名。
     pub fn field<'a>(&'a self, key: &'a str) -> &'a str {
         self.fields.get(key).map(String::as_str).unwrap_or(key)
+    }
+
+    /// 判断目录名是否属于内置或自定义的项目文档目录。
+    pub fn is_project_doc_dir(&self, name: &str) -> bool {
+        DEFAULT_PROJECT_DOC_DIRS
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(name))
+            || self
+                .project_dirs
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(name))
     }
 
     /// 展开目录或文件主干名称，默认 `{id}__{slug}`。
@@ -134,6 +239,8 @@ impl Layout {
         let mut seen = BTreeSet::new();
         if !safe_name(&self.requirements)
             || !safe_name(&self.knowledge)
+            || self.requirements == PROJECT_PREFIX
+            || self.knowledge == PROJECT_PREFIX
             || !safe_name(&self.primary)
             || !safe_name(&self.review)
             || !self.review.ends_with(".md")
@@ -146,6 +253,14 @@ impl Layout {
                 .any(|k| !valid_id(self.field(k)) || !seen.insert(self.field(k)))
         {
             return Err("文档布局存在越界目录、重复属性或未知映射".into());
+        }
+        if self.project_dirs.len() > 32
+            || self
+                .project_dirs
+                .iter()
+                .any(|dir| !safe_name(dir) || dir == PROJECT_PREFIX)
+        {
+            return Err("自定义项目文档目录列表不合法".into());
         }
         if (!self.id_prefix.is_empty() && !valid_id(&self.id_prefix))
             || (!self.folder_pattern.is_empty()
@@ -175,6 +290,9 @@ impl Layout {
         let file = *parts.last()?;
         if crate::trees::folded(file) == crate::trees::folded(&self.review) {
             return None;
+        }
+        if parts.first().copied() == Some(PROJECT_PREFIX) {
+            return (parts.len() >= 2).then_some(Kind::Project);
         }
         if parts.first().copied() == Some(self.requirements.as_str()) {
             // 原生标准布局：[需求, YYYY, id__slug, 需求.md]
@@ -335,6 +453,9 @@ impl Draft {
                     .join(&layout.primary)
             }
             Kind::Knowledge => PathBuf::from(&layout.knowledge).join(format!("{stem}.md")),
+            Kind::Project => {
+                return Err("项目文档为只读发现，不能从文档库直接新建".into());
+            }
         };
         text.push_str("---\n");
         text.push_str(&self.body);

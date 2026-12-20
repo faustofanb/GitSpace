@@ -17,7 +17,7 @@ use gitspace_application::{
 };
 use gitspace_domain::{
     DirectoryIdentity, WorkspaceKey,
-    documents::{Document, Layout},
+    documents::{Document, Kind, Layout, PROJECT_PREFIX, is_project_path, strip_project_prefix},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,6 +32,21 @@ pub use watch::DocumentWatch;
 
 /// 单文件输入上限。超出时保留原文和上次可用索引。
 const LIMIT: u64 = 4 * 1024 * 1024;
+
+/// 项目/架构文档自动识别上限与跳过目录，防止误扫超大构建产物。
+const MAX_PROJECT_DOCS: usize = 512;
+const MAX_PROJECT_DEPTH: usize = 10;
+const PROJECT_SKIP_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "Pods",
+    "coverage",
+    "__pycache__",
+];
 
 /// 初始化前可选的本区命名和新根位置。现有目录不予接管。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +474,20 @@ impl LocalVault {
         &self.binding.location.path
     }
 
+    /// 返回当前文档库绑定的工作区根目录。
+    pub fn workspace_root(&self) -> &Path {
+        &self.entry.root.path
+    }
+
+    /// 返回文档在磁盘上的真实路径（兼容文档库文档与 `@project/` 只读项目文档）。
+    pub fn disk_path(&self, page: &Page) -> PathBuf {
+        if let Some(rel) = strip_project_prefix(&page.path) {
+            self.entry.root.path.join(rel)
+        } else {
+            self.root().join(&page.path)
+        }
+    }
+
     /// 本地投影所在的独立命名空间。
     pub(super) fn data(&self) -> PathBuf {
         self.registry.folder(self.entry.key)
@@ -481,8 +510,37 @@ impl LocalVault {
         Ok(())
     }
 
-    /// 从受管根逐段核对，绝不通过软链或父目录组件读写。
+    /// 从受管根或工作区根逐段核对，绝不通过软链或父目录组件读写。
     pub(super) fn location(&self, relative: &Path, create: bool) -> io::Result<PathBuf> {
+        if let Some(repo_rel) = strip_project_prefix(relative) {
+            if create {
+                return Err(io::Error::other("项目文档为只读发现，不能经文档库写入"));
+            }
+            if self.layout().kind(relative) != Some(Kind::Project) {
+                return Err(io::Error::other("项目文档路径不合法"));
+            }
+            let ws_root = &self.entry.root.path;
+            let parent = repo_rel
+                .parent()
+                .ok_or_else(|| io::Error::other("无父目录"))?;
+            let mut current = ws_root.to_path_buf();
+            for part in parent.components() {
+                let Component::Normal(name) = part else {
+                    return Err(io::Error::other("项目文档路径越界"));
+                };
+                current.push(name);
+                require_directory(&current)?;
+            }
+            let canonical = current.canonicalize()?;
+            if canonical != current || !canonical.starts_with(ws_root) {
+                return Err(io::Error::other("项目文档父目录已改变或越界"));
+            }
+            let full = ws_root.join(repo_rel);
+            if full.starts_with(self.root()) {
+                return Err(io::Error::other("文档库目录内的文件不应作为项目文档重复读取"));
+            }
+            return Ok(full);
+        }
         if self.layout().kind(relative).is_none() {
             return Err(io::Error::other("路径不属于文档布局"));
         }
@@ -537,7 +595,141 @@ impl LocalVault {
         Ok(text)
     }
 
-    /// 从文档库根目录遍历全部非隐藏 Markdown 文件；安全跳过软链与超深嵌套。
+    /// 自动发现工作区根及已登记仓库下的顶层 Markdown 与通用项目/架构文档目录（严格只读与有界）。
+    fn project_paths(&self) -> BTreeSet<PathBuf> {
+        let mut paths = BTreeSet::new();
+        let ws_root = &self.entry.root.path;
+        let vault_root = self.root();
+        if require_directory(ws_root).is_err()
+            || ws_root.canonicalize().ok().as_deref() != Some(ws_root.as_path())
+        {
+            return paths;
+        }
+        let mut bases = BTreeSet::new();
+        bases.insert(PathBuf::new());
+        if let Ok(profile) = self.registry.read(&self.entry) {
+            for repo in profile.repositories {
+                let rel = repo.relative_path;
+                if rel != Path::new(".")
+                    && !rel.as_os_str().is_empty()
+                    && rel.components().all(|c| matches!(c, Component::Normal(_)))
+                {
+                    bases.insert(rel);
+                }
+            }
+        }
+        let skip_dir = |name: &str, full: &Path| {
+            name.starts_with('.')
+                || PROJECT_SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name))
+                || full.starts_with(vault_root)
+        };
+        let mut stack: Vec<(PathBuf, usize)> = Vec::new();
+        for base_rel in bases {
+            let base_dir = if base_rel.as_os_str().is_empty() {
+                ws_root.to_path_buf()
+            } else {
+                ws_root.join(&base_rel)
+            };
+            if require_directory(&base_dir).is_err()
+                || base_dir.canonicalize().ok().as_deref() != Some(base_dir.as_path())
+                || base_dir.starts_with(vault_root)
+            {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(&base_dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                if paths.len() >= MAX_PROJECT_DOCS {
+                    return paths;
+                }
+                let os_name = entry.file_name();
+                if os_name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let Some(name) = os_name.to_str() else {
+                    continue;
+                };
+                let Ok(ty) = entry.file_type() else {
+                    continue;
+                };
+                if ty.is_symlink() {
+                    continue;
+                }
+                let rel = if base_rel.as_os_str().is_empty() {
+                    PathBuf::from(name)
+                } else {
+                    base_rel.join(name)
+                };
+                let full = ws_root.join(&rel);
+                if full.starts_with(vault_root) {
+                    continue;
+                }
+                if ty.is_file() {
+                    let virt = PathBuf::from(PROJECT_PREFIX).join(&rel);
+                    if self.layout().kind(&virt) == Some(Kind::Project) {
+                        paths.insert(virt);
+                    }
+                } else if ty.is_dir()
+                    && !skip_dir(name, &full)
+                    && self.layout().is_project_doc_dir(name)
+                {
+                    stack.push((rel, 1));
+                }
+            }
+        }
+        while let Some((rel_dir, depth)) = stack.pop() {
+            if depth > MAX_PROJECT_DEPTH || paths.len() >= MAX_PROJECT_DOCS {
+                continue;
+            }
+            let full_dir = ws_root.join(&rel_dir);
+            if require_directory(&full_dir).is_err()
+                || full_dir.canonicalize().ok().as_deref() != Some(full_dir.as_path())
+                || full_dir.starts_with(vault_root)
+            {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(&full_dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                if paths.len() >= MAX_PROJECT_DOCS {
+                    return paths;
+                }
+                let os_name = entry.file_name();
+                if os_name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let Some(name) = os_name.to_str() else {
+                    continue;
+                };
+                let Ok(ty) = entry.file_type() else {
+                    continue;
+                };
+                if ty.is_symlink() {
+                    continue;
+                }
+                let rel = rel_dir.join(name);
+                let full = ws_root.join(&rel);
+                if full.starts_with(vault_root) {
+                    continue;
+                }
+                if ty.is_dir() {
+                    if !skip_dir(name, &full) && depth < MAX_PROJECT_DEPTH {
+                        stack.push((rel, depth + 1));
+                    }
+                } else if ty.is_file() {
+                    let virt = PathBuf::from(PROJECT_PREFIX).join(&rel);
+                    if self.layout().kind(&virt) == Some(Kind::Project) {
+                        paths.insert(virt);
+                    }
+                }
+            }
+        }
+        paths
+    }
+
+    /// 从文档库根目录遍历全部非隐藏 Markdown 文件，并合并工作区自动识别的项目文档。
     fn paths(&self) -> io::Result<BTreeSet<PathBuf>> {
         let mut dirs = vec![PathBuf::new()];
         let mut paths = BTreeSet::new();
@@ -565,6 +757,9 @@ impl LocalVault {
                 } else {
                     relative.join(entry.file_name())
                 };
+                if is_project_path(&path) {
+                    continue;
+                }
                 let Ok(ty) = entry.file_type() else {
                     continue;
                 };
@@ -580,10 +775,11 @@ impl LocalVault {
                 }
             }
         }
+        paths.extend(self.project_paths());
         Ok(paths)
     }
 
-    /// 监听按路径合并。单文件读取异常记录为 issue，不阻断整库加载。
+    /// 监听按路径合并。项目文档异常绝不污染 `sources` / `issues` 以免冻结文档库索引。
     pub(super) fn collect(
         &self,
         previous: Option<&Shelf>,
@@ -598,7 +794,12 @@ impl LocalVault {
             self.paths()?
         };
         for path in paths {
+            let project = is_project_path(&path);
             let raw = match self.raw(&path) {
+                Err(_) if project => {
+                    sources.remove(&path);
+                    continue;
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound && changed.is_some() => {
                     sources.remove(&path);
                     continue;
@@ -613,6 +814,10 @@ impl LocalVault {
                 Some(Ok(page)) if raw == page.raw => Ok(page.clone()),
                 _ => Page::parse(self.workspace(), self.layout(), path.clone(), raw).map(Arc::new),
             };
+            if project && parsed.is_err() {
+                sources.remove(&path);
+                continue;
+            }
             sources.insert(path, parsed);
         }
         self.check()?;
@@ -681,6 +886,9 @@ impl LocalVault {
     pub(crate) fn publish_locked(&self, plan: WritePlan) -> Result<(), SaveError> {
         self.check()?;
         let page = plan.proposed();
+        if page.document.kind == Kind::Project {
+            return Err(io::Error::other("项目文档为只读发现，不能经文档库保存").into());
+        }
         if page.document.key.workspace != self.workspace() || page.raw.len() as u64 > LIMIT {
             return Err(io::Error::other("文档归属不符或超过 4 MiB").into());
         }

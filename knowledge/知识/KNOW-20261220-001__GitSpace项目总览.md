@@ -1,5 +1,8 @@
 ---
-title: GitSpace 项目总览
+schema_version: 1
+id: "KNOW-20261220-001"
+workspace: "c0c198fd-20ae-422d-8c67-27a2b6d01e86"
+title: "GitSpace 项目总览"
 tags: [gitspace, architecture, rust]
 ---
 # GitSpace 项目总览
@@ -34,4 +37,4 @@ cargo test-core
 
 - 分支：`main`（已封版 `v0.1.0`，历史旧工作树与临时分支已清理）。
 - 启动方式：在仓库根目录运行 `./target/debug/gitspace`。
-- 文档入口：[[架构与交互规范]] · [[01-需求规格]] · [[02-架构与交互设计]] · [[03-实施与验收]] · [[06-问题清单与优化路线]]。
+- 文档入口：[[知识/KNOW-20261220-002__GitSpace架构与交互规范|GitSpace 架构与交互规范]] · [[01-需求规格]] · [[02-架构与交互设计]] · [[03-实施与验收]] · [[06-问题清单与优化路线]]。

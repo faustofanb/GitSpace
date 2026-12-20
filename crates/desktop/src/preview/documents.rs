@@ -2,25 +2,202 @@
 
 mod code;
 mod drafts;
+mod markdown;
 mod markup;
 pub(in crate::preview) mod view;
-pub(in crate::preview) use view::render_markdown_preview;
+pub(in crate::preview) use markdown::render_markdown_preview;
 
 use super::*;
 use gitspace_application::{
     documents::{Conflict, DocumentStore, Page, SaveError, create_document, save_raw},
     editor::{self as editing, Drafts},
 };
-use gitspace_domain::documents::{Changes, Draft, Kind};
+use gitspace_domain::documents::{Changes, Draft, Kind, strip_project_prefix};
 use gitspace_workspace::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
 use gpui_kit::component::{
     input::{Editor as CodeEditor, EditorState, InputEvent, InputState, TextareaState},
     resizable::{ResizableState, h_resizable, resizable_panel},
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// 文档侧栏目录树的虚拟化扁平行。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DocTreeRow {
+    /// 可折叠分组或目录节点。
+    Dir {
+        key: String,
+        name: String,
+        depth: usize,
+        count: usize,
+        folded: bool,
+        root_kind: Option<Kind>,
+    },
+    /// 具体文档叶子节点。
+    Doc { id: String, depth: usize },
+}
+
+/// 递归构建目录树用的内部节点。
+#[derive(Default)]
+struct DocNode {
+    dirs: BTreeMap<String, DocNode>,
+    files: Vec<(PathBuf, String)>,
+}
+
+impl DocNode {
+    fn count(&self) -> usize {
+        self.files.len() + self.dirs.values().map(DocNode::count).sum::<usize>()
+    }
+
+    fn is_hoistable_req(&self, name: &str, pages: &BTreeMap<String, Arc<Page>>) -> bool {
+        self.dirs.is_empty()
+            && self.files.len() == 1
+            && name.contains("__")
+            && pages
+                .get(&self.files[0].1)
+                .is_some_and(|p| p.document.kind == Kind::Requirement)
+    }
+
+    fn flatten(
+        &self,
+        prefix: &str,
+        depth: usize,
+        pages: &BTreeMap<String, Arc<Page>>,
+        folded: &BTreeSet<String>,
+        searching: bool,
+        out: &mut Vec<DocTreeRow>,
+    ) {
+        let mut hoisted: Vec<(PathBuf, String)> = Vec::new();
+        for (name, child) in &self.dirs {
+            if child.is_hoistable_req(name, pages) {
+                hoisted.extend(child.files.iter().cloned());
+                continue;
+            }
+            // 单链空目录自动合并（Compact Folders），但避免吞并可提升的原生需求目录。
+            let mut compact_name = name.clone();
+            let mut node = child;
+            while node.files.is_empty() && node.dirs.len() == 1 {
+                let Some((sub_name, sub_node)) = node.dirs.iter().next() else {
+                    break;
+                };
+                if sub_node.is_hoistable_req(sub_name, pages) {
+                    break;
+                }
+                compact_name.push('/');
+                compact_name.push_str(sub_name);
+                node = sub_node;
+            }
+            let key = format!("{prefix}/{compact_name}");
+            let is_folded = !searching && folded.contains(&key);
+            out.push(DocTreeRow::Dir {
+                key: key.clone(),
+                name: compact_name,
+                depth,
+                count: node.count(),
+                folded: is_folded,
+                root_kind: None,
+            });
+            if !is_folded {
+                node.flatten(&key, depth + 1, pages, folded, searching, out);
+            }
+        }
+        let mut files: Vec<&(PathBuf, String)> = self.files.iter().chain(hoisted.iter()).collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, id) in files {
+            out.push(DocTreeRow::Doc {
+                id: id.clone(),
+                depth,
+            });
+        }
+    }
+}
+
+/// 将可见文档集合按目录树或平铺模式投影为 `uniform_list` 所需的扁平行列表。
+pub(super) fn build_doc_tree(
+    visible: &[String],
+    pages: &BTreeMap<String, Arc<Page>>,
+    vault_name: &str,
+    tree_mode: bool,
+    folded: &BTreeSet<String>,
+    searching: bool,
+) -> Vec<DocTreeRow> {
+    if !tree_mode {
+        let mut items: Vec<(&Path, &String)> = visible
+            .iter()
+            .filter_map(|id| pages.get(id).map(|p| (p.path.as_path(), id)))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+        return items
+            .into_iter()
+            .map(|(_, id)| DocTreeRow::Doc {
+                id: id.clone(),
+                depth: 0,
+            })
+            .collect();
+    }
+    let mut project_root = DocNode::default();
+    let mut vault_root = DocNode::default();
+    for id in visible {
+        let Some(page) = pages.get(id) else {
+            continue;
+        };
+        let (target, rel) = if page.document.kind == Kind::Project {
+            (
+                &mut project_root,
+                strip_project_prefix(&page.path).unwrap_or(&page.path),
+            )
+        } else {
+            (&mut vault_root, page.path.as_path())
+        };
+        let mut cursor = target;
+        if let Some(parent) = rel.parent() {
+            for part in parent.components() {
+                let seg = part.as_os_str().to_string_lossy().into_owned();
+                if !seg.is_empty() && seg != "." {
+                    cursor = cursor.dirs.entry(seg).or_default();
+                }
+            }
+        }
+        cursor.files.push((rel.to_path_buf(), id.clone()));
+    }
+    let mut out = Vec::new();
+    let project_count = project_root.count();
+    if project_count > 0 {
+        let key = "@root:project".to_owned();
+        let is_folded = !searching && folded.contains(&key);
+        out.push(DocTreeRow::Dir {
+            key: key.clone(),
+            name: "项目文档".into(),
+            depth: 0,
+            count: project_count,
+            folded: is_folded,
+            root_kind: Some(Kind::Project),
+        });
+        if !is_folded {
+            project_root.flatten(&key, 1, pages, folded, searching, &mut out);
+        }
+    }
+    let vault_count = vault_root.count();
+    if vault_count > 0 {
+        let key = "@root:vault".to_owned();
+        let is_folded = !searching && folded.contains(&key);
+        out.push(DocTreeRow::Dir {
+            key: key.clone(),
+            name: format!("文档库 · {vault_name}"),
+            depth: 0,
+            count: vault_count,
+            folded: is_folded,
+            root_kind: Some(Kind::Knowledge),
+        });
+        if !is_folded {
+            vault_root.flatten(&key, 1, pages, folded, searching, &mut out);
+        }
+    }
+    out
+}
 
 /// 只有已确认的新文档根能启动监听。监听不可用时保留定时校对和明确的提示。
 pub(super) struct Opened {
@@ -79,12 +256,15 @@ struct Editor {
     conflict: Option<Conflict>,
 }
 
-/// 每个文档视图独占搜索、后台任务与停靠选择。
+/// 每个文档视图独占搜索、目录树折叠状态、后台任务与停靠选择。
 pub(super) struct Desk {
     code: Option<code::Pane>,
     opened: Opened,
     search: Entity<InputState>,
     visible: Vec<String>,
+    tree_mode: bool,
+    folded: BTreeSet<String>,
+    tree_rows: Vec<DocTreeRow>,
     selected: Option<String>,
     scroll: UniformListScrollHandle,
     panes: Entity<ResizableState>,
@@ -101,6 +281,117 @@ impl Desk {
     /// 只返回本区本次快照内的唯一文档。
     fn page(&self) -> Option<&Arc<Page>> {
         self.opened.shelf.library.pages.get(self.selected.as_ref()?)
+    }
+
+    /// 返回当前文档库目录显示名。
+    fn vault_name(&self) -> String {
+        self.opened
+            .vault
+            .root()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("vault")
+            .to_owned()
+    }
+
+    /// 根据可见文档、树/平铺模式与搜索状态重建扁平目录树行。
+    fn rebuild_tree(&mut self, cx: &App) {
+        let searching = !self.search.read(cx).value().trim().is_empty();
+        self.rebuild_tree_with_searching(searching);
+    }
+
+    fn rebuild_tree_with_searching(&mut self, searching: bool) {
+        let vault_name = self.vault_name();
+        self.tree_rows = build_doc_tree(
+            &self.visible,
+            &self.opened.shelf.library.pages,
+            &vault_name,
+            self.tree_mode,
+            &self.folded,
+            searching,
+        );
+    }
+
+    /// 查找文档 ID 在当前扁平 `tree_rows` 中的行索引。
+    fn doc_row_index(&self, id: &str) -> Option<usize> {
+        self.tree_rows
+            .iter()
+            .position(|row| matches!(row, DocTreeRow::Doc { id: row_id, .. } if row_id == id))
+    }
+
+    /// 展开目标文档所属根组及全部祖先目录（兼容 Compact Folders 合并键）。
+    fn unfold_ancestors(&mut self, id: &str, cx: &App) {
+        let Some(page) = self.opened.shelf.library.pages.get(id) else {
+            return;
+        };
+        let (root_key, rel) = if page.document.kind == Kind::Project {
+            (
+                "@root:project",
+                strip_project_prefix(&page.path).unwrap_or(&page.path),
+            )
+        } else {
+            ("@root:vault", page.path.as_path())
+        };
+        let parent_rel = rel
+            .parent()
+            .map(|p| {
+                p.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_default();
+        let prefix = format!("{root_key}/");
+        self.folded.retain(|key| {
+            if key == root_key {
+                return false;
+            }
+            if let Some(sub) = key.strip_prefix(&prefix)
+                && !parent_rel.is_empty()
+                && (parent_rel == sub || parent_rel.starts_with(&format!("{sub}/")))
+            {
+                return false;
+            }
+            true
+        });
+        self.rebuild_tree(cx);
+    }
+
+    /// 切换单个目录节点折叠状态。
+    fn toggle_folder(&mut self, key: String, cx: &App) {
+        if !self.folded.remove(&key) {
+            self.folded.insert(key);
+        }
+        self.rebuild_tree(cx);
+    }
+
+    /// 切换全部子目录折叠或全部展开。
+    fn toggle_collapse_all(&mut self, cx: &App) {
+        if self.folded.is_empty() {
+            let sub_dirs: BTreeSet<String> = self
+                .tree_rows
+                .iter()
+                .filter_map(|row| match row {
+                    DocTreeRow::Dir { key, depth, .. } if *depth >= 1 => Some(key.clone()),
+                    _ => None,
+                })
+                .collect();
+            if sub_dirs.is_empty() {
+                self.folded = self
+                    .tree_rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        DocTreeRow::Dir { key, .. } => Some(key.clone()),
+                        _ => None,
+                    })
+                    .collect();
+            } else {
+                self.folded = sub_dirs;
+            }
+        } else {
+            self.folded.clear();
+        }
+        self.rebuild_tree(cx);
     }
 
     /// 由共享查找命令聚焦，编辑期间保留编辑器焦点。
@@ -146,16 +437,27 @@ impl Desk {
     }
 
     /// 搜索只改变可见集合，外部更新后优先保留同一 ID 的选择。
-    fn display(&mut self, rows: Vec<String>, fallback: bool) {
+    fn display(&mut self, rows: Vec<String>, fallback: bool, cx: &App) {
         self.visible = rows;
         self.fallback = fallback;
+        self.rebuild_tree(cx);
         if !self
             .selected
             .as_ref()
             .is_some_and(|id| self.visible.contains(id))
         {
-            self.selected = self.visible.first().cloned();
-            self.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
+            self.selected = self.tree_rows.iter().find_map(|row| match row {
+                DocTreeRow::Doc { id, .. } => Some(id.clone()),
+                _ => None,
+            }).or_else(|| self.visible.first().cloned());
+            if let Some(id) = self.selected.clone() {
+                self.unfold_ancestors(&id, cx);
+                if let Some(pos) = self.doc_row_index(&id) {
+                    self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+                }
+            } else {
+                self.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
+            }
         }
     }
 
@@ -165,13 +467,14 @@ impl Desk {
         let query = self.search.read(cx).value();
         let shelf = self.opened.shelf.clone();
         if query.trim().is_empty() {
-            self.display(shelf.library.pages.keys().cloned().collect(), false);
+            self.display(shelf.library.pages.keys().cloned().collect(), false, cx);
             cx.notify();
             return;
         }
         // 新快照已经排除删除或重号项，检索返回前也不能保留失效的列表行。
         self.visible
             .retain(|id| shelf.library.pages.contains_key(id));
+        self.rebuild_tree(cx);
         let vault = self.opened.vault.clone();
         self.query = Some(cx.spawn(async move |owner, cx| {
             cx.background_executor()
@@ -189,7 +492,7 @@ impl Desk {
                     return;
                 }
                 match found {
-                    Ok((rows, fallback)) => desk.display(rows, fallback),
+                    Ok((rows, fallback)) => desk.display(rows, fallback, cx),
                     Err(e) => desk.frozen = Some(e.to_string()),
                 }
                 cx.notify();
@@ -231,8 +534,10 @@ impl WorkspacePreview {
                 desk.display(
                     desk.opened.shelf.library.pages.keys().cloned().collect(),
                     false,
+                    cx,
                 );
-                if let Some(pos) = desk.visible.iter().position(|x| x == &id) {
+                desk.unfold_ancestors(&id, cx);
+                if let Some(pos) = desk.doc_row_index(&id) {
                     desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
                 }
                 self.set_active_view(PrimaryView::Documents, cx);
@@ -419,6 +724,9 @@ impl WorkspacePreview {
                     opened,
                     search,
                     visible: vec![],
+                    tree_mode: true,
+                    folded: BTreeSet::new(),
+                    tree_rows: vec![],
                     selected: None,
                     scroll: UniformListScrollHandle::new(),
                     panes,
@@ -435,7 +743,8 @@ impl WorkspacePreview {
                     && desk.opened.shelf.library.pages.contains_key(&target_id)
                 {
                     desk.selected = Some(target_id.clone());
-                    if let Some(pos) = desk.visible.iter().position(|x| x == &target_id) {
+                    desk.unfold_ancestors(&target_id, cx);
+                    if let Some(pos) = desk.doc_row_index(&target_id) {
                         desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
                     }
                 }
@@ -466,12 +775,11 @@ impl WorkspacePreview {
                         }
                         desk.frozen = None;
                         desk.filter(cx);
-                        if let Some(row) = desk
-                            .visible
-                            .iter()
-                            .position(|id| Some(id) == desk.selected.as_ref())
-                        {
-                            desk.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                        if let Some(id) = desk.selected.clone() {
+                            desk.unfold_ancestors(&id, cx);
+                            if let Some(row) = desk.doc_row_index(&id) {
+                                desk.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                            }
                         }
                     }
                     Err(error) => desk.frozen = Some(error.to_string()),
@@ -532,6 +840,12 @@ impl WorkspacePreview {
             return;
         }
         let before = desk.page().filter(|_| new.is_none()).cloned();
+        if before
+            .as_ref()
+            .is_some_and(|p| p.document.kind == Kind::Project)
+        {
+            return;
+        }
         let Some(kind) = new.or_else(|| before.as_ref().map(|p| p.document.kind)) else {
             return;
         };
@@ -660,5 +974,71 @@ impl WorkspacePreview {
                     .outcome(),
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gitspace_domain::WorkspaceKey;
+
+    fn mock_page(ws: WorkspaceKey, path: &str, raw: &str) -> Result<Arc<Page>, String> {
+        let layout = gitspace_domain::documents::Layout::default();
+        Page::parse(ws, &layout, PathBuf::from(path), raw.into()).map(Arc::new)
+    }
+
+    /// 验证目录树分组、紧凑空目录合并、单文件原生需求目录提升与搜索自动展开。
+    #[::core::prelude::v1::test]
+    fn builds_compact_doc_tree_with_hoisting_and_search_unfold() -> Result<(), String> {
+        let ws = WorkspaceKey(uuid::Uuid::new_v4());
+        let arch = mock_page(ws, "@project/docs/02-架构与交互设计.md", "# 架构\n")?;
+        let req = mock_page(
+            ws,
+            "需求/2026/REQ-1__示例/需求.md",
+            &format!(
+                "---\nschema_version: 1\nid: REQ-1\nworkspace: \"{}\"\ntitle: 示例\nslug: 示例\nstate: new\nround: 1\nacceptance: pending\n---\n# 示例\n",
+                ws.0
+            ),
+        )?;
+        let note = mock_page(ws, "项目总览.md", "# 总览\n")?;
+        let mut pages = BTreeMap::new();
+        for p in [arch.clone(), req.clone(), note.clone()] {
+            pages.insert(p.document.key.id.clone(), p);
+        }
+        let visible: Vec<String> = pages.keys().cloned().collect();
+        let rows = build_doc_tree(&visible, &pages, "knowledge", true, &BTreeSet::new(), false);
+
+        assert!(matches!(
+            rows.first(),
+            Some(DocTreeRow::Dir { name, root_kind: Some(Kind::Project), count: 1, .. })
+                if name == "项目文档"
+        ));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            DocTreeRow::Dir { name, .. } if name == "需求/2026"
+        )));
+        // 原生单文件需求目录 `REQ-1__示例` 应被提升，不再出现多余子目录。
+        assert!(!rows.iter().any(|r| matches!(
+            r,
+            DocTreeRow::Dir { name, .. } if name.contains("REQ-1__")
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            DocTreeRow::Doc { id, depth: 2 } if id == "REQ-1"
+        )));
+
+        // 折叠项目根后文档隐藏；搜索态下自动忽略折叠并显示命中项。
+        let folded = BTreeSet::from(["@root:project".to_owned()]);
+        let collapsed = build_doc_tree(&visible, &pages, "knowledge", true, &folded, false);
+        assert!(!collapsed.iter().any(|r| matches!(
+            r,
+            DocTreeRow::Doc { id, .. } if id == &arch.document.key.id
+        )));
+        let searched = build_doc_tree(&visible, &pages, "knowledge", true, &folded, true);
+        assert!(searched.iter().any(|r| matches!(
+            r,
+            DocTreeRow::Doc { id, .. } if id == &arch.document.key.id
+        )));
+        Ok(())
     }
 }
