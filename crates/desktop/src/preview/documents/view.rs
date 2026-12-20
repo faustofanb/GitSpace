@@ -506,6 +506,27 @@ impl WorkspacePreview {
                                         .child(Input::new(&editor.title).small().disabled(busy)),
                                 ),
                         )
+                        .when(editor.before.is_none() && editor.kind == Kind::Requirement, |form| {
+                            form.child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(52.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("简述"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&editor.slug).small().disabled(busy)),
+                                    ),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .flex_1()

@@ -230,6 +230,10 @@ impl WorkspacePreview {
                         conflict,
                         id: cx.new(|cx| InputState::new(w, cx).default_value(m.id.clone())),
                         title: cx.new(|cx| InputState::new(w, cx).default_value(m.title.clone())),
+                        slug: cx.new(|cx| {
+                            InputState::new(w, cx)
+                                .placeholder("可选简短需求概述（如：工作树中文简述；留空按标题推导）")
+                        }),
                         body: cx.new(|cx| {
                             TextareaState::new(w, cx)
                                 .rows(12)

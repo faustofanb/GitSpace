@@ -9,6 +9,7 @@ fn draft() -> Draft {
         id: "DEMO-1".into(),
         kind: Kind::Requirement,
         title: "初始标题".into(),
+        slug: None,
         body: "# 初始标题\n\n正文段落\n".into(),
     }
 }
@@ -163,6 +164,7 @@ fn project_documents_are_parsed_readonly_and_classified() -> Result<(), String> 
         id: "P1".into(),
         kind: Kind::Project,
         title: "禁止新建".into(),
+        slug: None,
         body: "# 禁止新建\n".into(),
     };
     assert!(proj_draft.render(key, &layout, 2026).is_err());
@@ -226,5 +228,24 @@ fn group_by_month_renders_month_folder_and_parses() -> Result<(), String> {
     assert_eq!(parsed.kind, Kind::Requirement);
     assert_eq!(parsed.key.id, "DEMO-1");
     assert!(draft().render_at(key, &layout, 2026, Some(13)).is_err());
+    Ok(())
+}
+
+/// 显式指定的简短中文概述应写入目录名与 frontmatter，并可在回读时恢复。
+#[test]
+fn explicit_draft_slug_renders_and_round_trips() -> Result<(), String> {
+    let key = WorkspaceKey::fresh();
+    let layout = Layout::default();
+    let d = Draft {
+        id: "REQ-20261220-901".into(),
+        kind: Kind::Requirement,
+        title: "为工作树与分支增加可配置的简短中文需求概述强校验机制".into(),
+        slug: Some("  工作树中文简述配置  ".into()),
+        body: "# 标题\n\n内容\n".into(),
+    };
+    let (path, text) = d.render_at(key, &layout, 2026, None)?;
+    assert_eq!(path, Path::new("需求/2026/REQ-20261220-901__工作树中文简述配置/需求.md"));
+    let parsed = Document::parse(key, &layout, &path, &text)?;
+    assert_eq!(parsed.slug.as_deref(), Some("工作树中文简述配置"));
     Ok(())
 }

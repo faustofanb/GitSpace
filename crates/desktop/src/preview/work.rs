@@ -225,6 +225,7 @@ struct Form {
     draft: Proposal,
     id: Entity<InputState>,
     title: Entity<InputState>,
+    slug: Entity<InputState>,
     body: Entity<TextareaState>,
     evidence: Entity<InputState>,
     remaining: Entity<InputState>,
@@ -256,6 +257,10 @@ impl Form {
         };
         let id = input(&draft.id, "业务编号或默认 ID");
         let title = input(&draft.title, "需求标题");
+        let slug = input(
+            &draft.slug,
+            "可选简短概述（如：工作树中文简述；留空按标题推导）",
+        );
         let evidence = input(&draft.evidence, "材料、文件位置或复现依据");
         let remaining = input(&draft.remaining, "明确未验证项，若已核实全部请填写「无」");
         let mut rows = vec![];
@@ -296,6 +301,7 @@ impl Form {
             draft,
             id,
             title,
+            slug,
             body,
             evidence,
             remaining,
@@ -313,6 +319,7 @@ impl Form {
         } else {
             if draft.action == Action::Create {
                 draft.title = self.title.read(cx).value().to_string();
+                draft.slug = self.slug.read(cx).value().trim().to_owned();
                 draft.id = self.id.read(cx).value().trim().to_owned();
                 draft.body = self.body.read(cx).value().to_string();
             }

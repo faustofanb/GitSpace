@@ -4,12 +4,13 @@ use crate::{
     Catalog, WorkspaceReader,
     documents::{DocumentStore, Library, Page, SaveError, WritePlan},
     invalid,
-    policy::{Fingerprint, PolicyPlan, PolicyStore, preview_scoped_policy},
+    policy::{Fingerprint, PolicyPlan, PolicyStore, Source, preview_scoped_policy},
 };
 use gitspace_domain::{
     CheckoutIdentity, WorkspaceKey,
-    discovery::Layer,
+    discovery::{Evidence, Layer},
     documents::{Assignment, Closure, Draft, Kind, Project, Workflow},
+    trees::{SlugStyle, resolve_slug, slug_policy},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, sync::Arc, time::SystemTime};
@@ -79,6 +80,9 @@ pub struct Proposal {
     pub id: String,
     /// 文档标题。
     pub title: String,
+    /// 可选简短概述（用于目录、工作树与分支名）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slug: String,
     /// 原始诉求，用户无需手工创建标题或 YAML。
     pub body: String,
     /// 工作流。
@@ -103,6 +107,7 @@ impl Proposal {
             base: None,
             id: Draft::suggested_id(),
             title: String::new(),
+            slug: String::new(),
             body: String::new(),
             workflow: Workflow::default(),
             tasks: BTreeMap::new(),
@@ -121,6 +126,7 @@ impl Proposal {
         let mut draft = Self::new(doc.key.workspace);
         draft.id = doc.key.id.clone();
         draft.title = doc.title.clone();
+        draft.slug = doc.slug.clone().unwrap_or_default();
         draft.base = Some(page.version.clone());
         if let Some(work) = &doc.project {
             if work.workflow != Workflow::Investigation
@@ -454,13 +460,29 @@ fn prepare(
             if draft.body.trim().is_empty() {
                 return Err(invalid("请填写原始诉求"));
             }
+            let inputs = db.inputs(key, Source::Active)?;
+            let effective = inputs
+                .active
+                .resolve(".", &Evidence::default(), None, &[])
+                .map_err(invalid)?;
+            let (style, max_chars) = slug_policy(&effective).map_err(invalid)?;
+            let explicit = (!draft.slug.trim().is_empty()).then_some(draft.slug.trim());
+            let resolved_slug = if style != SlugStyle::DocSlug || explicit.is_some() {
+                Some(
+                    resolve_slug(explicit, None, Some(&draft.title), style, max_chars)
+                        .map_err(invalid)?,
+                )
+            } else {
+                None
+            };
             Draft {
                 id: draft.id.clone(),
                 kind: Kind::Requirement,
                 title: draft.title.clone(),
+                slug: resolved_slug,
                 body: format!("# {}\n\n{}\n", draft.title.trim(), draft.body.trim_end()),
             }
-            .render(key, layout, store.year())
+            .render_at(key, layout, store.year(), Some(store.month()))
             .map_err(invalid)?
         };
         (path, project.initiate(&raw, layout).map_err(invalid)?)

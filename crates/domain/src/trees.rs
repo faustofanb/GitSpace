@@ -68,6 +68,229 @@ pub fn safe_relative(s: &str) -> bool {
         })
 }
 
+/// 需求简述 `{slug}` 的策略约束。默认沿用需求简称，显式选 `zh_short` 时强制要求简短中文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlugStyle {
+    /// 沿用需求简称或从标题推导，不强制字符集。
+    DocSlug,
+    /// 强制使用简短中文概述；即使手填纯英文或超长也直接拒绝并要求调用方重新生成。
+    ZhShort,
+    /// 强制使用纯 ASCII 英文短标识。
+    Ascii,
+}
+
+impl SlugStyle {
+    /// 解析策略字段值。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "doc_slug" => Some(Self::DocSlug),
+            "zh_short" => Some(Self::ZhShort),
+            "ascii" => Some(Self::Ascii),
+            _ => None,
+        }
+    }
+
+    /// 返回策略标准键名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DocSlug => "doc_slug",
+            Self::ZhShort => "zh_short",
+            Self::Ascii => "ascii",
+        }
+    }
+}
+
+/// 判断文本是否包含 CJK 汉字（基础区、扩展 A 与兼容汉字区）。
+pub fn has_cjk(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF))
+}
+
+/// 清洗为可用于目录与分支的简述片段（保留字母、数字、汉字、`-` 与 `_`，去除首尾分隔符）。
+fn clean_slug(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        .collect::<String>()
+        .trim_matches(['-', '_'])
+        .to_owned()
+}
+
+/// 优先在自然停顿符号处截取符合字数上限（且可选要求含中文）的首个分句，否则截断前 `max_chars` 字。
+fn shorten_slug(raw: &str, max_chars: usize, require_cjk: bool) -> String {
+    for part in raw
+        .trim()
+        .split(['，', '、', '；', '：', '（', '(', '—', '－', '/', '|'])
+    {
+        let seg = clean_slug(part);
+        let len = seg.chars().count();
+        if (4..=max_chars).contains(&len) && (!require_cjk || has_cjk(&seg)) {
+            return seg;
+        }
+    }
+    clean_slug(raw).chars().take(max_chars).collect()
+}
+
+/// 从生效策略中读取 `task.slug_style` 与 `task.slug_max_chars`；冲突项直接阻断。
+pub fn slug_policy(policy: &Effective) -> Result<(SlugStyle, usize), String> {
+    let style = match policy.fields.get("task.slug_style") {
+        Some(f) if f.conflict.is_some() => {
+            return Err("task.slug_style 配置冲突，请先核对来源".into());
+        }
+        Some(f) if !f.disabled => match f.values.first().map(String::as_str) {
+            Some(v) => SlugStyle::parse(v)
+                .ok_or_else(|| format!("task.slug_style 取值无效：{v}"))?,
+            None => SlugStyle::DocSlug,
+        },
+        _ => SlugStyle::DocSlug,
+    };
+    let max_chars = match policy.fields.get("task.slug_max_chars") {
+        Some(f) if f.conflict.is_some() => {
+            return Err("task.slug_max_chars 配置冲突，请先核对来源".into());
+        }
+        Some(f) if !f.disabled => match f.values.first().map(String::as_str) {
+            Some(v) => v
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (4..=32).contains(n))
+                .ok_or_else(|| format!("task.slug_max_chars 取值无效：{v}（允许 4..=32）"))?,
+            None => 12,
+        },
+        _ => 12,
+    };
+    Ok((style, max_chars))
+}
+
+/// 按策略校验或推导需求简述 `{slug}`。
+/// 当 `style == SlugStyle::ZhShort` 时严格执行：手填纯英文或超长也会直接报错，要求调用方重新生成简短中文。
+pub fn resolve_slug(
+    explicit: Option<&str>,
+    doc_slug: Option<&str>,
+    doc_title: Option<&str>,
+    style: SlugStyle,
+    max_chars: usize,
+) -> Result<String, String> {
+    let explicit = explicit.map(str::trim).filter(|s| !s.is_empty());
+    match style {
+        SlugStyle::ZhShort => {
+            if let Some(raw) = explicit {
+                let cleaned = clean_slug(raw);
+                if cleaned.is_empty() || !has_cjk(&cleaned) {
+                    return Err(format!(
+                        "当前策略要求使用简短中文需求概述（task.slug_style=zh_short，上限 {max_chars} 字），传入的 slug \"{raw}\" 不含中文；请调用方重新生成不超过 {max_chars} 字的简短中文需求概述后重试"
+                    ));
+                }
+                let len = cleaned.chars().count();
+                if len > max_chars {
+                    return Err(format!(
+                        "当前策略要求简短中文需求概述不超过 {max_chars} 字（task.slug_style=zh_short），传入的 slug \"{cleaned}\" 共 {len} 字；请调用方重新生成更简短的中文需求概述后重试"
+                    ));
+                }
+                return Ok(cleaned);
+            }
+            if let Some(ds) = doc_slug.map(str::trim).filter(|s| !s.is_empty()) {
+                let cleaned = clean_slug(ds);
+                if has_cjk(&cleaned) && cleaned.chars().count() <= max_chars {
+                    return Ok(cleaned);
+                }
+                let shortened = shorten_slug(ds, max_chars, true);
+                if !shortened.is_empty() && has_cjk(&shortened) {
+                    return Ok(shortened);
+                }
+            }
+            if let Some(dt) = doc_title.map(str::trim).filter(|s| !s.is_empty()) {
+                let shortened = shorten_slug(dt, max_chars, true);
+                if !shortened.is_empty() && has_cjk(&shortened) {
+                    return Ok(shortened);
+                }
+            }
+            Err(format!(
+                "当前策略要求使用简短中文需求概述（task.slug_style=zh_short，上限 {max_chars} 字），需求标题与简称均不含中文；请调用方生成并传入不超过 {max_chars} 字的简短中文 slug 后重试"
+            ))
+        }
+        SlugStyle::Ascii => {
+            if let Some(raw) = explicit {
+                let cleaned = clean_slug(raw);
+                if cleaned.is_empty() || !cleaned.is_ascii() {
+                    return Err(format!(
+                        "当前策略要求使用纯 ASCII 英文短标识（task.slug_style=ascii，上限 {max_chars} 字），传入的 slug \"{raw}\" 无效；请调用方重新生成纯英文短标识后重试"
+                    ));
+                }
+                let len = cleaned.chars().count();
+                if len > max_chars {
+                    return Err(format!(
+                        "当前策略要求英文短标识不超过 {max_chars} 字（task.slug_style=ascii），传入的 slug \"{cleaned}\" 共 {len} 字；请调用方缩短后重试"
+                    ));
+                }
+                return Ok(cleaned);
+            }
+            for src in [doc_slug, doc_title].into_iter().flatten() {
+                let ascii: String = src
+                    .trim()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    .collect::<String>()
+                    .trim_matches(['-', '_'])
+                    .chars()
+                    .take(max_chars)
+                    .collect();
+                if !ascii.is_empty() {
+                    return Ok(ascii);
+                }
+            }
+            Err(format!(
+                "当前策略要求使用纯 ASCII 英文短标识（task.slug_style=ascii，上限 {max_chars} 字），请调用方生成并传入短英文 slug 后重试"
+            ))
+        }
+        SlugStyle::DocSlug => {
+            if let Some(raw) = explicit {
+                let cleaned: String = clean_slug(raw).chars().take(max_chars).collect();
+                if !cleaned.is_empty() {
+                    return Ok(cleaned);
+                }
+            }
+            for src in [doc_slug, doc_title].into_iter().flatten() {
+                let s = shorten_slug(src, max_chars, false);
+                if !s.is_empty() {
+                    return Ok(s);
+                }
+            }
+            Ok(String::new())
+        }
+    }
+}
+
+/// 生成当前 UTC 日期的 `YYYYMMDD` 字符串，供模板 `{date}` 占位符复用。
+pub fn today_yyyymmdd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}")
+}
+
+/// 公开的模板展开入口，同时复用路径安全与分支名合法性校验。
+pub fn expand_template(
+    key: &str,
+    template: &str,
+    repo: &str,
+    id: &str,
+    round: u64,
+    slug: &str,
+    date: &str,
+) -> Result<String, String> {
+    expand(key, template, repo, id, round, slug, date)
+}
+
 /// 动态变量只贡献一个组件，保留可读 Unicode，冲突由后续实际位置判定。
 fn component(s: &str) -> String {
     s.chars()
@@ -126,6 +349,16 @@ pub struct Layout {
 impl Layout {
     /// 权限或配置冲突不会被解释为可省略的安装步骤。
     pub fn resolve(task: &Task, policy: &Effective) -> Result<Self, String> {
+        Self::resolve_with_slug(task, None, None, policy)
+    }
+
+    /// 结合需求简称与标题展开 `task.path` / `task.branch` 中的 `{slug}`，并严格执行 `task.slug_style`。
+    pub fn resolve_with_slug(
+        task: &Task,
+        doc_slug: Option<&str>,
+        doc_title: Option<&str>,
+        policy: &Effective,
+    ) -> Result<Self, String> {
         let values = |key: &str| -> Result<&[String], String> {
             match policy.fields.get(key) {
                 Some(f) if f.conflict.is_some() => Err(format!("{key} 配置冲突，请先核对来源")),
@@ -137,36 +370,44 @@ impl Layout {
             return Err("当前策略禁止建树".into());
         }
         let repo = task.primary.relative_path.to_str().ok_or("仓名无法表示")?;
-        let name = |key: &str| -> Result<String, String> {
-            let raw = values(key)?
-                .first()
-                .ok_or_else(|| format!("{key} 已关闭或清空"))?;
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
-            let z = secs.div_euclid(86_400) + 719_468;
-            let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-            let doe = (z - era * 146_097) as u64;
-            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-            let y = yoe as i64 + era * 400;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let d = doy - (153 * mp + 2) / 5 + 1;
-            let m = if mp < 10 { mp + 3 } else { mp - 9 };
-            let year = if m <= 2 { y + 1 } else { y };
-            let date = format!("{year:04}{m:02}{d:02}");
-            expand(
-                key,
-                raw,
-                if repo == "." { "root" } else { repo },
-                &task.key.id,
-                task.round,
-                &task.key.id,
-                &date,
-            )
+        let path_raw = values("task.path")?
+            .first()
+            .ok_or_else(|| "task.path 已关闭或清空".to_owned())?;
+        let branch_raw = values("task.branch")?
+            .first()
+            .ok_or_else(|| "task.branch 已关闭或清空".to_owned())?;
+        let uses_slug = path_raw.contains("{slug}") || branch_raw.contains("{slug}");
+        let resolved_slug = if uses_slug {
+            let (style, max_chars) = slug_policy(policy)?;
+            let s = resolve_slug(None, doc_slug, doc_title, style, max_chars)?;
+            if s.is_empty() {
+                task.key.id.clone()
+            } else {
+                s
+            }
+        } else {
+            task.key.id.clone()
         };
-        let path = PathBuf::from(name("task.path")?);
-        let branch = name("task.branch")?;
+        let date = today_yyyymmdd();
+        let repo_arg = if repo == "." { "root" } else { repo };
+        let path = PathBuf::from(expand_template(
+            "task.path",
+            path_raw,
+            repo_arg,
+            &task.key.id,
+            task.round,
+            &resolved_slug,
+            &date,
+        )?);
+        let branch = expand_template(
+            "task.branch",
+            branch_raw,
+            repo_arg,
+            &task.key.id,
+            task.round,
+            &resolved_slug,
+            &date,
+        )?;
         let mut seen = BTreeSet::new();
         let mut files = vec![];
         for (key, link) in [("init.copy", false), ("init.link", true)] {

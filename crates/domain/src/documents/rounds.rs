@@ -156,6 +156,7 @@ mod tests {
             id: "example".into(),
             kind: Kind::Requirement,
             title: "重开".into(),
+            slug: None,
             body: "# 重开\n\n保留介绍\n".into(),
         }
         .render(workspace, &layout, 2026)?;
@@ -266,6 +267,7 @@ mod tests {
             id: "first".into(),
             kind: Kind::Requirement,
             title: "关联".into(),
+            slug: None,
             body: "# 关联\n".into(),
         }
         .render(workspace, &layout, 2026)?;

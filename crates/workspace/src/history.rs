@@ -45,11 +45,24 @@ impl LocalWorkspace {
         Ok(())
     }
 
+    /// 核验当前登记快照未变，且目标工作区为活动区或被 `scoped` 明确固定的工作区。
+    pub(crate) fn workspace_authorized(&self, key: gitspace_domain::WorkspaceKey) -> io::Result<bool> {
+        if self.registry.load()? != self.catalog {
+            return Ok(false);
+        }
+        Ok(match &self.registry.pinned {
+            Some(pinned) => {
+                pinned.key == key && self.catalog.find(key).is_ok_and(|entry| entry == pinned)
+            }
+            None => self.catalog.active == Some(key),
+        })
+    }
+
     /// 查询不得接受单纯的路径字符串、旧工作区的选择或被替换的 .git 目录。
     pub(crate) fn checkout_root(&self, checkout: &CheckoutIdentity) -> io::Result<PathBuf> {
         self.check_cancelled()?;
         let key = checkout.repo.workspace;
-        if self.catalog.active != Some(key) || self.registry.load()? != self.catalog {
+        if !self.workspace_authorized(key)? {
             return Err(io::Error::other("工作区已变化，请重新加载登记"));
         }
         let entry = self.catalog.find(key)?;
@@ -275,7 +288,7 @@ impl LocalWorkspace {
     ) -> io::Result<CheckoutIdentity> {
         self.check_cancelled()?;
         let key = primary.repo.workspace;
-        if self.catalog.active != Some(key) || self.registry.load()? != self.catalog {
+        if !self.workspace_authorized(key)? {
             return Err(io::Error::other("工作区已变化，请重新加载登记"));
         }
         let entry = self.catalog.find(key)?;

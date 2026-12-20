@@ -449,22 +449,23 @@ impl Document {
                     return Err("文档 ID 格式无效".into());
                 }
                 let title = string("title")?.to_owned();
-                let (state, round) = if kind == Kind::Requirement {
+                let (req_slug, state, round) = if kind == Kind::Requirement {
                     let folder = path
                         .parent()
                         .and_then(Path::file_name)
                         .and_then(|s| s.to_str())
                         .ok_or("缺少需求目录")?;
-                    if folder != format!("{id}__{}", string("slug")?) {
+                    let slug = string("slug")?.to_owned();
+                    if folder != format!("{id}__{slug}") {
                         return Err("需求目录与 ID 或固定简称不符".into());
                     }
                     let round = field("round")
                         .and_then(Value::as_u64)
                         .filter(|r| *r > 0)
                         .ok_or("需求轮次无效")?;
-                    (Some(string("state")?.to_owned()), Some(round))
+                    (Some(slug), Some(string("state")?.to_owned()), Some(round))
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
                 let mut references = BTreeSet::new();
                 if let Some(value) = field("relations") {
@@ -492,6 +493,7 @@ impl Document {
                     },
                     kind,
                     title,
+                    slug: req_slug,
                     state,
                     acceptance: field("acceptance")
                         .and_then(Value::as_str)
@@ -584,13 +586,18 @@ impl Document {
                 _ => stem.clone(),
             });
 
-        let (state, round) = if kind == Kind::Requirement {
+        let (req_slug, state, round) = if kind == Kind::Requirement {
             let st = map_requirement_state(
                 str_prop(&[layout.field("state"), "state", "需求状态", "status"]).as_deref(),
             );
-            (Some(st), Some(1))
+            let slug = str_prop(&[layout.field("slug"), "slug", "需求简称"]).or_else(|| {
+                pair.as_ref()
+                    .map(|(_, t)| t.clone())
+                    .filter(|t| !t.is_empty())
+            });
+            (slug, Some(st), Some(1))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let mut references = BTreeSet::new();
@@ -605,6 +612,7 @@ impl Document {
             key: DocKey { workspace, id },
             kind,
             title,
+            slug: req_slug,
             state,
             acceptance: str_prop(&[layout.field("acceptance"), "acceptance"]),
             round,

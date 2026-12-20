@@ -388,7 +388,13 @@ fn preview_scope(
     } else {
         (None, None)
     };
-    let layout = Layout::resolve(&task, &row.proposed).map_err(invalid)?;
+    let layout = Layout::resolve_with_slug(
+        &task,
+        page.document.slug.as_deref(),
+        Some(page.document.title.as_str()),
+        &row.proposed,
+    )
+    .map_err(invalid)?;
     let scope = Fingerprint::of(&task)?;
     let previous = journal
         .steps

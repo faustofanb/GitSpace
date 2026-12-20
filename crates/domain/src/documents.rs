@@ -389,6 +389,8 @@ pub struct Document {
     pub kind: Kind,
     /// 标题可改，文件位置保持稳定。
     pub title: String,
+    /// 需求初始固定简称，用于工作树与分支 `{slug}` 展开。
+    pub slug: Option<String>,
     /// 工作流声明不构成验收或执行凭证。
     pub state: Option<String>,
     /// 仅在有相同版本交付收据时展示验收结论。
@@ -410,6 +412,8 @@ pub struct Draft {
     pub kind: Kind,
     /// 首次标题。
     pub title: String,
+    /// 可选简短概述（留空时从标题推导）。
+    pub slug: Option<String>,
     /// Markdown 正文，必须有且仅有一个一级标题。
     pub body: String,
 }
@@ -449,13 +453,23 @@ impl Draft {
         month: Option<u8>,
     ) -> Result<(PathBuf, String), String> {
         layout.validate()?;
-        let slug: String = self
-            .title
-            .trim()
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-            .take(24)
-            .collect();
+        let slug: String = match self.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => raw
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .collect::<String>()
+                .trim_matches(['-', '_'])
+                .chars()
+                .take(32)
+                .collect(),
+            None => self
+                .title
+                .trim()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .take(24)
+                .collect(),
+        };
         if !valid_id(&self.id) || !safe_name(&slug) || !(1000..=9999).contains(&year) {
             return Err("请核对文档 ID、年份和标题中的有效字符".into());
         }

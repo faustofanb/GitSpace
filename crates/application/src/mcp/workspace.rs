@@ -102,6 +102,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: true,
         params: &[
             p_str("title", "需求标题", true),
+            p_str(
+                "slug",
+                "可选简短需求概述（用于目录、工作树与分支名；若工作区配置 task.slug_style=zh_short，传纯英文或超长会报错并要求调用方重新生成简短中文）",
+                false,
+            ),
             p_body("body", "需求正文（Markdown，若无一级标题将自动补齐）", true),
             p_str("id", "可选自定义需求编号，留空自动按 REQ-YYYYMMDD-NNN 递增", false),
             p_str("state", "初始状态：new / active / review / done（默认 new）", false),
@@ -165,7 +170,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: true,
         params: &[
             p_str("req_id", "需求编号", true),
-            p_str("slug", "可选英文/中文简称（留空从需求标题或目录推导）", false),
+            p_str(
+                "slug",
+                "可选简短需求概述（若工作区配置 task.slug_style=zh_short，即使手填纯英文或超长也会报错并要求调用方重新生成简短中文；留空则按需求简称/标题校验推导）",
+                false,
+            ),
             p_str("repo", "仓库相对路径键（单仓工作区可省略）", false),
             p_str("base_branch", "可选基准分支（默认主检出当前分支或 main）", false),
             p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),

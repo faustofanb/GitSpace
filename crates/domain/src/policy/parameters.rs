@@ -261,6 +261,12 @@ impl Effective {
                         r.values.iter().all(|s| crate::trees::safe_relative(s))
                     }
                     "task.path" | "task.branch" => crate::trees::pattern(key, value).is_ok(),
+                    "task.slug_style" => {
+                        matches!(value.as_str(), "doc_slug" | "zh_short" | "ascii")
+                    }
+                    "task.slug_max_chars" => {
+                        value.parse::<usize>().is_ok_and(|n| (4..=32).contains(&n))
+                    }
                     "cicd.build" | "cicd.extra_build" | "cicd.deploy_cmd" | "cicd.precheck" => {
                         crate::jobs::command(&r.values)
                     }

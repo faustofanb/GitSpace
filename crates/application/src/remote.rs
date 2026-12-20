@@ -249,6 +249,7 @@ mod tests {
         let draft = Draft {
             id: "R1".into(),
             title: "样例".into(),
+            slug: None,
             kind: Kind::Requirement,
             body: "# 样例\n".into(),
         };
