@@ -867,6 +867,8 @@ impl WorkspacePreview {
             };
             let owner = cx.weak_entity();
             shell::row(("chg-file", i), selected, false, cx)
+                .flex_shrink_0()
+                .min_w_0()
                 .h(px(28.))
                 .pl(px(indent))
                 .pr_1p5()
@@ -997,11 +999,11 @@ impl WorkspacePreview {
         };
 
         let append_section =
-            |mut body: Stateful<Div>,
+            |mut body: Div,
              prefix: &'static str,
              items: &[(usize, &Change)],
              empty_text: &'static str|
-             -> Stateful<Div> {
+             -> Div {
                 if items.is_empty() {
                     return body.child(
                         div()
@@ -1039,6 +1041,8 @@ impl WorkspacePreview {
                                         false,
                                         cx,
                                     )
+                                    .flex_shrink_0()
+                                    .min_w_0()
                                     .h(px(26.))
                                     .pl(px(indent))
                                     .pr_1p5()
@@ -1085,11 +1089,11 @@ impl WorkspacePreview {
             };
 
         let mut body = v_flex()
-            .id("changes-sections")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_1p5()
+            .w_full()
+            .min_w_0()
+            .pl_1p5()
+            .pr_2p5()
+            .py_1p5()
             .gap(px(2.));
 
         if total == 0 {
@@ -1103,6 +1107,8 @@ impl WorkspacePreview {
             body = body.child(
                 h_flex()
                     .id("grp-staged")
+                    .flex_shrink_0()
+                    .min_w_0()
                     .h(px(28.))
                     .px_2()
                     .gap_1p5()
@@ -1154,6 +1160,8 @@ impl WorkspacePreview {
             body = body.child(
                 h_flex()
                     .id("grp-unstaged")
+                    .flex_shrink_0()
+                    .min_w_0()
                     .mt_1p5()
                     .h(px(28.))
                     .px_2()
@@ -1239,7 +1247,15 @@ impl WorkspacePreview {
                     ),
             );
         }
-        container = container.child(body);
+        container = container.child(
+            div()
+                .id("changes-sections")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(body),
+        );
 
         let msg_entity = p.commit_msg.clone();
         let amend = p.commit_amend;
@@ -1929,7 +1945,11 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
         let plan = action.preview().clone();
         let Some(p) = &self.git else { return };
-        let title = format!("{}   ·   {}", p.title(), head(&p.snapshot.head));
+        let title = format!(
+            "{}   ·   {}",
+            p.title_with_root(self.workspace_root_path()),
+            head(&p.snapshot.head)
+        );
         let counts = format!(
             "{} 条变更 · {} 处其他检出",
             p.snapshot.status.changes.len(),
@@ -2385,12 +2405,8 @@ impl WorkspacePreview {
                     );
                 }
             }
-            let path = co.relative_path.display().to_string();
-            let label = co
-                .relative_path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.clone());
+            let path = self.repo_full_display(co.relative_path.as_path());
+            let label = self.repo_short_name(co.relative_path.as_path());
             let query = p
                 .inactive
                 .iter()
@@ -2476,6 +2492,309 @@ impl WorkspacePreview {
     }
 
     /// 分隔条由 Kit 管理拖动、指针和约束，三个槽位保持稳定，面板收起时保留宽度。
+    /// 工作区变更页快捷联动栏：左侧关联需求状态流转，右侧已配置仓库命令快捷入口。
+    fn changes_quick_bar(&self, p: &GitPage, cx: &Context<Self>) -> Stateful<Div> {
+        let mut req_pages: Vec<Arc<gitspace_application::documents::Page>> = self
+            .board
+            .as_ref()
+            .map(|b| {
+                b.pages()
+                    .filter(|pg| pg.document.kind == gitspace_domain::documents::Kind::Requirement)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        req_pages.sort_by(|a, b| {
+            let a_done = a.document.state.as_deref() == Some("done");
+            let b_done = b.document.state.as_deref() == Some("done");
+            a_done
+                .cmp(&b_done)
+                .then_with(|| b.document.key.id.cmp(&a.document.key.id))
+        });
+
+        let linked = self.find_linked_requirement(&p.snapshot.checkout, &p.snapshot.head);
+        let active_page = p
+            .selected_req_id
+            .as_deref()
+            .and_then(|id| req_pages.iter().find(|pg| pg.document.key.id == id).cloned())
+            .or_else(|| {
+                linked.as_ref().and_then(|(id, _, _, _)| {
+                    req_pages.iter().find(|pg| &pg.document.key.id == id).cloned()
+                })
+            });
+        let active_req_id = active_page
+            .as_ref()
+            .map(|pg| pg.document.key.id.clone())
+            .or_else(|| linked.as_ref().map(|(id, _, _, _)| id.clone()));
+        let active_req_title = active_page
+            .as_ref()
+            .map(|pg| pg.document.title.clone())
+            .or_else(|| linked.as_ref().map(|(_, title, _, _)| title.clone()));
+        let active_req_state = active_page
+            .as_ref()
+            .and_then(|pg| pg.document.state.clone());
+        let active_req_managed = active_page
+            .as_ref()
+            .is_some_and(|pg| pg.document.project.is_some());
+        let active_req_repo = linked.as_ref().and_then(|(_, _, r, _)| r.clone());
+
+        let picker_label = active_req_id
+            .clone()
+            .unwrap_or_else(|| "关联需求".into());
+        let picker_tip = match (&active_req_id, &active_req_title) {
+            (Some(id), Some(title)) => format!("当前关联需求：{id} · {title}"),
+            _ => "选择要在本仓变更页联动查看或标记完成的需求".into(),
+        };
+        let owner_pick = cx.weak_entity();
+        let req_items: Vec<(String, String, String)> = req_pages
+            .iter()
+            .map(|pg| {
+                let st = match pg.document.state.as_deref() {
+                    Some("done") => "已完成",
+                    Some("review") => "待验收",
+                    Some("active") => "进行中",
+                    Some("new") => "新建",
+                    Some(other) => other,
+                    None => "未标",
+                };
+                (
+                    pg.document.key.id.clone(),
+                    pg.document.title.clone(),
+                    st.to_owned(),
+                )
+            })
+            .collect();
+
+        let mut bar = h_flex()
+            .id("changes-quick-bar")
+            .w_full()
+            .h(px(34.))
+            .flex_shrink_0()
+            .px_2p5()
+            .gap_1p5()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.28))
+            .overflow_x_scroll()
+            .child(
+                Button::new("chg-req-picker")
+                    .xsmall()
+                    .outline()
+                    .icon(shell::icon("list-checks").size(px(12.)))
+                    .label(picker_label)
+                    .tooltip(picker_tip)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        if req_items.is_empty() {
+                            let o_ref = owner_pick.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("刷新需求列表")
+                                    .icon(shell::icon("refresh-cw"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_ref.update(cx, |v, cx| {
+                                            v.read_work(false, w, cx);
+                                        });
+                                    }),
+                            );
+                        } else {
+                            for (id, title, st) in &req_items {
+                                let o_sel = owner_pick.clone();
+                                let id_sel = id.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("[{st}] {id} · {title}"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = o_sel.update(cx, |v, cx| {
+                                                if let Some(p) = &mut v.git {
+                                                    p.selected_req_id = Some(id_sel.clone());
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }),
+                                );
+                            }
+                            let o_ref = owner_pick.clone();
+                            menu = menu.separator().item(
+                                PopupMenuItem::new("刷新需求列表")
+                                    .icon(shell::icon("refresh-cw"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_ref.update(cx, |v, cx| {
+                                            v.read_work(false, w, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
+
+        if let Some(req_id) = active_req_id {
+            let id_open = req_id.clone();
+            let repo_open = active_req_repo.clone();
+            bar = bar.child(
+                Button::new("chg-req-open")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("book-open").size(px(12.)))
+                    .label("查看")
+                    .tooltip("跳转至需求详情")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.jump_to_work(
+                            WorkJump {
+                                req_id: Some(id_open.clone()),
+                                repo: repo_open.clone(),
+                                kind: WorkJumpKind::View,
+                            },
+                            w,
+                            cx,
+                        );
+                    })),
+            );
+            if active_page.is_some() {
+                if active_req_state.as_deref() == Some("done") {
+                    bar = bar.child(shell::badge("已完成", shell::Tone::Success, cx));
+                } else {
+                    let id_done = req_id.clone();
+                    let tip = if active_req_managed {
+                        "受管项目需求：跳转「交付与结案」完成验收"
+                    } else {
+                        "将关联需求状态更新为已完成（done）"
+                    };
+                    bar = bar.child(
+                        Button::new("chg-req-done")
+                            .xsmall()
+                            .outline()
+                            .icon(shell::icon("circle-check").size(px(12.)))
+                            .label(if active_req_managed {
+                                "交付结案"
+                            } else {
+                                "标记完成"
+                            })
+                            .tooltip(tip)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.confirm_change_req_state(id_done.clone(), "done", w, cx);
+                            })),
+                    );
+                }
+            }
+        }
+
+        // 分隔线 + 右侧已配置仓库命令快捷入口
+        bar = bar
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .mx_1()
+                    .flex_shrink_0()
+                    .bg(cx.theme().border),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child("快捷命令"),
+            );
+
+        let repo_rel = self.primary_repo_rel(&p.snapshot.checkout);
+        let checkout_path = self
+            .workspace_root_path()
+            .map(|r| r.join(&p.snapshot.checkout.relative_path))
+            .unwrap_or_default();
+
+        if p.quick_cmds.is_empty() {
+            let rel_cfg = repo_rel.clone();
+            let path_cfg = checkout_path.clone();
+            bar = bar.child(
+                Button::new("chg-cfg-cmds")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("terminal").size(px(12.)))
+                    .label("配置命令")
+                    .tooltip("前往运维页配置本仓构建、测试或检查命令")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.open_ops_for_checkout(rel_cfg.clone(), path_cfg.clone(), w, cx);
+                    })),
+            );
+        } else {
+            let busy = p.term_running;
+            for (idx, cmd) in p.quick_cmds.iter().take(4).enumerate() {
+                let cmd_go = cmd.clone();
+                let tip = format!(
+                    "{} · {}\n{}",
+                    cmd.kind_label(),
+                    cmd.source,
+                    cmd.args.join(" ")
+                );
+                bar = bar.child(
+                    Button::new(("chg-cmd", idx))
+                        .xsmall()
+                        .outline()
+                        .disabled(busy)
+                        .icon(shell::icon("play").size(px(11.)))
+                        .label(cmd.name.clone())
+                        .tooltip(tip)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.confirm_git_quick_command(cmd_go.clone(), w, cx);
+                        })),
+                );
+            }
+            if p.quick_cmds.len() > 4 {
+                let rest: Vec<_> = p.quick_cmds.iter().skip(4).cloned().collect();
+                let owner_more = cx.weak_entity();
+                let rel_more = repo_rel.clone();
+                let path_more = checkout_path.clone();
+                bar = bar.child(
+                    Button::new("chg-more-cmds")
+                        .xsmall()
+                        .ghost()
+                        .disabled(busy)
+                        .icon(shell::icon("chevron-down").size(px(12.)))
+                        .label("更多")
+                        .tooltip("查看更多已配置仓库命令或前往运维管理")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for cmd in &rest {
+                                let o_cmd = owner_more.clone();
+                                let c_cmd = cmd.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!(
+                                        "{} · {}",
+                                        cmd.name,
+                                        cmd.kind_label()
+                                    ))
+                                    .icon(shell::icon("play"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_cmd.update(cx, |v, cx| {
+                                            v.confirm_git_quick_command(c_cmd.clone(), w, cx);
+                                        });
+                                    }),
+                                );
+                            }
+                            let o_ops = owner_more.clone();
+                            let r_ops = rel_more.clone();
+                            let p_ops = path_more.clone();
+                            menu.separator().item(
+                                PopupMenuItem::new("管理仓库命令")
+                                    .icon(shell::icon("terminal"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_ops.update(cx, |v, cx| {
+                                            v.open_ops_for_checkout(
+                                                r_ops.clone(),
+                                                p_ops.clone(),
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        }),
+                );
+            }
+        }
+
+        bar
+    }
+
     pub(in crate::preview) fn git_body(
         &self,
         p: &GitPage,
@@ -2590,6 +2909,9 @@ impl WorkspacePreview {
                     SharedString::from(format!("action-bar-{}", p.action.key())),
                     self.action_bar(p, cx),
                 ))
+            })
+            .when(p.mode == GitMode::Changes, |e| {
+                e.child(self.changes_quick_bar(p, cx))
             })
             .child(shell::panel(cx).flex_1().w_full().child(group))
             .when(p.term_open, |e| {

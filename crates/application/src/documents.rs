@@ -3,7 +3,9 @@
 use crate::{invalid, policy::Fingerprint};
 use gitspace_domain::{
     WorkspaceKey,
-    documents::{Changes, DocKey, Document, Draft, Kind, Layout, Relation, strip_project_prefix},
+    documents::{
+        Changes, DocKey, Document, Draft, Kind, Layout, Relation, strip_project_prefix,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -417,6 +419,44 @@ pub fn save_raw(
     }
     let layout = store.layout();
     Document::check_edit(&before.raw, &text, layout).map_err(invalid)?;
+    let after = Arc::new(
+        Page::parse(store.workspace(), layout, before.path.clone(), text.into())
+            .map_err(invalid)?,
+    );
+    if after.document.key != before.document.key {
+        return Err(invalid("文档身份已变更").into());
+    }
+    store.publish_document(WritePlan {
+        decision: None,
+        before: Some(before),
+        after: after.clone(),
+    })?;
+    Ok(after)
+}
+
+/// 更新轻量需求文档的状态属性（仅限非受管项目需求，受管项目须经交付/结案流转）。
+pub fn set_requirement_state(
+    store: &impl DocumentStore,
+    before: Arc<Page>,
+    next_state: &str,
+) -> Result<Arc<Page>, SaveError> {
+    if store.workspace() != before.document.key.workspace {
+        return Err(invalid("工作区已切换，拒绝跨区写入").into());
+    }
+    if before.document.kind != Kind::Requirement {
+        return Err(invalid("仅需求文档支持直接流转状态").into());
+    }
+    if before.document.project.is_some() {
+        return Err(invalid("受管项目需求请通过「交付与结案」流程更新状态").into());
+    }
+    if !matches!(next_state, "new" | "active" | "review" | "done") {
+        return Err(invalid(format!("不支持的需求状态：{next_state}")).into());
+    }
+    if before.document.state.as_deref() == Some(next_state) {
+        return Ok(before);
+    }
+    let layout = store.layout();
+    let text = Document::upsert_state(&before.raw, layout, next_state).map_err(invalid)?;
     let after = Arc::new(
         Page::parse(store.workspace(), layout, before.path.clone(), text.into())
             .map_err(invalid)?,

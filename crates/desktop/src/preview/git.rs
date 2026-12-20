@@ -221,6 +221,8 @@ pub(super) struct GitPage {
     term_input: Entity<InputState>,
     term_lines: Vec<String>,
     term_running: bool,
+    quick_cmds: Vec<super::ops::repo_ops::RepoCommand>,
+    selected_req_id: Option<String>,
 }
 
 impl GitPage {
@@ -327,14 +329,24 @@ impl GitPage {
         self.layout.focus_diff = false;
     }
 
-    /// 明示检出身份、分支和 HEAD。
-    pub(super) fn title(&self) -> String {
+    /// 明示检出身份、分支和 HEAD（根仓 `.` 映射为工作区目录名）。
+    pub(super) fn title_with_root(&self, workspace_root: Option<&Path>) -> String {
         let h = &self.snapshot;
+        let name = match workspace_root {
+            Some(root) => super::format_repo_display(root, &h.checkout.relative_path),
+            None => h.checkout.relative_path.display().to_string(),
+        };
         format!(
             "Git   /   {}   ·   {}",
-            h.checkout.relative_path.display(),
+            name,
             h.oid.as_ref().map_or("无提交", Oid::short)
         )
+    }
+
+    /// 明示检出身份、分支和 HEAD。
+    #[allow(dead_code)]
+    pub(super) fn title(&self) -> String {
+        self.title_with_root(None)
     }
 
     /// 领先数只代表本地跟踪引用。
@@ -655,6 +667,7 @@ impl WorkspacePreview {
         }
         let owner = cx.weak_entity();
         let ticket = self.ticket;
+        let ws_root = self.workspace_root_path().map(Path::to_path_buf);
         w.open_dialog(cx, move |dialog, _, cx| {
             let mut list = v_flex()
                 .id("pick-checkout")
@@ -663,13 +676,14 @@ impl WorkspacePreview {
             for (i, item) in checkouts.iter().enumerate() {
                 let chosen = item.clone();
                 let owner = owner.clone();
+                let display = match &ws_root {
+                    Some(root) => super::format_repo_display(root, &item.relative_path),
+                    None => item.relative_path.display().to_string(),
+                };
                 list = list.child(
                     shell::row(("pick", i), false, false, cx)
                         .child(shell::icon("git-branch"))
-                        .child(shell::text(
-                            ("path", i),
-                            item.relative_path.display().to_string(),
-                        ))
+                        .child(shell::text(("path", i), display))
                         .on_click(move |_, w, cx| {
                             w.close_dialog(cx);
                             let _ = owner.update(cx, |view, cx| {
@@ -813,6 +827,8 @@ impl WorkspacePreview {
                     }),
                     term_lines: vec![],
                     term_running: false,
+                    quick_cmds: vec![],
+                    selected_req_id: None,
                 };
                 next.filter(cx);
                 self.git = Some(next);
@@ -886,7 +902,10 @@ impl WorkspacePreview {
     /// 切换 Git 顶层模式（提交历史 / 工作区变更 / 仓库文件）。
     fn switch_git_mode(&mut self, target: GitMode, w: &mut Window, cx: &mut Context<Self>) {
         match target {
-            GitMode::Changes => self.git_detail(None, 0, w, cx),
+            GitMode::Changes => {
+                self.refresh_changes_context(w, cx);
+                self.git_detail(None, 0, w, cx);
+            }
             GitMode::History => {
                 if let Some(i) = self.git.as_ref().and_then(|p| p.visible.first().copied()) {
                     self.git_detail(Some(i), 0, w, cx);
@@ -1213,13 +1232,18 @@ impl WorkspacePreview {
                     }),
                     term_lines: vec![],
                     term_running: false,
+                    quick_cmds: vec![],
+                    selected_req_id: None,
                 };
                 page.filter(cx);
                 self.git = Some(page);
                 self.set_active_view(PrimaryView::Git, cx);
                 self.focus_if_active(w, cx);
                 match mode {
-                    GitMode::Changes => self.git_detail_with_file(None, 0, prev_file, w, cx),
+                    GitMode::Changes => {
+                        self.refresh_changes_context(w, cx);
+                        self.git_detail_with_file(None, 0, prev_file, w, cx);
+                    }
                     GitMode::History => {
                         if let Some(i) = commit_index {
                             self.git_detail_with_file(Some(i), parent, prev_file, w, cx);
@@ -2244,6 +2268,428 @@ impl WorkspacePreview {
                         }
                         cx.notify();
                     }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 解析检出所属主仓的相对路径键（工作树目录映射到主仓配置键，如 `"."`）。
+    pub(super) fn primary_repo_rel(&self, co: &CheckoutIdentity) -> String {
+        self.session
+            .profile
+            .as_ref()
+            .and_then(|prof| {
+                prof.repositories
+                    .iter()
+                    .find(|r| r.repo.common.path == co.repo.common.path)
+                    .map(|r| r.relative_path.display().to_string())
+            })
+            .unwrap_or_else(|| co.relative_path.display().to_string())
+    }
+
+    /// 读取当前检出对应仓库的已启用命令清单（复用运维页装配逻辑）。
+    fn load_git_quick_commands(
+        &self,
+        co: &CheckoutIdentity,
+    ) -> Vec<super::ops::repo_ops::RepoCommand> {
+        let Some(prof) = &self.session.profile else {
+            return vec![];
+        };
+        let ws_key = prof.workspace.key;
+        let checkout_root = prof.workspace.root.path.join(&co.relative_path);
+        let repo_rel = self.primary_repo_rel(co);
+        let policy = self
+            .workspace_db()
+            .ok()
+            .and_then(|db| db.read_policy_draft_text(ws_key).ok())
+            .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
+            .unwrap_or_default();
+        super::ops::repo_ops::assemble_repo_commands(&checkout_root, &repo_rel, &policy)
+            .0
+            .into_iter()
+            .filter(|cmd| !cmd.disabled && !cmd.args.is_empty())
+            .collect()
+    }
+
+    /// 刷新工作区变更页快捷栏所需的命令列表，并在尚未加载需求库时静默读取。
+    pub(super) fn refresh_changes_context(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(co) = self.git.as_ref().map(|p| p.snapshot.checkout.clone()) {
+            let cmds = self.load_git_quick_commands(&co);
+            if let Some(p) = &mut self.git {
+                p.quick_cmds = cmds;
+            }
+        }
+        if self.board.is_none() {
+            self.read_work(false, w, cx);
+        }
+    }
+
+    /// 以结构化参数（不经 shell 拼接）在当前检出目录运行快捷命令并输出到内置终端。
+    pub(super) fn run_repo_argv(
+        &mut self,
+        args: Vec<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((prog, rest)) = args.split_first() else {
+            return;
+        };
+        let (prog, rest) = (prog.clone(), rest.to_vec());
+        let Some(prof) = &self.session.profile else {
+            return;
+        };
+        let ticket = self.ticket;
+        let Some(p) = &mut self.git else { return };
+        if p.term_running {
+            return;
+        }
+        let checkout = p.snapshot.checkout.clone();
+        let cwd = prof.workspace.root.path.join(&checkout.relative_path);
+        p.term_open = true;
+        p.term_running = true;
+        p.term_lines.push(format!("$ {}", args.join(" ")));
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let out = std::process::Command::new(&prog)
+                .args(&rest)
+                .current_dir(&cwd)
+                .output()?;
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&err);
+            }
+            let code = out.status.code().unwrap_or(-1);
+            if text.is_empty() {
+                text = format!("（退出码 {code}，无输出）");
+            } else if code != 0 {
+                text.push_str(&format!("\n（退出码 {code}）"));
+            }
+            Ok::<_, io::Error>(text)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|_, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    if let Some(p) = &mut v.git
+                        && p.snapshot.checkout == checkout
+                    {
+                        p.term_running = false;
+                        match res {
+                            Ok(text) => {
+                                for line in text.lines() {
+                                    p.term_lines.push(line.to_owned());
+                                }
+                            }
+                            Err(e) => {
+                                p.term_lines.push(format!("执行失败 · {e}"));
+                            }
+                        }
+                        if p.term_lines.len() > 400 {
+                            let drop_n = p.term_lines.len() - 400;
+                            p.term_lines.drain(..drop_n);
+                        }
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 弹出确认对话框后在当前检出目录运行已配置仓库命令。
+    pub(super) fn confirm_git_quick_command(
+        &mut self,
+        cmd: super::ops::repo_ops::RepoCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
+            return;
+        };
+        if p.term_running {
+            self.receipt = Some("内置终端正在运行上一条命令，请等待完成后重试".into());
+            cx.notify();
+            return;
+        }
+        let repo_rel = self.primary_repo_rel(&p.snapshot.checkout);
+        let repo_display = match self.workspace_root_path() {
+            Some(root) => super::format_repo_key_display(root, &repo_rel),
+            None => repo_rel.clone(),
+        };
+        let cwd = prof
+            .workspace
+            .root
+            .path
+            .join(&p.snapshot.checkout.relative_path);
+        let cwd_text = cwd.display().to_string();
+        let cmd_text = cmd.args.join(" ");
+        let cmd_name = cmd.name.clone();
+        let kind_label = cmd.kind_label();
+        let source = cmd.source.clone();
+        let args = cmd.args.clone();
+        let ticket = self.ticket;
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o_run = owner.clone();
+            let argv = args.clone();
+            let fields = [
+                ("目标仓库", repo_display.clone()),
+                ("工作目录", cwd_text.clone()),
+                ("命令与参数", cmd_text.clone()),
+                ("来源类别", format!("{kind_label} · {source}")),
+            ];
+            let mut card = v_flex()
+                .w_full()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .overflow_hidden();
+            for (i, (k, val)) in fields.iter().enumerate() {
+                card = card.child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_3()
+                        .items_start()
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                        })
+                        .child(
+                            div()
+                                .w(px(76.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(*k),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .whitespace_normal()
+                                .child(val.clone()),
+                        ),
+                );
+            }
+            dialog
+                .width(px(580.))
+                .title(format!("运行快捷命令 · {cmd_name}"))
+                .description("将在当前检出目录以参数数组方式执行（不经 shell 拼接），输出显示在底部内置终端。")
+                .child(card)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("chg-cmd-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("chg-cmd-go")
+                                .small()
+                                .primary()
+                                .label("执行")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let argv = argv.clone();
+                                    let _ = o_run.update(cx, |v, cx| {
+                                        if v.ticket == ticket {
+                                            v.run_repo_argv(argv, w, cx);
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 确认更新轻量需求状态（受管项目需求直接跳往「交付与结案」流程）。
+    pub(super) fn confirm_change_req_state(
+        &mut self,
+        req_id: String,
+        next_state: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(b) = &self.board else {
+            self.receipt = Some("本区尚未加载需求文档库，请先刷新需求".into());
+            cx.notify();
+            return;
+        };
+        let Some(page) = b
+            .pages()
+            .find(|p| p.document.key.id == req_id)
+            .cloned()
+        else {
+            self.receipt = Some(format!("未在文档库中找到需求 {req_id}"));
+            cx.notify();
+            return;
+        };
+        if page.document.project.is_some() {
+            self.jump_to_work(
+                WorkJump {
+                    req_id: Some(req_id),
+                    repo: None,
+                    kind: WorkJumpKind::Delivery,
+                },
+                w,
+                cx,
+            );
+            return;
+        }
+        let vault = b.vault().clone();
+        let title = page.document.title.clone();
+        let prev_state = page
+            .document
+            .state
+            .clone()
+            .unwrap_or_else(|| "未设定".into());
+        let state_label = match next_state {
+            "done" => "已完成 (done)",
+            "review" => "待验收 (review)",
+            "active" => "进行中 (active)",
+            "new" => "新建 (new)",
+            _ => next_state,
+        };
+        let ticket = self.ticket;
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o_go = owner.clone();
+            let v_copy = vault.clone();
+            let p_copy = page.clone();
+            let id_copy = req_id.clone();
+            let fields = [
+                ("需求编号", req_id.clone()),
+                ("需求标题", title.clone()),
+                ("状态变更", format!("{prev_state}  →  {state_label}")),
+            ];
+            let mut card = v_flex()
+                .w_full()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .overflow_hidden();
+            for (i, (k, val)) in fields.iter().enumerate() {
+                card = card.child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_3()
+                        .items_start()
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                        })
+                        .child(
+                            div()
+                                .w(px(76.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(*k),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .whitespace_normal()
+                                .child(val.clone()),
+                        ),
+                );
+            }
+            dialog
+                .width(px(520.))
+                .title("确认更新需求状态")
+                .description("将通过受控文档写入协议仅更新 frontmatter 中的 state 字段。")
+                .child(card)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("chg-req-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("chg-req-confirm")
+                                .small()
+                                .primary()
+                                .label("确认标记")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let vault = v_copy.clone();
+                                    let page = p_copy.clone();
+                                    let id_done = id_copy.clone();
+                                    let _ = o_go.update(cx, |v, cx| {
+                                        if v.ticket == ticket {
+                                            v.apply_req_state_update(
+                                                vault,
+                                                page,
+                                                id_done,
+                                                next_state,
+                                                ticket,
+                                                w,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 在后台线程执行轻量需求状态更新并在原会话上下文内回写提示。
+    #[allow(clippy::too_many_arguments)]
+    fn apply_req_state_update(
+        &mut self,
+        vault: gitspace_workspace::LocalVault,
+        page: Arc<gitspace_application::documents::Page>,
+        id_done: String,
+        next_state: &'static str,
+        ticket: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_spawn(async move {
+            gitspace_application::documents::set_requirement_state(&vault, page, next_state)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok(_) => {
+                            v.error = None;
+                            v.receipt = Some(format!(
+                                "已将需求 {id_done} 状态更新为 {next_state}"
+                            ));
+                            v.desk = None;
+                            v.read_work(false, w, cx);
+                        }
+                        Err(gitspace_application::documents::SaveError::Conflict(_)) => {
+                            v.error = Some(format!(
+                                "需求 {id_done} 在外部已变更，请刷新后重试"
+                            ));
+                        }
+                        Err(gitspace_application::documents::SaveError::Refused(e)) => {
+                            v.error = Some(format!("更新需求状态失败 · {e}"));
+                        }
+                    }
+                    cx.notify();
                 });
             });
         })

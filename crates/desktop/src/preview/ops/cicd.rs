@@ -82,11 +82,12 @@ impl CicdState {
         let mut choices = BTreeMap::new();
         for co in &profile.repositories {
             let rel = co.relative_path.display().to_string();
+            let display = crate::preview::format_repo_display(&entry.root.path, &co.relative_path);
             let root = entry.root.path.join(&co.relative_path);
             repo_pairs.push((rel.clone(), root.clone()));
             let checkouts = port.repo_checkout_options(co).unwrap_or_else(|_| {
                 vec![CheckoutOption {
-                    label: format!("主检出 · {rel}"),
+                    label: format!("主检出 · {display}"),
                     path: root.clone(),
                     branch: "当前".into(),
                     is_primary: true,
@@ -670,6 +671,10 @@ impl WorkspacePreview {
         let req_pri_state = std::rc::Rc::new(std::cell::Cell::new(target.extra_requires_primary));
         let owner = cx.weak_entity();
         let repo_rel = target.repo_rel.clone();
+        let repo_label = match self.workspace_root_path() {
+            Some(root) => crate::preview::format_repo_key_display(root, &repo_rel),
+            None => repo_rel.clone(),
+        };
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (owner, verify_s, req_s) = (
                 owner.clone(),
@@ -728,7 +733,7 @@ impl WorkspacePreview {
                         ),
                 );
             dialog
-                .title(format!("单仓 CI/CD 配置 · {repo_rel}"))
+                .title(format!("单仓 CI/CD 配置 · {repo_label}"))
                 .description("支持占位符 {env} {target} {artifact} {extra_artifact} {worktree} {branch} {commit} {dry_run_flag}。")
                 .width(px(620.))
                 .child(body)

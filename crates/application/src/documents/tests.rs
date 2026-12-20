@@ -141,3 +141,95 @@ fn resolves_project_wiki_links_and_blocks_writes() -> Result<(), String> {
     ));
     Ok(())
 }
+
+/// 轻量需求可更新合法状态；受管项目需求与非法状态必须被拒绝。
+#[test]
+fn updates_lightweight_requirement_state_and_guards_managed() -> Result<(), String> {
+    use std::sync::Mutex;
+
+    struct MemStore {
+        key: WorkspaceKey,
+        layout: Layout,
+        saved: Mutex<Option<Arc<Page>>>,
+    }
+    impl DocumentStore for MemStore {
+        fn workspace(&self) -> WorkspaceKey {
+            self.key
+        }
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn year(&self) -> i16 {
+            2026
+        }
+        fn publish_document(&self, plan: WritePlan) -> Result<(), SaveError> {
+            if let Ok(mut guard) = self.saved.lock() {
+                *guard = Some(plan.after);
+            }
+            Ok(())
+        }
+    }
+
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let draft = Draft {
+        id: "REQ-20261220-099".into(),
+        kind: Kind::Requirement,
+        title: "轻量需求示例".into(),
+        body: "# 轻量需求示例\n\n## 目标\n\n测试状态流转。\n".into(),
+    };
+    let (path, raw) = draft.render(key, &layout, 2026)?;
+    let req = Arc::new(Page::parse(key, &layout, path, raw.into())?);
+    let store = MemStore {
+        key,
+        layout: layout.clone(),
+        saved: Mutex::new(None),
+    };
+
+    let updated = set_requirement_state(&store, req.clone(), "done")
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(updated.document.state.as_deref(), Some("done"));
+    assert!(matches!(
+        set_requirement_state(&store, req.clone(), "invalid"),
+        Err(SaveError::Refused(_))
+    ));
+
+    // 缺少 state 属性的旧/通用 Markdown 需求文档也应支持无损补写状态
+    let raw_without_state = "---\ntitle: 旧格式需求示例\n---\n# 旧格式需求示例\n\n## 目标\n\n无 state 字段。\n";
+    let no_state_req = Arc::new(Page::parse(
+        key,
+        &layout,
+        req.path.clone(),
+        raw_without_state.into(),
+    )?);
+    assert!(!no_state_req.raw.contains("state:"));
+    let upserted = set_requirement_state(&store, no_state_req, "review")
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(upserted.document.state.as_deref(), Some("review"));
+    assert!(upserted.raw.contains("state:"));
+
+    let other_store = MemStore {
+        key: WorkspaceKey(Uuid::new_v4()),
+        layout,
+        saved: Mutex::new(None),
+    };
+    assert!(matches!(
+        set_requirement_state(&other_store, req.clone(), "done"),
+        Err(SaveError::Refused(_))
+    ));
+
+    let mut managed = (*req).clone();
+    managed.document.project = Some(gitspace_domain::documents::Project {
+        opened_by: Uuid::new_v4(),
+        workflow: gitspace_domain::documents::Workflow::Development,
+        repositories: vec![],
+        closure: None,
+        delivery: None,
+        history: vec![],
+    });
+    assert!(matches!(
+        set_requirement_state(&store, Arc::new(managed), "done"),
+        Err(SaveError::Refused(_))
+    ));
+    Ok(())
+}

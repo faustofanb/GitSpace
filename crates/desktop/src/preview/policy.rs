@@ -266,7 +266,7 @@ impl WorkspacePreview {
                         shell::toolbar(cx)
                             .child(shell::title(format!(
                                 "策略详情 · {}",
-                                row.checkout.relative_path.display()
+                                self.repo_display_name(&row.checkout.relative_path)
                             )))
                             .child(div().flex_1())
                             .child(
@@ -326,7 +326,10 @@ impl WorkspacePreview {
             )
             .child(shell::text(
                 ("policy-repo", i),
-                format!("{}  ·  {head}", row.checkout.relative_path.display()),
+                format!(
+                    "{}  ·  {head}",
+                    self.repo_display_name(&row.checkout.relative_path)
+                ),
             ))
             .child(shell::text(("policy-action", i), summary(row)))
             .child(
@@ -370,17 +373,12 @@ impl WorkspacePreview {
                 }
             })
             .unwrap_or_else(|| "内置预设".into());
-        let mut container = v_flex()
-            .id(("policy-details", page.selected))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_3()
-            .gap_2p5();
+        let mut content = v_flex().w_full().p_3().gap_2p5();
 
         // 顶部紧凑结论卡
         let mut top_card = v_flex()
             .w_full()
+            .flex_shrink_0()
             .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
@@ -433,7 +431,7 @@ impl WorkspacePreview {
                     .child(div().flex_1().min_w_0().child(msg.clone())),
             );
         }
-        container = container.child(top_card);
+        content = content.child(top_card);
 
         // 将字段按 5 个业务分组归类
         let group_order = [
@@ -484,6 +482,7 @@ impl WorkspacePreview {
             let folded = page.collapsed.contains(gid);
             let mut card = v_flex()
                 .w_full()
+                .flex_shrink_0()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(cx.theme().border)
@@ -596,10 +595,10 @@ impl WorkspacePreview {
                     );
                 }
             }
-            container = container.child(card);
+            content = content.child(card);
         }
         if !shown_any {
-            container = container.child(shell::empty(
+            content = content.child(shell::empty(
                 "sliders-horizontal",
                 if page.only_overrides {
                     "暂无覆写或变更项"
@@ -615,6 +614,7 @@ impl WorkspacePreview {
         let tech_folded = page.collapsed.contains("tech");
         let mut tech_card = v_flex()
             .w_full()
+            .flex_shrink_0()
             .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
@@ -669,7 +669,14 @@ impl WorkspacePreview {
                 tech_card = tech_card.child(shell::field(i + 1, k, val, cx));
             }
         }
-        container.child(tech_card).into_any_element()
+        div()
+            .id(("policy-details", page.selected))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(content.child(tech_card))
+            .into_any_element()
     }
 
     /// 不绑定默认确认。只从对话框专用按钮消费原始预览，过期请求拒绝复用。
@@ -691,7 +698,7 @@ impl WorkspacePreview {
             .map(|r| {
                 format!(
                     "{}   ·   {}",
-                    r.checkout.relative_path.display(),
+                    self.repo_display_name(&r.checkout.relative_path),
                     summary(r)
                 )
             })
@@ -907,15 +914,10 @@ pub(super) fn details(
             }
         })
         .unwrap_or_else(|| "内置预设".into());
-    let mut container = v_flex()
-        .id(("policy-details-shared", selected))
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .p_3()
-        .gap_2();
+    let mut content = v_flex().w_full().p_3().gap_2();
     let mut top = v_flex()
         .w_full()
+        .flex_shrink_0()
         .rounded(px(8.))
         .border_1()
         .border_color(cx.theme().border)
@@ -946,7 +948,7 @@ pub(super) fn details(
                 .child(format!("安装命令：{}", argv.join(" "))),
         );
     }
-    container = container.child(top);
+    content = content.child(top);
     let group_order = [
         ("branch", "分支与工作树挂载"),
         ("tool", "工具链与打开方式"),
@@ -975,6 +977,7 @@ pub(super) fn details(
         };
         let mut card = v_flex()
             .w_full()
+            .flex_shrink_0()
             .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
@@ -1029,7 +1032,13 @@ pub(super) fn details(
                     ),
             );
         }
-        container = container.child(card);
+        content = content.child(card);
     }
-    container
+    div()
+        .id(("policy-details-shared", selected))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .child(content)
 }
