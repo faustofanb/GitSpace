@@ -135,6 +135,9 @@ pub struct Layout {
     /// 额外识别的项目文档目录名（位于工作区根或已登记仓根下，留空沿用内置通用目录集）。
     #[serde(default)]
     pub project_dirs: Vec<String>,
+    /// 索引遍历时跳过的一级或多级目录名（留空沿用内置构建缓存跳过集）。
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
 }
 
 impl Default for Layout {
@@ -152,6 +155,7 @@ impl Default for Layout {
             requirement_template: String::new(),
             knowledge_template: String::new(),
             project_dirs: Vec::new(),
+            exclude_dirs: Vec::new(),
         }
     }
 }
@@ -203,6 +207,13 @@ impl Layout {
                 .project_dirs
                 .iter()
                 .any(|d| d.eq_ignore_ascii_case(name))
+    }
+
+    /// 判断目录名是否在文档库排除列表中（大小写不敏感）。
+    pub fn is_excluded_dir(&self, name: &str) -> bool {
+        self.exclude_dirs
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(name))
     }
 
     /// 展开目录或文件主干名称，默认 `{id}__{slug}`。
@@ -261,6 +272,9 @@ impl Layout {
                 .any(|dir| !safe_name(dir) || dir == PROJECT_PREFIX)
         {
             return Err("自定义项目文档目录列表不合法".into());
+        }
+        if self.exclude_dirs.len() > 64 || self.exclude_dirs.iter().any(|dir| !safe_name(dir)) {
+            return Err("文档排除目录列表不合法".into());
         }
         if (!self.id_prefix.is_empty() && !valid_id(&self.id_prefix))
             || (!self.folder_pattern.is_empty()

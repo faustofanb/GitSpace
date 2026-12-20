@@ -346,20 +346,29 @@ impl WorkspacePreview {
                 .mx_1(),
             );
         }
+        let skipped_large = desk.opened.shelf.skipped_large;
+        let reused_cached = desk.opened.shelf.reused_cached;
+        let footer_label = if desk.frozen.is_some() {
+            "快照已冻结".to_owned()
+        } else if desk.opened.shelf.warning.is_some() || desk.fallback {
+            "原文查询".to_owned()
+        } else if skipped_large > 0 {
+            format!("本区全文 · 已跳过 {skipped_large} 个超大或二进制文件")
+        } else if reused_cached > 0 {
+            format!("本区全文 · 复用 {reused_cached} 篇未改缓存")
+        } else {
+            "本区全文".to_owned()
+        };
         list.child(
             shell::footer_bar(cx)
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(if desk.frozen.is_some() {
-                            "快照已冻结"
-                        } else if desk.opened.shelf.warning.is_some() || desk.fallback {
-                            "原文查询"
-                        } else {
-                            "本区全文"
-                        }),
+                        .child(footer_label),
                 )
                 .child(
                     Button::new("rebuild")

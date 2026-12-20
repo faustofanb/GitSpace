@@ -30,6 +30,16 @@ impl DocumentWatch {
 
     /// 按路径消费一批事件，期间新事件留到下一批。失败后下次须完整校对。
     pub fn refresh(&self, old: &Shelf, full: bool) -> io::Result<Shelf> {
+        self.refresh_cancellable(old, full, &crate::CancelToken::new())
+    }
+
+    /// 可取消的按路径监听刷新。取消或失败均标记下次完整校对。
+    pub fn refresh_cancellable(
+        &self,
+        old: &Shelf,
+        full: bool,
+        cancel: &crate::CancelToken,
+    ) -> io::Result<Shelf> {
         let changes = std::mem::take(
             &mut *self
                 .pending
@@ -37,7 +47,7 @@ impl DocumentWatch {
                 .map_err(|_| io::Error::other("监听队列不可读"))?,
         );
         let paths = (!full && !changes.rescan).then_some(&changes.paths);
-        let result = self.vault.update(Some(old), paths, false);
+        let result = self.vault.update_cancellable(Some(old), paths, false, cancel);
         if result.is_err()
             && let Ok(mut pending) = self.pending.lock()
         {

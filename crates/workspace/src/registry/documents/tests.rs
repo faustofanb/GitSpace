@@ -153,7 +153,7 @@ fn renamed_paths_and_removed_volume_keep_identity() -> io::Result<()> {
     let renamed = PathBuf::from("知识/新名称.md");
     fs::rename(vault.root().join(&a.path), vault.root().join(&renamed))?;
     let changed = [a.path.clone(), renamed.clone()].into();
-    let moved = vault.update(Some(&shelf), Some(&changed), false)?;
+    let moved = vault.update_cancellable(Some(&shelf), Some(&changed), false, &CancelToken::new())?;
     assert!(moved.warning.is_none(), "{:?}", moved.warning);
     assert_eq!(moved.library.pages["A"].path, renamed);
     let backup = vault.root().with_file_name("暂离");
@@ -163,7 +163,7 @@ fn renamed_paths_and_removed_volume_keep_identity() -> io::Result<()> {
     assert_eq!(fs::read(vault.cache_path())?, cache);
     fs::rename(backup, vault.root())?;
     fs::remove_file(vault.root().join(&renamed))?;
-    let deleted = vault.update(Some(&moved), Some(&[renamed].into()), false)?;
+    let deleted = vault.update_cancellable(Some(&moved), Some(&[renamed].into()), false, &CancelToken::new())?;
     assert!(deleted.library.pages.is_empty() && deleted.warning.is_none());
     let db = Connection::open(vault.cache_path()).map_err(io::Error::other)?;
     let count: i64 = db
@@ -499,5 +499,73 @@ fn discovers_project_architecture_docs_readonly_and_crosslinks() -> io::Result<(
     );
     // 即使项目 docs/ 中存在损坏文件，文档库自身仍可正常新建保存。
     create_document(&vault, &draft("K2", Kind::Knowledge, "正常保存")).map_err(failed)?;
+    Ok(())
+}
+
+/// 大库按需索引：排除目录、快跳 >4 MiB 与二进制 `.md`、基于 stat 指纹零重读复用 `Arc<Page>`，以及协作取消。
+#[test]
+fn skips_unchanged_files_by_stat_and_fast_skips_oversized_and_cancels() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = LocalRegistry::at(temp.path().canonicalize()?.join("data"));
+    let entry = register(&db, &temp.path().join("大库"))?;
+    let settings = db.document_settings(entry.key);
+    fs::write(
+        &settings,
+        r#"{"schema_version":1,"layout":{"exclude_dirs":["ignored_notes"]}}"#,
+    )?;
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("应当先预览"));
+    };
+    let vault = db.enable_vault(plan)?;
+    let good = create_document(&vault, &draft("K1", Kind::Knowledge, "正常可索引内容"))
+        .map_err(failed)?;
+
+    // 排除目录中的文档不得进入索引。
+    let excluded_dir = vault.root().join("知识/ignored_notes");
+    fs::create_dir_all(&excluded_dir)?;
+    fs::write(excluded_dir.join("skip.md"), "# 应被排除\n")?;
+
+    // 超大 (> 4 MiB) 与含 NUL 的伪装二进制 `.md` 应快速跳过而不阻塞或冻结索引。
+    let big_path = vault.root().join("知识/huge.md");
+    let big_file = File::create(&big_path)?;
+    big_file.set_len(LIMIT + 1024)?;
+    let bin_path = vault.root().join("知识/binary.md");
+    fs::write(&bin_path, b"not-markdown\0\x01\x02")?;
+
+    let first = vault.refresh_cancellable(None, false, &CancelToken::new())?;
+    assert!(first.library.pages.contains_key(&good.document.key.id));
+    assert!(
+        !first
+            .library
+            .pages
+            .values()
+            .any(|p| p.path.to_string_lossy().contains("ignored_notes"))
+    );
+    assert!(first.skipped_large >= 2, "skipped={}", first.skipped_large);
+    assert!(first.warning.is_none());
+
+    // 第二次刷新：未改文档必须通过 FileStamp 命中复用，且指向同一 Arc 实例。
+    let second = vault.refresh_cancellable(Some(&first), false, &CancelToken::new())?;
+    assert!(second.reused_cached >= 1, "reused={}", second.reused_cached);
+    let p1 = first
+        .library
+        .pages
+        .get(&good.document.key.id)
+        .ok_or_else(|| io::Error::other("缺少首次文档"))?;
+    let p2 = second
+        .library
+        .pages
+        .get(&good.document.key.id)
+        .ok_or_else(|| io::Error::other("缺少二次文档"))?;
+    assert!(Arc::ptr_eq(p1, p2));
+
+    // 预取消令牌必须返回 Interrupted 错误，不破坏上次索引。
+    let token = CancelToken::new();
+    token.cancel();
+    let cancelled = vault.refresh_cancellable(Some(&second), false, &token);
+    assert_eq!(
+        cancelled.err().map(|e| e.kind()),
+        Some(io::ErrorKind::Interrupted)
+    );
     Ok(())
 }
