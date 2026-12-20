@@ -362,6 +362,10 @@ pub trait DocumentStore {
     fn layout(&self) -> &Layout;
     /// 首次命名使用的本地年份。
     fn year(&self) -> i16;
+    /// 首次命名使用的本地月份（默认 1，仅供按月归档布局使用）。
+    fn month(&self) -> u8 {
+        1
+    }
     /// 串行复核、保留前像、原子保存并回读。
     fn publish_document(&self, plan: WritePlan) -> Result<(), SaveError>;
 }
@@ -373,7 +377,9 @@ pub fn create_document(store: &impl DocumentStore, draft: &Draft) -> Result<Arc<
     }
     let key = store.workspace();
     let layout = store.layout();
-    let (path, raw) = draft.render(key, layout, store.year()).map_err(invalid)?;
+    let (path, raw) = draft
+        .render_at(key, layout, store.year(), Some(store.month()))
+        .map_err(invalid)?;
     let after = Arc::new(Page::parse(key, layout, path, raw.into()).map_err(invalid)?);
     store.publish_document(WritePlan {
         decision: None,

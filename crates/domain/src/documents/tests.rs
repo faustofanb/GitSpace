@@ -211,3 +211,20 @@ fn project_documents_are_parsed_readonly_and_classified() -> Result<(), String> 
     assert!(valid_id(&long_doc.key.id));
     Ok(())
 }
+
+/// 启用按月归档布局时，新需求落在 `YYYY/MM/<id>__<slug>/需求.md` 且可无损回读解析。
+#[test]
+fn group_by_month_renders_month_folder_and_parses() -> Result<(), String> {
+    let key = WorkspaceKey::fresh();
+    let layout = Layout {
+        group_by_month: true,
+        ..Layout::default()
+    };
+    let (path, text) = draft().render_at(key, &layout, 2026, Some(12))?;
+    assert_eq!(path, Path::new("需求/2026/12/DEMO-1__初始标题/需求.md"));
+    let parsed = Document::parse(key, &layout, &path, &text)?;
+    assert_eq!(parsed.kind, Kind::Requirement);
+    assert_eq!(parsed.key.id, "DEMO-1");
+    assert!(draft().render_at(key, &layout, 2026, Some(13)).is_err());
+    Ok(())
+}

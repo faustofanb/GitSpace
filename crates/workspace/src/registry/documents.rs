@@ -167,8 +167,13 @@ impl LocalRegistry {
 
     /// 当前区和物理目录必须一致。挂载卷缺失时禁止创建缺失根或重建空索引。
     fn check_entry(&self, entry: &WorkspaceRef) -> io::Result<()> {
+        self.check_scope(entry.key)?;
         let catalog = self.load()?;
-        if catalog.active != Some(entry.key)
+        let active_ok = match &self.pinned {
+            Some(scope) => scope == entry,
+            None => catalog.active == Some(entry.key),
+        };
+        if !active_ok
             || catalog.find(entry.key)? != entry
             || identity(&entry.root.path)? != entry.root
         {
@@ -1087,6 +1092,10 @@ impl DocumentStore for LocalVault {
     /// 日期仅用于第一次建目录。
     fn year(&self) -> i16 {
         jiff::Zoned::now().year()
+    }
+    /// 月份仅在启用 `group_by_month` 时用于首次创建需求目录。
+    fn month(&self) -> u8 {
+        jiff::Zoned::now().month() as u8
     }
 
     /// 同卷临时写，保存旧版后再次对账。编辑冲突交回用户，不执行自动覆盖。

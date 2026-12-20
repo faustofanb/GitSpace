@@ -1618,6 +1618,19 @@ impl WorkspacePreview {
                 ))
             })
             .child(
+                Button::new("rf-blame")
+                    .xsmall()
+                    .when(p.repo_file_annotate, Button::primary)
+                    .when(!p.repo_file_annotate, Button::ghost)
+                    .icon(shell::icon("user-round-search").size(px(13.)))
+                    .label("Blame")
+                    .tooltip("显示或隐藏逐行提交信息（Blame），悬停看详情、点击跳提交")
+                    .disabled(self.busy())
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.toggle_repo_file_origins(w, cx);
+                    })),
+            )
+            .child(
                 Button::new("rf-history")
                     .xsmall()
                     .ghost()
@@ -1697,12 +1710,20 @@ impl WorkspacePreview {
                     .child("文件较大，仅展示前 512 KB 内容。"),
             );
         }
+        let annotate = p.repo_file_annotate;
+        let origins: Arc<Vec<LineOrigin>> = if annotate {
+            Arc::new(p.repo_file_origins.clone())
+        } else {
+            Arc::new(Vec::new())
+        };
+        let owner_rf = cx.weak_entity();
         out.child(
             uniform_list(
                 "repo-file-lines",
                 line_count,
                 cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
                     let dark = cx.theme().is_dark();
+                    let theme = cx.theme();
                     range
                         .filter_map(|i| {
                             let text = lines.get(i)?;
@@ -1714,12 +1735,75 @@ impl WorkspacePreview {
                             } else {
                                 div().child(text.clone()).into_any_element()
                             };
+                            let blame_cell = annotate.then(|| {
+                                let origin = origins.get(i);
+                                let prev_oid =
+                                    i.checked_sub(1).and_then(|k| origins.get(k)).map(|o| &o.oid);
+                                let same_run = origin.is_some_and(|cur| prev_oid == Some(&cur.oid));
+                                let uncommitted = origin.is_some_and(LineOrigin::is_uncommitted);
+                                let target_oid =
+                                    origin.filter(|o| !o.is_uncommitted()).map(|o| o.oid.clone());
+                                let label_txt = match origin {
+                                    Some(_) if same_run => "│".to_owned(),
+                                    Some(o) if o.is_uncommitted() => "未提交 · 本地变更".to_owned(),
+                                    Some(o) => {
+                                        if o.time.is_empty() {
+                                            format!("{} · {}", o.oid.short(), o.author)
+                                        } else {
+                                            format!("{} · {} · {}", o.oid.short(), o.author, o.time)
+                                        }
+                                    }
+                                    None => String::new(),
+                                };
+                                let tip = origin.map(|o| {
+                                    if o.is_uncommitted() {
+                                        "尚未提交的本地修改".to_owned()
+                                    } else {
+                                        format!(
+                                            "{}\n{}   {}\n{}\n点击定位该提交",
+                                            o.oid.as_str(),
+                                            o.author,
+                                            o.time,
+                                            o.subject
+                                        )
+                                    }
+                                });
+                                let owner_c = owner_rf.clone();
+                                div()
+                                    .id(("rf-origin", i))
+                                    .w(px(212.))
+                                    .flex_shrink_0()
+                                    .pr_1p5()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(if same_run {
+                                        theme.muted_foreground.opacity(0.45)
+                                    } else if uncommitted {
+                                        theme.warning
+                                    } else {
+                                        theme.link
+                                    })
+                                    .child(label_txt)
+                                    .when_some(target_oid, |e, oid| {
+                                        e.cursor_pointer().on_click(move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            let _ = owner_c.update(cx, |v, cx| {
+                                                v.jump_to_commit(oid.clone(), w, cx)
+                                            });
+                                        })
+                                    })
+                                    .when_some(tip, |e, hint| {
+                                        e.tooltip(move |w, cx| {
+                                            Tooltip::new(hint.clone()).build(w, cx)
+                                        })
+                                    })
+                            });
                             Some(
                                 h_flex()
                                     .h(px(20.))
                                     .px_2()
                                     .gap_3()
-                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .font_family(theme.mono_font_family.clone())
                                     .text_size(px(12.))
                                     .line_height(px(20.))
                                     .child(
@@ -1727,9 +1811,10 @@ impl WorkspacePreview {
                                             .w(px(44.))
                                             .flex_shrink_0()
                                             .text_right()
-                                            .text_color(cx.theme().muted_foreground)
+                                            .text_color(theme.muted_foreground)
                                             .child((i + 1).to_string()),
                                     )
+                                    .when_some(blame_cell, |row, cell| row.child(cell))
                                     .child(div().flex_1().min_w_0().child(body)),
                             )
                         })
@@ -2197,6 +2282,114 @@ impl WorkspacePreview {
                             })),
                     ),
             ));
+        }
+        if let Some(fh) = &p.file_history {
+            let banner_title = if fh.loading {
+                format!("文件历史 · {} · 正在读取…", fh.path.display())
+            } else {
+                format!("文件历史 · {} · 共 {} 笔提交（--follow）", fh.path.display(), fh.commits.len())
+            };
+            center = center.child(
+                h_flex()
+                    .px_2()
+                    .h(px(28.))
+                    .gap_2()
+                    .flex_shrink_0()
+                    .items_center()
+                    .bg(cx.theme().primary.opacity(0.07))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(shell::icon("file-clock").size(px(13.)).text_color(cx.theme().primary))
+                    .child(div().flex_1().min_w_0().truncate().text_xs().child(banner_title))
+                    .child(
+                        Button::new("clear-file-history")
+                            .xsmall()
+                            .ghost()
+                            .label("返回全仓历史")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(p) = &mut v.git {
+                                    p.file_history = None;
+                                    p.detail.files.clear();
+                                    p.detail.row = None;
+                                    p.detail.patch = Patch::default();
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+            if fh.loading {
+                return center.child(shell::skeleton_list(8, cx));
+            }
+            if fh.commits.is_empty() {
+                return center.child(shell::empty(
+                    "file-clock",
+                    "暂无提交记录",
+                    "未找到该文件的历史提交（可能为新建未提交文件）。",
+                    cx,
+                ));
+            }
+            let commits_arc = Arc::new(fh.commits.clone());
+            let selected_fh = fh.selected;
+            let count_fh = commits_arc.len();
+            return center.child(
+                uniform_list(
+                    "file-history-list",
+                    count_fh,
+                    cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .filter_map(|i| {
+                                let c = commits_arc.get(i)?;
+                                let selected = selected_fh == Some(i);
+                                let date: String = c.time.chars().take(10).collect();
+                                let sha = c.oid.short().to_owned();
+                                Some(
+                                    shell::row(("fh-row", i), selected, false, cx)
+                                        .px_2()
+                                        .gap_2()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(c.subject.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(90.))
+                                                .flex_shrink_0()
+                                                .truncate()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(c.author.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(78.))
+                                                .flex_shrink_0()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(date),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(62.))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(sha),
+                                        )
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.open_file_history_commit(i, w, cx);
+                                        })),
+                                )
+                            })
+                            .collect()
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .mx_1(),
+            );
         }
         if let Some(raw_path) = p
             .search

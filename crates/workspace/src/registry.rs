@@ -28,7 +28,7 @@ use std::{
 pub struct LocalRegistry {
     directory: PathBuf,
     /// 仅供服务端在用户选定范围内查询和返工，不改登记表的活动指针。
-    pinned: Option<WorkspaceRef>,
+    pub(crate) pinned: Option<WorkspaceRef>,
 }
 
 /// 窗口级工作区标签页持久化状态，仅保存稳定工作区键与排列顺序，不包含敏感路径或业务数据。

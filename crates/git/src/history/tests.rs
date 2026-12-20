@@ -117,3 +117,82 @@ fn history_matches_respect_nul_boundaries() -> io::Result<()> {
     assert!(search_records(b"file\0", HistorySearch::Path, "file").is_err());
     Ok(())
 }
+
+/// 行来源应解析 `author-time`/`author-tz` 日期，并对全 0 未提交行给出明确标识。
+#[test]
+fn parse_origins_formats_date_and_uncommitted_lines() -> io::Result<()> {
+    let id = "c".repeat(40);
+    let zero = "0".repeat(40);
+    let data = format!(
+        "{id} 1 1 1\nauthor Alice\nauthor-time 1700000000\nauthor-tz +0800\nsummary init\n\tlet x = 1;\n{zero} 2 2 1\nauthor Not Committed Yet\nauthor-time 1700000100\nauthor-tz +0000\nsummary WIP\n\tlet y = 2;\n"
+    );
+    let rows = parse_origins(data.as_bytes())?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].author, "Alice");
+    assert_eq!(rows[0].time, "2023-11-15");
+    assert!(!rows[0].is_uncommitted());
+    assert!(rows[1].is_uncommitted());
+    assert_eq!(rows[1].author, "未提交");
+    assert!(rows[1].time.is_empty());
+    Ok(())
+}
+
+/// 在临时仓库验证工作区 Blame、暂存区 Blame 与 `--follow` 文件提交历史。
+#[test]
+fn file_history_and_working_index_blame_work_on_temp_repo() -> io::Result<()> {
+    use std::process::Command;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "gitspace-blame-hist-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root)?;
+    let run_git = |args: &[&str]| -> io::Result<()> {
+        let ok = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()?
+            .success();
+        if !ok {
+            return Err(io::Error::other(format!("git {:?} failed", args)));
+        }
+        Ok(())
+    };
+    let res = (|| -> io::Result<()> {
+        run_git(&["init", "-b", "main"])?;
+        run_git(&["config", "user.name", "Tester"])?;
+        run_git(&["config", "user.email", "tester@example.invalid"])?;
+        std::fs::write(root.join("a.txt"), "line1\nline2\n")?;
+        run_git(&["add", "a.txt"])?;
+        run_git(&["commit", "-m", "initial commit"])?;
+        run_git(&["mv", "a.txt", "b.txt"])?;
+        run_git(&["commit", "-m", "rename a to b"])?;
+
+        // 1. `--follow` 文件历史应追踪重命名拿到 2 笔提交
+        let hist = file_history_cancellable(&root, Path::new("b.txt"), 50, None)?;
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].subject, "rename a to b");
+        assert_eq!(hist[1].subject, "initial commit");
+
+        // 2. 工作区 Blame 识别未提交新增行
+        std::fs::write(root.join("b.txt"), "line1\nline2\nworking\n")?;
+        let wb = origins_working_cancellable(&root, Path::new("b.txt"), None)?;
+        assert_eq!(wb.len(), 3);
+        assert!(!wb[0].is_uncommitted());
+        assert!(wb[2].is_uncommitted());
+
+        // 3. 暂存区 Blame 识别已暂存但未提交的修改行
+        std::fs::write(root.join("b.txt"), "line1\nline2\nstaged\n")?;
+        run_git(&["add", "b.txt"])?;
+        let ib = origins_index_cancellable(&root, Path::new("b.txt"), None)?;
+        assert_eq!(ib.len(), 3);
+        assert!(!ib[0].is_uncommitted());
+        assert!(ib[2].is_uncommitted());
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    res
+}

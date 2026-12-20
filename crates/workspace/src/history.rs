@@ -184,14 +184,59 @@ impl LocalWorkspace {
         })
     }
 
-    /// 仅对当前快照能定位的已提交版本提供逐行来源，不向工作文件套用旧作者。
+    /// 读取已提交、工作区、冲突或暂存区文件的逐行来源（仅未跟踪文件无历史来源）。
     pub fn line_origins(&self, h: &History, file: &Change) -> io::Result<Vec<LineOrigin>> {
-        let Side::Commit { oid, .. } = &file.side else {
-            return Err(io::Error::other("仅已提交版本可以查看行来源"));
-        };
-        Self::check_version(h, oid)?;
-        self.with_checkout(&h.checkout, |root| {
-            history::origins_cancellable(root, oid, &file.path, Some(&self.cancel))
+        match &file.side {
+            Side::Commit { oid, .. } => {
+                Self::check_version(h, oid)?;
+                self.with_checkout(&h.checkout, |root| {
+                    history::origins_cancellable(root, oid, &file.path, Some(&self.cancel))
+                })
+            }
+            Side::Working | Side::Conflict => self.with_checkout(&h.checkout, |root| {
+                history::origins_working_cancellable(root, &file.path, Some(&self.cancel))
+            }),
+            Side::Index => self.with_checkout(&h.checkout, |root| {
+                history::origins_index_cancellable(root, &file.path, Some(&self.cancel))
+            }),
+            Side::New => Err(io::Error::other("未跟踪文件尚无 Git 历史来源")),
+        }
+    }
+
+    /// 读取「仓库文件」视图中当前检出或指定提交下文件的逐行来源。
+    pub fn file_origins(
+        &self,
+        checkout: &CheckoutIdentity,
+        oid: Option<&Oid>,
+        path: &Path,
+    ) -> io::Result<Vec<LineOrigin>> {
+        self.with_checkout(checkout, |root| match oid {
+            Some(id) => history::origins_cancellable(root, id, path, Some(&self.cancel)),
+            None => history::origins_working_cancellable(root, path, Some(&self.cancel)),
+        })
+    }
+
+    /// 读取指定相对路径的完整文件提交历史（启用 `--follow` 追踪重命名）。
+    pub fn file_history(
+        &self,
+        checkout: &CheckoutIdentity,
+        path: &Path,
+        limit: usize,
+    ) -> io::Result<Vec<Commit>> {
+        self.with_checkout(checkout, |root| {
+            history::file_history_cancellable(root, path, limit, Some(&self.cancel))
+        })
+    }
+
+    /// 读取任意已验证提交的变更文件列表（供文件提交历史查看窗口外的旧提交）。
+    pub fn commit_files_for(
+        &self,
+        checkout: &CheckoutIdentity,
+        commit: &Commit,
+        parent: usize,
+    ) -> io::Result<Vec<Change>> {
+        self.with_checkout(checkout, |root| {
+            history::changed_cancellable(root, commit, parent, Some(&self.cancel))
         })
     }
 
