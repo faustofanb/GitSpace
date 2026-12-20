@@ -2120,7 +2120,14 @@ impl WorkspacePreview {
         });
         let title = format!("编辑冲突文件 · {}", path.display());
         let owner = cx.weak_entity();
-        w.open_dialog(cx, move |dialog, _, _| {
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let live_text = editor.read(cx).value().to_string();
+            let remaining = count_conflict_blocks(&live_text);
+            let has_any = has_conflict_markers(&live_text);
+            let ed_ours = editor.clone();
+            let ed_theirs = editor.clone();
+            let ed_both = editor.clone();
+            let ed_next = editor.clone();
             let ed_save = editor.clone();
             let ed_mark = editor.clone();
             let o1 = owner.clone();
@@ -2129,9 +2136,98 @@ impl WorkspacePreview {
             let p2 = path.clone();
             let co1 = co.clone();
             let co2 = co.clone();
+            let toolbar = h_flex()
+                .w_full()
+                .pb_2()
+                .gap_1p5()
+                .items_center()
+                .child(shell::badge(
+                    if remaining > 0 {
+                        format!("剩余 {remaining} 处冲突")
+                    } else if has_any {
+                        "存在残缺冲突标记".to_owned()
+                    } else {
+                        "已无残留冲突标记".to_owned()
+                    },
+                    if remaining > 0 || has_any {
+                        shell::Tone::Warning
+                    } else {
+                        shell::Tone::Success
+                    },
+                    cx,
+                ))
+                .child(div().flex_1())
+                .child(
+                    Button::new("cf-ours-all")
+                        .xsmall()
+                        .outline()
+                        .label("全部采纳当前侧")
+                        .disabled(remaining == 0)
+                        .on_click(move |_, w, cx| {
+                            ed_ours.update(cx, |ed, cx| {
+                                let next = resolve_conflict_markers(
+                                    ed.value().as_ref(),
+                                    ConflictBatchMode::Ours,
+                                );
+                                ed.set_value(next, w, cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("cf-theirs-all")
+                        .xsmall()
+                        .outline()
+                        .label("全部采纳对方侧")
+                        .disabled(remaining == 0)
+                        .on_click(move |_, w, cx| {
+                            ed_theirs.update(cx, |ed, cx| {
+                                let next = resolve_conflict_markers(
+                                    ed.value().as_ref(),
+                                    ConflictBatchMode::Theirs,
+                                );
+                                ed.set_value(next, w, cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("cf-both-all")
+                        .xsmall()
+                        .outline()
+                        .label("保留双方合并")
+                        .disabled(remaining == 0)
+                        .on_click(move |_, w, cx| {
+                            ed_both.update(cx, |ed, cx| {
+                                let next = resolve_conflict_markers(
+                                    ed.value().as_ref(),
+                                    ConflictBatchMode::Both,
+                                );
+                                ed.set_value(next, w, cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("cf-next")
+                        .xsmall()
+                        .ghost()
+                        .label("定位下一冲突")
+                        .disabled(!has_any)
+                        .on_click(move |_, w, cx| {
+                            ed_next.update(cx, |ed, cx| {
+                                let text = ed.value().to_string();
+                                let cur_line = ed.cursor_position().line as usize + 1;
+                                if let Some(target) = next_conflict_line(&text, cur_line) {
+                                    let mut pos = ed.cursor_position();
+                                    pos.line = target.saturating_sub(1) as u32;
+                                    pos.character = 0;
+                                    ed.set_cursor_position(pos, w, cx);
+                                }
+                            });
+                        }),
+                );
             dialog
-                .w(px(780.))
+                .w(px(820.))
                 .title(title.clone())
+                .child(toolbar)
                 .child(gpui_kit::component::input::Editor::new(&editor).h(px(420.)))
                 .footer(
                     DialogFooter::new()
@@ -2168,11 +2264,7 @@ impl WorkspacePreview {
                                 .label("保存并标记已解决")
                                 .on_click(move |_, w, cx| {
                                     let text = ed_mark.read(cx).value().to_string();
-                                    if text.lines().any(|l| {
-                                        l.starts_with("<<<<<<<")
-                                            || l.starts_with("=======")
-                                            || l.starts_with(">>>>>>>")
-                                    }) {
+                                    if has_conflict_markers(&text) {
                                         let _ = o2.update(cx, |v, cx| {
                                             v.error = Some("仍包含冲突标记（<<<<<<< / ======= / >>>>>>>），请清理后再标记已解决。".into());
                                             cx.notify();
@@ -2777,5 +2869,270 @@ impl WorkspacePreview {
             });
         })
         .detach();
+    }
+
+    /// 从终端输出中的仓库文件路径跳转至「仓库文件」视图并预览对应文件。
+    pub(super) fn open_terminal_location(
+        &mut self,
+        rel: PathBuf,
+        line: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &self.git else { return };
+        let Some(profile) = self.session.profile.as_ref() else {
+            return;
+        };
+        let repo_root = profile
+            .workspace
+            .root
+            .path
+            .join(&p.snapshot.checkout.relative_path);
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+            || !repo_root.join(&rel).is_file()
+        {
+            self.error = Some(format!("当前检出中未找到文件 · {}", rel.display()));
+            cx.notify();
+            return;
+        }
+        let need_files = !p.repo_files_loaded;
+        if need_files {
+            self.load_repo_files(w, cx);
+        }
+        self.load_repo_file_preview(rel.clone(), w, cx);
+        self.receipt = Some(match line {
+            Some(n) => format!("已跳转至 {}:{}", rel.display(), n),
+            None => format!("已跳转至 {}", rel.display()),
+        });
+        cx.notify();
+    }
+}
+
+/// 批量解决文本冲突标记的模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictBatchMode {
+    Ours,
+    Theirs,
+    Both,
+}
+
+/// 判断文本中是否仍包含任意 Git 冲突标记行。
+fn has_conflict_markers(text: &str) -> bool {
+    text.lines().any(|l| {
+        l.starts_with("<<<<<<<") || l.starts_with("=======") || l.starts_with(">>>>>>>")
+    })
+}
+
+/// 统计完整成对的 Git 冲突块数量（兼容标准二路与 diff3 三路标记）。
+fn count_conflict_blocks(text: &str) -> usize {
+    let mut state = 0u8;
+    let mut count = 0usize;
+    for line in text.lines() {
+        if line.starts_with("<<<<<<<") {
+            state = 1;
+        } else if state == 1 && line.starts_with("=======") {
+            state = 2;
+        } else if state == 2 && line.starts_with(">>>>>>>") {
+            count += 1;
+            state = 0;
+        }
+    }
+    count
+}
+
+/// 批量按指定策略消解全部完整冲突块；未闭合的异常块原样保留以防误删。
+fn resolve_conflict_markers(text: &str, mode: ConflictBatchMode) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut raw_block = Vec::<&str>::new();
+    let mut ours = Vec::<&str>::new();
+    let mut theirs = Vec::<&str>::new();
+    // 0: normal, 1: ours, 2: base (diff3), 3: theirs
+    let mut state = 0u8;
+    for seg in text.split_inclusive('\n') {
+        let bare = seg.trim_end_matches(['\r', '\n']);
+        match state {
+            0 => {
+                if bare.starts_with("<<<<<<<") {
+                    raw_block.clear();
+                    ours.clear();
+                    theirs.clear();
+                    raw_block.push(seg);
+                    state = 1;
+                } else {
+                    out.push_str(seg);
+                }
+            }
+            1 => {
+                raw_block.push(seg);
+                if bare.starts_with("|||||||") {
+                    state = 2;
+                } else if bare.starts_with("=======") {
+                    state = 3;
+                } else {
+                    ours.push(seg);
+                }
+            }
+            2 => {
+                raw_block.push(seg);
+                if bare.starts_with("=======") {
+                    state = 3;
+                }
+            }
+            _ => {
+                raw_block.push(seg);
+                if bare.starts_with(">>>>>>>") {
+                    match mode {
+                        ConflictBatchMode::Ours => {
+                            for s in &ours {
+                                out.push_str(s);
+                            }
+                        }
+                        ConflictBatchMode::Theirs => {
+                            for s in &theirs {
+                                out.push_str(s);
+                            }
+                        }
+                        ConflictBatchMode::Both => {
+                            for s in &ours {
+                                out.push_str(s);
+                            }
+                            for s in &theirs {
+                                out.push_str(s);
+                            }
+                        }
+                    }
+                    raw_block.clear();
+                    ours.clear();
+                    theirs.clear();
+                    state = 0;
+                } else {
+                    theirs.push(seg);
+                }
+            }
+        }
+    }
+    if state != 0 {
+        for s in raw_block {
+            out.push_str(s);
+        }
+    }
+    out
+}
+
+/// 返回 `after_line_1based` 之后下一个冲突起点（1-based）；若到达末尾则环绕回第一处。
+fn next_conflict_line(text: &str, after_line_1based: usize) -> Option<usize> {
+    let mut first = None;
+    for (idx, line) in text.lines().enumerate() {
+        if line.starts_with("<<<<<<<") {
+            let line_no = idx + 1;
+            if first.is_none() {
+                first = Some(line_no);
+            }
+            if line_no > after_line_1based {
+                return Some(line_no);
+            }
+        }
+    }
+    first
+}
+
+/// 从终端编译/报错行提取安全的仓库相对路径与可选行号（忽略 URL 与越界路径）。
+fn extract_repo_location(line: &str) -> Option<(PathBuf, Option<usize>)> {
+    for token in line.split_whitespace() {
+        let trimmed = token
+            .trim_matches(|c: char| {
+                matches!(c, '`' | '"' | '\'' | ',' | ';' | '[' | ']' | '(' | ')')
+            })
+            .trim_end_matches(':');
+        if trimmed.is_empty()
+            || trimmed.contains("://")
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.chars().any(char::is_control)
+        {
+            continue;
+        }
+        // 支持 `path/file.rs:12:5` 与 `path/file.ts(12,5)` 两种常见格式。
+        let (raw_path, raw_line) = if let Some((p, rest)) = trimmed.split_once('(')
+            && let Some(nums) = rest.strip_suffix(')')
+        {
+            let first_num = nums.split(',').next().and_then(|n| n.parse::<usize>().ok());
+            (p, first_num)
+        } else {
+            let mut parts = trimmed.split(':');
+            let p = parts.next().unwrap_or("");
+            let n = parts.next().and_then(|s| s.parse::<usize>().ok());
+            (p, n)
+        };
+        if raw_path.is_empty() || raw_path.starts_with('/') || raw_path.contains("..") {
+            continue;
+        }
+        if !raw_path.contains('/') && Path::new(raw_path).extension().is_none() {
+            continue;
+        }
+        let path = Path::new(raw_path);
+        if path.components().count() == 0
+            || !path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        // 至少要有扩展名或带行号的相对路径，避免把 `a/b` 等普通命令片段误判为报错文件。
+        if path.extension().is_none() && raw_line.is_none() {
+            continue;
+        }
+        return Some((path.to_path_buf(), raw_line));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证冲突块计数、批量解决（含 diff3 与未闭合块保护）及环绕定位。
+    #[::core::prelude::v1::test]
+    fn conflict_marker_helpers_handle_standard_diff3_and_unclosed() {
+        let sample = "head\n<<<<<<< HEAD\nours\n||||||| base\nold\n=======\ntheirs\n>>>>>>> topic\nmid\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> feat\ntail\n";
+        assert!(has_conflict_markers(sample));
+        assert_eq!(count_conflict_blocks(sample), 2);
+        assert_eq!(next_conflict_line(sample, 0), Some(2));
+        assert_eq!(next_conflict_line(sample, 2), Some(10));
+        assert_eq!(next_conflict_line(sample, 10), Some(2));
+
+        let ours = resolve_conflict_markers(sample, ConflictBatchMode::Ours);
+        assert_eq!(ours, "head\nours\nmid\na\ntail\n");
+        assert!(!has_conflict_markers(&ours));
+
+        let theirs = resolve_conflict_markers(sample, ConflictBatchMode::Theirs);
+        assert_eq!(theirs, "head\ntheirs\nmid\nb\ntail\n");
+
+        let both = resolve_conflict_markers(sample, ConflictBatchMode::Both);
+        assert_eq!(both, "head\nours\ntheirs\nmid\na\nb\ntail\n");
+
+        let unclosed = "top\n<<<<<<< HEAD\nkeep me\n";
+        assert_eq!(resolve_conflict_markers(unclosed, ConflictBatchMode::Ours), unclosed);
+    }
+
+    /// 验证终端报错路径提取能识别常见格式并拒绝 URL、绝对路径与越界路径。
+    #[::core::prelude::v1::test]
+    fn extract_repo_location_parses_safe_relative_paths() {
+        assert_eq!(
+            extract_repo_location(" --> crates/desktop/src/main.rs:42:10"),
+            Some((PathBuf::from("crates/desktop/src/main.rs"), Some(42)))
+        );
+        assert_eq!(
+            extract_repo_location("error in src/app.ts(15,3): bad type"),
+            Some((PathBuf::from("src/app.ts"), Some(15)))
+        );
+        assert_eq!(
+            extract_repo_location("see https://example.com/foo/bar.rs:10"),
+            None
+        );
+        assert_eq!(extract_repo_location("at /abs/path/file.rs:8"), None);
+        assert_eq!(extract_repo_location("at ../secret/file.rs:8"), None);
     }
 }

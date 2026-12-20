@@ -2932,8 +2932,22 @@ impl WorkspacePreview {
                             .child("输入命令或点击快捷指令运行（当前工作目录为所选检出）。"),
                     );
                 } else {
-                    for line in &p.term_lines {
-                        log = log.child(div().whitespace_normal().child(line.clone()));
+                    for (idx, line) in p.term_lines.iter().enumerate() {
+                        if let Some((rel, line_no)) = super::extract_repo_location(line) {
+                            log = log.child(
+                                div()
+                                    .id(("git-term-loc", idx))
+                                    .cursor_pointer()
+                                    .text_color(cx.theme().primary)
+                                    .whitespace_normal()
+                                    .child(line.clone())
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_terminal_location(rel.clone(), line_no, w, cx);
+                                    })),
+                            );
+                        } else {
+                            log = log.child(div().whitespace_normal().child(line.clone()));
+                        }
                     }
                 }
                 e.child(

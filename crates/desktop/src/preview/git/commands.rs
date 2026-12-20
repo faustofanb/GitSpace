@@ -845,13 +845,80 @@ impl WorkspacePreview {
         w.open_dialog(cx, move |dialog, _, cx| {
             let st_view = state.clone();
             let st_ok = state.clone();
+            let st_reset = state.clone();
+            let st_fixup = state.clone();
             let o_ok = owner.clone();
             let base_ok = base.clone();
             let rows = st_view.read_with(cx, |list, _| list.clone());
+            let row_count = rows.len();
+            let counts = count_rebase_ops(&rows);
+            let plan_check = validate_rebase_plan(&rows);
+            let summary = h_flex()
+                .w_full()
+                .pb_2()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "保留 {} · 合并 {} · 压缩 {} · 丢弃 {}",
+                            counts.0, counts.1, counts.2, counts.3
+                        )),
+                )
+                .child(
+                    Button::new("rb-reset-pick")
+                        .xsmall()
+                        .outline()
+                        .label("重置为保留")
+                        .on_click(move |_, _, cx| {
+                            st_reset.update(cx, |list, cx| {
+                                for entry in list.iter_mut() {
+                                    entry.0 = "pick".into();
+                                }
+                                cx.notify();
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("rb-fixup-all")
+                        .xsmall()
+                        .outline()
+                        .label("全部压缩至首笔")
+                        .disabled(row_count <= 1)
+                        .on_click(move |_, _, cx| {
+                            st_fixup.update(cx, |list, cx| {
+                                for (i, entry) in list.iter_mut().enumerate() {
+                                    entry.0 = if i == 0 {
+                                        "pick".into()
+                                    } else {
+                                        "fixup".into()
+                                    };
+                                }
+                                cx.notify();
+                            });
+                        }),
+                );
+            let warning_banner = plan_check.err().map(|msg| {
+                div()
+                    .mb_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(cx.theme().danger.opacity(0.1))
+                    .border_1()
+                    .border_color(cx.theme().danger.opacity(0.35))
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(msg)
+            });
             let mut body = v_flex()
                 .id("rebase-body")
                 .gap_1()
-                .max_h(px(380.))
+                .max_h(px(360.))
                 .overflow_y_scroll();
             for (idx, (op, oid, subj)) in rows.into_iter().enumerate() {
                 let st_up = state.clone();
@@ -930,8 +997,10 @@ impl WorkspacePreview {
                 );
             }
             dialog
-                .w(px(620.))
+                .w(px(640.))
                 .title("可视化交互式变基（从旧到新）")
+                .child(summary)
+                .when_some(warning_banner, |d, b| d.child(b))
                 .child(body)
                 .footer(
                     DialogFooter::new()
@@ -947,6 +1016,7 @@ impl WorkspacePreview {
                                 .small()
                                 .primary()
                                 .label("生成变基预检计划")
+                                .disabled(plan_check.is_err())
                                 .on_click(move |_, w, cx| {
                                     let plan_str = st_ok.read(cx).iter().map(|(op, id, _)| format!("{op}:{}", id.as_str())).collect::<Vec<_>>().join(",");
                                     w.close_dialog(cx);
@@ -958,5 +1028,63 @@ impl WorkspacePreview {
                         ),
                 )
         });
+    }
+}
+
+/// 统计交互式变基编排中 `(pick, squash, fixup, drop)` 四类操作数量。
+fn count_rebase_ops(items: &[(String, Oid, String)]) -> (usize, usize, usize, usize) {
+    let mut pick = 0usize;
+    let mut squash = 0usize;
+    let mut fixup = 0usize;
+    let mut drop_n = 0usize;
+    for (op, _, _) in items {
+        match op.as_str() {
+            "squash" => squash += 1,
+            "fixup" => fixup += 1,
+            "drop" => drop_n += 1,
+            _ => pick += 1,
+        }
+    }
+    (pick, squash, fixup, drop_n)
+}
+
+/// 校验变基编排计划是否合法：不能全部丢弃，且首笔未丢弃提交必须为 `pick`。
+fn validate_rebase_plan(
+    items: &[(String, Oid, String)],
+) -> Result<(usize, usize, usize, usize), &'static str> {
+    let counts = count_rebase_ops(items);
+    if counts.0 + counts.1 + counts.2 == 0 {
+        return Err("不能丢弃全部提交，至少保留 1 笔提交");
+    }
+    if let Some((first_op, _, _)) = items.iter().find(|(op, _, _)| op != "drop")
+        && matches!(first_op.as_str(), "squash" | "fixup")
+    {
+        return Err("首笔未丢弃的提交必须为「保留」，不能设为合并或压缩");
+    }
+    Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证交互式变基计划统计与非法组合拦截规则。
+    #[::core::prelude::v1::test]
+    fn validates_rebase_plans_and_counts() {
+        let Some(id) = Oid::parse(&"a".repeat(40)) else {
+            return;
+        };
+        let row = |op: &str| (op.to_owned(), id.clone(), "msg".to_owned());
+        assert_eq!(
+            validate_rebase_plan(&[row("pick"), row("squash"), row("fixup"), row("drop")]),
+            Ok((1, 1, 1, 1))
+        );
+        assert!(validate_rebase_plan(&[row("drop"), row("drop")]).is_err());
+        assert!(validate_rebase_plan(&[row("squash"), row("pick")]).is_err());
+        assert!(validate_rebase_plan(&[row("fixup"), row("pick")]).is_err());
+        assert_eq!(
+            validate_rebase_plan(&[row("drop"), row("pick"), row("fixup")]),
+            Ok((1, 0, 1, 1))
+        );
     }
 }
