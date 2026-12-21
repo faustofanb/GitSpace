@@ -484,11 +484,21 @@ impl WorkspacePreview {
         let Some(p) = &mut self.git else { return };
         p.action = action;
         p.action_target = id.or_else(|| p.detail.commit.map(|i| p.snapshot.commits[i].oid.clone()));
-        p.parameter = if let Some(name) = param {
-            cx.new(|cx| InputState::new(w, cx).default_value(name.to_owned()))
+        if matches!(action, CommitIndex | AmendCommit)
+            && let Some(raw) = param
+        {
+            let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+            let first = normalized.lines().next().unwrap_or("").trim().to_owned();
+            p.action_multiline = Some(normalized);
+            p.parameter = cx.new(|cx| InputState::new(w, cx).default_value(first));
         } else {
-            GitPage::input(&p.snapshot, &p.query, action, w, cx)
-        };
+            p.action_multiline = None;
+            p.parameter = if let Some(name) = param {
+                cx.new(|cx| InputState::new(w, cx).default_value(name.to_owned()))
+            } else {
+                GitPage::input(&p.snapshot, &p.query, action, w, cx)
+            };
+        }
         p.action_open = action.parameter().is_some()
             && param.is_none()
             && !(matches!(action, Fetch | Pull | Push) && p.snapshot.remotes.len() == 1);
@@ -676,9 +686,13 @@ impl WorkspacePreview {
                         .disabled(busy)
                         .icon(shell::icon("folder-git-2"))
                         .label("主仓")
-                        .tooltip("切回或另开该仓主检出")
+                        .tooltip(if self.ui_state.git_reuse_tab {
+                            "切回该仓已打开的主检出页签（未打开则新建）"
+                        } else {
+                            "新开该仓主检出页签"
+                        })
                         .on_click(cx.listener(move |v, _, w, cx| {
-                            v.open_git(Query::new(primary.clone()), w, cx)
+                            v.open_or_switch_git(Query::new(primary.clone()), w, cx)
                         })),
                 );
             }

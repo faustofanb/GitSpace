@@ -205,6 +205,82 @@ pub fn read_head(root: &Path) -> io::Result<Head> {
     }
 }
 
+/// 将路径列表中的绝对路径且不位于仓内的目录写入子进程 `PATH`（防仓内同名可执行文件劫持）。
+pub(crate) fn apply_safe_path(cmd: &mut Command, root: &Path, extra_path: Option<&str>) {
+    let Some(raw) = extra_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let safe = std::env::split_paths(raw)
+        .filter(|dir| dir.is_absolute() && !dir.starts_with(root))
+        .collect::<Vec<_>>();
+    if let Ok(joined) = std::env::join_paths(safe)
+        && !joined.is_empty()
+    {
+        cmd.env("PATH", joined);
+    }
+}
+
+/// 脱敏提取 Git 失败输出中的前 2 条有效错误行（隐去 URL 凭据并有界截断）。
+pub(crate) fn scrub_git_stderr(stderr: &[u8], stdout: &[u8]) -> Option<String> {
+    let src = if stderr.iter().any(|b| !b.is_ascii_whitespace()) {
+        stderr
+    } else if stdout.iter().any(|b| !b.is_ascii_whitespace()) {
+        stdout
+    } else {
+        return None;
+    };
+    let limit = src.len().min(8 * 1024);
+    let raw = String::from_utf8_lossy(&src[..limit]);
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        lines.push(redact_url_credentials(trimmed));
+        if lines.len() >= 2 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join(" | ");
+    let max_bytes = 240;
+    if joined.len() <= max_bytes {
+        return Some(joined);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}…", &joined[..end]))
+}
+
+/// 将字符串中的 `://user:pass@` 脱敏为 `://***@`。
+fn redact_url_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let prefix_end = scheme_pos + 3;
+        out.push_str(&rest[..prefix_end]);
+        let after = &rest[prefix_end..];
+        let seg_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+            .unwrap_or(after.len());
+        let authority = &after[..seg_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[seg_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// 仅允许适配器内部的固定参数。忽略调用进程注入的仓库上下文，避免读取别的客户。
 fn command(root: &Path, args: &[&str]) -> Command {
     let mut git = Command::new("git");
@@ -493,5 +569,17 @@ mod tests {
         }
         assert!(parse_detached(b"abc").is_err());
         assert!(parse_detached("x".repeat(40).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn scrubs_credentials_from_git_stderr() {
+        let msg = scrub_git_stderr(
+            b"fatal: unable to access 'https://user:s3cr3t@example.invalid/org/repo.git/': Failed\n",
+            b"",
+        );
+        let text = msg.unwrap_or_default();
+        assert!(!text.contains("s3cr3t"));
+        assert!(text.contains("https://***@example.invalid/org/repo.git/"));
+        assert!(scrub_git_stderr(b"   \n", b"").is_none());
     }
 }

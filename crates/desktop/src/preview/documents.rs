@@ -1182,28 +1182,35 @@ impl WorkspacePreview {
                     });
                 });
             dialog
-                .width(px(520.))
+                .width(px(540.))
                 .title("初始化文档库")
                 .description(format!("{source}，将创建空文档库与本地索引。"))
-                .child(shell::field(0, "文档库位置", root.clone(), cx))
-                .child(shell::field(1, "目录结构", names.clone(), cx))
-                .child(shell::field(
-                    2,
-                    "属性映射",
-                    if mapping.is_empty() {
-                        "内置默认".into()
-                    } else {
-                        mapping.clone()
-                    },
-                    cx,
-                ))
                 .child(
-                    div()
-                        .px_3()
-                        .pt_1()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("如需自定义路径或目录名，请先前往「设置 → 文档库」。"),
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(shell::dialog_kv_card(
+                            &[
+                                ("文档库位置", root.clone()),
+                                ("目录结构", names.clone()),
+                                (
+                                    "属性映射",
+                                    if mapping.is_empty() {
+                                        "内置默认".into()
+                                    } else {
+                                        mapping.clone()
+                                    },
+                                ),
+                            ],
+                            true,
+                            cx,
+                        ))
+                        .child(shell::dialog_notice(
+                            "info",
+                            "如需自定义路径或目录名，请先前往「设置 → 文档库」。",
+                            shell::Tone::Neutral,
+                            cx,
+                        )),
                 )
                 .footer(DialogFooter::new().child(cancel).child(confirm))
         });

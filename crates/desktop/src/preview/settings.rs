@@ -2271,6 +2271,19 @@ impl WorkspacePreview {
             cx,
         ))
         .child(card_row(
+            "主仓/工作树切换复用已有页签",
+            "开启时切回主仓或打开工作树优先跳转已打开的标签页；关闭则总是新开。",
+            Switch::new("sw-git-reuse-tab")
+                .checked(self.ui_state.git_reuse_tab)
+                .on_change(cx.listener(|v, on: &bool, _, cx| {
+                    v.ui_state.git_reuse_tab = *on;
+                    v.persist_ui_state(cx);
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
             "分支排序方式",
             "控制本地/远端/标签分支同级顺序。",
             shell::segmented_wrap(cx)

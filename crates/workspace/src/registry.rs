@@ -141,6 +141,9 @@ pub struct WorkspaceUiState {
     /// Git 左侧工作树名称是否允许自动换行显示。
     #[serde(default = "default_true")]
     pub git_worktree_wrap: bool,
+    /// Git 工作树与主仓切换时是否复用已打开的同检出页签（关闭则新开页签）。
+    #[serde(default = "default_true")]
+    pub git_reuse_tab: bool,
     /// Git 提交历史是否显示作者列。
     #[serde(default = "default_true")]
     pub git_show_author: bool,
@@ -227,6 +230,7 @@ impl Default for WorkspaceUiState {
             git_ref_hidden: vec![],
             git_ref_sort: String::new(),
             git_worktree_wrap: true,
+            git_reuse_tab: true,
             git_show_author: true,
             git_show_date: true,
             git_show_sha: true,

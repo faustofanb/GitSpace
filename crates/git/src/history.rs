@@ -335,6 +335,13 @@ fn commits(data: &[u8]) -> io::Result<Vec<Commit>> {
     }
     rows.iter()
         .map(|f| {
+            let raw_msg = String::from_utf8_lossy(f[4]);
+            let subject = raw_msg
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
             Ok(Commit {
                 oid: oid(f[0])?,
                 parents: f[1]
@@ -344,7 +351,7 @@ fn commits(data: &[u8]) -> io::Result<Vec<Commit>> {
                     .collect::<io::Result<_>>()?,
                 author: String::from_utf8_lossy(f[2]).into_owned(),
                 time: text(f[3])?.into(),
-                subject: String::from_utf8_lossy(f[4]).into_owned(),
+                subject,
             })
         })
         .collect()
@@ -466,7 +473,7 @@ pub fn read_tips_cancellable(
             "--topo-order",
             "--no-notes",
             "-z",
-            "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s",
+            "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%B",
             &count,
         ];
         if tips.is_empty() {
@@ -533,7 +540,7 @@ pub fn read_page_cancellable(
         "--topo-order",
         "--no-notes",
         "-z",
-        "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s",
+        "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%B",
         &skip_arg,
         &count_arg,
     ];
@@ -872,7 +879,7 @@ pub fn file_history_cancellable(
             "--no-ext-diff",
             "--no-textconv",
             "-z",
-            "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s",
+            "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%B",
             &count,
             "--",
         ],

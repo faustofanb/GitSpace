@@ -325,17 +325,27 @@ impl WorkspacePreview {
         );
         let owner = cx.weak_entity();
         let ticket = self.ticket;
-        w.open_alert_dialog(cx, move |d, _, _| {
+        w.open_alert_dialog(cx, move |d, _, cx| {
             let owner = owner.clone();
             let original = r.clone();
-            let mut dialog = d
-                .width(px(540.))
-                .title(title)
-                .description(scope.clone())
-                .child(div().text_sm().child(detail.clone()));
+            let mut body = v_flex()
+                .w_full()
+                .gap_3()
+                .child(shell::dialog_kv_card(
+                    &[("审阅范围", scope.clone())],
+                    true,
+                    cx,
+                ))
+                .child(shell::dialog_notice(
+                    "info",
+                    detail.clone(),
+                    shell::Tone::Neutral,
+                    cx,
+                ));
             if let Some(input) = &text {
-                dialog = dialog.child(Input::new(input).small())
+                body = body.child(Input::new(input).small());
             }
+            let dialog = d.width(px(560.)).title(title).child(body);
             let input = text.clone();
             let action = edit.clone();
             let run = Button::new("changes-approve")

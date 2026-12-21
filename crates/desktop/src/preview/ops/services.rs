@@ -159,19 +159,58 @@ impl WorkspacePreview {
         } else {
             "启动服务"
         };
-        let message = format!(
-            "{}\n{:?}\n本机端口 {:?} · 探针 {}\n依赖 {:?}\n{}",
-            p.cwd().display(),
-            p.args(),
-            it.port,
-            it.probe,
-            it.dependencies,
-            p.spec().trace.join(" · ")
-        );
-        w.open_alert_dialog(cx,move|dialog,_,_|{
-            let (owner,p)=(owner.clone(),p.clone());
-            dialog.width(px(620.)).title(title.clone()).description("仅运行已信任的前台程序。数据库、租户、缓存和设备隔离未经验证。端口隔离不能证明数据安全。请勿在终端输入凭据。")
-                .child(div().text_sm().child(message.clone()))
+        let cwd_str = p.cwd().display().to_string();
+        let cmd_str = p.args().join(" ");
+        let port_str = it
+            .port
+            .map(|port| port.to_string())
+            .unwrap_or_else(|| "无".into());
+        let deps_str = if it.dependencies.is_empty() {
+            "无".into()
+        } else {
+            it.dependencies
+                .iter()
+                .map(|(name, (_, port))| format!("{name} (:{port})"))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let probe_str = it.probe.clone();
+        let trace_lines = p.spec().trace.clone();
+        let show_tech = cx.new(|_| false);
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let (owner, p) = (owner.clone(), p.clone());
+            let body = v_flex()
+                .w_full()
+                .gap_3()
+                .child(shell::dialog_kv_card(
+                    &[
+                        ("工作目录", cwd_str.clone()),
+                        ("执行命令", cmd_str.clone()),
+                        ("本机端口", port_str.clone()),
+                        ("探针地址", probe_str.clone()),
+                        ("依赖服务", deps_str.clone()),
+                    ],
+                    true,
+                    cx,
+                ))
+                .child(shell::dialog_fingerprint_toggle(
+                    "svc-start-tech",
+                    "配置来源与核对信息",
+                    show_tech.clone(),
+                    vec![],
+                    trace_lines.clone(),
+                    cx,
+                ))
+                .child(shell::dialog_notice(
+                    "triangle-alert",
+                    "仅运行已信任的前台程序。数据库、租户、缓存和设备隔离未经验证。端口隔离不能证明数据安全。请勿在终端输入凭据。",
+                    shell::Tone::Warning,
+                    cx,
+                ));
+            dialog
+                .width(px(620.))
+                .title(title.clone())
+                .child(body)
                 .footer(DialogFooter::new()
                     .child(Button::new("abort-process").small().label("取消").on_click(|_,w,cx|w.close_dialog(cx)))
                     .child(Button::new("launch").small().primary().label(label).on_click(move|_,w,cx|{
@@ -196,35 +235,82 @@ impl WorkspacePreview {
         let Some(ops) = &self.ops else { return };
         let plan = Stop::plan(&ops.live, it, all, ops.manual);
         let key = ops.key;
-        let mut lines = vec![];
-        for (verb, group) in [("停止", plan.selected()), ("排除", plan.excluded())] {
+        let mut rows = vec![];
+        for (verb, tone, group) in [
+            ("停止", shell::Tone::Danger, plan.selected()),
+            ("排除", shell::Tone::Neutral, plan.excluded()),
+        ] {
             for v in group {
-                lines.push(format!(
-                    "{verb} · {} 第 {} 轮 · {}/{} · PID {:?} · 端口 {:?}",
-                    v.owner.key.id,
-                    v.owner.round,
-                    v.owner.repo,
-                    v.name,
-                    v.process.as_ref().map(|p| p.pid),
-                    v.port
+                let pid = v
+                    .process
+                    .as_ref()
+                    .map(|p| format!("PID {}", p.pid))
+                    .unwrap_or_else(|| "无 PID".into());
+                let port = v
+                    .port
+                    .map(|pt| format!(":{pt}"))
+                    .unwrap_or_else(|| "无端口".into());
+                rows.push((
+                    verb,
+                    tone,
+                    format!(
+                        "{} 第 {} 轮 · {}/{}",
+                        v.owner.key.id, v.owner.round, v.owner.repo, v.name
+                    ),
+                    format!("{pid} · {port}"),
                 ));
             }
         }
         let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, _, _| {
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (owner, plan) = (owner.clone(), plan.clone());
+            let mut list = shell::dialog_scroll_card("stop-list", px(300.), cx).gap_1();
+            for (idx, (verb, tone, label, meta)) in rows.iter().enumerate() {
+                list = list.child(
+                    h_flex()
+                        .id(("stop-row", idx))
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .when(idx > 0, |r| {
+                            r.border_t_1().border_color(cx.theme().border.opacity(0.45))
+                        })
+                        .child(shell::badge(*verb, *tone, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(meta.clone()),
+                        ),
+                );
+            }
             dialog
-                .width(px(590.))
+                .width(px(600.))
                 .title("核对范围与归属")
-                .description(
-                    "仅向可确认归属的进程组发送终止信号。保留项、被依赖项和失联实例均排除。",
-                )
                 .child(
-                    div()
-                        .id("stop-list")
-                        .max_h(px(310.))
-                        .overflow_y_scroll()
-                        .child(lines.join("\n")),
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(list)
+                        .child(shell::dialog_notice(
+                            "info",
+                            "仅向可确认归属的进程组发送终止信号。保留项、被依赖项和失联实例均排除。",
+                            shell::Tone::Neutral,
+                            cx,
+                        )),
                 )
                 .footer(
                     DialogFooter::new()

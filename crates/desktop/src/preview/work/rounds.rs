@@ -26,21 +26,18 @@ impl WorkspacePreview {
             plan.page().document.key.id,
             old.round + 1
         );
-        let rows = old
+        let rows: Vec<(String, String, String)> = old
             .origins
             .iter()
             .map(|(repo, o)| {
-                format!(
-                    "{repo} · {} → {} · 可追溯测试 {} / {}",
-                    o.tip.short(),
-                    o.next.short(),
-                    o.carried.len(),
-                    o.tests.len()
+                (
+                    repo.clone(),
+                    format!("{} → {}", o.tip.short(), o.next.short()),
+                    format!("可追溯测试 {} / {}", o.carried.len(), o.tests.len()),
                 )
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        w.open_alert_dialog(cx, move |d, _, _| {
+            .collect();
+        w.open_alert_dialog(cx, move |d, _, cx| {
             let owner = owner.clone();
             let plan = plan.clone();
             let save = Button::new("confirm-reopen")
@@ -70,18 +67,51 @@ impl WorkspacePreview {
                         })
                     });
                 });
-            d.width(px(630.))
+            let mut list = shell::dialog_scroll_card("round-bases", px(260.), cx).gap_1();
+            for (idx, (repo, range, tests)) in rows.iter().enumerate() {
+                list = list.child(
+                    h_flex()
+                        .id(("round-base-row", idx))
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .when(idx > 0, |r| {
+                            r.border_t_1().border_color(cx.theme().border.opacity(0.45))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(repo.clone()),
+                        )
+                        .child(shell::badge(range.clone(), shell::Tone::Neutral, cx))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tests.clone()),
+                        ),
+                );
+            }
+            d.width(px(640.))
                 .title(title.clone())
-                .description(
-                    "保留上轮原文、测试与保留分支。新轮重新核验，只交付从新起点产生的改动。",
-                )
                 .child(
-                    div()
-                        .id("round-bases")
-                        .max_h(px(250.))
-                        .overflow_y_scroll()
-                        .text_sm()
-                        .child(rows.clone()),
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(list)
+                        .child(shell::dialog_notice(
+                            "info",
+                            "保留上轮原文、测试与保留分支。新轮重新核验，只交付从新起点产生的改动。",
+                            shell::Tone::Neutral,
+                            cx,
+                        )),
                 )
                 .footer(DialogFooter::new().child(back()).child(save))
         });
@@ -148,16 +178,19 @@ impl WorkspacePreview {
             details.extend(flow.log.iter().cloned())
         }
         let text = details.join("\n");
-        w.open_alert_dialog(cx, move |d, _, _| {
+        w.open_alert_dialog(cx, move |d, _, cx| {
             d.width(px(680.))
                 .title(title.clone())
                 .child(
-                    div()
-                        .id("previous")
-                        .max_h(px(420.))
-                        .overflow_y_scroll()
-                        .text_sm()
-                        .child(text.clone()),
+                    shell::dialog_scroll_card("previous", px(420.), cx).child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .line_height(px(18.))
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .whitespace_normal()
+                            .child(text.clone()),
+                    ),
                 )
                 .footer(DialogFooter::new().child(back()))
         });
@@ -234,22 +267,38 @@ impl WorkspacePreview {
         let library = b.data.shelf.clone();
         let owner = cx.weak_entity();
         let ticket = self.ticket;
-        w.open_alert_dialog(cx, move |d, _, _| {
-            let mut list = v_flex()
-                .id("relation-choices")
-                .max_h(px(320.))
-                .overflow_y_scroll()
-                .gap_1();
+        w.open_alert_dialog(cx, move |d, _, cx| {
+            let mut list = shell::dialog_scroll_card("relation-choices", px(320.), cx).gap_1();
+            let mut shown = 0usize;
             for (i, other) in library.library.pages.values().enumerate() {
                 if other.document.kind != Kind::Requirement
                     || other.document.key == page.document.key
                 {
                     continue;
                 }
-                let mut row = h_flex().gap_1().flex_shrink_0().child(shell::text(
-                    ("target-requirement", i),
-                    format!("{} · {}", other.document.key.id, other.document.title),
-                ));
+                let mut row = h_flex()
+                    .id(("relation-row", i))
+                    .w_full()
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .flex_shrink_0()
+                    .when(shown > 0, |r| {
+                        r.border_t_1().border_color(cx.theme().border.opacity(0.45))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .child(format!(
+                                "{} · {}",
+                                other.document.key.id, other.document.title
+                            )),
+                    );
+                shown += 1;
                 for (j, (label, kind)) in [
                     ("关联", Relation::Related),
                     ("设为前置", Relation::Requires),
@@ -263,7 +312,7 @@ impl WorkspacePreview {
                     let target = other.clone();
                     row = row.child(
                         Button::new(("relation", i * 3 + j))
-                            .small()
+                            .xsmall()
                             .outline()
                             .label(label)
                             .on_click(move |_, w, cx| {
@@ -301,10 +350,20 @@ impl WorkspacePreview {
                 }
                 list = list.child(row);
             }
-            d.width(px(650.))
+            d.width(px(660.))
                 .title(format!("{} · 添加关系", page.document.key.id))
-                .description("点击右侧关系即写入本需求。对方状态和轮次保持不变。")
-                .child(list)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(list)
+                        .child(shell::dialog_notice(
+                            "info",
+                            "点击右侧关系即写入本需求。对方状态和轮次保持不变。",
+                            shell::Tone::Neutral,
+                            cx,
+                        )),
+                )
                 .footer(DialogFooter::new().child(back()))
         });
     }

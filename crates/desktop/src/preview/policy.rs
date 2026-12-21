@@ -712,29 +712,97 @@ impl WorkspacePreview {
             return;
         };
         let root = profile.workspace.root.path.display().to_string();
-        window.open_alert_dialog(cx,move |dialog,_,cx|{
-            let view=view.clone();
-            let cancel=Button::new("recheck-policy").small().label("返回预览")
-                .on_click(|_,window,cx|window.close_dialog(cx));
-            let apply=Button::new("activate-policy").small().primary().label(title)
-                .on_click(move |_,window,cx|{
+        let show_tech = cx.new(|_| false);
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
+            let view = view.clone();
+            let cancel = Button::new("recheck-policy")
+                .small()
+                .label("返回预览")
+                .on_click(|_, window, cx| window.close_dialog(cx));
+            let apply = Button::new("activate-policy")
+                .small()
+                .primary()
+                .label(title)
+                .on_click(move |_, window, cx| {
                     window.close_dialog(cx);
-                    let _=view.update(cx,|this,cx|{
-                        if this.ticket!=ticket || this.busy(){return;}
-                        let (Ok(db),Some(page))=(&this.registry,this.policy.take()) else {return};
-                        let reader=LocalWorkspace::new(db.clone(),this.session.catalog.clone());
-                        this.run("复核并启用策略",None,window,cx,move |db|{
-                            confirm_policy(&db,&reader,page.plan).map(|receipt| Outcome::Applied(Box::new(receipt)))
+                    let _ = view.update(cx, |this, cx| {
+                        if this.ticket != ticket || this.busy() {
+                            return;
+                        }
+                        let (Ok(db), Some(page)) = (&this.registry, this.policy.take()) else {
+                            return;
+                        };
+                        let reader = LocalWorkspace::new(db.clone(), this.session.catalog.clone());
+                        this.run("复核并启用策略", None, window, cx, move |db| {
+                            confirm_policy(&db, &reader, page.plan)
+                                .map(|receipt| Outcome::Applied(Box::new(receipt)))
                         });
                     });
                 });
-            dialog.width(px(540.)).title(title).description(root.clone())
-                .child(v_flex().id("policy-diff").max_h(px(184.)).overflow_y_scroll().gap_1().text_sm()
-                    .when(list.is_empty(),|el|el.child("仅差量声明有变化，当前仓参数不变"))
-                    .children(list.iter().cloned().map(|s|div().child(s))))
-                .child(shell::field(1,"计划摘要",digest.clone(),cx))
-                .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                    .child("仅保存本区配置版本及审计。不会运行 Git 写操作、安装或覆盖草稿。可通过「上一版」复核回退。"))
+            let mut diff_card = shell::dialog_scroll_card("policy-diff", px(200.), cx);
+            if list.is_empty() {
+                diff_card = diff_card.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("仅差量声明有变化，当前仓参数不变"),
+                );
+            } else {
+                for (i, line) in list.iter().enumerate() {
+                    diff_card = diff_card.child(
+                        div()
+                            .w_full()
+                            .when(i > 0, |el| {
+                                el.pt_1p5()
+                                    .border_t_1()
+                                    .border_color(cx.theme().border.opacity(0.45))
+                            })
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .whitespace_normal()
+                            .child(line.clone()),
+                    );
+                }
+            }
+            let body = v_flex()
+                .w_full()
+                .gap_3()
+                .child(shell::dialog_kv_card(
+                    &[("工作区根目录", root.clone())],
+                    true,
+                    cx,
+                ))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("变更清单 · {}", list.len())),
+                        )
+                        .child(diff_card),
+                )
+                .child(shell::dialog_fingerprint_toggle(
+                    "policy-tech-toggle",
+                    "技术核对与审计指纹",
+                    show_tech.clone(),
+                    vec![(1, "计划摘要", digest.clone())],
+                    vec![],
+                    cx,
+                ))
+                .child(shell::dialog_notice(
+                    "info",
+                    "仅保存本区配置版本及审计。不会运行 Git 写操作、安装或覆盖草稿。可通过「上一版」复核回退。",
+                    shell::Tone::Neutral,
+                    cx,
+                ));
+            dialog
+                .width(px(560.))
+                .title(title)
+                .child(body)
                 .footer(DialogFooter::new().child(cancel).child(apply))
         });
     }

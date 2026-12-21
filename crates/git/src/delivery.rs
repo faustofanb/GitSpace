@@ -129,6 +129,51 @@ pub fn has_ignored(root: &Path) -> io::Result<bool> {
     .is_empty())
 }
 
+/// 精确检查指定提交改动的文件是否与本地未跟踪且被忽略的现有路径发生碰撞（不误报 `target/`、`node_modules/` 等无关目录）。
+pub fn commit_collides_with_ignored(root: &Path, oid: &Oid) -> io::Result<Vec<PathBuf>> {
+    let changed_raw = run(
+        root,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            oid.as_str(),
+            "--",
+        ],
+        &[],
+        false,
+    )?;
+    let mut changed = Vec::new();
+    for item in changed_raw.split(|b| *b == 0).filter(|v| !v.is_empty()) {
+        if let Ok(p) = super::decode_path(item)
+            && work_path(&p)
+        {
+            changed.push(p);
+        }
+    }
+    if changed.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut collisions = Vec::new();
+    for chunk in changed.chunks(200) {
+        let refs: Vec<&Path> = chunk.iter().map(PathBuf::as_path).collect();
+        let raw = run(
+            root,
+            &["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"],
+            &refs,
+            false,
+        )?;
+        for item in raw.split(|b| *b == 0).filter(|v| !v.is_empty()) {
+            if let Ok(p) = super::decode_path(item) {
+                collisions.push(p);
+            }
+        }
+    }
+    Ok(collisions)
+}
+
 /// 冲突三方保留真实对象名。缺失、非文本和超长内容区分展示。
 fn triple(root: &Path, path: &Path) -> io::Result<Triple> {
     let bytes = run(
@@ -263,12 +308,41 @@ pub fn hooks(root: &Path) -> io::Result<PathBuf> {
     Ok(root.join(path))
 }
 
-/// 单仓与交付共用受控命令、钩子与签名约束。
-pub(crate) fn checked_command(
+/// 单仓写操作与钩子专用的受控命令：按需恢复用户全局 Git 配置、基础运行时变量与安全工具链 `PATH`。
+pub(crate) fn checked_command_with_path(
     root: &Path,
     enable_hooks: bool,
+    allow_global_config: bool,
+    extra_path: Option<&str>,
 ) -> io::Result<std::process::Command> {
     let mut cmd = safe_command(root, &[])?;
+    if allow_global_config {
+        cmd.env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_NOSYSTEM");
+        for key in [
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "SSH_AUTH_SOCK",
+            "XDG_CONFIG_HOME",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            if let Some(val) = std::env::var_os(key)
+                && !val.is_empty()
+            {
+                cmd.env(key, val);
+            }
+        }
+    }
+    super::apply_safe_path(&mut cmd, root, extra_path);
     if enable_hooks {
         let path = hooks(root)?;
         let path = path
@@ -301,7 +375,7 @@ pub(crate) fn checked_command(
     Ok(cmd)
 }
 
-/// 执行已审批动作，不给编辑器、网络协议或命令行插值留入口。
+/// 执行已审批动作，不给编辑器、网络协议或命令行插值留入口；失败时回传脱敏错误摘要。
 fn execute(
     root: &Path,
     args: &[&str],
@@ -309,14 +383,27 @@ fn execute(
     message: Option<&str>,
     enable_hooks: bool,
 ) -> io::Result<()> {
+    execute_with_env(root, args, paths, message, enable_hooks, false, None)
+}
+
+/// 执行已审批动作（可选恢复用户全局配置与安全工具链 `PATH`）。
+fn execute_with_env(
+    root: &Path,
+    args: &[&str],
+    paths: &[&Path],
+    message: Option<&str>,
+    enable_hooks: bool,
+    allow_global_config: bool,
+    extra_path: Option<&str>,
+) -> io::Result<()> {
     if paths.iter().any(|p| !work_path(p)) {
         return Err(io::Error::other("交付路径越界"));
     }
-    let mut cmd = checked_command(root, enable_hooks)?;
+    let mut cmd = checked_command_with_path(root, enable_hooks, allow_global_config, extra_path)?;
     cmd.args(args)
         .args(paths)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if message.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -330,35 +417,80 @@ fn execute(
     } else {
         Ok(())
     };
-    let status = child.wait()?;
+    let output = child.wait_with_output()?;
     written?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "Git 操作未通过 · {status}，请核对仓库身份、提交钩子、冲突或未提交文件"
-        )));
+    if !output.status.success() {
+        let reason = super::scrub_git_stderr(&output.stderr, &output.stdout);
+        return Err(io::Error::other(match reason {
+            Some(msg) => format!("Git 操作未通过 · {} · {msg}", output.status),
+            None => format!(
+                "Git 操作未通过 · {}，请核对仓库身份、提交钩子、冲突或未提交文件",
+                output.status
+            ),
+        }));
     }
     Ok(())
 }
 
 /// 单仓只提交当前索引。消息走标准输入，不拼到命令行，也不暂存工作文件。
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn commit_index(root: &Path, message: &str) -> io::Result<()> {
-    execute(root, &["commit", "--file=-"], &[], Some(message), true)
+    commit_index_with_path(root, message, None)
+}
+
+/// 单仓提交当前索引（带用户全局配置与安全工具链 `PATH`，兼容 `.husky` / `lint-staged` / `commitlint`）。
+pub(crate) fn commit_index_with_path(
+    root: &Path,
+    message: &str,
+    extra_path: Option<&str>,
+) -> io::Result<()> {
+    execute_with_env(
+        root,
+        &["commit", "--file=-"],
+        &[],
+        Some(message),
+        true,
+        true,
+        extra_path,
+    )
 }
 
 /// 修补尚未推送的末次提交。留空则沿用原说明，非空则经标准输入更新说明并一并合入已暂存内容。
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn amend_commit(root: &Path, message: &str) -> io::Result<()> {
+    amend_commit_with_path(root, message, None)
+}
+
+/// 修补尚未推送的末次提交（带用户全局配置与安全工具链 `PATH`）。
+pub(crate) fn amend_commit_with_path(
+    root: &Path,
+    message: &str,
+    extra_path: Option<&str>,
+) -> io::Result<()> {
     if message.len() > 4096 || message.chars().any(|c| c.is_control() && c != '\n') {
         return Err(io::Error::other("提交说明不能包含控制字符且最多 4096 字节"));
     }
     if message.trim().is_empty() {
-        execute(root, &["commit", "--amend", "--no-edit"], &[], None, true)
+        execute_with_env(
+            root,
+            &["commit", "--amend", "--no-edit"],
+            &[],
+            None,
+            true,
+            true,
+            extra_path,
+        )
     } else {
-        execute(
+        execute_with_env(
             root,
             &["commit", "--amend", "--file=-"],
             &[],
             Some(message),
             true,
+            true,
+            extra_path,
         )
     }
 }

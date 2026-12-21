@@ -683,3 +683,195 @@ pub fn status_bar(
             )
         })
 }
+
+/// 统一确认弹窗内的圆角描边键值信息卡片。
+pub fn dialog_kv_card(rows: &[(&'static str, String)], mono_value: bool, cx: &App) -> Div {
+    let t = cx.theme();
+    let mut card = v_flex()
+        .w_full()
+        .rounded_md()
+        .border_1()
+        .border_color(t.border)
+        .bg(t.muted.opacity(0.18))
+        .overflow_hidden();
+    for (i, (key, value)) in rows.iter().enumerate() {
+        let mut val_el = div()
+            .flex_1()
+            .min_w_0()
+            .text_xs()
+            .line_height(px(17.))
+            .text_color(t.foreground)
+            .whitespace_normal();
+        if mono_value {
+            val_el = val_el.font_family(t.mono_font_family.clone());
+        }
+        card = card.child(
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_1p5()
+                .gap_3()
+                .items_start()
+                .when(i > 0, |r| r.border_t_1().border_color(t.border.opacity(0.6)))
+                .child(
+                    div()
+                        .w(px(84.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .line_height(px(17.))
+                        .text_color(t.muted_foreground)
+                        .child(*key),
+                )
+                .child(val_el.child(value.clone())),
+        );
+    }
+    card
+}
+
+/// 统一确认弹窗内的语义提示或警示条。
+pub fn dialog_notice(
+    icon_name: &'static str,
+    text: impl Into<SharedString>,
+    tone: Tone,
+    cx: &App,
+) -> Div {
+    let t = cx.theme();
+    let (fg, bg, border) = match tone {
+        Tone::Danger => (t.danger, t.danger.opacity(0.08), t.danger.opacity(0.35)),
+        Tone::Warning => (t.warning, t.warning.opacity(0.08), t.warning.opacity(0.35)),
+        Tone::Success => (t.success, t.success.opacity(0.08), t.success.opacity(0.32)),
+        Tone::Primary => (t.link, t.link.opacity(0.08), t.link.opacity(0.3)),
+        Tone::Neutral => (
+            t.muted_foreground,
+            t.muted.opacity(0.22),
+            t.border.opacity(0.75),
+        ),
+    };
+    let text_color = if tone == Tone::Neutral {
+        t.muted_foreground
+    } else {
+        fg
+    };
+    h_flex()
+        .w_full()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .px_3()
+        .py_2()
+        .gap_2()
+        .items_start()
+        .child(
+            icon(icon_name)
+                .size(px(14.))
+                .mt(px(2.))
+                .flex_shrink_0()
+                .text_color(fg),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .line_height(px(18.))
+                .text_color(text_color)
+                .whitespace_normal()
+                .child(text.into()),
+        )
+}
+
+/// 统一确认弹窗内的圆角可滚动内容卡片。
+pub fn dialog_scroll_card(id: &'static str, max_h: Pixels, cx: &App) -> Stateful<Div> {
+    let t = cx.theme();
+    v_flex()
+        .id(id)
+        .w_full()
+        .max_h(max_h)
+        .overflow_y_scroll()
+        .rounded_md()
+        .border_1()
+        .border_color(t.border)
+        .bg(t.background)
+        .p_2p5()
+        .gap_1p5()
+}
+
+/// 统一确认弹窗内默认折叠的技术核对与审计指纹卡片。
+pub fn dialog_fingerprint_toggle(
+    id: &'static str,
+    label: &'static str,
+    show: Entity<bool>,
+    fields: Vec<(usize, &'static str, String)>,
+    lines: Vec<String>,
+    cx: &App,
+) -> Div {
+    let t = cx.theme();
+    let expanded = *show.read(cx);
+    let show_btn = show;
+    let mut card = v_flex()
+        .w_full()
+        .rounded_md()
+        .border_1()
+        .border_color(t.border.opacity(0.75))
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .id(id)
+                .w_full()
+                .h(px(30.))
+                .px_3()
+                .gap_1p5()
+                .items_center()
+                .bg(t.muted.opacity(0.2))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.muted.opacity(0.35)))
+                .on_click(move |_, w, cx| {
+                    show_btn.update(cx, |open, cx| {
+                        *open = !*open;
+                        cx.notify();
+                    });
+                    w.refresh();
+                })
+                .child(
+                    icon(if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    })
+                    .size(px(12.))
+                    .text_color(t.muted_foreground),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child(label),
+                ),
+        );
+    if expanded {
+        let mut body = v_flex()
+            .w_full()
+            .p_2()
+            .gap_1()
+            .border_t_1()
+            .border_color(t.border.opacity(0.6))
+            .bg(t.background);
+        for line in lines {
+            body = body.child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .font_family(t.mono_font_family.clone())
+                    .text_color(t.muted_foreground)
+                    .whitespace_normal()
+                    .child(line),
+            );
+        }
+        for (i, k, v) in fields {
+            body = body.child(field(i, k, v, cx));
+        }
+        card = card.child(body);
+    }
+    card
+}

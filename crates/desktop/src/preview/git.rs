@@ -196,6 +196,8 @@ pub(super) struct GitPage {
     page_error: Option<String>,
     action_open: bool,
     action_target: Option<Oid>,
+    /// 保留提交/修补时的完整多行说明（单行 `InputState` 会剥离换行符）。
+    action_multiline: Option<String>,
     graph: Vec<GraphLane>,
     mode: GitMode,
     search: Entity<InputState>,
@@ -709,7 +711,7 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         if let [only] = checkouts.as_slice() {
-            self.open_git(Query::new(only.clone()), w, cx);
+            self.open_or_switch_git(Query::new(only.clone()), w, cx);
             return;
         }
         let owner = cx.weak_entity();
@@ -735,7 +737,7 @@ impl WorkspacePreview {
                             w.close_dialog(cx);
                             let _ = owner.update(cx, |view, cx| {
                                 if ticket == view.ticket && view.may_switch_view() {
-                                    view.open_git(Query::new(chosen.clone()), w, cx)
+                                    view.open_or_switch_git(Query::new(chosen.clone()), w, cx)
                                 }
                             });
                         }),
@@ -842,6 +844,7 @@ impl WorkspacePreview {
                     page_error: None,
                     action_open: false,
                     action_target: None,
+                    action_multiline: None,
                     graph: cached.graph,
                     mode: cached.mode,
                     search,
@@ -1013,6 +1016,48 @@ impl WorkspacePreview {
         })
     }
 
+    /// 判断两个检出身份是否指向同一物理检出位置（支持主仓与同一工作树路径归一化比对）。
+    fn same_checkout(a: &CheckoutIdentity, b: &CheckoutIdentity) -> bool {
+        if a.repo != b.repo {
+            return false;
+        }
+        a.git_dir == b.git_dir
+            || (a.git_dir == a.repo.common.path && b.git_dir == b.repo.common.path)
+            || a.relative_path == b.relative_path
+    }
+
+    /// 打开或切换检出（按 `git_reuse_tab` 设置决定复用已有同检出页签还是新开）。
+    pub(super) fn open_or_switch_git(
+        &mut self,
+        query: Query,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.git_reuse_tab
+            && let Some(p) = &self.git
+        {
+            if Self::same_checkout(&p.query.checkout, &query.checkout) {
+                return;
+            }
+            if let Some(existing) = p
+                .tabs
+                .iter()
+                .find(|co| Self::same_checkout(co, &query.checkout))
+                .cloned()
+            {
+                let target_q = p
+                    .inactive
+                    .iter()
+                    .find(|t| Self::same_checkout(&t.query.checkout, &existing))
+                    .map(|t| t.query.clone())
+                    .unwrap_or_else(|| Query::new(existing));
+                self.switch_git_tab(target_q, w, cx);
+                return;
+            }
+        }
+        self.open_git(query, w, cx);
+    }
+
     /// 切仓、切换引用、刷新使用分阶段读取：先载入引用与提交图，再按需异步加载文件清单与单文件差异。
     pub(super) fn open_git(&mut self, query: Query, w: &mut Window, cx: &mut Context<Self>) {
         if !self.may_switch_view() {
@@ -1177,12 +1222,20 @@ impl WorkspacePreview {
                 for slot in inactive.iter_mut().take(excess) {
                     slot.cached = None;
                 }
-                if !tabs.contains(&query.checkout) {
+                if !self.ui_state.git_reuse_tab
+                    || !tabs.iter().any(|co| Self::same_checkout(co, &query.checkout))
+                {
                     tabs.push(query.checkout.clone());
                 }
                 let old = inactive
                     .iter()
-                    .position(|t| t.query.checkout == query.checkout)
+                    .position(|t| {
+                        if self.ui_state.git_reuse_tab {
+                            Self::same_checkout(&t.query.checkout, &query.checkout)
+                        } else {
+                            t.query.checkout == query.checkout
+                        }
+                    })
                     .map(|i| inactive.remove(i));
                 let ui = self.ui_state.clone();
                 let (search, scroll, mut nav, layout, author, compare_base) = if let Some(p) = old {
@@ -1269,6 +1322,7 @@ impl WorkspacePreview {
                     page_error: None,
                     action_open: false,
                     action_target: None,
+                    action_multiline: None,
                     graph,
                     mode,
                     search,
@@ -1573,7 +1627,7 @@ impl WorkspacePreview {
                 }
             }
             Response::WorktreeResolved(checkout) => {
-                self.open_git(Query::new(checkout), w, cx);
+                self.open_or_switch_git(Query::new(checkout), w, cx);
             }
             Response::Impact(plan) => self.impact(*plan, w, cx),
             Response::StatusRefreshed {
@@ -2385,7 +2439,13 @@ impl WorkspacePreview {
         let catalog = self.session.catalog.clone();
         let intent = Intent {
             action: p.action,
-            parameter: p.parameter.read(cx).value().to_string(),
+            parameter: if matches!(p.action, GitAction::CommitIndex | GitAction::AmendCommit) {
+                p.action_multiline
+                    .clone()
+                    .unwrap_or_else(|| p.parameter.read(cx).value().to_string())
+            } else {
+                p.parameter.read(cx).value().to_string()
+            },
             commit: p
                 .action_target
                 .clone()

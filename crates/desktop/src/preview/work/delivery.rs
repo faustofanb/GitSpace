@@ -232,15 +232,23 @@ impl WorkspacePreview {
         let text = cx.new(|cx| TextareaState::new(w, cx).rows(4));
         let owner = cx.weak_entity();
         let ticket = self.ticket;
-        w.open_alert_dialog(cx, move |d, _, _| {
+        w.open_alert_dialog(cx, move |d, _, cx| {
             let owner = owner.clone();
             let body = text.clone();
             let arg = arg.clone();
             let prompt = prompt.clone();
-            let mut d = d.title(title).width(px(520.));
+            let mut form = v_flex().w_full().gap_2p5();
             if let Some(a) = &arg {
-                d = d.child(Input::new(a).small())
+                form = form.child(Input::new(a).small());
             }
+            form = form
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+                .child(Textarea::new(&text).h(px(126.)));
             let preview = Button::new("delivery-preview")
                 .small()
                 .primary()
@@ -265,8 +273,9 @@ impl WorkspacePreview {
                         }
                     });
                 });
-            d.child(div().text_sm().child(label))
-                .child(Textarea::new(&text).h(px(126.)))
+            d.title(title)
+                .width(px(540.))
+                .child(form)
                 .footer(DialogFooter::new().child(cancel()).child(preview))
         });
     }
@@ -277,7 +286,7 @@ impl WorkspacePreview {
         let ticket = self.ticket;
         let details = plan.summary();
         let plan = Arc::new(plan);
-        w.open_alert_dialog(cx, move |d, _, _| {
+        w.open_alert_dialog(cx, move |d, _, cx| {
             let view = owner.clone();
             let action = plan.clone();
             let label = action.event().label();
@@ -293,15 +302,35 @@ impl WorkspacePreview {
                         }
                     });
                 });
-            d.width(px(630.))
+            let mut card = shell::dialog_scroll_card("approval-text", px(320.), cx);
+            for (idx, line) in details.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .when(idx > 0, |el| {
+                            el.pt_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border.opacity(0.4))
+                        })
+                        .text_xs()
+                        .line_height(px(18.))
+                        .whitespace_normal()
+                        .child(line.to_owned()),
+                );
+            }
+            d.width(px(640.))
                 .title(label)
                 .child(
-                    div()
-                        .id("approval-text")
-                        .max_h(px(320.))
-                        .overflow_y_scroll()
-                        .text_sm()
-                        .child(details.clone()),
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(card)
+                        .child(shell::dialog_notice(
+                            "info",
+                            "单次确认仅绑定当前计划，切区或状态变化后自动失效。",
+                            shell::Tone::Neutral,
+                            cx,
+                        )),
                 )
                 .footer(DialogFooter::new().child(cancel()).child(btn))
         });

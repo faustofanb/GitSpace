@@ -129,6 +129,7 @@ impl WorkspacePreview {
             .join(&plan.data().layout.path)
             .display()
             .to_string();
+        let show_tech = cx.new(|_| false);
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let view = owner.clone();
             let approved = plan.clone();
@@ -152,10 +153,30 @@ impl WorkspacePreview {
             dialog
                 .width(px(620.))
                 .title(title.clone())
-                .description(scope.clone())
-                .child(div().text_sm().child(effect(&plan)))
-                .child(shell::field(0, "任务树", path.clone(), cx))
-                .child(shell::field(1, "计划摘要", plan.digest().0.clone(), cx))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(shell::dialog_kv_card(
+                            &[("所属任务", scope.clone()), ("目标任务树", path.clone())],
+                            true,
+                            cx,
+                        ))
+                        .child(shell::dialog_notice(
+                            "info",
+                            effect(&plan),
+                            shell::Tone::Neutral,
+                            cx,
+                        ))
+                        .child(shell::dialog_fingerprint_toggle(
+                            "tree-tech-toggle",
+                            "技术核对与审计指纹",
+                            show_tech.clone(),
+                            vec![(1, "计划摘要", plan.digest().0.clone())],
+                            vec![],
+                            cx,
+                        )),
+                )
                 .footer(DialogFooter::new().child(cancel).child(run))
         });
     }

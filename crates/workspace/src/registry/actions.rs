@@ -53,6 +53,10 @@ impl ActionPlan {
     pub fn detail(&self) -> &[String] {
         &self.detail
     }
+    /// 计划绑定时刻的检出历史快照（供确认弹窗渲染结构化变更文件列表）。
+    pub fn shown(&self) -> &History {
+        &self.shown
+    }
 }
 
 /// 引用、索引与工作文件分开审计。绝不保存仓文件正文或远端地址。
@@ -454,13 +458,31 @@ impl LocalWorkspace {
                 hooks.display()
             ));
         }
-        if matches!(action, Switch | Merge | Pull) {
-            detail.push("Git 将拒绝覆盖被忽略的本地文件，冲突时请核对现场".into());
-        } else if matches!(
-            action,
-            ResetHard | Rebase | Pick | Revert | ApplyStash | PopStash
-        ) && delivery::has_ignored(&root)?
-        {
+        if matches!(action, Switch | Merge | Pull | Revert | Rebase | ApplyStash | PopStash) {
+            detail.push("Git 将保留无关的本地忽略文件，遇到冲突时中止并保留现场".into());
+        } else if action == Pick {
+            if let Some(target_oid) = preview.target.as_ref() {
+                let collisions = delivery::commit_collides_with_ignored(&root, target_oid)?;
+                if !collisions.is_empty() {
+                    let sample = collisions
+                        .iter()
+                        .take(5)
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let more = if collisions.len() > 5 {
+                        format!(" 等 {} 项", collisions.len())
+                    } else {
+                        String::new()
+                    };
+                    preview.reasons.push(format!(
+                        "目标提交改动路径与本地忽略文件冲突：{sample}{more}，请先备份后再优选"
+                    ));
+                } else {
+                    detail.push("未发现与本地忽略文件的路径碰撞，无关忽略目录（如 target/node_modules）将原样保留".into());
+                }
+            }
+        } else if action == ResetHard && delivery::has_ignored(&root)? {
             preview
                 .reasons
                 .push("主目录含忽略文件，未授权覆盖，请先保护本地材料".into());
@@ -620,12 +642,18 @@ impl LocalWorkspace {
                 Ok(())
             })
         } else {
-            actions::execute(
+            let (effective_path, _) = crate::cicd::build_effective_toolchain_env_for_dir(
+                &crate::cicd::CicdToolchainConfig::default(),
+                &[],
+                Some(&root),
+            );
+            actions::execute_with_path(
                 &root,
                 &plan.shown,
                 &old.intent,
                 fresh.address.as_deref(),
                 &fresh.order,
+                Some(effective_path.as_str()),
             )
         };
         let is_index_action = matches!(old.intent.action, Stage | Unstage | StageAll | UnstageAll);
@@ -645,7 +673,6 @@ impl LocalWorkspace {
             && (old.intent.action != SaveStash || after.index == plan.stamp.index)
             && (!matches!(old.intent.action, Stage | Unstage | StageAll | UnstageAll)
                 || after.index != plan.stamp.index)
-            && (old.intent.action != CommitIndex || after.index == plan.stamp.index)
             && !after.conflict
             && verify_after(&root, &plan.shown, &h, old)?;
         let result = format!(
@@ -755,7 +782,31 @@ fn verify_after(root: &Path, before: &History, h: &History, p: &GitPreview) -> i
                 && h.oid.as_ref() == target
                 && (p.intent.action != ResetHard || clean)
         }
-        Pull => h.oid.as_ref() == target && h.head == before.head && clean,
+        Pull => {
+            if h.head != before.head || !clean {
+                false
+            } else {
+                let remote_oid = h
+                    .status
+                    .upstream
+                    .as_deref()
+                    .and_then(|up| {
+                        h.refs
+                            .iter()
+                            .find(|r| r.name == format!("refs/remotes/{up}"))
+                            .map(|r| &r.oid)
+                    })
+                    .or(target);
+                let matches_tip = remote_oid.is_some() && h.oid.as_ref() == remote_oid;
+                let advanced_ok = match (before.oid.as_ref(), h.oid.as_ref()) {
+                    (Some(old_oid), Some(new_oid)) => {
+                        gitspace_git::history::ancestor(root, old_oid, new_oid)?
+                    }
+                    _ => true,
+                };
+                matches_tip && advanced_ok
+            }
+        }
         Merge => {
             h.head == before.head
                 && clean
