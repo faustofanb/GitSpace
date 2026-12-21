@@ -293,3 +293,25 @@ fn git_actions_cannot_expand_the_upper_bound() -> Result<(), String> {
     assert!(policy.validate().is_err());
     Ok(())
 }
+
+/// 轻量动作权限检查必须同时遵守 permissions 与 git.actions 逐层上限。
+#[test]
+fn allows_git_action_enforces_layers_and_permissions() -> Result<(), String> {
+    let mut policy = Policy::default();
+    assert!(policy.allows_git_action("web", crate::history::GitAction::Stage).is_ok());
+    policy.workspace.insert(
+        "git.actions".into(),
+        set(&["fetch", "index.stage"]),
+    );
+    assert!(policy.allows_git_action("web", crate::history::GitAction::Stage).is_ok());
+    assert!(policy.allows_git_action("web", crate::history::GitAction::Unstage).is_err());
+    policy.repositories.insert(
+        "web".into(),
+        [("git.actions".into(), set(&["fetch"]))].into(),
+    );
+    assert!(policy.allows_git_action("web", crate::history::GitAction::Stage).is_err());
+    let mut no_perm = Policy::default();
+    no_perm.workspace.insert("permissions".into(), set(&["sync"]));
+    assert!(no_perm.allows_git_action("web", crate::history::GitAction::Stage).is_err());
+    Ok(())
+}

@@ -2154,3 +2154,41 @@ fn toolchain_env_merges_extra_paths_mise_and_resolves_executable() -> io::Result
     );
     Ok(())
 }
+
+/// 验证目录级工具链环境构建会忽略不存在的目录且保留显式环境变量覆写。
+#[test]
+fn toolchain_env_for_dir_honors_overrides_and_skips_missing_dir() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cfg = CicdToolchainConfig {
+        inherit_login_shell_env: false,
+        use_mise: true,
+        extra_path_dirs: vec![],
+        env_overrides: BTreeMap::from([("JAVA_HOME".into(), "/custom/jdk".into())]),
+    };
+    let (_, env_map) = build_effective_toolchain_env_for_dir(&cfg, &[], Some(tmp.path()));
+    assert_eq!(env_map.get("JAVA_HOME").map(String::as_str), Some("/custom/jdk"));
+    let (_, missing_env) =
+        build_effective_toolchain_env_for_dir(&cfg, &[], Some(&tmp.path().join("nope")));
+    assert_eq!(
+        missing_env.get("JAVA_HOME").map(String::as_str),
+        Some("/custom/jdk")
+    );
+    Ok(())
+}
+
+/// 验证登录 Shell 环境输出解析会忽略前置噪音、仅取最后一个标记，并按白名单过滤敏感变量。
+#[test]
+fn parse_shell_env_output_uses_last_marker_and_allowlist() {
+    let raw = b"welcome banner\n__GITSPACE_ENV__\0PATH=/old\0__GITSPACE_ENV__\0PATH=/usr/bin:/opt/homebrew/bin\0JAVA_HOME=/Library/Java/jdk21\0SECRET_TOKEN=should_drop\0EMPTY=\0";
+    let parsed = super::toolchain::parse_shell_env_output(raw);
+    assert_eq!(
+        parsed.get("PATH").map(String::as_str),
+        Some("/usr/bin:/opt/homebrew/bin")
+    );
+    assert_eq!(
+        parsed.get("JAVA_HOME").map(String::as_str),
+        Some("/Library/Java/jdk21")
+    );
+    assert!(!parsed.contains_key("SECRET_TOKEN"));
+    assert!(!parsed.contains_key("EMPTY"));
+}

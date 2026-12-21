@@ -67,6 +67,41 @@ impl Default for DocSettingsDraft {
     }
 }
 
+/// 单工作区可持久化的 Git 差异行级批注，存储于 `<workspace_uid>/git-annotations.json`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitLineAnnotation {
+    /// 批注唯一标识。
+    pub id: uuid::Uuid,
+    /// 所属检出相对工作区的路径。
+    pub checkout_rel: String,
+    /// 文件相对检出根的路径。
+    pub file_path: String,
+    /// 变更侧键（`working` / `index` / `new` / `conflict` / `commit:<short>`）。
+    pub side_key: String,
+    /// 是否锚定在左侧（旧版本/删除行）。
+    pub left: bool,
+    /// 目标源码行号（1-based）。
+    pub line_no: usize,
+    /// 创建时的代码行摘要。
+    pub snippet: String,
+    /// 批注正文。
+    pub body: String,
+    /// 是否已标记解决。
+    #[serde(default)]
+    pub resolved: bool,
+    /// 创建时间（可读本地时间戳）。
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitAnnotationsFile {
+    schema_version: u32,
+    #[serde(default)]
+    items: Vec<GitLineAnnotation>,
+}
+
 /// 单工作区可持久化的界面布局与视图偏好，严格隔离存储于 `<workspace_uid>/ui-state.json`，不含审批或正文。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +165,9 @@ pub struct WorkspaceUiState {
     /// 差异视图中 Tab 展开宽度（2/4/8）。
     #[serde(default = "default_tab_width")]
     pub git_tab_width: u8,
+    /// Git 差异变更行标记方式：both（行颜色 + +- 号）| color（仅行颜色）| sign（仅 +- 号）。
+    #[serde(default = "default_diff_marker")]
+    pub git_diff_marker_style: String,
     /// 只读补丁缓存字节预算（MiB）。
     #[serde(default = "default_cache_mb")]
     pub cache_budget_mb: usize,
@@ -156,6 +194,10 @@ fn default_page_size() -> usize {
 
 fn default_tab_width() -> u8 {
     4
+}
+
+fn default_diff_marker() -> String {
+    "both".into()
 }
 
 fn default_cache_mb() -> usize {
@@ -193,6 +235,7 @@ impl Default for WorkspaceUiState {
             git_page_size: default_page_size(),
             git_relative_time: false,
             git_tab_width: default_tab_width(),
+            git_diff_marker_style: default_diff_marker(),
             cache_budget_mb: default_cache_mb(),
             read_concurrency: default_concurrency(),
             custom_shortcuts: std::collections::BTreeMap::new(),
@@ -367,6 +410,40 @@ impl LocalRegistry {
         let dir = self.folder(key);
         require_directory(&dir)?;
         write_json(&dir.join("ui-state.json"), state, true)
+    }
+
+    /// 读取指定工作区的 Git 行级批注列表；文件不存在时返回空列表。
+    pub fn load_git_annotations(&self, key: WorkspaceKey) -> io::Result<Vec<GitLineAnnotation>> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        match read_json::<GitAnnotationsFile>(&dir.join("git-annotations.json")) {
+            Ok(file) if file.schema_version == 1 => Ok(file.items),
+            Ok(_) => Err(io::Error::other("不支持的批注文件版本")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 原子保存指定工作区的 Git 行级批注列表（仅限授权工作区）。
+    pub fn save_git_annotations(
+        &self,
+        key: WorkspaceKey,
+        items: &[GitLineAnnotation],
+    ) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let _guard = self.lock_registry()?;
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        let file = GitAnnotationsFile {
+            schema_version: 1,
+            items: items.to_vec(),
+        };
+        write_json(&dir.join("git-annotations.json"), &file, true)
     }
 
     /// 每个工作区只读取自身的可选差量，不使用客户目录中的历史清单。
@@ -1192,6 +1269,46 @@ mod tests {
         assert!(
             db.scoped(a.workspace.clone())
                 .save_ui_state(b.workspace.key, &ui_a)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// Git 行级批注按工作区隔离持久化，未授权工作区写入必须被拒绝。
+    #[test]
+    fn git_annotations_persist_and_isolate_by_workspace() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let temp_dir = temp.path().canonicalize()?;
+        let db = LocalRegistry::at(temp_dir.join("native"));
+        let a = synthetic(&temp_dir.join("甲"));
+        let b = synthetic(&temp_dir.join("乙"));
+        let mut catalog = Catalog::default();
+        for profile in [&a, &b] {
+            let before = catalog.clone();
+            catalog.active = Some(profile.workspace.key);
+            catalog.workspaces.push(profile.workspace.clone());
+            db.publish(&before, &catalog, Some(profile))?;
+        }
+
+        assert!(db.load_git_annotations(a.workspace.key)?.is_empty());
+        let note = GitLineAnnotation {
+            id: Uuid::new_v4(),
+            checkout_rel: ".".into(),
+            file_path: "src/main.rs".into(),
+            side_key: "working".into(),
+            left: false,
+            line_no: 42,
+            snippet: "let x = 1;".into(),
+            body: "请补充边界说明".into(),
+            resolved: false,
+            created_at: "2026-12-21 10:55".into(),
+        };
+        db.save_git_annotations(a.workspace.key, std::slice::from_ref(&note))?;
+        assert_eq!(db.load_git_annotations(a.workspace.key)?, vec![note.clone()]);
+        assert!(db.load_git_annotations(b.workspace.key)?.is_empty());
+        assert!(
+            db.scoped(a.workspace.clone())
+                .save_git_annotations(b.workspace.key, &[note])
                 .is_err()
         );
         Ok(())

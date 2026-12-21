@@ -494,6 +494,67 @@ pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> 
     }
 }
 
+/// 快速执行整文件或全量暂存/取消暂存，并直接返回最新工作区状态（跳过冗余 `git config` 与历史读取）。
+pub fn quick_index(
+    root: &Path,
+    git_dir: &Path,
+    has_head: bool,
+    action: GitAction,
+    change: Option<&gitspace_domain::history::Change>,
+) -> io::Result<gitspace_domain::history::Status> {
+    use GitAction::*;
+    if let Some(op) = super::history::active_operation(git_dir)? {
+        return Err(io::Error::other(format!(
+            "仓库正处于 {op} 中，请先处理当前操作"
+        )));
+    }
+    let mut cmd = checked_command(root, false)?;
+    match action {
+        Stage => {
+            let c = change.ok_or_else(denied)?;
+            if !gitspace_domain::history::work_path(&c.path)
+                || c.previous
+                    .as_ref()
+                    .is_some_and(|p| !gitspace_domain::history::work_path(p))
+            {
+                return Err(denied());
+            }
+            cmd.args(["add", "--all", "--"])
+                .args(c.previous.iter())
+                .arg(&c.path);
+        }
+        Unstage => {
+            let c = change.ok_or_else(denied)?;
+            if !gitspace_domain::history::work_path(&c.path)
+                || c.previous
+                    .as_ref()
+                    .is_some_and(|p| !gitspace_domain::history::work_path(p))
+            {
+                return Err(denied());
+            }
+            if has_head {
+                cmd.args(["reset", "-q", "HEAD", "--"]);
+            } else {
+                cmd.args(["update-index", "--force-remove", "--"]);
+            }
+            cmd.args(c.previous.iter()).arg(&c.path);
+        }
+        StageAll => {
+            cmd.args(["add", "-A"]);
+        }
+        UnstageAll => {
+            if has_head {
+                cmd.args(["reset", "-q", "HEAD", "--"]);
+            } else {
+                cmd.args(["rm", "-r", "--cached", "--", "."]);
+            }
+        }
+        _ => return Err(denied()),
+    }
+    perform(&mut cmd)?;
+    super::history::read_status_after_filter_check(root, git_dir, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

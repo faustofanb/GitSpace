@@ -3,6 +3,199 @@ use super::*;
 use gitspace_domain::review::{Comparison, Line};
 use std::ops::Range;
 
+/// Blame 列固定宽度（与文件视图共用）。
+pub(super) const BLAME_GUTTER_WIDTH: f32 = 224.0;
+
+/// 差异增删行标记方式：颜色 + ±号、仅行颜色、仅 ±号。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::preview) enum DiffMarkerStyle {
+    #[default]
+    Both,
+    ColorOnly,
+    SignOnly,
+}
+
+impl DiffMarkerStyle {
+    /// 从持久化配置键解析标记样式，未知值回退到 `Both`。
+    pub(in crate::preview) fn from_key(key: &str) -> Self {
+        match key {
+            "color" => Self::ColorOnly,
+            "sign" => Self::SignOnly,
+            _ => Self::Both,
+        }
+    }
+
+    /// 持久化配置键。
+    pub(in crate::preview) fn as_key(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::ColorOnly => "color",
+            Self::SignOnly => "sign",
+        }
+    }
+
+    /// 界面显示文案。
+    pub(in crate::preview) fn label(self) -> &'static str {
+        match self {
+            Self::Both => "颜色 + ±号",
+            Self::ColorOnly => "仅行颜色",
+            Self::SignOnly => "仅 ±号",
+        }
+    }
+
+    /// 是否渲染增删行背景色与字符级高亮。
+    pub(in crate::preview) fn show_row_bg(self) -> bool {
+        matches!(self, Self::Both | Self::ColorOnly)
+    }
+
+    /// 是否渲染独立 `+-` 符号列。
+    pub(in crate::preview) fn show_sign(self) -> bool {
+        matches!(self, Self::Both | Self::SignOnly)
+    }
+}
+
+/// 渲染 Diff 与仓库文件共用的美化 Blame 列（左色条 + 短 SHA/作者/日期 + 悬停详情 + 单击跳转）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn blame_gutter_cell(
+    id_prefix: &'static str,
+    row_id: usize,
+    origin: Option<&LineOrigin>,
+    same_run: bool,
+    first_segment: bool,
+    has_prev_visible: bool,
+    owner: &WeakEntity<WorkspacePreview>,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let uncommitted = origin.is_some_and(LineOrigin::is_uncommitted);
+    let target_oid = origin.filter(|o| !o.is_uncommitted()).map(|o| o.oid.clone());
+    let strip_color = match origin {
+        None => None,
+        Some(o) if o.is_uncommitted() => Some(theme.warning.opacity(0.78)),
+        Some(o) => {
+            let bytes = o.oid.as_str().as_bytes();
+            let b0 = bytes.first().copied().unwrap_or(0) as usize;
+            let b1 = bytes.get(1).copied().unwrap_or(0) as usize;
+            let base = match (b0.wrapping_mul(31).wrapping_add(b1)) % 6 {
+                0 => theme.primary,
+                1 => theme.info,
+                2 => theme.success,
+                3 => theme.warning,
+                4 => theme.accent_foreground,
+                _ => theme.muted_foreground,
+            };
+            Some(base.opacity(if theme.is_dark() { 0.50 } else { 0.55 }))
+        }
+    };
+    let hint = origin.map(|o| {
+        if o.is_uncommitted() {
+            "尚未提交的本地修改".to_owned()
+        } else {
+            format!(
+                "{}\n{}   {}\n{}\n点击定位该提交",
+                o.oid.as_str(),
+                o.author,
+                o.time,
+                o.subject
+            )
+        }
+    });
+    let show_meta = first_segment && !same_run;
+    let owner = owner.clone();
+    let inner = h_flex().flex_1().min_w_0().px_2().gap_1p5().items_center();
+    let inner = if let Some(o) = origin.filter(|_| show_meta) {
+        if o.is_uncommitted() {
+            inner
+                .child(
+                    div()
+                        .w(px(5.))
+                        .h(px(5.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(theme.warning),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.warning)
+                        .child("本地未提交"),
+                )
+        } else {
+            let raw = o.oid.as_str();
+            let short_sha = &raw[..7.min(raw.len())];
+            inner
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(px(10.5))
+                        .text_color(theme.primary.opacity(0.85))
+                        .child(short_sha.to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(theme.foreground.opacity(0.88))
+                        .child(o.author.clone()),
+                )
+                .when(!o.time.is_empty(), |e| {
+                    e.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_size(px(10.5))
+                            .text_color(theme.muted_foreground.opacity(0.85))
+                            .child(o.time.clone()),
+                    )
+                })
+        }
+    } else {
+        inner
+    };
+    h_flex()
+        .id((id_prefix, row_id))
+        .h_full()
+        .w(px(BLAME_GUTTER_WIDTH))
+        .flex_shrink_0()
+        .items_center()
+        .overflow_hidden()
+        .bg(theme.muted.opacity(if theme.is_dark() { 0.34 } else { 0.42 }))
+        .border_x_1()
+        .border_color(theme.border.opacity(0.55))
+        .when(origin.is_some() && show_meta && has_prev_visible, |e| {
+            e.border_t_1().border_color(theme.border.opacity(0.4))
+        })
+        .when_some(target_oid, |e, oid| {
+            e.cursor_pointer()
+                .hover(|s| s.bg(theme.list_hover))
+                .on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    let _ = owner.update(cx, |v, cx| v.jump_to_commit(oid.clone(), w, cx));
+                })
+        })
+        .when(uncommitted, |e| {
+            e.bg(theme.warning.opacity(if theme.is_dark() { 0.08 } else { 0.06 }))
+        })
+        .child(
+            div()
+                .w(px(3.))
+                .h_full()
+                .flex_shrink_0()
+                .when_some(strip_color, |e, c| e.bg(c)),
+        )
+        .child(inner)
+        .when_some(hint, |e, hint| {
+            e.tooltip(move |w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+            })
+        })
+}
+
 /// 一个屏幕片段。换行不会生成新源码行号或影响暂存选区。
 #[derive(Clone)]
 struct Cell {
@@ -15,6 +208,26 @@ struct Cell {
 enum Row {
     Code(Option<Cell>, Option<Cell>),
     Fold(usize, usize),
+}
+
+/// 当前在差异面板选中的源码行（供写批注工具栏按钮直接锚定）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SelectedDiffLine {
+    pub(super) index: usize,
+    pub(super) left: bool,
+    pub(super) line_no: usize,
+    pub(super) snippet: String,
+}
+
+/// 将 `Side` 转换为稳定的批注持久化侧键。
+pub(super) fn side_key(side: &Side) -> String {
+    match side {
+        Side::Working => "working".into(),
+        Side::Index => "index".into(),
+        Side::New => "new".into(),
+        Side::Conflict => "conflict".into(),
+        Side::Commit { oid, .. } => format!("commit:{}", oid.short()),
+    }
 }
 
 /// 当前文件的不可变比较及可丢弃的视图缓存。
@@ -36,6 +249,7 @@ pub(in crate::preview) struct Patch {
     raw: Option<Arc<str>>,
     origins: Vec<LineOrigin>,
     annotate: bool,
+    pub(super) selected_line: Option<SelectedDiffLine>,
 }
 
 /// 对齐行中仅强调首尾公共串之间的部分，索引始终落在 UTF-8 边界。超长压缩行跳过字符级比对以保障流畅度。
@@ -280,15 +494,72 @@ impl Patch {
         self.cursor = self.cursor.min(self.hunks.len().saturating_sub(1));
     }
 
+    /// 查找某侧源码行对应的显示行下标，供批注点击跳转。
+    pub(super) fn row_for_line(&self, left: bool, line_no: usize) -> Option<usize> {
+        let diff = self.diff.as_ref()?;
+        self.rows.iter().position(|r| match r {
+            Row::Code(l, r) => [l.as_ref(), r.as_ref()].into_iter().flatten().any(|c| {
+                diff.0.get(c.index).is_some_and(|line| {
+                    if left {
+                        line.old == Some(line_no)
+                    } else {
+                        line.new == Some(line_no)
+                    }
+                })
+            }),
+            Row::Fold(..) => false,
+        })
+    }
+
+    /// 查找默认可批注行（优先已选中行，其次当前变更块首行，最后首个代码行）。
+    fn default_annotation_target(&self) -> Option<SelectedDiffLine> {
+        if let Some(sel) = &self.selected_line {
+            return Some(sel.clone());
+        }
+        let diff = self.diff.as_ref()?;
+        let row_idx = self
+            .hunks
+            .get(self.cursor)
+            .map(|(_, r)| *r)
+            .unwrap_or(0);
+        let candidate_cell = self.rows.get(row_idx).and_then(|r| match r {
+            Row::Code(l, r) => r.as_ref().or(l.as_ref()),
+            Row::Fold(..) => None,
+        });
+        let index = candidate_cell.map(|c| c.index).or_else(|| {
+            self.rows.iter().find_map(|r| match r {
+                Row::Code(l, r) => r.as_ref().or(l.as_ref()).map(|c| c.index),
+                Row::Fold(..) => None,
+            })
+        })?;
+        let line = diff.0.get(index)?;
+        let (left, line_no) = if let Some(n) = line.new {
+            (false, n)
+        } else {
+            (true, line.old?)
+        };
+        Some(SelectedDiffLine {
+            index,
+            left,
+            line_no,
+            snippet: line.text.clone(),
+        })
+    }
+
     /// 左右侧的行号和底色独立。统一视图显示两列行号，行来源支持单击定位对应提交。
     #[allow(clippy::too_many_arguments)]
     fn cell(
         &self,
+        row_idx: usize,
         cell: Option<&Cell>,
         right: bool,
         split: bool,
         lang: syntax::Lang,
         highlight_syntax: bool,
+        marker: DiffMarkerStyle,
+        prev_visible_oid: Option<&Oid>,
+        has_prev_visible: bool,
+        anno_map: &BTreeMap<(bool, usize), (bool, usize)>,
         owner: &WeakEntity<WorkspacePreview>,
         cx: &App,
     ) -> Div {
@@ -311,25 +582,53 @@ impl Patch {
             '-' => theme.danger,
             _ => theme.muted_foreground,
         };
-        if sign != ' ' {
+        if sign != ' ' && marker.show_row_bg() {
             area = area.bg(color.opacity(if theme.is_dark() { 0.17 } else { 0.105 }));
         }
         let first = c.text.start == 0;
-        for n in [
-            (!split || !right).then_some(line.old),
-            (!split || right).then_some(line.new),
+        let num_cols: Vec<(bool, Option<usize>)> = [
+            (!split || !right).then_some((true, line.old)),
+            (!split || right).then_some((false, line.new)),
         ]
         .into_iter()
         .flatten()
-        {
+        .collect();
+        for (is_left_col, n) in num_cols {
+            let anno_info = first
+                .then_some(n)
+                .flatten()
+                .and_then(|ln| anno_map.get(&(is_left_col, ln)).copied());
             area = area.child(
-                div()
+                h_flex()
                     .flex_shrink_0()
-                    .w(px(42.))
+                    .w(px(44.))
                     .pr_1()
-                    .text_right()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(3.))
                     .text_size(px(11.))
                     .text_color(theme.muted_foreground)
+                    .when_some(anno_info, |el, (has_open, count)| {
+                        el.child(
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(if has_open {
+                                    theme.warning
+                                } else {
+                                    theme.success
+                                })
+                                .id(("anno-dot", row_idx.saturating_mul(2) + usize::from(!is_left_col)))
+                                .tooltip(move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(format!(
+                                        "此行有 {count} 条代码批注"
+                                    ))
+                                    .build(w, cx)
+                                }),
+                        )
+                    })
                     .child(
                         n.filter(|_| first)
                             .map(|x| x.to_string())
@@ -338,83 +637,34 @@ impl Patch {
             );
         }
         if self.annotate && (right || !split) {
-            let label = if first {
-                line.new.and_then(|n| self.origins.get(n.checked_sub(1)?))
+            let origin = line.new.and_then(|n| self.origins.get(n.checked_sub(1)?));
+            let same_run = origin.is_some_and(|cur| prev_visible_oid == Some(&cur.oid));
+            let id_prefix = if split && right {
+                "origin-r"
             } else {
-                None
+                "origin-l"
             };
-            let prev_oid = if first {
-                line.new
-                    .and_then(|n| n.checked_sub(2))
-                    .and_then(|idx| self.origins.get(idx))
-                    .map(|o| &o.oid)
-            } else {
-                None
-            };
-            let same_run = label.is_some_and(|cur| prev_oid == Some(&cur.oid));
-            let uncommitted = label.is_some_and(LineOrigin::is_uncommitted);
-            let target_oid = label.filter(|o| !o.is_uncommitted()).map(|o| o.oid.clone());
-            let display_text = match label {
-                Some(_) if same_run => "│".to_owned(),
-                Some(origin) if origin.is_uncommitted() => "未提交 · 本地变更".to_owned(),
-                Some(origin) => {
-                    if origin.time.is_empty() {
-                        format!("{} · {}", origin.oid.short(), origin.author)
-                    } else {
-                        format!("{} · {} · {}", origin.oid.short(), origin.author, origin.time)
-                    }
-                }
-                None => String::new(),
-            };
-            let hint = label.map(|origin| {
-                if origin.is_uncommitted() {
-                    "尚未提交的本地修改".to_owned()
-                } else {
-                    format!(
-                        "{}\n{}   {}\n{}\n点击定位该提交",
-                        origin.oid.as_str(),
-                        origin.author,
-                        origin.time,
-                        origin.subject
-                    )
-                }
-            });
-            let owner = owner.clone();
-            area = area.child(
-                div()
-                    .id(("origin", c.index))
-                    .flex_shrink_0()
-                    .w(px(212.))
-                    .pr_1p5()
-                    .truncate()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_size(px(11.))
-                    .text_color(if same_run {
-                        theme.muted_foreground.opacity(0.45)
-                    } else if uncommitted {
-                        theme.warning
-                    } else {
-                        theme.link
-                    })
-                    .child(display_text)
-                    .when_some(target_oid, |e, oid| {
-                        e.cursor_pointer().on_click(move |_, w, cx| {
-                            cx.stop_propagation();
-                            let _ = owner.update(cx, |v, cx| v.jump_to_commit(oid.clone(), w, cx));
-                        })
-                    })
-                    .when_some(hint, |e, hint| {
-                        e.tooltip(move |w, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
-                        })
-                    }),
-            );
+            area = area.child(blame_gutter_cell(
+                id_prefix,
+                row_idx,
+                origin,
+                same_run,
+                first,
+                has_prev_visible,
+                owner,
+                cx,
+            ));
         }
         let slice = &line.text[c.text.clone()];
-        let mark = c.mark.as_ref().and_then(|r| {
-            let (start, end) = (r.start.max(c.text.start), r.end.min(c.text.end));
-            (start < end).then_some((start - c.text.start..end - c.text.start, color.opacity(0.24)))
-        });
+        let mark = if marker.show_row_bg() {
+            c.mark.as_ref().and_then(|r| {
+                let (start, end) = (r.start.max(c.text.start), r.end.min(c.text.end));
+                (start < end)
+                    .then_some((start - c.text.start..end - c.text.start, color.opacity(0.24)))
+            })
+        } else {
+            None
+        };
         let syntax_hl = if highlight_syntax {
             syntax::highlight_line(lang, slice, theme.is_dark())
         } else {
@@ -422,18 +672,33 @@ impl Patch {
         };
         let merged = syntax::merge_with_mark(syntax_hl, mark);
         let text = StyledText::new(slice.to_owned()).with_highlights(merged);
-        area.child(
-            div()
-                .w(px(16.))
-                .flex_shrink_0()
-                .text_color(color)
-                .child(if first {
-                    sign.to_string()
-                } else {
-                    String::new()
-                }),
-        )
-        .child(div().whitespace_nowrap().flex_shrink_0().child(text))
+        let area = if marker.show_sign() {
+            area.child(
+                div()
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .text_center()
+                    .text_color(color)
+                    .when(!marker.show_row_bg() && sign != ' ', |e| {
+                        e.font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(if first {
+                        sign.to_string()
+                    } else {
+                        String::new()
+                    }),
+            )
+        } else {
+            area.child(
+                div()
+                    .w(px(3.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .when(sign != ' ', |e| e.bg(color.opacity(0.75))),
+            )
+            .child(div().w(px(6.)).flex_shrink_0())
+        };
+        area.child(div().whitespace_nowrap().flex_shrink_0().child(text))
     }
 }
 
@@ -453,11 +718,16 @@ fn captions(side: &Side) -> (String, String) {
 
 impl GitPage {
     /// 拖动分隔条时按可见栏宽重排显示行，不重读 Git。
-    pub(in crate::preview) fn reflow(&mut self, w: &Window, cx: &App) {
+    pub(in crate::preview) fn reflow(&mut self, show_sign: bool, w: &Window, cx: &App) {
         let width = self.layout.diff_width(self.mode == GitMode::Changes, w, cx);
         let split = self.layout.split.unwrap_or(width >= px(548.));
-        let gutter =
-            if split { 70. } else { 114. } + if self.detail.patch.annotate { 212. } else { 0. };
+        let gutter = if split { 52. } else { 94. }
+            + if show_sign { 16. } else { 9. }
+            + if self.detail.patch.annotate {
+                BLAME_GUTTER_WIDTH
+            } else {
+                0.
+            };
         let usable = f32::from(width) / if split { 2. } else { 1. };
         let cols = if self.layout.wrap {
             ((usable - gutter) / 7.7).max(8.) as usize
@@ -743,6 +1013,37 @@ impl WorkspacePreview {
             let (l, r) = captions(&file.side);
             format!("{l}  →  {r}")
         };
+        let marker = DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style);
+        let owner_marker = cx.weak_entity();
+        let co_rel = p.query.checkout.relative_path.display().to_string();
+        let cur_file_path = file.path.display().to_string();
+        let cur_side_key = side_key(&file.side);
+        let checkout_notes: Vec<gitspace_workspace::GitLineAnnotation> = p
+            .annotations
+            .iter()
+            .filter(|n| n.checkout_rel == co_rel)
+            .cloned()
+            .collect();
+        let file_notes: Vec<gitspace_workspace::GitLineAnnotation> = checkout_notes
+            .iter()
+            .filter(|n| n.file_path == cur_file_path)
+            .cloned()
+            .collect();
+        let open_note_count = file_notes.iter().filter(|n| !n.resolved).count();
+        let mut anno_map_raw: BTreeMap<(bool, usize), (bool, usize)> = BTreeMap::new();
+        for n in &file_notes {
+            let entry = anno_map_raw.entry((n.left, n.line_no)).or_insert((false, 0));
+            entry.0 |= !n.resolved;
+            entry.1 += 1;
+        }
+        let anno_map = Arc::new(anno_map_raw);
+        let quick_anno_target = patch.default_annotation_target();
+        let quick_anno_label = match &patch.selected_line {
+            Some(sel) => format!("写批注 L{}", sel.line_no),
+            None => "写批注".to_owned(),
+        };
+        let quick_fp = cur_file_path.clone();
+        let quick_sk = cur_side_key.clone();
         panel = panel.child(
             h_flex()
                 .px_2()
@@ -753,6 +1054,47 @@ impl WorkspacePreview {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(shell::text("diff-from", versions))
+                .when_some(quick_anno_target, |bar, tgt| {
+                    bar.child(
+                        Button::new("diff-add-note")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("file-pen-line").size(px(12.)))
+                            .label(quick_anno_label.clone())
+                            .tooltip("为当前选中行或变更块添加代码批注（也可右键任意行）")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_line_annotation_dialog(
+                                    quick_fp.clone(),
+                                    quick_sk.clone(),
+                                    tgt.left,
+                                    tgt.line_no,
+                                    tgt.snippet.clone(),
+                                    None,
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("diff-toggle-notes")
+                        .xsmall()
+                        .when(p.annotations_open, Button::primary)
+                        .when(!p.annotations_open, Button::ghost)
+                        .icon(shell::icon("list-checks").size(px(12.)))
+                        .label(if open_note_count > 0 {
+                            format!("批注 {open_note_count}")
+                        } else {
+                            "批注".to_owned()
+                        })
+                        .tooltip("展开或收起代码批注侧栏")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(p) = &mut v.git {
+                                p.annotations_open = !p.annotations_open;
+                                cx.notify();
+                            }
+                        })),
+                )
                 .when(
                     file.side != Side::New
                         && file.code != 'D'
@@ -843,6 +1185,36 @@ impl WorkspacePreview {
                     },
                 )
                 .child(
+                    Button::new("diff-marker-style")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("sliders-horizontal").size(px(12.)))
+                        .label(marker.label())
+                        .tooltip("切换差异增删行标记方式（行颜色 / +- 号）")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for opt in [
+                                DiffMarkerStyle::Both,
+                                DiffMarkerStyle::ColorOnly,
+                                DiffMarkerStyle::SignOnly,
+                            ] {
+                                let owner = owner_marker.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(opt.label())
+                                        .checked(marker == opt)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = owner.update(cx, |v, cx| {
+                                                v.ui_state.git_diff_marker_style =
+                                                    opt.as_key().into();
+                                                v.persist_ui_state(cx);
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .child(
                     shell::tool(
                         "layout-diff",
                         if split { "rows-2" } else { "columns-2" },
@@ -905,8 +1277,17 @@ impl WorkspacePreview {
         let wide = !p.layout.wrap;
         let lang = syntax::Lang::from_path(&file.path);
         let syntax_on = self.ui_state.git_syntax_highlight;
-        let width =
-            px(((patch.widest as f32 * 8. + 220.) * if split { 2. } else { 1. }).min(1_000_000.));
+        let blame_w = if patch.annotate {
+            BLAME_GUTTER_WIDTH
+        } else {
+            0.
+        };
+        let width = px(((patch.widest as f32 * 8. + 220. + blame_w)
+            * if split { 2. } else { 1. })
+        .min(1_000_000.));
+        let anno_map_list = anno_map.clone();
+        let fp_list = cur_file_path.clone();
+        let sk_list = cur_side_key.clone();
         let list = uniform_list(
             "git-patch",
             patch.rows.len(),
@@ -915,6 +1296,23 @@ impl WorkspacePreview {
                 let patch = &p.detail.patch;
                 range
                     .filter_map(|i| {
+                        let (prev_visible_oid, has_prev_visible) =
+                            match i.checked_sub(1).and_then(|k| patch.rows.get(k)) {
+                                Some(Row::Code(pl, pr)) => {
+                                    let prev_cell = if split {
+                                        pr.as_ref()
+                                    } else {
+                                        pl.as_ref().or(pr.as_ref())
+                                    };
+                                    let oid = prev_cell
+                                        .and_then(|c| patch.diff.as_ref()?.0.get(c.index))
+                                        .and_then(|l| l.new)
+                                        .and_then(|n| patch.origins.get(n.checked_sub(1)?))
+                                        .map(|o| &o.oid);
+                                    (oid, true)
+                                }
+                                Some(Row::Fold(..)) | None => (None, false),
+                            };
                         let mut row = h_flex()
                             .h(px(20.))
                             .w_full()
@@ -922,6 +1320,7 @@ impl WorkspacePreview {
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(px(12.))
                             .line_height(px(20.));
+                        let mut line_target: Option<SelectedDiffLine> = None;
                         match patch.rows.get(i)? {
                             Row::Fold(start, end) => {
                                 let start = *start;
@@ -951,18 +1350,76 @@ impl WorkspacePreview {
                             }
                             Row::Code(l, r) if split => {
                                 let owner = cx.weak_entity();
+                                line_target = r.as_ref().or(l.as_ref()).and_then(|c| {
+                                    let line = patch.diff.as_ref()?.0.get(c.index)?;
+                                    let (left, line_no) = match line.new {
+                                        Some(n) => (false, n),
+                                        None => (true, line.old?),
+                                    };
+                                    Some(SelectedDiffLine {
+                                        index: c.index,
+                                        left,
+                                        line_no,
+                                        snippet: line.text.clone(),
+                                    })
+                                });
                                 row = row
-                                    .child(patch.cell(l.as_ref(), false, true, lang, syntax_on, &owner, cx))
-                                    .child(patch.cell(r.as_ref(), true, true, lang, syntax_on, &owner, cx));
+                                    .child(patch.cell(
+                                        i,
+                                        l.as_ref(),
+                                        false,
+                                        true,
+                                        lang,
+                                        syntax_on,
+                                        marker,
+                                        prev_visible_oid,
+                                        has_prev_visible,
+                                        &anno_map_list,
+                                        &owner,
+                                        cx,
+                                    ))
+                                    .child(patch.cell(
+                                        i,
+                                        r.as_ref(),
+                                        true,
+                                        true,
+                                        lang,
+                                        syntax_on,
+                                        marker,
+                                        prev_visible_oid,
+                                        has_prev_visible,
+                                        &anno_map_list,
+                                        &owner,
+                                        cx,
+                                    ));
                             }
                             Row::Code(l, r) => {
                                 let owner = cx.weak_entity();
+                                let c_opt = l.as_ref().or(r.as_ref());
+                                line_target = c_opt.and_then(|c| {
+                                    let line = patch.diff.as_ref()?.0.get(c.index)?;
+                                    let (left, line_no) = match line.new {
+                                        Some(n) => (false, n),
+                                        None => (true, line.old?),
+                                    };
+                                    Some(SelectedDiffLine {
+                                        index: c.index,
+                                        left,
+                                        line_no,
+                                        snippet: line.text.clone(),
+                                    })
+                                });
                                 row = row.child(patch.cell(
-                                    l.as_ref().or(r.as_ref()),
+                                    i,
+                                    c_opt,
                                     false,
                                     false,
                                     lang,
                                     syntax_on,
+                                    marker,
+                                    prev_visible_oid,
+                                    has_prev_visible,
+                                    &anno_map_list,
                                     &owner,
                                     cx,
                                 ))
@@ -975,28 +1432,94 @@ impl WorkspacePreview {
                                 .and_then(|c| patch.diff.as_ref()?.0.get(c.index)?.hunk),
                             Row::Fold(..) => None,
                         };
-                        Some(row.id(("diff-row", i)).when_some(selected, |row, h| {
-                            let active = patch
-                                .hunks
-                                .get(patch.cursor)
-                                .is_some_and(|(id, _)| *id == h);
-                            row.cursor_pointer()
-                                .border_l_2()
-                                .border_color(if active {
+                        let is_selected_line = line_target.as_ref().is_some_and(|t| {
+                            patch.selected_line.as_ref().is_some_and(|sel| {
+                                sel.index == t.index && sel.left == t.left
+                            })
+                        });
+                        let owner_ctx = cx.weak_entity();
+                        let fp_row = fp_list.clone();
+                        let sk_row = sk_list.clone();
+                        let lt_click = line_target.clone();
+                        let lt_ctx = line_target.clone();
+                        let row = row
+                            .id(("diff-row", i))
+                            .when(is_selected_line, |r| {
+                                r.bg(cx.theme().primary.opacity(0.08))
+                            })
+                            .when_some(selected, |row, h| {
+                                let active = patch
+                                    .hunks
+                                    .get(patch.cursor)
+                                    .is_some_and(|(id, _)| *id == h);
+                                row.border_l_2().border_color(if active {
                                     cx.theme().primary
                                 } else {
                                     cx.theme().border
                                 })
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    if let Some(p) = &mut v.git
-                                        && let Some(pos) =
-                                            p.detail.patch.hunks.iter().position(|(id, _)| *id == h)
-                                    {
-                                        p.detail.patch.cursor = pos;
-                                        cx.notify();
-                                    }
-                                }))
-                        }))
+                            })
+                            .when(line_target.is_some(), |row| {
+                                row.cursor_pointer().on_click(cx.listener(
+                                    move |v, _, _, cx| {
+                                        if let Some(p) = &mut v.git {
+                                            if let Some(h) = selected
+                                                && let Some(pos) = p
+                                                    .detail
+                                                    .patch
+                                                    .hunks
+                                                    .iter()
+                                                    .position(|(id, _)| *id == h)
+                                            {
+                                                p.detail.patch.cursor = pos;
+                                            }
+                                            p.detail.patch.selected_line = lt_click.clone();
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                            });
+                        let elem = if let Some(tgt) = lt_ctx {
+                            row.context_menu(move |menu, _, _| {
+                                let o_note = owner_ctx.clone();
+                                let fp_n = fp_row.clone();
+                                let sk_n = sk_row.clone();
+                                let sn_n = tgt.snippet.clone();
+                                let loc_copy = format!("{fp_row}:{}", tgt.line_no);
+                                let ln = tgt.line_no;
+                                let left = tgt.left;
+                                menu.item(
+                                    PopupMenuItem::new(format!("在此行写批注 (L{ln})"))
+                                        .icon(shell::icon("file-pen-line"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_note.update(cx, |v, cx| {
+                                                v.open_line_annotation_dialog(
+                                                    fp_n.clone(),
+                                                    sk_n.clone(),
+                                                    left,
+                                                    ln,
+                                                    sn_n.clone(),
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(format!("复制位置 ({loc_copy})"))
+                                        .icon(shell::icon("copy"))
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                loc_copy.clone(),
+                                            ));
+                                        }),
+                                )
+                            })
+                            .into_any_element()
+                        } else {
+                            row.into_any_element()
+                        };
+                        Some(elem)
                     })
                     .collect()
             }),
@@ -1007,7 +1530,230 @@ impl WorkspacePreview {
         .when(wide, |e| {
             e.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         });
-        panel.child(list)
+        if !p.annotations_open {
+            return panel.child(list);
+        }
+        let scope_all = p.annotations_scope_all;
+        let visible_notes = if scope_all {
+            checkout_notes
+        } else {
+            file_notes
+        };
+        let mut notes_list = v_flex()
+            .id("diff-anno-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_2()
+            .gap_2();
+        if visible_notes.is_empty() {
+            notes_list = notes_list.child(shell::empty(
+                "file-pen-line",
+                "暂无代码批注",
+                "点选任意代码行后点击「写批注」，或右键行直接添加批注。",
+                cx,
+            ));
+        } else {
+            for (ni, note) in visible_notes.into_iter().enumerate() {
+                let n_jump = note.clone();
+                let n_edit = note.clone();
+                let id_toggle = note.id;
+                let id_del = note.id;
+                let resolved = note.resolved;
+                let side_lbl = if note.left { "旧" } else { "新" };
+                let file_short = Path::new(&note.file_path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| note.file_path.clone());
+                notes_list = notes_list.child(
+                    v_flex()
+                        .id(("diff-anno-card", ni))
+                        .p_2()
+                        .gap_1p5()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(if resolved {
+                            cx.theme().border.opacity(0.6)
+                        } else {
+                            cx.theme().warning.opacity(0.45)
+                        })
+                        .bg(cx.theme().background)
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id(("diff-anno-jump", ni))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .cursor_pointer()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().primary)
+                                        .child(format!("{file_short}:L{} ({side_lbl})", note.line_no))
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.jump_to_annotation(n_jump.clone(), w, cx);
+                                        })),
+                                )
+                                .child(shell::badge(
+                                    if resolved { "已解决" } else { "待处理" },
+                                    if resolved {
+                                        shell::Tone::Success
+                                    } else {
+                                        shell::Tone::Warning
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .when(!note.snippet.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .px_1p5()
+                                    .py_1()
+                                    .rounded(px(4.))
+                                    .bg(cx.theme().muted.opacity(0.5))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(note.snippet.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .whitespace_normal()
+                                .text_color(cx.theme().foreground)
+                                .child(note.body.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(note.created_at.clone()),
+                                )
+                                .child(
+                                    Button::new(("anno-edit", ni))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("编辑")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.open_line_annotation_dialog(
+                                                n_edit.file_path.clone(),
+                                                n_edit.side_key.clone(),
+                                                n_edit.left,
+                                                n_edit.line_no,
+                                                n_edit.snippet.clone(),
+                                                Some(n_edit.clone()),
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("anno-resolve", ni))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if resolved { "重开" } else { "解决" })
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.toggle_annotation_resolved(id_toggle, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("anno-del", ni))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(shell::icon("trash").size(px(11.)))
+                                        .tooltip("删除批注")
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.delete_annotation(id_del, cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
+        }
+        let sidebar = v_flex()
+            .w(px(290.))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .border_l_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar.opacity(0.5))
+            .child(
+                h_flex()
+                    .h(px(34.))
+                    .px_2()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.6))
+                    .child(shell::title("代码批注"))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("anno-copy-md")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("copy").size(px(12.)))
+                            .tooltip("复制未解决批注为 Markdown")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.copy_open_annotations_markdown(cx);
+                            })),
+                    )
+                    .child(
+                        shell::tool("anno-close", "x", "收起批注栏")
+                            .xsmall()
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(p) = &mut v.git {
+                                    p.annotations_open = false;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1p5()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.5))
+                    .child(
+                        shell::segmented_wrap(cx)
+                            .child(
+                                shell::segmented_item("anno-scope-file", !scope_all, cx)
+                                    .child("当前文件")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        if let Some(p) = &mut v.git {
+                                            p.annotations_scope_all = false;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                shell::segmented_item("anno-scope-all", scope_all, cx)
+                                    .child("全部文件")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        if let Some(p) = &mut v.git {
+                                            p.annotations_scope_all = true;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .child(notes_list);
+        panel.child(h_flex().flex_1().min_h_0().w_full().child(list).child(sidebar))
     }
 }
 
@@ -1056,5 +1802,22 @@ mod tests {
         let old = "前缀中文后缀";
         assert_eq!(&old[changed(old, "前缀英文后缀")], "中");
         assert_eq!(changed("aa", "aaa"), 2..2);
+    }
+
+    /// 差异标记样式配置键解析与显示开关保持一致，未知值回退到 Both。
+    #[::core::prelude::v1::test]
+    fn diff_marker_style_round_trip() {
+        for (key, style, bg, sign) in [
+            ("both", DiffMarkerStyle::Both, true, true),
+            ("color", DiffMarkerStyle::ColorOnly, true, false),
+            ("sign", DiffMarkerStyle::SignOnly, false, true),
+        ] {
+            let parsed = DiffMarkerStyle::from_key(key);
+            assert_eq!(parsed, style);
+            assert_eq!(parsed.as_key(), key);
+            assert_eq!(parsed.show_row_bg(), bg);
+            assert_eq!(parsed.show_sign(), sign);
+        }
+        assert_eq!(DiffMarkerStyle::from_key("unknown"), DiffMarkerStyle::Both);
     }
 }

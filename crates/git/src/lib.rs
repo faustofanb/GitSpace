@@ -47,7 +47,7 @@ pub fn inspect_linked(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
 }
 
 /// 已有可信绑定时才允许选择同一 common dir 下的其他检出位置。
-fn inspect_checkout(root: &Path, primary_only: bool) -> io::Result<GitSnapshot> {
+pub fn inspect_checkout(root: &Path, primary_only: bool) -> io::Result<GitSnapshot> {
     let common = query(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],

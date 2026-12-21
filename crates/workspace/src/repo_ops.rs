@@ -13,8 +13,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -456,13 +456,93 @@ pub fn upsert_repo_command_policy(
     Ok(existed)
 }
 
-/// 在指定工作目录内受控阻塞执行单条非交互命令，继承登录 Shell / `mise` 工具链并支持超时与取消。
+/// 线程安全的有界实时日志缓冲区，供后台子进程流式写入与界面定时拉取。
+pub struct LiveLogBuffer {
+    lines: Mutex<Vec<String>>,
+    cap: usize,
+    clipped: AtomicBool,
+    revision: AtomicUsize,
+}
+
+impl LiveLogBuffer {
+    /// 创建指定最大行数的日志缓冲区。
+    pub fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            lines: Mutex::new(Vec::new()),
+            cap: cap.max(16),
+            clipped: AtomicBool::new(false),
+            revision: AtomicUsize::new(0),
+        })
+    }
+
+    /// 追加一行日志（超限丢弃最旧行）并递增版本号。
+    pub fn push(&self, line: String) {
+        if let Ok(mut buf) = self.lines.lock() {
+            buf.push(line);
+            if buf.len() > self.cap {
+                let drop_n = buf.len() - self.cap;
+                buf.drain(..drop_n);
+                self.clipped.store(true, Ordering::Release);
+            }
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// 读取当前更新版本号（无锁）。
+    pub fn revision(&self) -> usize {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// 取得当前日志快照及是否发生过截断。
+    pub fn snapshot(&self) -> (Vec<String>, bool) {
+        let lines = self.lines.lock().map(|g| g.clone()).unwrap_or_default();
+        (lines, self.clipped.load(Ordering::Acquire))
+    }
+}
+
+/// 将单行输出按 `\r` 规范切分后写入本地缓冲与可选实时缓冲。
+fn record_stream_line(
+    raw: String,
+    buf: &mut Vec<String>,
+    cap: usize,
+    clipped: &mut bool,
+    live: Option<&Arc<LiveLogBuffer>>,
+) {
+    let cleaned = raw.trim_end_matches('\r');
+    let line = cleaned
+        .rsplit('\r')
+        .find(|s| !s.is_empty())
+        .unwrap_or(cleaned)
+        .to_owned();
+    if let Some(sink) = live {
+        sink.push(line.clone());
+    }
+    buf.push(line);
+    if buf.len() > cap {
+        buf.remove(0);
+        *clipped = true;
+    }
+}
+
+/// 在指定工作目录内受控执行单条非交互命令，继承登录 Shell / `mise` 工具链并支持超时与取消。
 pub fn run_repo_command_blocking(
     cwd: &Path,
     args: &[String],
     toolchain_cfg: &toolchain::CicdToolchainConfig,
     timeout: Option<Duration>,
     cancel: Option<&Arc<AtomicBool>>,
+) -> io::Result<RepoCommandOutput> {
+    run_repo_command_streaming(cwd, args, toolchain_cfg, timeout, cancel, None)
+}
+
+/// 在指定工作目录内受控执行单条非交互命令，并将 stdout/stderr 逐行实时推送至 `live`。
+pub fn run_repo_command_streaming(
+    cwd: &Path,
+    args: &[String],
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
 ) -> io::Result<RepoCommandOutput> {
     if !valid_command(args) {
         return Err(io::Error::new(
@@ -479,43 +559,97 @@ pub fn run_repo_command_blocking(
     let Some((prog, rest)) = args.split_first() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "命令为空"));
     };
-    let (effective_path, env_map) = toolchain::build_effective_toolchain_env(toolchain_cfg, &[]);
+    let (effective_path, env_map) =
+        toolchain::build_effective_toolchain_env_for_dir(toolchain_cfg, &[], Some(cwd));
     let resolved_prog = toolchain::resolve_executable_in_path(prog, &effective_path);
+    if let Some(sink) = live
+        && matches!(prog.as_str(), "mvn" | "java" | "javac" | "gradle")
+        && let Some(jh) = env_map.get("JAVA_HOME")
+    {
+        sink.push(format!("# JAVA_HOME={jh}"));
+    }
 
     let started = Instant::now();
-    let mut child = Command::new(&resolved_prog)
+    let child = Command::new(&resolved_prog)
         .args(rest)
         .current_dir(cwd)
         .envs(env_map)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    collect_streaming_child(child, cwd, started, timeout, cancel, live)
+}
+
+/// 在指定工作目录内通过用户 Shell 流式执行单仓终端命令，继承目录级工具链环境。
+pub fn run_shell_command_streaming(
+    cwd: &Path,
+    script: &str,
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+) -> io::Result<RepoCommandOutput> {
+    if !cwd.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("工作目录不存在 · {}", cwd.display()),
+        ));
+    }
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "命令为空"));
+    }
+    let (_, env_map) =
+        toolchain::build_effective_toolchain_env_for_dir(toolchain_cfg, &[], Some(cwd));
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+        .or_else(|| {
+            ["/bin/zsh", "/bin/bash", "/bin/sh"]
+                .into_iter()
+                .find(|p| Path::new(p).is_file())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "/bin/sh".into());
+    let started = Instant::now();
+    let child = Command::new(&shell)
+        .args(["-c", trimmed])
+        .current_dir(cwd)
+        .envs(env_map)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    collect_streaming_child(child, cwd, started, None, cancel, live)
+}
+
+/// 共用子进程流式采集、取消与超时回收逻辑。
+fn collect_streaming_child(
+    mut child: std::process::Child,
+    cwd: &Path,
+    started: Instant,
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+) -> io::Result<RepoCommandOutput> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let live_out = live.cloned();
     let t_out = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut clipped = false;
         if let Some(s) = stdout {
             for line in BufReader::new(s).lines().map_while(Result::ok) {
-                buf.push(line);
-                if buf.len() > 800 {
-                    buf.remove(0);
-                    clipped = true;
-                }
+                record_stream_line(line, &mut buf, 800, &mut clipped, live_out.as_ref());
             }
         }
         (buf, clipped)
     });
+    let live_err = live.cloned();
     let t_err = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut clipped = false;
         if let Some(s) = stderr {
             for line in BufReader::new(s).lines().map_while(Result::ok) {
-                buf.push(line);
-                if buf.len() > 400 {
-                    buf.remove(0);
-                    clipped = true;
-                }
+                record_stream_line(line, &mut buf, 400, &mut clipped, live_err.as_ref());
             }
         }
         (buf, clipped)
@@ -626,4 +760,50 @@ pub fn parse_diagnostic_locations(
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证 `LiveLogBuffer` 有界滚动、版本递增与快照读取。
+    #[test]
+    fn live_log_buffer_is_bounded_and_tracks_revision() {
+        let buf = LiveLogBuffer::new(16);
+        assert_eq!(buf.revision(), 0);
+        for i in 0..20 {
+            buf.push(format!("line-{i}"));
+        }
+        assert_eq!(buf.revision(), 20);
+        let (lines, clipped) = buf.snapshot();
+        assert!(clipped);
+        assert_eq!(lines.len(), 16);
+        assert_eq!(lines.first().map(String::as_str), Some("line-4"));
+        assert_eq!(lines.last().map(String::as_str), Some("line-19"));
+    }
+
+    /// 验证 `run_shell_command_streaming` 能在进程运行过程中实时写入日志缓冲并返回退出码。
+    #[test]
+    fn shell_streaming_pushes_lines_and_returns_output() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let live = LiveLogBuffer::new(32);
+        let cfg = toolchain::CicdToolchainConfig {
+            inherit_login_shell_env: false,
+            use_mise: false,
+            extra_path_dirs: vec![],
+            env_overrides: BTreeMap::new(),
+        };
+        let out = run_shell_command_streaming(
+            tmp.path(),
+            "echo alpha && echo beta >&2",
+            &cfg,
+            None,
+            Some(&live),
+        )?;
+        assert_eq!(out.exit_code, Some(0));
+        let (streamed, _) = live.snapshot();
+        assert!(streamed.iter().any(|l| l == "alpha"));
+        assert!(streamed.iter().any(|l| l == "beta"));
+        Ok(())
+    }
 }

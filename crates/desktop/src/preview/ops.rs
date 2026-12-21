@@ -344,7 +344,7 @@ impl WorkspacePreview {
                 cicd_runs,
                 cicd_scripts,
             } => {
-                let (mode, selected, repo_selected, prev_run, panes, sizing, mut cicd_state) =
+                let (mode, selected, repo_selected, prev_run, log_scroll, panes, sizing, mut cicd_state) =
                     if let Some(old) = self.ops.take().filter(|o| o.key == key) {
                         let sel = old.selected.filter(|(i, id)| {
                             groups.get(*i).is_some_and(|g| {
@@ -359,6 +359,7 @@ impl WorkspacePreview {
                             sel,
                             old.repo_ops.selected_key,
                             old.repo_ops.run,
+                            old.repo_ops.log_scroll,
                             old.repo_ops.panes,
                             old.repo_ops._sizing,
                             Some(old.cicd),
@@ -372,7 +373,16 @@ impl WorkspacePreview {
                         } else {
                             Mode::Jobs
                         });
-                        (default_mode, None, None, None, panes, sizing, None)
+                        (
+                            default_mode,
+                            None,
+                            None,
+                            None,
+                            ScrollHandle::new(),
+                            panes,
+                            sizing,
+                            None,
+                        )
                     };
                 let cicd = if let Some(mut st) = cicd_state.take() {
                     st.merge_refresh(*cicd_cfg, cicd_choices, cicd_runs, cicd_scripts);
@@ -408,6 +418,7 @@ impl WorkspacePreview {
                         running: false,
                         cancel: None,
                         run: prev_run,
+                        log_scroll,
                         panes,
                         _sizing: sizing,
                     },

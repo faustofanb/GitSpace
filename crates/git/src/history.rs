@@ -243,6 +243,18 @@ pub(crate) fn read_status_cancellable(
         token.check()?;
     }
     check_filters(root)?;
+    read_status_after_filter_check(root, git_dir, cancel)
+}
+
+/// 在调用方已完成 `check_filters` 后读取工作区状态，避免重复执行 `git config`。
+pub(crate) fn read_status_after_filter_check(
+    root: &Path,
+    git_dir: &Path,
+    cancel: Option<&CancelToken>,
+) -> io::Result<Status> {
+    if let Some(token) = cancel {
+        token.check()?;
+    }
     let mut state = status(&run_cancellable(
         root,
         &[
@@ -259,6 +271,12 @@ pub(crate) fn read_status_cancellable(
         false,
         cancel,
     )?)?;
+    state.operation = active_operation(git_dir)?;
+    Ok(state)
+}
+
+/// 检查 Git 目录中是否存在未结束的进行中操作标记。
+pub(crate) fn active_operation(git_dir: &Path) -> io::Result<Option<String>> {
     for (file, kind) in [
         ("rebase-merge", "变基"),
         ("rebase-apply", "变基或应用补丁"),
@@ -270,11 +288,10 @@ pub(crate) fn read_status_cancellable(
         ("index.lock", "索引被锁定"),
     ] {
         if git_dir.join(file).try_exists()? {
-            state.operation = Some(kind.into());
-            break;
+            return Ok(Some(kind.into()));
         }
     }
-    Ok(state)
+    Ok(None)
 }
 
 /// 引用自身及带注释标签的提交分别处理。符号引用只展示，不用于创建分支。

@@ -334,7 +334,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "worktree_create",
-        description: "为需求创建或幂等复用隔离任务工作树（不执行自动提交、推送或合并）。",
+        description: "为需求按需创建或幂等复用隔离任务工作树（仅在确认目标仓库需要修改代码前调用；只读调查或确认无需改动的关联仓不要建树；不执行自动提交、推送或合并）。",
         write: true,
         params: &[
             p_str("req_id", "需求编号", true),

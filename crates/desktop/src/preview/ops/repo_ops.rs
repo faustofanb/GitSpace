@@ -7,7 +7,8 @@ use gitspace_application::Registry;
 use gitspace_domain::{discovery::Override, jobs::command as valid_command};
 pub(in crate::preview) use gitspace_workspace::{RepoCommand, assemble_repo_commands};
 use gitspace_workspace::{
-    parse_diagnostic_locations, run_repo_command_blocking, upsert_repo_command_policy,
+    LiveLogBuffer, parse_diagnostic_locations, run_repo_command_streaming,
+    upsert_repo_command_policy,
 };
 use gpui_kit::component::{
     input::{Input, InputState},
@@ -67,6 +68,7 @@ pub(super) struct RepoOpsState {
     pub(super) running: bool,
     pub(super) cancel: Option<Arc<AtomicBool>>,
     pub(super) run: Option<RunSnapshot>,
+    pub(super) log_scroll: ScrollHandle,
     pub(super) panes: Entity<ResizableState>,
     pub(super) _sizing: Subscription,
 }
@@ -136,7 +138,7 @@ impl RepoOpsState {
 
 impl WorkspacePreview {
     /// 打开「新增/编辑仓库运维命令」配置弹窗并双向写入本区 `policy.json` 草稿。
-    fn open_repo_cmd_dialog(
+    pub(in crate::preview) fn open_repo_cmd_dialog(
         &mut self,
         repo_rel: String,
         existing: Option<RepoCommand>,
@@ -369,7 +371,7 @@ impl WorkspacePreview {
         });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
-            let _ = cx.update(|_, cx| {
+            let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
                     match res {
                         Ok((repos, active_repo)) => {
@@ -377,6 +379,7 @@ impl WorkspacePreview {
                                 ops.repo_ops.repos = repos;
                                 ops.repo_ops.active_repo = active_repo;
                             }
+                            v.refresh_changes_context(w, cx);
                             v.receipt = Some("已更新命令配置并重新装配".into());
                         }
                         Err(e) => {
@@ -508,7 +511,17 @@ impl WorkspacePreview {
         let cwd_bg = cwd.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();
+        let live = LiveLogBuffer::new(800);
+        let live_bg = live.clone();
+        let live_poll = live.clone();
         let cmd_text = cmd.args.join(" ");
+        let header_lines = vec![
+            format!("$ {cmd_text}"),
+            format!("# 工作目录：{}", cwd.display()),
+        ];
+        let header_poll = header_lines.clone();
+        let started = std::time::Instant::now();
+        let ticket = self.ticket;
         ops.repo_ops.running = true;
         ops.repo_ops.cancel = Some(cancel);
         ops.repo_ops.selected_key = Some(cmd.key.clone());
@@ -516,20 +529,66 @@ impl WorkspacePreview {
             repo_rel: repo_rel.clone(),
             key: cmd.key.clone(),
             cwd: cwd.clone(),
-            lines: vec![
-                format!("$ {cmd_text}"),
-                format!("# 工作目录：{}", cwd.display()),
-            ],
+            lines: header_lines.clone(),
             exit_code: None,
-            elapsed_ms: None,
+            elapsed_ms: Some(0),
             cancelled: false,
             error: None,
         });
         cx.notify();
 
         let task = cx.background_spawn(async move {
-            run_repo_command_blocking(&cwd_bg, &cmd_args, &toolchain, None, Some(&cancel_bg))
+            run_repo_command_streaming(
+                &cwd_bg,
+                &cmd_args,
+                &toolchain,
+                None,
+                Some(&cancel_bg),
+                Some(&live_bg),
+            )
         });
+
+        // 每 100ms 将后台实时日志增量同步至输出面板并自动滚动至底部。
+        cx.spawn_in(w, async move |owner, cx| {
+            let mut last_rev = 0usize;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let rev = live_poll.revision();
+                let keep = cx.update(|_, cx| {
+                    owner.update(cx, |v, cx| {
+                        if v.ticket != ticket {
+                            return false;
+                        }
+                        let Some(ops) = &mut v.ops else {
+                            return false;
+                        };
+                        if !ops.repo_ops.running {
+                            return false;
+                        }
+                        if let Some(run) = &mut ops.repo_ops.run {
+                            let elapsed = started.elapsed().as_millis() as u64;
+                            run.elapsed_ms = Some(elapsed);
+                            if rev != last_rev {
+                                let (chunk, _) = live_poll.snapshot();
+                                let mut combined = header_poll.clone();
+                                combined.extend(chunk);
+                                run.lines = combined;
+                                ops.repo_ops.log_scroll.scroll_to_bottom();
+                                last_rev = rev;
+                            }
+                            cx.notify();
+                        }
+                        true
+                    })
+                });
+                if !matches!(keep, Ok(Ok(true))) {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
@@ -541,15 +600,17 @@ impl WorkspacePreview {
                         if let Some(run) = &mut ops.repo_ops.run {
                             match res {
                                 Ok(out) => {
-                                    run.lines.extend(out.lines);
+                                    let mut combined = header_lines.clone();
+                                    combined.extend(out.lines);
                                     if out.cancelled {
-                                        run.lines.push("（已手动中止）".into());
-                                    } else if run.lines.len() == 2 {
-                                        run.lines.push(format!(
+                                        combined.push("（已手动中止）".into());
+                                    } else if combined.len() == header_lines.len() {
+                                        combined.push(format!(
                                             "（执行完成，无输出，退出码 {}）",
                                             out.exit_code.unwrap_or(-1)
                                         ));
                                     }
+                                    run.lines = combined;
                                     run.exit_code = out.exit_code;
                                     run.elapsed_ms = Some(out.elapsed_ms);
                                     run.cancelled = out.cancelled;
@@ -559,6 +620,7 @@ impl WorkspacePreview {
                                     run.lines.push(format!("启动失败 · {e}"));
                                 }
                             }
+                            ops.repo_ops.log_scroll.scroll_to_bottom();
                         }
                     }
                     cx.notify();
@@ -1211,6 +1273,7 @@ impl WorkspacePreview {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&state.log_scroll)
                 .p_3()
                 .gap(px(2.))
                 .font_family(cx.theme().mono_font_family.clone())
@@ -1218,7 +1281,25 @@ impl WorkspacePreview {
                 .line_height(px(18.))
                 .bg(cx.theme().muted.opacity(0.2));
             for line in &snap.lines {
-                log = log.child(div().whitespace_normal().child(line.clone()));
+                let lower = line.to_lowercase();
+                let item = div().whitespace_normal();
+                let item = if line.starts_with("$ ") {
+                    item.text_color(cx.theme().primary)
+                        .font_weight(FontWeight::MEDIUM)
+                } else if line.starts_with("# ") {
+                    item.text_color(cx.theme().muted_foreground)
+                } else if line.contains("[ERROR]")
+                    || line.starts_with("启动失败")
+                    || lower.contains("error:")
+                    || lower.contains("build failure")
+                {
+                    item.text_color(cx.theme().danger)
+                } else if line.contains("[WARNING]") || lower.contains("warning:") {
+                    item.text_color(cx.theme().warning)
+                } else {
+                    item
+                };
+                log = log.child(item.child(line.clone()));
             }
             right_pane = right_pane.child(meta);
             if !diag_locs.is_empty() {

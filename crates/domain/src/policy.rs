@@ -372,6 +372,35 @@ impl Policy {
         result.parameters(repo);
         Ok(result)
     }
+
+    /// 仅按已生效策略层核对单仓 Git 动作权限，无需全工作区磁盘扫描。
+    pub fn allows_git_action(
+        &self,
+        repo: &str,
+        action: crate::history::GitAction,
+    ) -> Result<(), String> {
+        self.validate()?;
+        let patch = defaults::patch(self.pack);
+        let layers = [
+            ("预设包", Some(&patch)),
+            ("预设", Some(&self.preset)),
+            ("工作区", Some(&self.workspace)),
+            ("仓库", self.repositories.get(repo)),
+        ];
+        let mut result = Effective::default();
+        result.permissions(&[Operation::SingleGit], &layers);
+        result.git_actions(&layers);
+        let allowed = result.allowed.contains(&Operation::SingleGit)
+            && !result.conflicted()
+            && result.fields.get("git.actions").is_some_and(|p| {
+                !p.disabled && p.conflict.is_none() && p.values.iter().any(|v| v == action.key())
+            });
+        if allowed {
+            Ok(())
+        } else {
+            Err("当前项目或仓库策略不允许该操作".into())
+        }
+    }
 }
 
 impl Effective {
