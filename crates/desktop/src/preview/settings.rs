@@ -356,6 +356,7 @@ const GIT_ACTION_GROUPS: &[(&str, &[GitAction])] = &[
         &[
             GitAction::Pick,
             GitAction::Revert,
+            GitAction::DropCommit,
             GitAction::ResetSoft,
             GitAction::ResetMixed,
             GitAction::ResetHard,
@@ -1915,7 +1916,8 @@ impl WorkspacePreview {
         let full = self.ui_state.git_full.unwrap_or(false);
         let tree_mode = self.ui_state.git_file_tree;
         let syntax_on = self.ui_state.git_syntax_highlight;
-        let marker = super::git::diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style);
+        let marker =
+            super::git::diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style);
         let show_author = self.ui_state.git_show_author;
         let show_date = self.ui_state.git_show_date;
         let show_sha = self.ui_state.git_show_sha;
@@ -5621,7 +5623,10 @@ impl WorkspacePreview {
             }
         }
         self.save_ai_agents_cfg(
-            &format!("已导入 {count} 个本机配置（0600，未改动原文件）· {}", names.join(" / ")),
+            &format!(
+                "已导入 {count} 个本机配置（0600，未改动原文件）· {}",
+                names.join(" / ")
+            ),
             cx,
         );
     }
@@ -5706,7 +5711,9 @@ impl WorkspacePreview {
                     .outline()
                     .icon(shell::icon("download").size(px(12.)))
                     .label("导入本机配置")
-                    .tooltip("只读识别 ~/.codex/config.toml 与 ~/.claude/settings.json，绝不修改原文件")
+                    .tooltip(
+                        "只读识别 ~/.codex/config.toml 与 ~/.claude/settings.json，绝不修改原文件",
+                    )
                     .on_click(cx.listener(|v, _, _, cx| v.import_local_ai_agents(cx)))
                     .into_any_element(),
             ),

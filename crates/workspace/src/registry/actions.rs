@@ -480,7 +480,7 @@ impl LocalWorkspace {
         }
         if matches!(
             action,
-            Merge | Pick | Rebase | Revert | Pull | Push | CommitIndex | AmendCommit
+            Merge | Pick | Rebase | DropCommit | Revert | Pull | Push | CommitIndex | AmendCommit
         ) {
             detail.push(format!(
                 "仅确认执行后才允许运行仓钩子 · {}",
@@ -489,7 +489,7 @@ impl LocalWorkspace {
         }
         if matches!(
             action,
-            Switch | Merge | Pull | Revert | Rebase | ApplyStash | PopStash
+            Switch | Merge | Pull | Revert | Rebase | DropCommit | ApplyStash | PopStash
         ) {
             detail.push("Git 将保留无关的本地忽略文件，遇到冲突时中止并保留现场".into());
         } else if action == Pick {
@@ -523,7 +523,61 @@ impl LocalWorkspace {
             let url = actions::endpoint(&root, &preview.intent.parameter, action == Push)?;
             let branch = actions::remote_branch(&shown, &preview.intent)?;
             detail.push(format!("{url} · refs/heads/{branch}"));
+            if let Some((ahead, behind)) = shown.status.ahead_behind {
+                if action == Pull && ahead > 0 && behind > 0 {
+                    detail.push(format!(
+                        "本地领先 {ahead} 笔且落后 {behind} 笔（分支已分叉），拉取将自动执行合并提交；如遇冲突将中止并交由冲突解决器处理"
+                    ));
+                } else if action == Push && behind > 0 {
+                    detail.push(format!(
+                        "当前分支落后远端 {behind} 笔，建议先执行「拉取」合入上游变更后再推送"
+                    ));
+                }
+            }
             address = Some(url);
+        }
+        if preview.reasons.is_empty()
+            && action == DropCommit
+            && let (Some(target_oid), Some(head_oid)) =
+                (preview.target.as_ref(), shown.oid.as_ref())
+        {
+            if !gitspace_git::history::ancestor(&root, target_oid, head_oid)? {
+                preview
+                    .reasons
+                    .push("目标提交不在当前分支历史上，无法删除".into());
+            } else if delivery::known_shared(&root, target_oid)? {
+                preview.reasons.push(
+                    "该提交已推送或被远端/标签引用，禁止直接删除；如需撤销请使用「还原提交」".into(),
+                );
+            } else {
+                let collisions = delivery::commit_collides_with_ignored(&root, target_oid)?;
+                if !collisions.is_empty() {
+                    let sample = collisions
+                        .iter()
+                        .take(5)
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    let more = if collisions.len() > 5 {
+                        format!(" 等 {} 项", collisions.len())
+                    } else {
+                        String::new()
+                    };
+                    preview.reasons.push(format!(
+                        "目标提交改动路径与本地忽略文件冲突：{sample}{more}，请先备份后再删除"
+                    ));
+                } else {
+                    let subject = shown
+                        .commits
+                        .iter()
+                        .find(|c| &c.oid == target_oid)
+                        .map_or("", |c| c.subject.as_str());
+                    detail.push(format!(
+                        "将从当前本地分支移除提交 {}（{subject}）并重放其后续提交",
+                        target_oid.short()
+                    ));
+                }
+            }
         }
         if preview.reasons.is_empty() && action == Rebase {
             let old = || io::Error::other("请选取当前分支 2–32 笔本地线性提交之前的基线");
@@ -832,14 +886,17 @@ fn verify_after(root: &Path, before: &History, h: &History, p: &GitPreview) -> i
                             .map(|r| &r.oid)
                     })
                     .or(target);
-                let matches_tip = remote_oid.is_some() && h.oid.as_ref() == remote_oid;
+                let includes_remote = match (remote_oid, h.oid.as_ref()) {
+                    (Some(rem), Some(tip)) => gitspace_git::history::ancestor(root, rem, tip)?,
+                    _ => false,
+                };
                 let advanced_ok = match (before.oid.as_ref(), h.oid.as_ref()) {
                     (Some(old_oid), Some(new_oid)) => {
                         gitspace_git::history::ancestor(root, old_oid, new_oid)?
                     }
                     _ => true,
                 };
-                matches_tip && advanced_ok
+                includes_remote && advanced_ok
             }
         }
         Merge => {
@@ -851,6 +908,17 @@ fn verify_after(root: &Path, before: &History, h: &History, p: &GitPreview) -> i
                 }
         }
         Pick | Revert | Rebase => h.head == before.head && h.oid != before.oid && clean,
+        DropCommit => {
+            h.head == before.head
+                && h.oid != before.oid
+                && clean
+                && match (target, h.oid.as_ref()) {
+                    (Some(dropped), Some(tip)) => {
+                        !gitspace_git::history::ancestor(root, dropped, tip)?
+                    }
+                    _ => false,
+                }
+        }
         Fetch | Push => same,
         ApplyStash => same && h.stashes == before.stashes && !clean,
         PopStash | DropStash => same && stash(h) + 1 == stash(before),

@@ -231,17 +231,29 @@ pub(crate) fn scrub_git_stderr(stderr: &[u8], stdout: &[u8]) -> Option<String> {
     };
     let limit = src.len().min(8 * 1024);
     let raw = String::from_utf8_lossy(&src[..limit]);
-    let mut lines = Vec::new();
+    let mut non_hint = Vec::new();
+    let mut all_lines = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        lines.push(redact_url_credentials(trimmed));
-        if lines.len() >= 2 {
+        let redacted = redact_url_credentials(trimmed);
+        if !trimmed.starts_with("hint:") && non_hint.len() < 2 {
+            non_hint.push(redacted.clone());
+        }
+        if all_lines.len() < 2 {
+            all_lines.push(redacted);
+        }
+        if non_hint.len() >= 2 {
             break;
         }
     }
+    let lines = if non_hint.is_empty() {
+        all_lines
+    } else {
+        non_hint
+    };
     if lines.is_empty() {
         return None;
     }
@@ -449,9 +461,16 @@ fn worktree_cmd(repo_root: &Path, args: &[&str]) -> Command {
 }
 
 /// 在指定临时目录为本地分支创建游离工作树，用于隔离打包构建而不切换用户工作树。
-pub fn add_detached_worktree(repo_root: &Path, target_dir: &Path, branch: &str) -> io::Result<String> {
+pub fn add_detached_worktree(
+    repo_root: &Path,
+    target_dir: &Path,
+    branch: &str,
+) -> io::Result<String> {
     if branch.is_empty() || branch.chars().any(char::is_control) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效的本地分支名"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "无效的本地分支名",
+        ));
     }
     let full_ref = format!("refs/heads/{branch}");
     let oid_out = query(repo_root, &["rev-parse", "--verify", &full_ref])?;
@@ -468,8 +487,11 @@ pub fn add_detached_worktree(repo_root: &Path, target_dir: &Path, branch: &str) 
     let target_str = target_dir
         .to_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "临时工作树路径非 UTF-8"))?;
-    let add_out = worktree_cmd(repo_root, &["worktree", "add", "--detach", target_str, &oid])
-        .output()?;
+    let add_out = worktree_cmd(
+        repo_root,
+        &["worktree", "add", "--detach", target_str, &oid],
+    )
+    .output()?;
     if !add_out.status.success() {
         let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
         return Err(io::Error::other(if stderr.is_empty() {
@@ -581,5 +603,23 @@ mod tests {
         assert!(!text.contains("s3cr3t"));
         assert!(text.contains("https://***@example.invalid/org/repo.git/"));
         assert!(scrub_git_stderr(b"   \n", b"").is_none());
+    }
+
+    #[test]
+    fn scrub_git_stderr_prefers_non_hint_error_lines() {
+        let raw = b"hint: Diverging branches can't be fast-forwarded, you need to either:\n\
+                    hint:   git config pull.rebase false\n\
+                    fatal: Need to specify how to reconcile divergent branches.\n\
+                    error: failed to merge remote ref\n";
+        let msg = scrub_git_stderr(raw, b"").unwrap_or_default();
+        assert!(!msg.contains("hint:"));
+        assert!(msg.contains("fatal: Need to specify"));
+        assert!(msg.contains("error: failed to merge remote ref"));
+
+        let hints_only = b"hint: line one\nhint: line two\n";
+        assert_eq!(
+            scrub_git_stderr(hints_only, b"").as_deref(),
+            Some("hint: line one | hint: line two")
+        );
     }
 }

@@ -351,6 +351,8 @@ pub enum GitAction {
     Revert,
     /// 优选提交。
     Pick,
+    /// 删除未推送的本地提交。
+    DropCommit,
     /// 储藏修改。
     SaveStash,
     /// 应用并保留储藏。
@@ -395,6 +397,7 @@ impl GitAction {
             Self::ResetHard => "reset.hard",
             Self::Revert => "revert",
             Self::Pick => "cherry_pick",
+            Self::DropCommit => "commit.drop",
             Self::SaveStash => "stash.save",
             Self::ApplyStash => "stash.apply",
             Self::PopStash => "stash.pop",
@@ -408,7 +411,7 @@ impl GitAction {
     }
 
     /// 操作菜单从同一份动作表生成。
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Stage,
         Self::Unstage,
         Self::StageAll,
@@ -429,6 +432,7 @@ impl GitAction {
         Self::ResetHard,
         Self::Revert,
         Self::Pick,
+        Self::DropCommit,
         Self::SaveStash,
         Self::ApplyStash,
         Self::PopStash,
@@ -463,6 +467,7 @@ impl GitAction {
             Self::ResetHard => "硬重置",
             Self::Revert => "还原提交",
             Self::Pick => "优选提交",
+            Self::DropCommit => "删除提交",
             Self::SaveStash => "储藏修改",
             Self::ApplyStash => "应用储藏",
             Self::PopStash => "弹出储藏",
@@ -484,13 +489,17 @@ impl GitAction {
             }
             Self::StageAll => "将当前全部未暂存及未跟踪文件加入暂存区",
             Self::UnstageAll => "将当前全部已暂存条目还原到 HEAD，保留工作文件",
-            Self::DiscardFile => "还原选中文件的未暂存修改（未跟踪文件将从工作区移除），操作不可恢复",
+            Self::DiscardFile => {
+                "还原选中文件的未暂存修改（未跟踪文件将从工作区移除），操作不可恢复"
+            }
             Self::CommitIndex => "仅将下列已暂存内容提交到当前本地分支，可能运行仓库钩子，不推送",
             Self::AmendCommit => {
                 "修改尚未推送的末次提交说明，并将已暂存内容一并合入（仅限未推送提交）"
             }
             Self::Fetch => "获取当前分支对应的单个远端跟踪引用，不写 FETCH_HEAD",
-            Self::Pull => "获取上游，仅快进到已批准版本。跟踪引用改变后需重新核对",
+            Self::Pull => {
+                "获取上游并合入当前分支（可快进时自动快进，分叉时生成合并提交；遇冲突中止并保留现场）"
+            }
             Self::Push => "将本地分支推送至对应远端分支，可能公开历史",
             Self::NewBranch => "从选中提交创建本地分支，保留当前检出",
             Self::Switch => "切换 HEAD、索引和工作文件",
@@ -502,6 +511,9 @@ impl GitAction {
             Self::ResetHard => "重置当前引用、暂存区及工作文件，可能丢失本地修改",
             Self::Revert => "将反向补丁应用到当前分支，可能冲突并生成提交",
             Self::Pick => "将选中提交应用到当前分支，可能冲突并生成新提交",
+            Self::DropCommit => {
+                "从当前本地分支历史中移除选中提交（仅限未推送提交，遇冲突中止并保留现场）"
+            }
             Self::SaveStash => "储藏已跟踪修改，保留现有暂存条目和未跟踪文件",
             Self::ApplyStash => "将储藏应用到当前工作区，保留原储藏",
             Self::PopStash => "应用成功后移除原储藏，冲突时须核对",
@@ -570,6 +582,7 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
                 | Rebase
                 | Revert
                 | Pick
+                | DropCommit
                 | ResetHard
                 | ResetMixed
                 | ApplyStash
@@ -580,7 +593,16 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
     }
     if matches!(
         action,
-        NewBranch | Merge | Rebase | ResetSoft | ResetMixed | ResetHard | Revert | Pick | CreateTag
+        NewBranch
+            | Merge
+            | Rebase
+            | ResetSoft
+            | ResetMixed
+            | ResetHard
+            | Revert
+            | Pick
+            | DropCommit
+            | CreateTag
     ) && !intent.commit.as_ref().is_some_and(|id| {
         history.commits.iter().any(|c| c.oid == *id)
             || matches!(action, NewBranch | Merge | CreateTag)
@@ -590,7 +612,15 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
     }
     if matches!(
         action,
-        Pull | Push | Rebase | Merge | Revert | Pick | ResetSoft | ResetMixed | ResetHard
+        Pull | Push
+            | Rebase
+            | Merge
+            | Revert
+            | Pick
+            | DropCommit
+            | ResetSoft
+            | ResetMixed
+            | ResetHard
             | AmendCommit
     ) && (!matches!(&history.head, Head::Branch(_)) || history.oid.is_none())
     {
@@ -603,6 +633,14 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
             .any(|c| Some(&c.oid) == intent.commit.as_ref() && c.parents.len() > 1)
     {
         block("合并提交需要明确选择主线父对象");
+    }
+    if action == DropCommit
+        && history
+            .commits
+            .iter()
+            .any(|c| Some(&c.oid) == intent.commit.as_ref() && c.parents.len() != 1)
+    {
+        block("暂不支持直接删除合并提交或初始根提交");
     }
     match action {
         Stage | Unstage => {

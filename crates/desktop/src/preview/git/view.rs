@@ -2208,7 +2208,18 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
         let plan = action.preview().clone();
         let Some(p) = &self.git else { return };
-        let repo_title = p.title_with_root(self.workspace_root_path());
+        let full_repo_title = p.title_with_root(self.workspace_root_path());
+        let repo_name_only = match self.workspace_root_path() {
+            Some(root) => super::format_repo_display(root, &p.snapshot.checkout.relative_path),
+            None => p.snapshot.checkout.relative_path.display().to_string(),
+        };
+        let head_short = p
+            .snapshot
+            .oid
+            .as_ref()
+            .map_or("无提交", Oid::short)
+            .to_owned();
+        let is_linked_wt = p.snapshot.checkout.git_dir != p.snapshot.checkout.repo.common.path;
         let branch_label = head(&p.snapshot.head);
         let staged_n = p
             .snapshot
@@ -2237,6 +2248,7 @@ impl WorkspacePreview {
             plan.intent.action,
             GitAction::CommitIndex | GitAction::AmendCommit
         );
+        let is_drop_commit = plan.intent.action == GitAction::DropCommit;
         let is_dirty_wt_remove =
             plan.intent.action == GitAction::WorktreeRemove && !action.worktree_dirty().is_empty();
         let wt_dirty_rows: Vec<Change> = if is_dirty_wt_remove {
@@ -2316,9 +2328,12 @@ impl WorkspacePreview {
             let t = cx.theme();
 
             // 1. 顶部概览卡片
+            let tip_full_title = full_repo_title.clone();
             let mut summary = v_flex()
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
+                .overflow_hidden()
                 .rounded_md()
                 .border_1()
                 .border_color(t.border)
@@ -2328,20 +2343,61 @@ impl WorkspacePreview {
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
                         .items_center()
                         .gap_2()
-                        .flex_wrap()
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.muted_foreground)
+                                .child("Git"),
+                        )
+                        .child(
+                            div()
+                                .id("impact-repo-path")
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.foreground)
-                                .child(repo_title.clone()),
+                                .child(repo_name_only.clone())
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(tip_full_title.clone()).build(w, cx)
+                                }),
                         )
-                        .child(shell::badge(branch_label.clone(), shell::Tone::Primary, cx))
+                        .when(is_linked_wt, |r| {
+                            r.child(shell::badge("工作树", shell::Tone::Neutral, cx))
+                        })
+                        .child(shell::badge(head_short.clone(), shell::Tone::Neutral, cx)),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .max_w(px(340.))
+                                .min_w_0()
+                                .truncate()
+                                .h(px(19.))
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .bg(t.link.opacity(0.12))
+                                .text_color(t.link)
+                                .text_size(px(11.))
+                                .line_height(px(19.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(branch_label.clone()),
+                        )
                         .child(div().flex_1())
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(t.muted_foreground)
                                 .child(counts.clone()),
@@ -2356,6 +2412,8 @@ impl WorkspacePreview {
                 summary = summary.child(
                     v_flex()
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .rounded_md()
                         .border_1()
                         .border_color(t.border.opacity(0.8))
@@ -2366,12 +2424,14 @@ impl WorkspacePreview {
                         .child(
                             h_flex()
                                 .w_full()
-                                .items_center()
+                                .min_w_0()
+                                .items_start()
                                 .gap_2()
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
+                                        .whitespace_normal()
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if title_line.is_empty() {
@@ -2459,7 +2519,14 @@ impl WorkspacePreview {
                 );
             }
 
-            let mut data = v_flex().w_full().px_1().py_1().gap_3().child(summary);
+            let mut data = v_flex()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px_1()
+                .py_1()
+                .gap_3()
+                .child(summary);
 
             if is_dirty_wt_remove {
                 data = data.child(shell::dialog_notice(
@@ -2468,6 +2535,13 @@ impl WorkspacePreview {
                         "该工作树包含 {} 项未提交或未跟踪变更。选择「丢弃变更并强制移除」将永久丢弃这些变更并移除工作树（保留分支）；如需保留请点击取消。",
                         file_rows.len()
                     ),
+                    shell::Tone::Danger,
+                    cx,
+                ));
+            } else if is_drop_commit && plan.reasons.is_empty() {
+                data = data.child(shell::dialog_notice(
+                    "triangle-alert",
+                    "将改写当前本地分支历史并永久移除选中提交（仅限未推送提交）。若后续提交依赖该提交，可能触发冲突并中止保留现场。",
                     shell::Tone::Danger,
                     cx,
                 ));
@@ -2515,6 +2589,8 @@ impl WorkspacePreview {
             // 3. 影响说明条
             let mut info_box = v_flex()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex_shrink_0()
                 .rounded_md()
                 .border_1()
@@ -2549,6 +2625,8 @@ impl WorkspacePreview {
             for line in &readable_details {
                 info_box = info_box.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .pl(px(21.))
                         .text_xs()
                         .line_height(px(17.))
@@ -2680,6 +2758,7 @@ impl WorkspacePreview {
             let show_tech_btn = show_tech.clone();
             let mut tech_card = v_flex()
                 .w_full()
+                .min_w_0()
                 .flex_shrink_0()
                 .rounded_md()
                 .border_1()
@@ -2776,6 +2855,8 @@ impl WorkspacePreview {
                             let btn = Button::new("git-approved").small();
                             let btn = if is_dirty_wt_remove {
                                 btn.danger().label("丢弃变更并强制移除")
+                            } else if is_drop_commit {
+                                btn.danger().label("本人确认删除提交")
                             } else {
                                 btn.primary()
                                     .label(format!("本人确认{}", plan.intent.action.label()))

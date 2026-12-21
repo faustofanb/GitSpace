@@ -451,14 +451,15 @@ impl WorkspacePreview {
             .child(div().flex_1().min_w_0().child("工具与用途"))
             .child(div().w(px(86.)).flex_shrink_0().child("来源"))
             .child(div().w(px(68.)).flex_shrink_0().text_right().child("耗时"))
-            .child(div().w(px(68.)).flex_shrink_0().text_right().child("时间"))
+            .child(div().w(px(74.)).flex_shrink_0().text_right().child("时间"))
             .child(
                 div()
-                    .w(px(120.))
+                    .w(px(76.))
                     .flex_shrink_0()
                     .text_right()
                     .child("操作号"),
-            );
+            )
+            .child(div().w(px(46.)).flex_shrink_0().text_right().child("操作"));
 
         let mut body = v_flex().w_full();
         if filtered.is_empty() {
@@ -617,7 +618,7 @@ impl WorkspacePreview {
                     )
                     .child(
                         div()
-                            .w(px(68.))
+                            .w(px(74.))
                             .flex_shrink_0()
                             .text_right()
                             .text_xs()
@@ -625,22 +626,24 @@ impl WorkspacePreview {
                             .child(format_relative_time(e.at)),
                     )
                     .child(
+                        div()
+                            .w(px(76.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(op_short),
+                    )
+                    .child(
                         h_flex()
-                            .w(px(120.))
+                            .w(px(46.))
                             .flex_shrink_0()
                             .justify_end()
                             .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(op_short),
-                            )
                             .child(
                                 Button::new(("audit-detail-btn", i))
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .label("详情")
                                     .on_click(move |_, w, cx| {
