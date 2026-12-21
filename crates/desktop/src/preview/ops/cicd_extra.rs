@@ -5,14 +5,17 @@ use super::{
     *,
 };
 use gitspace_workspace::{
-    BranchCompareReport, CdToolOverrides, CicdSource, CommitDeployStatus, DeployedVersionInfo,
-    EnvServerCredentials, ParsedBashScript, ReleaseCheckoutStrategy, RemoteOpKind, SecretScrubber,
-    compare_target_with_deployed, discover_bash_deploy_scripts, execute_external_bash_script,
-    execute_remote_op, load_env_from_conf, normalize_conf_prefix, suggest_config_from_bash_script,
+    BashScriptTemplate, BranchCompareReport, CdToolOverrides, CicdSource, CommitDeployStatus,
+    DeployedVersionInfo, EnvServerCredentials, ParsedBashScript, ReleaseCheckoutStrategy,
+    RemoteOpKind, SecretScrubber, compare_target_with_deployed, create_bash_script_from_template,
+    detect_toolchains, discover_bash_deploy_scripts, execute_external_bash_script,
+    execute_remote_op, install_tool_with_mise, load_env_from_conf, normalize_conf_prefix,
+    read_bash_script_content, resolve_env_server_preview, save_bash_script_content,
+    suggest_config_from_bash_script,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
-    input::{Input, InputState},
+    input::{Editor, EditorState, Input, InputState},
     switch::Switch,
 };
 use std::{
@@ -417,25 +420,57 @@ impl WorkspacePreview {
                         ),
                 )
                 .when(state_snap.strategy_kind == 0, |v| {
-                    v.child(field("独立部署克隆目录绝对路径", &reusable_in))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    Switch::new("rel-allow-reset")
-                                        .checked(state_snap.allow_clean_reset)
-                                        .on_click(move |on, _, cx| {
-                                            d_rst.borrow_mut().allow_clean_reset = *on;
-                                            let _ = o_rst.update(cx, |_, cx| cx.notify());
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .child("允许同步前清理重置（保留 .gitignore 依赖与缓存）"),
-                                ),
-                        )
+                    let o_pick_rel = owner.clone();
+                    let ri_pick = reusable_in.clone();
+                    v.child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_end()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(field("独立部署克隆目录绝对路径", &reusable_in)),
+                            )
+                            .child(
+                                Button::new("rel-pick-rdir")
+                                    .small()
+                                    .outline()
+                                    .label("选取…")
+                                    .on_click(move |_, w, cx| {
+                                        let inp = ri_pick.clone();
+                                        let _ = o_pick_rel.update(cx, |v, cx| {
+                                            v.pick_path_into_input(
+                                                inp,
+                                                false,
+                                                true,
+                                                "选择独立部署克隆目录",
+                                                None,
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Switch::new("rel-allow-reset")
+                                    .checked(state_snap.allow_clean_reset)
+                                    .on_click(move |on, _, cx| {
+                                        d_rst.borrow_mut().allow_clean_reset = *on;
+                                        let _ = o_rst.update(cx, |_, cx| cx.notify());
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .child("允许同步前清理重置（保留 .gitignore 依赖与缓存）"),
+                            ),
+                    )
                 })
                 .when(state_snap.strategy_kind == 1, |v| {
                     v.child(
@@ -722,13 +757,413 @@ impl WorkspacePreview {
         });
     }
 
-    /// 打开外部独立 Bash CI/CD 脚本发现、解析、套用建议与受控运行弹窗。
+    /// 使用已配置默认编辑器或系统默认文本编辑器打开脚本文件，或在 Finder 中定位（绝不执行 `.sh`）。
+    pub(super) fn open_file_in_external_app(
+        &mut self,
+        path: &Path,
+        reveal_in_finder: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.is_file() {
+            self.error = Some(format!("文件不存在 · {}", path.display()));
+            cx.notify();
+            return;
+        }
+        if reveal_in_finder {
+            match std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn()
+            {
+                Ok(_) => {
+                    self.error = None;
+                    self.receipt = Some(format!("已在 Finder 中定位 · {}", path.display()));
+                }
+                Err(e) => {
+                    self.error = Some(format!("无法打开 Finder · {e}"));
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let resolved = self.resolved_openers_for(".");
+        let launched = if let Some(app) = resolved.editor {
+            let target = app.target.trim();
+            if target.ends_with(".app") {
+                std::process::Command::new("open")
+                    .arg("-a")
+                    .arg(target)
+                    .arg(path)
+                    .spawn()
+                    .map(|_| app.name)
+            } else if !target.is_empty() {
+                std::process::Command::new(target)
+                    .arg(path)
+                    .spawn()
+                    .map(|_| app.name)
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "编辑器目标为空"))
+            }
+        } else {
+            Err(io::Error::new(io::ErrorKind::NotFound, "未配置默认编辑器"))
+        };
+        match launched {
+            Ok(name) => {
+                self.error = None;
+                self.receipt = Some(format!("已用「{name}」打开 · {}", path.display()));
+            }
+            Err(_) => {
+                match std::process::Command::new("open")
+                    .arg("-t")
+                    .arg(path)
+                    .spawn()
+                {
+                    Ok(_) => {
+                        self.error = None;
+                        self.receipt =
+                            Some(format!("已用系统默认文本编辑器打开 · {}", path.display()));
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("外部软件打开失败 · {e}"));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 打开内置 Bash 脚本查看/编辑弹窗（带行号、搜索、原子保存、外部软件打开与 Finder 定位）。
+    pub(super) fn open_bash_script_editor(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = match read_bash_script_content(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.error = Some(format!("读取脚本失败 · {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let title = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("script.sh")
+            .to_owned();
+        let path_desc = path.display().to_string();
+        let ed = cx.new(|cx| {
+            EditorState::new(w, cx)
+                .line_number(true)
+                .searchable(true)
+                .soft_wrap(false)
+                .default_value(text)
+        });
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let (o_save, o_ext, o_fin) = (owner.clone(), owner.clone(), owner.clone());
+            let (p_save, p_ext, p_fin) = (path.clone(), path.clone(), path.clone());
+            let ed_save = ed.clone();
+            dialog
+                .title(format!("查看 / 编辑脚本 · {title}"))
+                .description(path_desc.clone())
+                .width(px(800.))
+                .child(Editor::new(&ed).h(px(460.)))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("bse-ext")
+                                .small()
+                                .outline()
+                                .label("外部软件打开")
+                                .on_click(move |_, _, cx| {
+                                    let p = p_ext.clone();
+                                    let _ = o_ext.update(cx, |v, cx| {
+                                        v.open_file_in_external_app(&p, false, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("bse-finder")
+                                .small()
+                                .ghost()
+                                .label("在 Finder 显示")
+                                .on_click(move |_, _, cx| {
+                                    let p = p_fin.clone();
+                                    let _ = o_fin.update(cx, |v, cx| {
+                                        v.open_file_in_external_app(&p, true, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("bse-cancel")
+                                .small()
+                                .label("关闭")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("bse-save")
+                                .small()
+                                .primary()
+                                .label("保存脚本")
+                                .on_click(move |_, w, cx| {
+                                    let content = ed_save.read(cx).value().to_string();
+                                    let p = p_save.clone();
+                                    match save_bash_script_content(&p, &content, false) {
+                                        Ok(()) => {
+                                            w.close_dialog(cx);
+                                            let _ = o_save.update(cx, |v, cx| {
+                                                if let Some(ops) = &mut v.ops
+                                                    && let Ok(entry) =
+                                                        v.session.catalog.find(ops.key)
+                                                {
+                                                    ops.cicd.bash_scripts =
+                                                        discover_bash_deploy_scripts(
+                                                            &entry.root.path,
+                                                            &ops.cicd.config.external_bash_scripts,
+                                                        );
+                                                }
+                                                v.error = None;
+                                                v.receipt = Some(format!(
+                                                    "已保存脚本并刷新解析 · {}",
+                                                    p.display()
+                                                ));
+                                                cx.notify();
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = o_save.update(cx, |v, cx| {
+                                                v.error = Some(format!("保存脚本失败 · {e}"));
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 打开新建外部 Bash 脚本弹窗（支持原生选取保存目录与选择模板）。
+    pub(super) fn open_create_bash_script_dialog(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let default_dir = self
+            .workspace_root_path()
+            .map(|r| r.join("deploy").display().to_string())
+            .unwrap_or_default();
+        let dir_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(default_dir)
+                .placeholder("选择保存目录")
+        });
+        let name_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value("custom-deploy.sh")
+                .placeholder("脚本文件名，如 custom-deploy.sh")
+        });
+        let tpl_cell = Rc::new(std::cell::Cell::new(BashScriptTemplate::LocalDeploy));
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let cur_tpl = tpl_cell.get();
+            let (o_pk, o_go, o_t1, o_t2, o_t3) = (
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+            );
+            let (tc1, tc2, tc3) = (tpl_cell.clone(), tpl_cell.clone(), tpl_cell.clone());
+            let (di_pk, di_go, ni_go) = (dir_in.clone(), dir_in.clone(), name_in.clone());
+            let tc_go = tpl_cell.clone();
+            dialog
+                .title("新建外部 Bash 部署脚本")
+                .description("创建后自动赋予 0755 可执行权限并打开内置编辑器。")
+                .width(px(580.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2p5()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_end()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("保存目录"),
+                                        )
+                                        .child(Input::new(&dir_in).small()),
+                                )
+                                .child(
+                                    Button::new("cb-pick-dir")
+                                        .small()
+                                        .outline()
+                                        .label("选取…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = di_pk.clone();
+                                            let _ = o_pk.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    false,
+                                                    true,
+                                                    "选择脚本保存目录",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("脚本文件名"),
+                                )
+                                .child(Input::new(&name_in).small()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("模板："),
+                                )
+                                .child(
+                                    Button::new("cb-tpl-local")
+                                        .xsmall()
+                                        .when(cur_tpl == BashScriptTemplate::LocalDeploy, |b| {
+                                            b.primary()
+                                        })
+                                        .when(cur_tpl != BashScriptTemplate::LocalDeploy, |b| {
+                                            b.outline()
+                                        })
+                                        .label(BashScriptTemplate::LocalDeploy.label())
+                                        .on_click(move |_, _, cx| {
+                                            tc1.set(BashScriptTemplate::LocalDeploy);
+                                            let _ = o_t1.update(cx, |_, cx| cx.notify());
+                                        }),
+                                )
+                                .child(
+                                    Button::new("cb-tpl-srv")
+                                        .xsmall()
+                                        .when(cur_tpl == BashScriptTemplate::ServerDeploy, |b| {
+                                            b.primary()
+                                        })
+                                        .when(cur_tpl != BashScriptTemplate::ServerDeploy, |b| {
+                                            b.outline()
+                                        })
+                                        .label(BashScriptTemplate::ServerDeploy.label())
+                                        .on_click(move |_, _, cx| {
+                                            tc2.set(BashScriptTemplate::ServerDeploy);
+                                            let _ = o_t2.update(cx, |_, cx| cx.notify());
+                                        }),
+                                )
+                                .child(
+                                    Button::new("cb-tpl-blank")
+                                        .xsmall()
+                                        .when(cur_tpl == BashScriptTemplate::Blank, |b| b.primary())
+                                        .when(cur_tpl != BashScriptTemplate::Blank, |b| b.outline())
+                                        .label(BashScriptTemplate::Blank.label())
+                                        .on_click(move |_, _, cx| {
+                                            tc3.set(BashScriptTemplate::Blank);
+                                            let _ = o_t3.update(cx, |_, cx| cx.notify());
+                                        }),
+                                ),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cb-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("cb-create")
+                                .small()
+                                .primary()
+                                .label("创建并编辑")
+                                .on_click(move |_, w, cx| {
+                                    let dir_s = di_go.read(cx).value().trim().to_owned();
+                                    let name_s = ni_go.read(cx).value().trim().to_owned();
+                                    let tpl = tc_go.get();
+                                    let raw = if dir_s.is_empty() {
+                                        name_s
+                                    } else {
+                                        PathBuf::from(dir_s).join(name_s).display().to_string()
+                                    };
+                                    let _ = o_go.update(cx, |v, cx| {
+                                        let ws_root = v
+                                            .workspace_root_path()
+                                            .map(Path::to_path_buf)
+                                            .unwrap_or_else(|| PathBuf::from("."));
+                                        match create_bash_script_from_template(&ws_root, &raw, tpl)
+                                        {
+                                            Ok(created) => {
+                                                let created_s = created.display().to_string();
+                                                if let Some(ops) = &mut v.ops {
+                                                    if !ops
+                                                        .cicd
+                                                        .config
+                                                        .external_bash_scripts
+                                                        .contains(&created_s)
+                                                        && !created
+                                                            .starts_with(ws_root.join("deploy"))
+                                                    {
+                                                        ops.cicd
+                                                            .config
+                                                            .external_bash_scripts
+                                                            .push(created_s);
+                                                    }
+                                                    ops.cicd.bash_scripts =
+                                                        discover_bash_deploy_scripts(
+                                                            &ws_root,
+                                                            &ops.cicd.config.external_bash_scripts,
+                                                        );
+                                                }
+                                                v.persist_cicd_config("已创建外部 Bash 脚本", cx);
+                                                w.close_dialog(cx);
+                                                v.open_bash_script_editor(created, w, cx);
+                                            }
+                                            Err(e) => {
+                                                v.error = Some(format!("创建脚本失败 · {e}"));
+                                                cx.notify();
+                                            }
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 打开外部独立 Bash CI/CD 脚本发现、解析、查看/编辑、新建、重扫与受控运行弹窗。
     pub(super) fn open_bash_scripts_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(ops) = &self.ops else { return };
         let scripts: Vec<ParsedBashScript> = ops.cicd.bash_scripts.clone();
+        let registered: Vec<String> = ops.cicd.config.external_bash_scripts.clone();
         let manual_locked = ops.manual;
         let extra_in = cx.new(|cx| {
-            InputState::new(w, cx).placeholder("额外外部 Bash 脚本或目录路径（回车前点添加并扫描）")
+            InputState::new(w, cx).placeholder("额外外部 Bash 脚本或目录路径（可点右侧选取…）")
         });
         let arg_inputs: Vec<Entity<InputState>> = scripts
             .iter()
@@ -738,12 +1173,51 @@ impl WorkspacePreview {
             .collect();
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let o_add = owner.clone();
+            let (o_add, o_pick, o_rescan, o_new) = (
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+            );
             let ei_add = extra_in.clone();
+            let ei_pick = extra_in.clone();
+            let mut reg_bar = h_flex().w_full().gap_1p5().flex_wrap().items_center();
+            for (ridx, reg_path) in registered.iter().enumerate() {
+                let o_rm = owner.clone();
+                let target_rm = reg_path.clone();
+                reg_bar = reg_bar.child(
+                    Button::new(("bash-rm-reg", ridx))
+                        .xsmall()
+                        .outline()
+                        .label(format!("× {reg_path}"))
+                        .tooltip("移除此自定义扫描路径")
+                        .on_click(move |_, w, cx| {
+                            let rm = target_rm.clone();
+                            w.close_dialog(cx);
+                            let _ = o_rm.update(cx, |v, cx| {
+                                if let Some(ops) = &mut v.ops {
+                                    ops.cicd
+                                        .config
+                                        .external_bash_scripts
+                                        .retain(|x| x != &rm);
+                                    if let Ok(entry) = v.session.catalog.find(ops.key) {
+                                        ops.cicd.bash_scripts = discover_bash_deploy_scripts(
+                                            &entry.root.path,
+                                            &ops.cicd.config.external_bash_scripts,
+                                        );
+                                    }
+                                }
+                                v.persist_cicd_config("已移除自定义扫描路径并重扫", cx);
+                                v.open_bash_scripts_dialog(w, cx);
+                            });
+                        }),
+                );
+            }
+
             let mut list = v_flex()
                 .id("cicd-bash-list")
                 .w_full()
-                .max_h(px(440.))
+                .max_h(px(420.))
                 .overflow_y_scroll()
                 .pr_2()
                 .gap_2p5();
@@ -752,13 +1226,17 @@ impl WorkspacePreview {
                 list = list.child(shell::empty(
                     "square-terminal",
                     "未发现外部 Bash 部署脚本",
-                    "默认扫描 deploy/、deploy/shell/、scripts/deploy/、scripts/；也可在上方手动添加路径。",
+                    "默认扫描 deploy/、deploy/shell/、scripts/deploy/、scripts/（已自动忽略隐藏文件）；可点「选取…」添加或「新建脚本…」。",
                     cx,
                 ));
             }
             for (sidx, sc) in scripts.iter().enumerate() {
                 let sc_apply = sc.clone();
                 let o_apply = owner.clone();
+                let sc_edit = sc.path.clone();
+                let o_edit = owner.clone();
+                let sc_ext = sc.path.clone();
+                let o_ext = owner.clone();
                 let sc_dry = sc.clone();
                 let o_dry = owner.clone();
                 let sc_run = sc.clone();
@@ -785,17 +1263,43 @@ impl WorkspacePreview {
                         .border_color(cx.theme().border)
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap_1p5()
                                 .items_center()
                                 .child(shell::badge(sc.role.label(), shell::Tone::Primary, cx))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .font_family(cx.theme().mono_font_family.clone())
                                         .child(sc.rel_path.clone()),
                                 )
-                                .child(div().flex_1())
+                                .child(
+                                    Button::new(("bash-edit", sidx))
+                                        .xsmall()
+                                        .outline()
+                                        .label("查看 / 编辑")
+                                        .on_click(move |_, w, cx| {
+                                            let p = sc_edit.clone();
+                                            let _ = o_edit.update(cx, |v, cx| {
+                                                v.open_bash_script_editor(p, w, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("bash-ext", sidx))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("外部打开")
+                                        .on_click(move |_, _, cx| {
+                                            let p = sc_ext.clone();
+                                            let _ = o_ext.update(cx, |v, cx| {
+                                                v.open_file_in_external_app(&p, false, cx);
+                                            });
+                                        }),
+                                )
                                 .child(
                                     Button::new(("bash-apply", sidx))
                                         .xsmall()
@@ -917,19 +1421,39 @@ impl WorkspacePreview {
             }
 
             dialog
-                .title("外部独立 Bash CI/CD 脚本（静态只读解析）")
-                .description("不 source、不读取 .conf 密码；运行时所有输出均经过敏感词脱敏并支持中止。")
-                .width(px(740.))
+                .title("外部独立 Bash CI/CD 脚本（静态解析 / 编辑 / 新建 / 扫描）")
+                .description("已自动忽略隐藏文件；支持内置查看编辑、外部软件打开与受控脱敏运行。")
+                .width(px(800.))
                 .child(
                     v_flex()
                         .w_full()
-                        .gap_3()
+                        .gap_2p5()
                         .child(
                             h_flex()
                                 .w_full()
                                 .gap_2()
                                 .items_center()
                                 .child(div().flex_1().child(Input::new(&extra_in).small()))
+                                .child(
+                                    Button::new("bash-pick-path")
+                                        .small()
+                                        .outline()
+                                        .label("选取…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = ei_pick.clone();
+                                            let _ = o_pick.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    true,
+                                                    true,
+                                                    "选择 Bash 脚本文件或扫描目录",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
                                 .child(
                                     Button::new("bash-add-scan")
                                         .small()
@@ -970,10 +1494,47 @@ impl WorkspacePreview {
                                                     "已添加外部 Bash 脚本路径并完成重扫",
                                                     cx,
                                                 );
+                                                v.open_bash_scripts_dialog(w, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("bash-rescan")
+                                        .small()
+                                        .outline()
+                                        .label("重新扫描")
+                                        .on_click(move |_, w, cx| {
+                                            w.close_dialog(cx);
+                                            let _ = o_rescan.update(cx, |v, cx| {
+                                                if let Some(ops) = &mut v.ops
+                                                    && let Ok(entry) =
+                                                        v.session.catalog.find(ops.key)
+                                                {
+                                                    ops.cicd.bash_scripts =
+                                                        discover_bash_deploy_scripts(
+                                                            &entry.root.path,
+                                                            &ops.cicd.config.external_bash_scripts,
+                                                        );
+                                                }
+                                                v.receipt = Some("已重新扫描外部 Bash 脚本".into());
+                                                cx.notify();
+                                                v.open_bash_scripts_dialog(w, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("bash-new")
+                                        .small()
+                                        .primary()
+                                        .label("新建脚本…")
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_new.update(cx, |v, cx| {
+                                                v.open_create_bash_script_dialog(w, cx);
                                             });
                                         }),
                                 ),
                         )
+                        .when(!registered.is_empty(), |v| v.child(reg_bar))
                         .child(list),
                 )
                 .footer(
@@ -985,6 +1546,380 @@ impl WorkspacePreview {
                     ),
                 )
         });
+    }
+
+    /// 打开构建工具链状态与 `mise` 安装管理弹窗。
+    pub(super) fn open_toolchain_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(ops) = &self.ops else { return };
+        let tc_cfg = ops.cicd.config.toolchain.clone();
+        let status = detect_toolchains(&tc_cfg, &ws_root);
+        let inherit_cell = Rc::new(std::cell::Cell::new(tc_cfg.inherit_login_shell_env));
+        let mise_cell = Rc::new(std::cell::Cell::new(tc_cfg.use_mise));
+        let extra_dirs: Vec<String> = tc_cfg.extra_path_dirs.clone();
+        let extra_in =
+            cx.new(|cx| InputState::new(w, cx).placeholder("额外工具目录绝对路径（点选取…）"));
+        let mise_spec_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("如 java@21、maven@3.9、node@20、pnpm@latest（留空执行 mise install）")
+        });
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let (o_sw1, o_sw2, o_pk, o_add, o_save, o_mise) = (
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+            );
+            let (ic, mc) = (inherit_cell.clone(), mise_cell.clone());
+            let (ic_s, mc_s) = (inherit_cell.clone(), mise_cell.clone());
+            let (ei_pk, ei_add, ms_in) = (
+                extra_in.clone(),
+                extra_in.clone(),
+                mise_spec_in.clone(),
+            );
+            let mut tool_rows = v_flex()
+                .id("tc-tool-list")
+                .w_full()
+                .max_h(px(230.))
+                .overflow_y_scroll()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(cx.theme().border);
+            for (i, t) in status.tools.iter().enumerate() {
+                let ok = t.path.is_some();
+                tool_rows = tool_rows.child(
+                    h_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                        })
+                        .child(
+                            div()
+                                .w(px(68.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(t.name.clone()),
+                        )
+                        .child(shell::badge(
+                            t.source.clone(),
+                            if ok {
+                                shell::Tone::Success
+                            } else {
+                                shell::Tone::Warning
+                            },
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t.path.clone().unwrap_or_else(|| "未在生效 PATH 中找到".into())),
+                        ),
+                );
+            }
+            let mut dir_bar = h_flex().w_full().gap_1p5().flex_wrap().items_center();
+            for (didx, dir_s) in extra_dirs.iter().enumerate() {
+                let o_rm = owner.clone();
+                let rm_val = dir_s.clone();
+                dir_bar = dir_bar.child(
+                    Button::new(("tc-rm-dir", didx))
+                        .xsmall()
+                        .outline()
+                        .label(format!("× {dir_s}"))
+                        .on_click(move |_, w, cx| {
+                            let val = rm_val.clone();
+                            w.close_dialog(cx);
+                            let _ = o_rm.update(cx, |v, cx| {
+                                if let Some(ops) = &mut v.ops {
+                                    ops.cicd
+                                        .config
+                                        .toolchain
+                                        .extra_path_dirs
+                                        .retain(|x| x != &val);
+                                }
+                                v.persist_cicd_config("已移除额外工具目录", cx);
+                                v.open_toolchain_dialog(w, cx);
+                            });
+                        }),
+                );
+            }
+            dialog
+                .title("构建工具链与 mise 环境管理")
+                .description("桌面端构建自动继承登录 Shell 的 PATH / JAVA_HOME 并优先接入 mise shims，也支持通过 mise 一键安装工具。")
+                .width(px(720.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2p5()
+                        .child(
+                            h_flex()
+                                .gap_5()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Switch::new("tc-inherit")
+                                                .checked(inherit_cell.get())
+                                                .on_click(move |on, _, cx| {
+                                                    ic.set(*on);
+                                                    let _ = o_sw1.update(cx, |_, cx| cx.notify());
+                                                }),
+                                        )
+                                        .child(div().text_xs().child("继承登录 Shell 环境")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Switch::new("tc-mise")
+                                                .checked(mise_cell.get())
+                                                .on_click(move |on, _, cx| {
+                                                    mc.set(*on);
+                                                    let _ = o_sw2.update(cx, |_, cx| cx.notify());
+                                                }),
+                                        )
+                                        .child(div().text_xs().child("优先使用 mise shims")),
+                                )
+                                .child(shell::badge(
+                                    if status.mise_path.is_some() {
+                                        "mise 已就绪"
+                                    } else {
+                                        "未检测到 mise"
+                                    },
+                                    if status.mise_path.is_some() {
+                                        shell::Tone::Success
+                                    } else {
+                                        shell::Tone::Warning
+                                    },
+                                    cx,
+                                )),
+                        )
+                        .child(tool_rows)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().child(Input::new(&extra_in).small()))
+                                .child(
+                                    Button::new("tc-pick-dir")
+                                        .small()
+                                        .outline()
+                                        .label("选取目录…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = ei_pk.clone();
+                                            let _ = o_pk.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    false,
+                                                    true,
+                                                    "选择工具 bin 目录",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("tc-add-dir")
+                                        .small()
+                                        .outline()
+                                        .label("添加目录")
+                                        .on_click(move |_, w, cx| {
+                                            let raw = ei_add.read(cx).value().trim().to_owned();
+                                            if raw.is_empty() {
+                                                return;
+                                            }
+                                            w.close_dialog(cx);
+                                            let _ = o_add.update(cx, |v, cx| {
+                                                if let Some(ops) = &mut v.ops
+                                                    && !ops
+                                                        .cicd
+                                                        .config
+                                                        .toolchain
+                                                        .extra_path_dirs
+                                                        .contains(&raw)
+                                                {
+                                                    ops.cicd
+                                                        .config
+                                                        .toolchain
+                                                        .extra_path_dirs
+                                                        .push(raw);
+                                                }
+                                                v.persist_cicd_config("已添加额外工具目录", cx);
+                                                v.open_toolchain_dialog(w, cx);
+                                            });
+                                        }),
+                                ),
+                        )
+                        .when(!extra_dirs.is_empty(), |v| v.child(dir_bar))
+                        .child(
+                            div()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border.opacity(0.6))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if status.has_mise_config {
+                                    "使用 mise 安装工具（已检测到工作区 mise 配置文件）"
+                                } else {
+                                    "使用 mise 全局安装开发工具（mise use -g <工具>@<版本>）"
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(div().flex_1().child(Input::new(&mise_spec_in).small()))
+                                .child(
+                                    Button::new("tc-mise-install")
+                                        .small()
+                                        .primary()
+                                        .disabled(status.mise_path.is_none())
+                                        .label("用 mise 安装")
+                                        .on_click(move |_, w, cx| {
+                                            let spec = ms_in.read(cx).value().trim().to_owned();
+                                            w.close_dialog(cx);
+                                            let _ = o_mise.update(cx, |v, cx| {
+                                                v.start_mise_install(spec, cx);
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("tc-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("tc-save")
+                                .small()
+                                .primary()
+                                .label("保存工具链设置")
+                                .on_click(move |_, w, cx| {
+                                    let inh = ic_s.get();
+                                    let um = mc_s.get();
+                                    w.close_dialog(cx);
+                                    let _ = o_save.update(cx, |v, cx| {
+                                        if let Some(ops) = &mut v.ops {
+                                            ops.cicd.config.toolchain.inherit_login_shell_env = inh;
+                                            ops.cicd.config.toolchain.use_mise = um;
+                                        }
+                                        v.persist_cicd_config("已保存工具链与 mise 设置", cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 在后台线程执行 `mise` 安装命令并将实时输出流式写入右侧日志面板。
+    fn start_mise_install(&mut self, tool_spec: String, cx: &mut Context<Self>) {
+        let cwd = self
+            .workspace_root_path()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let Some(ops) = &mut self.ops else { return };
+        if ops.cicd.running {
+            return;
+        }
+        let tc = ops.cicd.config.toolchain.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<io::Result<i32>>();
+        ops.cicd.running = true;
+        ops.cicd.cancel = Some(Arc::clone(&cancel));
+        ops.cicd.log_tab = LogViewTab::Summary;
+        ops.cicd.tab_log_lines.clear();
+        ops.cicd.live_logs.clear();
+        ops.cicd.live_logs.push(format!(
+            "=== 开始 mise 安装 · {} ===",
+            if tool_spec.is_empty() {
+                "mise install".into()
+            } else {
+                format!("mise use -g {tool_spec}")
+            }
+        ));
+        cx.notify();
+
+        std::thread::spawn(move || {
+            let res = install_tool_with_mise(&tool_spec, &cwd, &tc, &cancel, &move |l| {
+                let _ = tx.send(l);
+            });
+            let _ = done_tx.send(res);
+        });
+
+        let owner = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let mut batch = Vec::new();
+                while let Ok(line) = rx.try_recv() {
+                    batch.push(line);
+                }
+                let finished = done_rx.try_recv().ok();
+                if !batch.is_empty() || finished.is_some() {
+                    let done_now = finished.is_some();
+                    cx.update(|cx| {
+                        let _ = owner.update(cx, |v, cx| {
+                            if let Some(ops) = &mut v.ops {
+                                ops.cicd.live_logs.extend(batch);
+                                if let Some(res) = finished {
+                                    ops.cicd.running = false;
+                                    ops.cicd.cancel = None;
+                                    match res {
+                                        Ok(code) => {
+                                            ops.cicd
+                                                .live_logs
+                                                .push(format!("=== mise 结束 · 退出码 {code} ==="));
+                                            v.receipt = Some(if code == 0 {
+                                                "mise 安装完成".into()
+                                            } else {
+                                                format!("mise 退出码 {code}")
+                                            });
+                                        }
+                                        Err(e) => {
+                                            ops.cicd.live_logs.push(format!("[错误] {e}"));
+                                            v.error = Some(format!("mise 安装失败 · {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    });
+                    if done_now {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     /// 在后台线程受控流式运行外部独立 Bash 脚本，实时输出脱敏日志。
@@ -1190,7 +2125,12 @@ impl WorkspacePreview {
         let Some(env) = ops.cicd.current_env().cloned() else {
             return;
         };
-        let Some(server) = env.server.clone() else {
+        let Some(server) = env
+            .server
+            .clone()
+            .filter(|s| !s.host.trim().is_empty())
+            .or_else(|| resolve_env_server_preview(&env).map(|pv| pv.server))
+        else {
             self.error = Some("当前环境尚未配置服务器 SSH".into());
             cx.notify();
             return;

@@ -1,0 +1,502 @@
+//! 构建工具链环境装配：自动继承用户登录 Shell 的 `PATH` 与常用工具变量、
+//! 优先接入 `mise` shims、支持自定义工具目录与按需通过 `mise` 安装开发工具。
+//! 仅提取白名单工具链环境变量，绝不抓取或打印无关凭据。
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{self, BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+fn default_true() -> bool {
+    true
+}
+
+/// 仅从用户登录 Shell 抓取的工具链相关变量白名单。
+const ALLOWED_SHELL_VARS: &[&str] = &[
+    "PATH",
+    "JAVA_HOME",
+    "MAVEN_HOME",
+    "M2_HOME",
+    "GRADLE_HOME",
+    "GOROOT",
+    "GOPATH",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "PNPM_HOME",
+    "NVM_DIR",
+    "MISE_DATA_DIR",
+    "MISE_CONFIG_DIR",
+];
+
+/// CI/CD 构建工具链与环境继承配置。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CicdToolchainConfig {
+    /// 是否继承用户登录 Shell 的 `PATH` 与白名单工具变量（默认开启，解决桌面端启动找不到 `mvn`/`node` 等问题）。
+    #[serde(default = "default_true")]
+    pub inherit_login_shell_env: bool,
+    /// 是否优先接入 `~/.local/share/mise/shims`（默认开启）。
+    #[serde(default = "default_true")]
+    pub use_mise: bool,
+    /// 用户额外指定的工具可执行目录列表（绝对路径，优先级最高）。
+    #[serde(default)]
+    pub extra_path_dirs: Vec<String>,
+    /// 用户显式覆写的非密构建环境变量（如 `JAVA_HOME`、`MAVEN_HOME`）。
+    #[serde(default)]
+    pub env_overrides: BTreeMap<String, String>,
+}
+
+impl Default for CicdToolchainConfig {
+    /// 返回默认继承登录 Shell 与 `mise` 的工具链配置。
+    fn default() -> Self {
+        Self {
+            inherit_login_shell_env: true,
+            use_mise: true,
+            extra_path_dirs: Vec::new(),
+            env_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+/// 单个开发工具的探测结果。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedTool {
+    /// 工具命令名（如 `mvn`、`node`、`java`）。
+    pub name: String,
+    /// 命中的绝对路径（缺失时为 `None`）。
+    #[serde(default)]
+    pub path: Option<String>,
+    /// 命中来源：`自定义` / `mise` / `homebrew` / `系统` / `未安装`。
+    pub source: String,
+}
+
+/// 本机与当前工作区构建工具链状态快照。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolchainStatus {
+    /// 检测到的 `mise` 可执行文件路径。
+    #[serde(default)]
+    pub mise_path: Option<PathBuf>,
+    /// 工作区根目录下是否存在 `mise.toml` / `.mise.toml` / `.tool-versions`。
+    pub has_mise_config: bool,
+    /// 当前装配生效的完整 `PATH`。
+    pub effective_path: String,
+    /// 常见构建与部署工具的探测清单。
+    pub tools: Vec<DetectedTool>,
+}
+
+/// 缓存一次用户登录 Shell 的白名单工具变量，避免每次构建反复拉起 Shell。
+fn probe_login_shell_env() -> &'static BTreeMap<String, String> {
+    static CACHE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    CACHE.get_or_init(capture_login_shell_env)
+}
+
+/// 执行登录 Shell 探测并解析 `__GITSPACE_ENV__\0` 之后的 NUL 分隔环境变量。
+fn capture_login_shell_env() -> BTreeMap<String, String> {
+    let mut result = BTreeMap::new();
+    let mut candidates = Vec::new();
+    if let Ok(sh) = std::env::var("SHELL")
+        && !sh.trim().is_empty()
+    {
+        candidates.push(sh);
+    }
+    for fallback in ["/bin/zsh", "/bin/bash"] {
+        if !candidates.iter().any(|s| s == fallback) && Path::new(fallback).is_file() {
+            candidates.push(fallback.into());
+        }
+    }
+    for shell in candidates {
+        let Ok(mut child) = Command::new(&shell)
+            .args(["-l", "-c", "printf '__GITSPACE_ENV__\\0'; env -0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            continue;
+        };
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let buf_t = Arc::clone(&buf);
+        let reader = std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = stdout.take(512 * 1024).read_to_end(&mut raw);
+            if let Ok(mut g) = buf_t.lock() {
+                *g = raw;
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut ok = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    ok = st.success();
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        let _ = reader.join();
+        if !ok {
+            continue;
+        }
+        let raw = buf.lock().map(|g| g.clone()).unwrap_or_default();
+        let marker = b"__GITSPACE_ENV__\0";
+        let Some(pos) = raw.windows(marker.len()).position(|w| w == marker) else {
+            continue;
+        };
+        for chunk in raw[pos + marker.len()..].split(|&b| b == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let entry = String::from_utf8_lossy(chunk);
+            if let Some((k, v)) = entry.split_once('=')
+                && ALLOWED_SHELL_VARS.contains(&k)
+                && !v.is_empty()
+            {
+                result.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        if result.contains_key("PATH") {
+            break;
+        }
+    }
+    result
+}
+
+/// 按顺序向去重目录列表追加非空路径。
+fn push_unique_dir(dirs: &mut Vec<String>, seen: &mut BTreeSet<String>, raw: &str) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return;
+    }
+    if seen.insert(trimmed.to_owned()) {
+        dirs.push(trimmed.to_owned());
+    }
+}
+
+/// 构造生效的 `(PATH, 合并后白名单环境变量表)`。
+pub fn build_effective_toolchain_env(
+    cfg: &CicdToolchainConfig,
+    extra_tool_bins: &[PathBuf],
+) -> (String, BTreeMap<String, String>) {
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    // 1. 用户显式追加的工具目录
+    for raw in &cfg.extra_path_dirs {
+        push_unique_dir(&mut dirs, &mut seen, raw);
+    }
+
+    // 2. 外部 `.conf` 中提取的工具所在目录（如 MAVEN_BIN / JAVA_HOME/bin）
+    for p in extra_tool_bins {
+        if let Some(dir) = if p.is_dir() {
+            Some(p.as_path())
+        } else {
+            p.parent()
+        } {
+            let s = dir.display().to_string();
+            push_unique_dir(&mut dirs, &mut seen, &s);
+        }
+    }
+
+    // 3. `mise` shims 目录
+    let home = dirs::home_dir();
+    if cfg.use_mise {
+        let mise_shims = std::env::var_os("MISE_DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".local/share/mise")))
+            .map(|d| d.join("shims"));
+        if let Some(sh) = mise_shims
+            && sh.is_dir()
+        {
+            push_unique_dir(&mut dirs, &mut seen, &sh.display().to_string());
+        }
+    }
+
+    // 4. 登录 Shell 继承的 PATH 与白名单工具变量
+    let mut env_map = BTreeMap::new();
+    if cfg.inherit_login_shell_env {
+        let shell_env = probe_login_shell_env();
+        for (k, v) in shell_env {
+            if k == "PATH" {
+                for seg in v.split(':') {
+                    push_unique_dir(&mut dirs, &mut seen, seg);
+                }
+            } else {
+                env_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    // 5. 常见本机工具安装目录兜底
+    for sys_dir in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/opt/homebrew/opt/node/bin",
+        "/usr/local/bin",
+    ] {
+        if Path::new(sys_dir).is_dir() {
+            push_unique_dir(&mut dirs, &mut seen, sys_dir);
+        }
+    }
+    if let Some(ref h) = home {
+        for rel in [
+            ".local/bin",
+            ".cargo/bin",
+            ".asdf/shims",
+            ".volta/bin",
+            "Library/pnpm",
+        ] {
+            let p = h.join(rel);
+            if p.is_dir() {
+                push_unique_dir(&mut dirs, &mut seen, &p.display().to_string());
+            }
+        }
+    }
+
+    // 6. 当前进程 PATH 兜底
+    if let Some(cur) = std::env::var_os("PATH") {
+        let s = cur.to_string_lossy();
+        for seg in s.split(':') {
+            push_unique_dir(&mut dirs, &mut seen, seg);
+        }
+    }
+
+    let effective_path = dirs.join(":");
+    // 用户自定义覆写优先级最高
+    for (k, v) in &cfg.env_overrides {
+        let key = k.trim();
+        if !key.is_empty() && key != "PATH" {
+            env_map.insert(key.to_owned(), v.clone());
+        }
+    }
+    env_map.insert("PATH".into(), effective_path.clone());
+    (effective_path, env_map)
+}
+
+/// 判断给定路径是否为可执行常规文件。
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 在指定 `effective_path` 中解析命令绝对路径（已含 `/` 的路径原样返回）。
+pub fn resolve_executable_in_path(prog: &str, effective_path: &str) -> String {
+    let trimmed = prog.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return prog.to_owned();
+    }
+    for seg in effective_path.split(':') {
+        let dir = seg.trim();
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(dir).join(trimmed);
+        if is_executable_file(&candidate) {
+            return candidate.display().to_string();
+        }
+    }
+    prog.to_owned()
+}
+
+/// 根据命中路径归类工具来源标签。
+fn classify_source(resolved: &str, cfg: &CicdToolchainConfig) -> String {
+    for extra in &cfg.extra_path_dirs {
+        let trimmed = extra.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && resolved.starts_with(trimmed) {
+            return "自定义".into();
+        }
+    }
+    if resolved.contains("/mise/") {
+        "mise".into()
+    } else if resolved.starts_with("/opt/homebrew/") {
+        "homebrew".into()
+    } else if resolved.starts_with("/usr/bin/") || resolved.starts_with("/bin/") {
+        "系统".into()
+    } else {
+        "用户环境".into()
+    }
+}
+
+/// 探测本机与工作区的构建工具链就绪状态。
+pub fn detect_toolchains(cfg: &CicdToolchainConfig, workspace_root: &Path) -> ToolchainStatus {
+    let (effective_path, _) = build_effective_toolchain_env(cfg, &[]);
+    let mise_resolved = resolve_executable_in_path("mise", &effective_path);
+    let mise_path = PathBuf::from(&mise_resolved)
+        .is_file()
+        .then(|| PathBuf::from(&mise_resolved));
+    let has_mise_config = ["mise.toml", ".mise.toml", ".tool-versions"]
+        .iter()
+        .any(|name| workspace_root.join(name).is_file());
+
+    let tool_names = [
+        "mise", "java", "mvn", "node", "pnpm", "npm", "yarn", "cargo", "go", "ssh", "scp",
+        "expect", "zip", "unzip",
+    ];
+    let mut tools = Vec::new();
+    for name in tool_names {
+        let resolved = resolve_executable_in_path(name, &effective_path);
+        let found = resolved.contains('/') && Path::new(&resolved).is_file();
+        if found {
+            let source = classify_source(&resolved, cfg);
+            tools.push(DetectedTool {
+                name: name.to_owned(),
+                path: Some(resolved),
+                source,
+            });
+        } else {
+            tools.push(DetectedTool {
+                name: name.to_owned(),
+                path: None,
+                source: "未安装".into(),
+            });
+        }
+    }
+
+    ToolchainStatus {
+        mise_path,
+        has_mise_config,
+        effective_path,
+        tools,
+    }
+}
+
+/// 校验 `mise` 工具规格白名单（如 `java@21`、`maven@3.9.9`、`node@20`）。
+fn validate_mise_tool_spec(spec: &str) -> io::Result<()> {
+    if spec.starts_with('-')
+        || !spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '@' | ':' | '-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("mise 工具规格包含非法字符 · {spec}"),
+        ));
+    }
+    Ok(())
+}
+
+/// 通过 `mise` 安装指定开发工具（如 `java@21`）或留空执行当前工作区 `mise install`。
+pub fn install_tool_with_mise(
+    tool_spec: &str,
+    cwd: &Path,
+    cfg: &CicdToolchainConfig,
+    cancel: &Arc<AtomicBool>,
+    on_line: &(dyn Fn(String) + Send + Sync),
+) -> io::Result<i32> {
+    let (effective_path, env_map) = build_effective_toolchain_env(cfg, &[]);
+    let mise_bin = resolve_executable_in_path("mise", &effective_path);
+    if !mise_bin.contains('/') || !Path::new(&mise_bin).is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "未检测到 mise，请先安装 mise（如 brew install mise）或配置额外工具目录",
+        ));
+    }
+    let spec = tool_spec.trim();
+    let args: Vec<String> = if spec.is_empty() {
+        vec!["install".into()]
+    } else {
+        validate_mise_tool_spec(spec)?;
+        vec!["use".into(), "-g".into(), spec.to_owned()]
+    };
+    on_line(format!("执行: {mise_bin} {}", args.join(" ")));
+    let mut cmd = Command::new(&mise_bin);
+    cmd.args(&args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_map {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| io::Error::other(format!("无法启动 mise · {e}")))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let buf = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut handles = Vec::new();
+    if let Some(out) = stdout {
+        let b = Arc::clone(&buf);
+        handles.push(std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(mut g) = b.lock() {
+                    g.push(line);
+                }
+            }
+        }));
+    }
+    if let Some(err) = stderr {
+        let b = Arc::clone(&buf);
+        handles.push(std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Ok(mut g) = b.lock() {
+                    g.push(line);
+                }
+            }
+        }));
+    }
+    let mut drained = 0usize;
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            for h in handles {
+                let _ = h.join();
+            }
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+        }
+        if let Ok(g) = buf.lock() {
+            while drained < g.len() {
+                on_line(g[drained].clone());
+                drained += 1;
+            }
+        }
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    for h in handles {
+        let _ = h.join();
+    }
+    if let Ok(g) = buf.lock() {
+        while drained < g.len() {
+            on_line(g[drained].clone());
+            drained += 1;
+        }
+    }
+    Ok(status.code().unwrap_or(-1))
+}

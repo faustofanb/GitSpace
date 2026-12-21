@@ -350,10 +350,49 @@ impl WorkspacePreview {
         }
         if count == 0 {
             lines = lines.child(
-                div()
-                    .px_2()
-                    .text_xs()
-                    .child("无已装配服务或终端，请核对任务树、service 与 terminal 配置。"),
+                v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("暂无已装配的长驻开发服务或交互终端"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .whitespace_normal()
+                            .child("「服务与终端」用于托管研发需求任务树下的常驻进程（如后端/前端 dev server）与交互 PTY 终端；需要在策略中配置 service.* 或 terminal.* 并创建研发需求任务树后自动装配。"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                Button::new("svc-goto-repos")
+                                    .xsmall()
+                                    .outline()
+                                    .label("前往仓库命令")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        if let Some(o) = &mut v.ops {
+                                            o.mode = Mode::Repos;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("svc-goto-policy")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("前往策略设置")
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.open_settings(w, cx);
+                                    })),
+                            ),
+                    ),
             );
         }
         let mut tabs = h_flex()
@@ -427,7 +466,11 @@ impl WorkspacePreview {
             }
             main = main.child(panels)
         }
-        shell::panel(cx).flex_1().w_full().child(main).into_any_element()
+        shell::panel(cx)
+            .flex_1()
+            .w_full()
+            .child(main)
+            .into_any_element()
     }
 
     /// 展示原目录和归属，缺原身份时禁止代输或结束。

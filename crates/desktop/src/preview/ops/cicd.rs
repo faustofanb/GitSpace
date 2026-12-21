@@ -7,10 +7,11 @@ use gitspace_application::Registry;
 use gitspace_workspace::{
     CdToolOverrides, CheckoutOption, CicdEvent, CicdResources, CicdRunContext, CicdRunMode,
     CicdRunRecord, CicdSource, CicdTargetRequest, CicdWorkspaceConfig, DeployEnv,
-    EnvServerCredentials, ParsedBashScript, RemoteOpKind, ServerSshConfig, SshAuthMode,
-    TargetRunRecord, TargetStage, discover_bash_deploy_scripts, execute_cicd_run_with_context,
-    format_bytes, load_env_from_conf, normalize_conf_prefix, read_log_tail_lines,
-    reconcile_cicd_targets, seed_cicd_targets, sync_env_to_conf, validate_server_ssh_config,
+    EnvServerCredentials, EnvServerPreview, ParsedBashScript, RemoteOpKind, ServerSshConfig,
+    SshAuthMode, TargetRunRecord, TargetStage, discover_bash_deploy_scripts,
+    execute_cicd_run_with_context, extract_cicd_config_from_deploy_dir, format_bytes,
+    load_env_from_conf, normalize_conf_prefix, read_log_tail_lines, reconcile_cicd_targets,
+    resolve_env_server_preview, seed_cicd_targets, sync_env_to_conf, validate_server_ssh_config,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
@@ -72,6 +73,8 @@ pub(super) struct CicdState {
     pub(super) runs: Vec<CicdRunRecord>,
     /// 静态发现的外部独立 Bash CI/CD 脚本列表。
     pub(super) bash_scripts: Vec<ParsedBashScript>,
+    /// 各环境对应的非敏感服务器部署目标预览缓存（与 `config.environments` 等长）。
+    pub(super) env_previews: Vec<Option<EnvServerPreview>>,
     /// 日志区当前展示的分目标标签。
     pub(super) log_tab: LogViewTab,
     /// 当前分目标日志标签读取的日志尾部行。
@@ -182,6 +185,11 @@ impl CicdState {
             .unwrap_or_default();
         let panes = cx.new(|_| ResizableState::default());
         let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
+        let env_previews = config
+            .environments
+            .iter()
+            .map(resolve_env_server_preview)
+            .collect();
         Self {
             tab: CicdTab::Local,
             config,
@@ -195,6 +203,7 @@ impl CicdState {
             active_run,
             runs,
             bash_scripts,
+            env_previews,
             log_tab: LogViewTab::Summary,
             tab_log_lines: Vec::new(),
             show_history: false,
@@ -239,6 +248,24 @@ impl CicdState {
         if !self.running {
             self.runs = runs;
         }
+        self.refresh_env_previews();
+    }
+
+    /// 刷新各环境的非敏感服务器部署目标预览缓存。
+    pub(super) fn refresh_env_previews(&mut self) {
+        self.env_previews = self
+            .config
+            .environments
+            .iter()
+            .map(resolve_env_server_preview)
+            .collect();
+    }
+
+    /// 返回当前活动环境的非敏感服务器部署目标预览。
+    pub(super) fn current_env_preview(&self) -> Option<&EnvServerPreview> {
+        self.env_previews
+            .get(self.active_env)
+            .and_then(|o| o.as_ref())
     }
 
     /// 返回当前活动环境引用。
@@ -337,11 +364,52 @@ impl WorkspacePreview {
         self.open_ops_with_mode(Mode::Pipelines, w, cx);
     }
 
+    /// 调用系统原生文件/目录选择窗口，并将选中的路径回填至指定输入框。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pick_path_into_input(
+        &self,
+        input: Entity<InputState>,
+        files: bool,
+        directories: bool,
+        prompt: &'static str,
+        base_strip: Option<PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files,
+            directories,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        let owner = cx.weak_entity();
+        cx.spawn_in(w, async move |_, cx| {
+            let picked = picker.await;
+            let _ = cx.update(|w, cx| {
+                if let Ok(Ok(Some(paths))) = picked
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let display = if let Some(ref base) = base_strip
+                        && let Ok(rel) = path.strip_prefix(base)
+                    {
+                        rel.display().to_string()
+                    } else {
+                        path.display().to_string()
+                    };
+                    input.update(cx, |s, cx| s.set_value(display, w, cx));
+                    let _ = owner.update(cx, |_, cx| cx.notify());
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 打开保存当前工作区 CI/CD 配置。
     pub(super) fn persist_cicd_config(&mut self, msg: &str, cx: &mut Context<Self>) {
-        let (Ok(db), Some(ops)) = (self.workspace_db(), &self.ops) else {
+        let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
             return;
         };
+        ops.cicd.refresh_env_previews();
         let key = ops.key;
         let cfg = ops.cicd.config.clone();
         match db.save_cicd_config(key, &cfg) {
@@ -393,10 +461,40 @@ impl WorkspacePreview {
             keep_logs: old_cfg.keep_logs,
             cache_enabled: old_cfg.cache_enabled,
             external_bash_scripts: old_cfg.external_bash_scripts,
+            toolchain: old_cfg.toolchain,
         };
         ops.cicd.bash_scripts =
             discover_bash_deploy_scripts(&entry.root.path, &ops.cicd.config.external_bash_scripts);
         self.persist_cicd_config("已按当前仓库清单重新探测构建目标与外部脚本", cx);
+    }
+
+    /// 从当前工作区 `deploy/` 中的 `.conf`、脚本与锁定清单自动提取非密 CI/CD 配置。
+    fn extract_deploy_config(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(ops) = &mut self.ops else { return };
+        let mut cur_branches = BTreeMap::new();
+        for (rel, ch) in &ops.cicd.choices {
+            if let Some(br) = ch
+                .checkouts
+                .iter()
+                .find(|c| c.is_primary)
+                .map(|c| c.branch.clone())
+                .filter(|b| !b.is_empty() && b != "当前" && b != "游离")
+            {
+                cur_branches.insert(rel.clone(), br);
+            }
+        }
+        let summary =
+            extract_cicd_config_from_deploy_dir(&ws_root, &mut ops.cicd.config, &cur_branches);
+        ops.cicd.bash_scripts =
+            discover_bash_deploy_scripts(&ws_root, &ops.cicd.config.external_bash_scripts);
+        let msg = format!(
+            "已提取部署配置：更新环境 {} 个、目标 {} 个、锁定清单 {} 条（未写入任何密码）",
+            summary.environments_updated, summary.targets_updated, summary.lock_entries_found
+        );
+        self.persist_cicd_config(&msg, cx);
     }
 
     /// 弹出确认对话框，明确列出目标环境、每个仓库的实际源码来源、脏状态与风险。
@@ -469,11 +567,104 @@ impl WorkspacePreview {
                 )
             })
             .collect();
+        let env_preview = ops.cicd.current_env_preview().cloned();
         let is_prod_deploy = env.production && is_real_deploy;
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let owner = owner.clone();
             let reqs = requests.clone();
             let env = env.clone();
+            let target_card = if mode != CicdRunMode::BuildOnly {
+                let mut rows: Vec<(&'static str, String)> = Vec::new();
+                if let Some(ref pv) = env_preview {
+                    let s = &pv.server;
+                    rows.push((
+                        "目标服务器",
+                        format!(
+                            "{}@{}:{}（{}{}）",
+                            s.user.trim(),
+                            s.host.trim(),
+                            s.port,
+                            s.auth_mode.label(),
+                            if s.use_sudo { " + sudo" } else { "" }
+                        ),
+                    ));
+                    rows.push(("上传目录", s.remote_upload_dir.clone()));
+                    if !s.remote_app_dir.trim().is_empty() {
+                        rows.push(("应用目录", s.remote_app_dir.clone()));
+                    }
+                    let use_local = pv.from_conf_fallback
+                        && env
+                            .deploy_script
+                            .as_deref()
+                            .is_some_and(|x| !x.trim().is_empty());
+                    if use_local {
+                        rows.push((
+                            "执行脚本",
+                            format!("本地脚本 · {}", env.deploy_script.as_deref().unwrap_or("-")),
+                        ));
+                    } else if !s.remote_script.trim().is_empty() {
+                        rows.push((
+                            "执行脚本",
+                            format!(
+                                "{} {}",
+                                s.remote_script.trim(),
+                                s.remote_script_args.join(" ")
+                            )
+                            .trim()
+                            .to_owned(),
+                        ));
+                    }
+                    if let Some(ref cp) = pv.conf_path {
+                        rows.push(("凭据文件", cp.clone()));
+                    }
+                } else if let Some(ref ls) = env.deploy_script
+                    && !ls.trim().is_empty()
+                {
+                    rows.push(("本地脚本", ls.clone()));
+                } else {
+                    rows.push(("部署目标", "尚未配置服务器或发布脚本".into()));
+                }
+                let mut card = v_flex()
+                    .w_full()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.3))
+                    .overflow_hidden();
+                for (ridx, (k, val)) in rows.into_iter().enumerate() {
+                    card = card.child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .when(ridx > 0, |r| {
+                                r.border_t_1().border_color(cx.theme().border.opacity(0.5))
+                            })
+                            .child(
+                                div()
+                                    .w(px(72.))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(k),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .truncate()
+                                    .child(val),
+                            ),
+                    );
+                }
+                Some(card)
+            } else {
+                None
+            };
             let mut body = v_flex()
                 .w_full()
                 .rounded(px(7.))
@@ -526,8 +717,14 @@ impl WorkspacePreview {
             dialog
                 .title(title.clone())
                 .description(desc)
-                .width(px(620.))
-                .child(body)
+                .width(px(660.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2p5()
+                        .when_some(target_card, |v, c| v.child(c))
+                        .child(body),
+                )
                 .footer(
                     DialogFooter::new()
                         .child(
@@ -567,6 +764,7 @@ impl WorkspacePreview {
             keep_runs: ops.cicd.config.keep_runs,
             manual_protected: ops.manual,
             cd_tools: CdToolOverrides::default(),
+            toolchain: ops.cicd.config.toolchain.clone(),
         };
         let resources = ops.cicd.config.resources.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -791,6 +989,31 @@ impl WorkspacePreview {
             Some(root) => crate::preview::format_repo_key_display(root, &repo_rel),
             None => repo_rel.clone(),
         };
+        let repo_root_for_pick = self
+            .ops
+            .as_ref()
+            .and_then(|o| o.cicd.choices.get(&target.repo_rel))
+            .map(|c| c.repo_root.clone());
+        let inherited_summary = self
+            .ops
+            .as_ref()
+            .and_then(|o| o.cicd.current_env_preview())
+            .map(|pv| {
+                let s = &pv.server;
+                format!(
+                    "当前环境继承：{}@{}:{} · 上传 {} · 脚本 {}",
+                    s.user.trim(),
+                    s.host.trim(),
+                    s.port,
+                    s.remote_upload_dir,
+                    if s.remote_script.trim().is_empty() {
+                        "(未配置)"
+                    } else {
+                        s.remote_script.trim()
+                    }
+                )
+            })
+            .unwrap_or_else(|| "当前环境尚未配置原生 SSH/SCP 服务器信息".into());
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (owner, verify_s, req_s, zip_s, nosym_s, cache_s) = (
                 owner.clone(),
@@ -837,6 +1060,12 @@ impl WorkspacePreview {
             let z_chk = zip_s.clone();
             let ns_chk = nosym_s.clone();
             let ca_chk = cache_s.clone();
+            let (owner_pick1, owner_pick2, owner_pick3) =
+                (owner.clone(), owner.clone(), owner.clone());
+            let (art_pick, ex_art_pick, rdir_pick) =
+                (art_in.clone(), extra_art_in.clone(), reusable_dir_in.clone());
+            let (rr1, rr2) = (repo_root_for_pick.clone(), repo_root_for_pick.clone());
+            let inh_line = inherited_summary.clone();
             let body = v_flex()
                 .id("cicd-target-form")
                 .w_full()
@@ -846,7 +1075,34 @@ impl WorkspacePreview {
                 .gap_2p5()
                 .child(field("显示名称", &label_in))
                 .child(field("主构建命令（空格分隔参数，不经 shell）", &build_in))
-                .child(field("主产物相对路径（支持末段 * 通配）", &art_in))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_end()
+                        .child(div().flex_1().child(field("主产物相对路径（支持末段 * 通配）", &art_in)))
+                        .child(
+                            Button::new("cicd-t-pick-art")
+                                .small()
+                                .outline()
+                                .label("选取…")
+                                .on_click(move |_, w, cx| {
+                                    let inp = art_pick.clone();
+                                    let base = rr1.clone();
+                                    let _ = owner_pick1.update(cx, |v, cx| {
+                                        v.pick_path_into_input(
+                                            inp,
+                                            true,
+                                            true,
+                                            "选择主构建产物文件或目录",
+                                            base,
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
                 .child(
                     h_flex()
                         .gap_3()
@@ -899,7 +1155,37 @@ impl WorkspacePreview {
                         .child(div().flex_1().child(field("默认开发分支", &dev_br_in)))
                         .child(div().w(px(120.)).child(field("远端名", &remote_in))),
                 )
-                .child(field("独立部署克隆目录（可选，节省工作树空间）", &reusable_dir_in))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_end()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(field("独立部署克隆目录（可选，节省工作树空间）", &reusable_dir_in)),
+                        )
+                        .child(
+                            Button::new("cicd-t-pick-rdir")
+                                .small()
+                                .outline()
+                                .label("选取…")
+                                .on_click(move |_, w, cx| {
+                                    let inp = rdir_pick.clone();
+                                    let _ = owner_pick2.update(cx, |v, cx| {
+                                        v.pick_path_into_input(
+                                            inp,
+                                            false,
+                                            true,
+                                            "选择独立部署克隆目录",
+                                            None,
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
                 .child(
                     div()
                         .pt_1()
@@ -908,6 +1194,13 @@ impl WorkspacePreview {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("远端 CD 覆写（留空继承环境配置）"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(inh_line),
                 )
                 .child(field("发布目标标识 {target}", &key_in))
                 .child(field("服务器最终原子落盘路径（可选）", &rdest_in))
@@ -926,7 +1219,38 @@ impl WorkspacePreview {
                 )
                 .child(field("附属产物名称（可选，留空禁用）", &extra_label_in))
                 .child(field("附属构建命令（可选）", &extra_cmd_in))
-                .child(field("附属产物相对路径（可选）", &extra_art_in))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_end()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(field("附属产物相对路径（可选）", &extra_art_in)),
+                        )
+                        .child(
+                            Button::new("cicd-t-pick-eart")
+                                .small()
+                                .outline()
+                                .label("选取…")
+                                .on_click(move |_, w, cx| {
+                                    let inp = ex_art_pick.clone();
+                                    let base = rr2.clone();
+                                    let _ = owner_pick3.update(cx, |v, cx| {
+                                        v.pick_path_into_input(
+                                            inp,
+                                            true,
+                                            true,
+                                            "选择附属产物文件或目录",
+                                            base,
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
                 .child(
                     Checkbox::new("cicd-t-req-pri")
                         .label("勾选附属时联动勾选主产物")
@@ -1035,7 +1359,28 @@ impl WorkspacePreview {
         else {
             return;
         };
-        let srv = env.server.clone().unwrap_or_default();
+        let preview_opt = resolve_env_server_preview(&env);
+        let srv = preview_opt
+            .as_ref()
+            .map(|p| p.server.clone())
+            .or_else(|| env.server.clone())
+            .unwrap_or_default();
+        let initial_status = match &preview_opt {
+            Some(pv) if pv.from_conf_fallback => format!(
+                "已从 .conf 自动预填非密信息（{} · {} · {}）。点「保存环境」即可启用原生 SSH/SCP CD，密码留空保留原密码。",
+                if pv.conf_is_0600 { "权限 0600" } else { "权限非 0600" },
+                if pv.has_ssh_password { "SSH 密码已配" } else { "SSH 密码未配" },
+                if pv.has_sudo_password { "sudo 密码已配" } else { "sudo 密码未配" }
+            ),
+            Some(pv) if pv.conf_exists => format!(
+                "当前已绑定原生 SSH/SCP（{} · {} · {}）。",
+                if pv.conf_is_0600 { "权限 0600" } else { "权限非 0600" },
+                if pv.has_ssh_password { "SSH 密码已配" } else { "SSH 密码未配" },
+                if pv.has_sudo_password { "sudo 密码已配" } else { "sudo 密码未配" }
+            ),
+            _ => "未填写服务器 Host 时将使用下方本地发布脚本；可选择外部 0600 .conf 后点「从 .conf 载入」。".into(),
+        };
+        let status_msg = std::rc::Rc::new(std::cell::RefCell::new(initial_status));
         let prefix_default = normalize_conf_prefix(&srv.conf_prefix, &env.id);
 
         let name_in = cx.new(|cx| InputState::new(w, cx).default_value(env.name.clone()));
@@ -1120,14 +1465,35 @@ impl WorkspacePreview {
 
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (owner, prod_s, mode_s, pw_mode_s, sudo_s, keep_s) = (
+            let (owner, prod_s, mode_s, pw_mode_s, sudo_s, keep_s, st_rc) = (
                 owner.clone(),
                 is_prod.clone(),
                 req_600.clone(),
                 use_pw.clone(),
                 use_sudo.clone(),
                 keep_uploaded.clone(),
+                status_msg.clone(),
             );
+            let (o_sw1, o_sw2, o_sw3, o_sw4, o_sw5) = (
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+            );
+            let (o_pk_conf, o_pk_key, o_pk_ls, o_view_ls) = (
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+                owner.clone(),
+            );
+            let (pk_conf_in, pk_key_in, pk_ls_in, view_ls_in) = (
+                cfg_in.clone(),
+                key_in.clone(),
+                script_in.clone(),
+                script_in.clone(),
+            );
+            let st_load = st_rc.clone();
             let (n, c, pf, s, a) = (
                 name_in.clone(),
                 cfg_in.clone(),
@@ -1185,18 +1551,31 @@ impl WorkspacePreview {
                     )
                     .child(Input::new(input).small())
             };
+            let cur_status_text = st_rc.borrow().clone();
             dialog
                 .title(format!("环境与服务器 CD 配置 · {}", env.id))
                 .description("密码仅同步至外部 0600 .conf，绝不写入 cicd-config.json 或回填到界面。")
-                .width(px(640.))
+                .width(px(680.))
                 .child(
                     v_flex()
                         .id("cicd-env-form")
                         .w_full()
-                        .max_h(px(460.))
+                        .max_h(px(480.))
                         .overflow_y_scroll()
                         .pr_2()
                         .gap_2p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .bg(cx.theme().muted.opacity(0.45))
+                                .text_xs()
+                                .text_color(cx.theme().foreground)
+                                .whitespace_normal()
+                                .child(cur_status_text),
+                        )
                         .child(field("环境名称", &name_in))
                         .child(
                             h_flex()
@@ -1209,7 +1588,10 @@ impl WorkspacePreview {
                                         .child(
                                             Switch::new("cicd-env-prod")
                                                 .checked(prod_s.get())
-                                                .on_click(move |checked, _, _| p_c.set(*checked)),
+                                                .on_click(move |checked, _, cx| {
+                                                    p_c.set(*checked);
+                                                    let _ = o_sw1.update(cx, |_, cx| cx.notify());
+                                                }),
                                         )
                                         .child(div().text_xs().child("正式环境（强警告）")),
                                 )
@@ -1220,7 +1602,10 @@ impl WorkspacePreview {
                                         .child(
                                             Switch::new("cicd-env-600")
                                                 .checked(req_s_val(&mode_s))
-                                                .on_click(move |checked, _, _| m_c.set(*checked)),
+                                                .on_click(move |checked, _, cx| {
+                                                    m_c.set(*checked);
+                                                    let _ = o_sw2.update(cx, |_, cx| cx.notify());
+                                                }),
                                         )
                                         .child(div().text_xs().child("校验 0600 权限")),
                                 ),
@@ -1231,7 +1616,27 @@ impl WorkspacePreview {
                                 .gap_2()
                                 .items_end()
                                 .child(div().flex_1().child(field("外部 .conf 文件路径", &cfg_in)))
-                                .child(div().w(px(120.)).child(field("变量前缀", &prefix_in)))
+                                .child(
+                                    Button::new("cicd-env-pick-conf")
+                                        .small()
+                                        .outline()
+                                        .label("选取…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = pk_conf_in.clone();
+                                            let _ = o_pk_conf.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    true,
+                                                    false,
+                                                    "选择外部 .conf 配置文件",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .child(div().w(px(90.)).child(field("变量前缀", &prefix_in)))
                                 .child(
                                     Button::new("cicd-env-load-conf")
                                         .small()
@@ -1248,7 +1653,7 @@ impl WorkspacePreview {
                                                 &pfx,
                                                 false,
                                             ) {
-                                                Ok((loaded, _creds)) => {
+                                                Ok((loaded, creds)) => {
                                                     lhi.update(cx, |s, cx| {
                                                         s.set_value(loaded.host.clone(), w, cx)
                                                     });
@@ -1311,16 +1716,30 @@ impl WorkspacePreview {
                                                     );
                                                     l_sd.set(loaded.use_sudo);
                                                     l_kp.set(loaded.keep_uploaded_artifact);
+                                                    *st_load.borrow_mut() = format!(
+                                                        "已载入 {}@{}:{}（{} · {}），密码未回填，留空可保留原密码。",
+                                                        loaded.user,
+                                                        loaded.host,
+                                                        loaded.port,
+                                                        if creds.ssh_password.is_some() {
+                                                            "SSH 密码已配"
+                                                        } else {
+                                                            "SSH 密码未配"
+                                                        },
+                                                        if creds.sudo_password.is_some() {
+                                                            "sudo 密码已配"
+                                                        } else {
+                                                            "sudo 密码未配"
+                                                        }
+                                                    );
                                                     let _ = load_owner.update(cx, |v, cx| {
                                                         v.error = None;
-                                                        v.receipt = Some(
-                                                            "已从 .conf 载入非密配置（密码未回填，留空可保留原密码）"
-                                                                .into(),
-                                                        );
                                                         cx.notify();
                                                     });
                                                 }
                                                 Err(e) => {
+                                                    *st_load.borrow_mut() =
+                                                        format!("读取 .conf 失败 · {e}");
                                                     let _ = load_owner.update(cx, |v, cx| {
                                                         v.error = Some(format!(
                                                             "读取 .conf 失败 · {e}"
@@ -1360,7 +1779,10 @@ impl WorkspacePreview {
                                         .child(
                                             Switch::new("cicd-env-auth-pw")
                                                 .checked(req_s_val(&pw_mode_s))
-                                                .on_click(move |checked, _, _| pm_c.set(*checked)),
+                                                .on_click(move |checked, _, cx| {
+                                                    pm_c.set(*checked);
+                                                    let _ = o_sw3.update(cx, |_, cx| cx.notify());
+                                                }),
                                         )
                                         .child(div().text_xs().child("使用密码认证（关=SSH 密钥）")),
                                 )
@@ -1371,7 +1793,10 @@ impl WorkspacePreview {
                                         .child(
                                             Switch::new("cicd-env-sudo")
                                                 .checked(req_s_val(&sudo_s))
-                                                .on_click(move |checked, _, _| sd_c.set(*checked)),
+                                                .on_click(move |checked, _, cx| {
+                                                    sd_c.set(*checked);
+                                                    let _ = o_sw4.update(cx, |_, cx| cx.notify());
+                                                }),
                                         )
                                         .child(div().text_xs().child("远端使用 sudo")),
                                 )
@@ -1382,12 +1807,45 @@ impl WorkspacePreview {
                                         .child(
                                             Switch::new("cicd-env-keep-up")
                                                 .checked(req_s_val(&keep_s))
-                                                .on_click(move |checked, _, _| kp_c.set(*checked)),
+                                                .on_click(move |checked, _, cx| {
+                                                    kp_c.set(*checked);
+                                                    let _ = o_sw5.update(cx, |_, cx| cx.notify());
+                                                }),
                                         )
                                         .child(div().text_xs().child("成功后保留暂存")),
                                 ),
                         )
-                        .child(field("SSH 私钥路径（密钥模式可选）", &key_in))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_end()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(field("SSH 私钥路径（密钥模式可选）", &key_in)),
+                                )
+                                .child(
+                                    Button::new("cicd-env-pick-key")
+                                        .small()
+                                        .outline()
+                                        .label("选取…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = pk_key_in.clone();
+                                            let _ = o_pk_key.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    true,
+                                                    false,
+                                                    "选择 SSH 私钥文件",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        )
                         .child(
                             h_flex()
                                 .w_full()
@@ -1414,7 +1872,52 @@ impl WorkspacePreview {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("本地发布脚本回退（可选，未填写服务器 Host 时生效）"),
                         )
-                        .child(field("默认本地发布脚本路径", &script_in))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_end()
+                                .child(div().flex_1().child(field("默认本地发布脚本路径", &script_in)))
+                                .child(
+                                    Button::new("cicd-env-pick-ls")
+                                        .small()
+                                        .outline()
+                                        .label("选取…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = pk_ls_in.clone();
+                                            let _ = o_pk_ls.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    true,
+                                                    false,
+                                                    "选择本地发布脚本",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("cicd-env-view-ls")
+                                        .small()
+                                        .outline()
+                                        .label("查看")
+                                        .on_click(move |_, w, cx| {
+                                            let raw = view_ls_in.read(cx).value().trim().to_owned();
+                                            if raw.is_empty() {
+                                                return;
+                                            }
+                                            let _ = o_view_ls.update(cx, |v, cx| {
+                                                v.open_bash_script_editor(
+                                                    PathBuf::from(raw),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        )
                         .child(field("默认本地参数模板", &args_in)),
                 )
                 .footer(
@@ -1552,12 +2055,14 @@ impl WorkspacePreview {
         });
     }
 
-    /// 打开本机构建资源预算与日志目录弹窗。
+    /// 打开本机构建资源预算与日志/产物/部署仓库目录弹窗。
     fn edit_cicd_resources(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some((res, log_dir)) = self.ops.as_ref().map(|o| {
+        let Some((res, log_dir, artifact_dir, repos_root)) = self.ops.as_ref().map(|o| {
             (
                 o.cicd.config.resources.clone(),
                 o.cicd.config.log_dir.clone(),
+                o.cicd.config.artifact_dir.clone(),
+                o.cicd.config.deploy_repos_root.clone(),
             )
         }) else {
             return;
@@ -1575,18 +2080,33 @@ impl WorkspacePreview {
                 .default_value(log_dir.unwrap_or_default())
                 .placeholder("留空使用工作区默认日志目录（cicd-logs）")
         });
+        let art_dir_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(artifact_dir.unwrap_or_default())
+                .placeholder("留空使用工作区默认产物目录（cicd-artifacts）")
+        });
+        let repos_dir_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(repos_root.unwrap_or_default())
+                .placeholder("可选独立部署仓库根目录（如 deploy/repos）")
+        });
         let bg_nice = std::rc::Rc::new(std::cell::Cell::new(res.background_nice));
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (owner, bg_s) = (owner.clone(), bg_nice.clone());
-            let (jb, ujb, wk, nd, jv, ld) = (
+            let (o_pk1, o_pk2, o_pk3) = (owner.clone(), owner.clone(), owner.clone());
+            let (jb, ujb, wk, nd, jv, ld, ad, rd) = (
                 jobs_in.clone(),
                 upload_jobs_in.clone(),
                 workers_in.clone(),
                 node_in.clone(),
                 jvm_in.clone(),
                 log_dir_in.clone(),
+                art_dir_in.clone(),
+                repos_dir_in.clone(),
             );
+            let (pk_ld, pk_ad, pk_rd) =
+                (log_dir_in.clone(), art_dir_in.clone(), repos_dir_in.clone());
             let b_c = bg_s.clone();
             let field = |label: &'static str, input: &Entity<InputState>| {
                 v_flex()
@@ -1600,27 +2120,132 @@ impl WorkspacePreview {
                     .child(Input::new(input).small())
             };
             dialog
-                .title("构建资源预算与日志目录")
-                .description(
-                    "按机器内存预算控制并发目标数、Node / JVM 堆、后台优先级与日志保存位置。",
-                )
-                .width(px(500.))
+                .title("构建资源预算与目录设置")
+                .description("控制并发目标数、Node / JVM 堆、后台优先级及日志/产物/部署仓库目录。")
+                .width(px(580.))
                 .child(
                     v_flex()
                         .w_full()
                         .gap_2p5()
-                        .child(field(
-                            "并行目标数 build_jobs（1–8，16GB 建议默认 1）",
-                            &jobs_in,
-                        ))
-                        .child(field(
-                            "并行上传数 upload_jobs（1–6，默认 2）",
-                            &upload_jobs_in,
-                        ))
-                        .child(field("工具工作线程数（1–8）", &workers_in))
-                        .child(field("Node 堆上限 MiB（建议 ≤ 4096）", &node_in))
-                        .child(field("JVM 堆上限 MiB（建议 ≤ 2048）", &jvm_in))
-                        .child(field("构建日志目录（可选绝对路径）", &log_dir_in))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(field("并行目标数 build_jobs（1–8）", &jobs_in)),
+                                )
+                                .child(div().flex_1().child(field(
+                                    "并行上传数 upload_jobs（1–6）",
+                                    &upload_jobs_in,
+                                ))),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(field("工具线程数（1–8）", &workers_in)),
+                                )
+                                .child(div().flex_1().child(field("Node 堆 MiB", &node_in)))
+                                .child(div().flex_1().child(field("JVM 堆 MiB", &jvm_in))),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_end()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(field("构建日志目录（可选绝对路径）", &log_dir_in)),
+                                )
+                                .child(
+                                    Button::new("cicd-res-pick-log")
+                                        .small()
+                                        .outline()
+                                        .label("选取…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = pk_ld.clone();
+                                            let _ = o_pk1.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    false,
+                                                    true,
+                                                    "选择构建日志目录",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_end()
+                                .child(
+                                    div().flex_1().child(field(
+                                        "构建产物留存目录（可选绝对路径）",
+                                        &art_dir_in,
+                                    )),
+                                )
+                                .child(
+                                    Button::new("cicd-res-pick-art")
+                                        .small()
+                                        .outline()
+                                        .label("选取…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = pk_ad.clone();
+                                            let _ = o_pk2.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    false,
+                                                    true,
+                                                    "选择构建产物留存目录",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_end()
+                                .child(div().flex_1().child(field(
+                                    "独立部署仓库根目录（可选绝对路径）",
+                                    &repos_dir_in,
+                                )))
+                                .child(
+                                    Button::new("cicd-res-pick-repos")
+                                        .small()
+                                        .outline()
+                                        .label("选取…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = pk_rd.clone();
+                                            let _ = o_pk3.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    false,
+                                                    true,
+                                                    "选择独立部署仓库根目录",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        )
                         .child(
                             h_flex()
                                 .gap_2()
@@ -1684,6 +2309,8 @@ impl WorkspacePreview {
                                         .unwrap_or(2048)
                                         .clamp(512, 8192);
                                     let log_dir_val = ld.read(cx).value().trim().to_owned();
+                                    let art_dir_val = ad.read(cx).value().trim().to_owned();
+                                    let repos_dir_val = rd.read(cx).value().trim().to_owned();
                                     let nice = bg_s.get();
                                     w.close_dialog(cx);
                                     let _ = owner.update(cx, |v, cx| {
@@ -1699,8 +2326,13 @@ impl WorkspacePreview {
                                             };
                                             ops.cicd.config.log_dir =
                                                 (!log_dir_val.is_empty()).then_some(log_dir_val);
+                                            ops.cicd.config.artifact_dir =
+                                                (!art_dir_val.is_empty()).then_some(art_dir_val);
+                                            ops.cicd.config.deploy_repos_root = (!repos_dir_val
+                                                .is_empty())
+                                            .then_some(repos_dir_val);
                                         }
-                                        v.persist_cicd_config("已更新构建资源预算与日志目录", cx);
+                                        v.persist_cicd_config("已更新构建资源预算与目录设置", cx);
                                     });
                                 }),
                         ),
@@ -1804,16 +2436,26 @@ impl WorkspacePreview {
                     .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_resources(w, cx))),
             )
             .child(
+                Button::new("cicd-toolchain")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("wrench").size(px(12.)))
+                    .label("工具链 / mise")
+                    .tooltip("查看登录 Shell 与 mise 工具链状态，按需用 mise 安装开发工具")
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, w, cx| v.open_toolchain_dialog(w, cx))),
+            )
+            .child(
                 Button::new("cicd-bash-scripts")
                     .xsmall()
                     .ghost()
                     .icon(shell::icon("square-terminal").size(px(12.)))
                     .label(format!("Bash 脚本 ({})", state.bash_scripts.len()))
-                    .tooltip("查看、解析并受控运行工作区外部独立 Bash 部署脚本")
+                    .tooltip("查看、编辑、新建、扫描并受控运行工作区外部独立 Bash 部署脚本")
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.open_bash_scripts_dialog(w, cx))),
             )
-            .when(env.is_some_and(|e| e.server.is_some()), |bar| {
+            .when(state.current_env_preview().is_some(), |bar| {
                 let ops_owner = cx.weak_entity();
                 let manual_lock = ops.manual;
                 bar.child(
@@ -2066,6 +2708,16 @@ impl WorkspacePreview {
                         })),
                 )
             })
+            .child(
+                Button::new("cicd-extract-cfg")
+                    .xsmall()
+                    .outline()
+                    .icon(shell::icon("download").size(px(11.)))
+                    .label("提取部署配置")
+                    .tooltip("从 deploy/ 中的 .conf、锁定清单与脚本自动提取非密服务器与分支配置")
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, _, cx| v.extract_deploy_config(cx))),
+            )
             .child(
                 Button::new("cicd-rescan")
                     .xsmall()
@@ -2703,11 +3355,180 @@ impl WorkspacePreview {
                     .child(right_pane),
             );
 
+        // 当前环境部署目标信息条（一眼看清部署到哪台服务器、用户、目录与执行脚本）
+        let server_banner = {
+            let mut bar = h_flex()
+                .flex_shrink_0()
+                .w_full()
+                .px_3()
+                .py_1p5()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().muted.opacity(0.28));
+            if let Some(pv) = state.current_env_preview() {
+                let s = &pv.server;
+                let use_local = pv.from_conf_fallback
+                    && env
+                        .and_then(|e| e.deploy_script.as_deref())
+                        .is_some_and(|x| !x.trim().is_empty());
+                bar = bar
+                    .child(shell::badge(
+                        if pv.from_conf_fallback {
+                            "已从 .conf 识别"
+                        } else {
+                            "原生 SSH/SCP"
+                        },
+                        if pv.from_conf_fallback {
+                            shell::Tone::Warning
+                        } else {
+                            shell::Tone::Primary
+                        },
+                        cx,
+                    ))
+                    .when(use_local, |b| {
+                        b.child(shell::badge("当前走本地脚本", shell::Tone::Neutral, cx))
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(format!("{}@{}:{}", s.user.trim(), s.host.trim(), s.port)),
+                    )
+                    .child(shell::badge(
+                        format!(
+                            "{}{}",
+                            s.auth_mode.label(),
+                            if s.use_sudo { " + sudo" } else { "" }
+                        ),
+                        shell::Tone::Neutral,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(format!("上传: {}", s.remote_upload_dir)),
+                    )
+                    .when(!s.remote_app_dir.trim().is_empty(), |b| {
+                        b.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(format!("目录: {}", s.remote_app_dir)),
+                        )
+                    })
+                    .when(!s.remote_script.trim().is_empty(), |b| {
+                        b.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(format!("远端脚本: {}", s.remote_script)),
+                        )
+                    })
+                    .when(pv.conf_exists, |b| {
+                        b.child(shell::badge(
+                            if pv.conf_is_0600 { "0600" } else { "非 0600" },
+                            if pv.conf_is_0600 {
+                                shell::Tone::Success
+                            } else {
+                                shell::Tone::Danger
+                            },
+                            cx,
+                        ))
+                    })
+                    .when(pv.has_ssh_password, |b| {
+                        b.child(shell::badge("SSH 密码已配", shell::Tone::Success, cx))
+                    })
+                    .child(div().flex_1())
+                    .when_some(
+                        env.and_then(|e| e.deploy_script.clone())
+                            .filter(|s| !s.trim().is_empty()),
+                        |b, ls| {
+                            b.child(
+                                Button::new("cicd-banner-view-local")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("查看本地脚本")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_bash_script_editor(PathBuf::from(&ls), w, cx);
+                                    })),
+                            )
+                        },
+                    )
+                    .child(
+                        Button::new("cicd-banner-edit-srv")
+                            .xsmall()
+                            .outline()
+                            .label("编辑服务器")
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
+                    );
+            } else if let Some(ls) = env
+                .and_then(|e| e.deploy_script.clone())
+                .filter(|s| !s.trim().is_empty())
+            {
+                bar = bar
+                    .child(shell::badge("本地发布脚本", shell::Tone::Neutral, cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .truncate()
+                            .child(ls.clone()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("cicd-banner-view-ls2")
+                            .xsmall()
+                            .ghost()
+                            .label("查看脚本")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_bash_script_editor(PathBuf::from(&ls), w, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("cicd-banner-cfg-srv")
+                            .xsmall()
+                            .outline()
+                            .label("配置服务器")
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
+                    );
+            } else {
+                bar = bar
+                    .child(shell::badge("未配置部署目标", shell::Tone::Warning, cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("当前环境尚未配置服务器 SSH、上传目录或发布脚本"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("cicd-banner-setup-srv")
+                            .xsmall()
+                            .primary()
+                            .label("配置服务器")
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
+                    );
+            }
+            bar
+        };
+
         shell::panel(cx)
             .flex_1()
             .w_full()
             .child(top_bar)
             .child(action_bar)
+            .child(server_banner)
             .child(div().flex_1().min_h_0().w_full().child(group))
             .into_any_element()
     }

@@ -10,14 +10,17 @@ mod cache;
 pub mod cd;
 pub mod conf;
 pub mod logs;
+pub mod toolchain;
 
 #[cfg(test)]
 mod tests;
 
 pub use bash_parser::{
     BashScriptConfigSuggestion, BashScriptFlag, BashScriptRole, BashScriptRunResult,
-    ParsedBashScript, RepoLockEntry, discover_bash_deploy_scripts, execute_external_bash_script,
-    parse_bash_deploy_script, parse_repos_lock_file, suggest_config_from_bash_script,
+    BashScriptTemplate, ConfigExtractSummary, ParsedBashScript, RepoLockEntry,
+    create_bash_script_from_template, discover_bash_deploy_scripts, execute_external_bash_script,
+    extract_cicd_config_from_deploy_dir, parse_bash_deploy_script, parse_repos_lock_file,
+    read_bash_script_content, save_bash_script_content, suggest_config_from_bash_script,
 };
 pub use cd::{
     CdToolOverrides, RemoteOpKind, RemoteStagingGuard, UploadItem, deploy_remote_target,
@@ -25,13 +28,18 @@ pub use cd::{
     wait_for_http_health,
 };
 pub use conf::{
-    EnvServerCredentials, RemoteOpsTemplates, SecretScrubber, ServerSshConfig, SshAuthMode,
-    check_conf_0600, fix_conf_0600, load_env_from_conf, normalize_conf_prefix, read_external_conf,
-    sync_env_to_conf, validate_posix_remote_path, validate_server_ssh_config,
+    EnvServerCredentials, EnvServerPreview, RemoteOpsTemplates, SecretScrubber, ServerSshConfig,
+    SshAuthMode, check_conf_0600, fix_conf_0600, load_env_from_conf, normalize_conf_prefix,
+    read_conf_tool_bins, read_external_conf, resolve_env_server_preview, sync_env_to_conf,
+    validate_posix_remote_path, validate_server_ssh_config,
 };
 pub use logs::{
     DeployedVersionInfo, compare_target_with_deployed, infer_latest_deployed_version,
     read_log_tail_lines,
+};
+pub use toolchain::{
+    CicdToolchainConfig, DetectedTool, ToolchainStatus, build_effective_toolchain_env,
+    detect_toolchains, install_tool_with_mise, resolve_executable_in_path,
 };
 
 use crate::registry::{LocalRegistry, read_json, require_directory, write_json};
@@ -392,6 +400,9 @@ pub struct CicdWorkspaceConfig {
     /// 用户额外登记的外部独立 Bash CI/CD 脚本或扫描目录路径。
     #[serde(default)]
     pub external_bash_scripts: Vec<String>,
+    /// 本机构建工具链环境继承与 `mise` 集成配置。
+    #[serde(default)]
+    pub toolchain: CicdToolchainConfig,
 }
 
 impl Default for CicdWorkspaceConfig {
@@ -409,6 +420,7 @@ impl Default for CicdWorkspaceConfig {
             keep_logs: default_thirty(),
             cache_enabled: false,
             external_bash_scripts: Vec::new(),
+            toolchain: CicdToolchainConfig::default(),
         }
     }
 }
@@ -679,6 +691,8 @@ pub struct CicdRunContext {
     pub manual_protected: bool,
     /// 原生 CD 底层工具路径覆写（默认使用系统 `ssh`/`scp`/`curl`/`/usr/bin/expect`）。
     pub cd_tools: CdToolOverrides,
+    /// 本机构建工具链环境继承与 `mise` 配置。
+    pub toolchain: CicdToolchainConfig,
 }
 
 impl LocalRegistry {
@@ -1114,21 +1128,25 @@ fn expand_deploy_args(
     out
 }
 
-/// 受控执行单个外部命令并实时逐行回传输出，支持独立日志文件与协作式取消。
+/// 受控执行单个外部命令并实时逐行回传输出，支持独立日志文件、工具链环境注入与协作式取消。
 #[allow(clippy::too_many_arguments)]
 fn run_streaming_cmd(
     argv: &[String],
     cwd: &Path,
     resources: &CicdResources,
     target_cfg: Option<&CicdTargetConfig>,
+    toolchain: &CicdToolchainConfig,
+    extra_tool_bins: &[PathBuf],
     target_log: Option<&Path>,
     is_build: bool,
     cancel: &Arc<AtomicBool>,
     log: &dyn Fn(String),
 ) -> io::Result<()> {
-    let (prog, args) = argv
+    let (raw_prog, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "命令为空"))?;
+    let (effective_path, mut tool_env) = build_effective_toolchain_env(toolchain, extra_tool_bins);
+    let prog = resolve_executable_in_path(raw_prog, &effective_path);
 
     let use_taskpolicy = is_build
         && cfg!(target_os = "macos")
@@ -1141,14 +1159,14 @@ fn run_streaming_cmd(
         if use_taskpolicy {
             c.arg("/usr/sbin/taskpolicy").arg("-b");
         }
-        c.arg(prog).args(args);
+        c.arg(&prog).args(args);
         c
     } else if use_taskpolicy {
         let mut c = Command::new("/usr/sbin/taskpolicy");
-        c.arg("-b").arg(prog).args(args);
+        c.arg("-b").arg(&prog).args(args);
         c
     } else {
-        let mut c = Command::new(prog);
+        let mut c = Command::new(&prog);
         c.args(args);
         c
     };
@@ -1157,6 +1175,11 @@ fn run_streaming_cmd(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    tool_env.insert("PATH".into(), effective_path);
+    for (k, v) in tool_env {
+        cmd.env(k, v);
+    }
 
     if is_build {
         let workers = target_cfg
@@ -1383,6 +1406,7 @@ pub fn execute_cicd_run(
         keep_runs: default_five(),
         manual_protected,
         cd_tools: CdToolOverrides::default(),
+        toolchain: CicdToolchainConfig::default(),
     };
     execute_cicd_run_with_context(ctx, env, mode, resources, requests, cancel, on_event)
 }
@@ -1539,6 +1563,12 @@ pub fn execute_cicd_run_with_context(
     }
 
     // 加载外部 `.conf` 中的内存凭据并激活全局日志脱敏（密码绝不落盘或进日志）。
+    let extra_tool_bins: Vec<PathBuf> = env
+        .config_path
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|p| read_conf_tool_bins(Path::new(p)))
+        .unwrap_or_default();
     let mut env_creds = EnvServerCredentials::default();
     if let Some(ref server) = env.server {
         if let Some(cfg_path) = env.config_path.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -2025,6 +2055,8 @@ pub fn execute_cicd_run_with_context(
                             &work_dir,
                             &resources,
                             Some(&req.config),
+                            &ctx.toolchain,
+                            &extra_tool_bins,
                             target_log_path.as_deref(),
                             true,
                             &cancel,
@@ -2063,6 +2095,8 @@ pub fn execute_cicd_run_with_context(
                                 &work_dir,
                                 &resources,
                                 Some(&req.config),
+                                &ctx.toolchain,
+                                &extra_tool_bins,
                                 target_log_path.as_deref(),
                                 true,
                                 &cancel,
@@ -2514,6 +2548,8 @@ pub fn execute_cicd_run_with_context(
                     &p.work_dir,
                     &resources,
                     Some(&req.config),
+                    &ctx.toolchain,
+                    &extra_tool_bins,
                     cd_log.as_deref(),
                     false,
                     &cancel,
@@ -2801,6 +2837,8 @@ pub fn execute_cicd_run_with_context(
                 &p.work_dir,
                 &resources,
                 Some(&req.config),
+                &ctx.toolchain,
+                &extra_tool_bins,
                 target_log.as_deref(),
                 false,
                 &cancel,

@@ -3,9 +3,11 @@
 //! `repos.lock` 类 URL 中的内嵌认证信息在返回前统一脱敏。
 
 use super::{
-    conf::SecretScrubber,
+    CicdWorkspaceConfig,
+    conf::{SecretScrubber, load_env_from_conf, normalize_conf_prefix},
     logs::{RunLogWriter, prune_old_entries},
     now_stamp,
+    toolchain::{CicdToolchainConfig, build_effective_toolchain_env},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -224,11 +226,23 @@ pub fn parse_repos_lock_file(path: &Path) -> io::Result<Vec<RepoLockEntry>> {
     let text = fs::read_to_string(path)?;
     let mut entries = Vec::new();
     for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let mut line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line == ")" || line == "(" {
             continue;
         }
-        // 格式 1：KEY|URL|BRANCH|DIR
+        // 跳过 Bash 数组声明头，如 `REPOSITORY_LOCKS=(`
+        if line.ends_with("=(") || line.ends_with("= (") {
+            continue;
+        }
+        // 兼容 Bash 数组中的单/双引号条目，如 `'backend/app|https://...|main'`
+        if let Some(unquoted) = line
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| line.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        {
+            line = unquoted.trim();
+        }
+        // 格式 1：KEY|URL|BRANCH|DIR 或 REL_DIR|URL|BRANCH
         if line.contains('|') {
             let parts: Vec<&str> = line.split('|').map(str::trim).collect();
             if parts.len() >= 2 && !parts[0].is_empty() {
@@ -238,13 +252,19 @@ pub fn parse_repos_lock_file(path: &Path) -> io::Result<Vec<RepoLockEntry>> {
                     .copied()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let rel_dir = parts
+                let explicit_dir = parts
                     .get(3)
                     .copied()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let (key, rel_dir) = if explicit_dir.is_none() && parts[0].contains('/') {
+                    let leaf = parts[0].rsplit('/').next().unwrap_or(parts[0]).to_owned();
+                    (leaf, Some(parts[0].to_owned()))
+                } else {
+                    (parts[0].to_owned(), explicit_dir)
+                };
                 entries.push(RepoLockEntry {
-                    key: parts[0].to_owned(),
+                    key,
                     branch,
                     rel_dir,
                     remote_hint: remote,
@@ -693,6 +713,7 @@ pub fn parse_bash_deploy_script(
         &text,
         &[
             "TARGETS",
+            "TARGET_KEYS",
             "ALL_TARGETS",
             "MODULES",
             "ALL_MODULES",
@@ -764,10 +785,11 @@ pub fn parse_bash_deploy_script(
     })
 }
 
-/// 判断是否为应跳过的测试脚本文件名。
+/// 判断是否为应跳过的测试或隐藏脚本文件名。
 fn is_ignored_script_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    !lower.ends_with(".sh")
+    name.starts_with('.')
+        || !lower.ends_with(".sh")
         || lower.starts_with("test-")
         || lower.ends_with("_test.sh")
         || lower.ends_with(".test.sh")
@@ -920,6 +942,8 @@ pub fn execute_external_bash_script(
         .map(|w| w.run_log_path.display().to_string());
 
     let started = Instant::now();
+    let (effective_path, tool_env) =
+        build_effective_toolchain_env(&CicdToolchainConfig::default(), &[]);
     let mut cmd = Command::new("/bin/bash");
     cmd.arg(script_path)
         .args(args)
@@ -927,6 +951,10 @@ pub fn execute_external_bash_script(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in tool_env {
+        cmd.env(k, v);
+    }
+    cmd.env("PATH", effective_path);
 
     let mut child = cmd
         .spawn()
@@ -1014,4 +1042,408 @@ pub fn execute_external_bash_script(
         run_log_path,
         log_tail,
     })
+}
+
+/// 新建外部 Bash 部署脚本的可选模板类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BashScriptTemplate {
+    /// 通用本地多目标打包发布脚本模板。
+    LocalDeploy,
+    /// 通用目标服务器部署/回滚/状态脚本模板。
+    ServerDeploy,
+    /// 极简空白 Bash 脚本模板。
+    Blank,
+}
+
+impl BashScriptTemplate {
+    /// 中文显示标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LocalDeploy => "本地发布模板",
+            Self::ServerDeploy => "服务器 CD 模板",
+            Self::Blank => "空白脚本",
+        }
+    }
+
+    /// 返回通用无客户硬编码的模板正文。
+    fn body(self) -> &'static str {
+        match self {
+            Self::LocalDeploy => {
+                "#!/usr/bin/env bash\n# 通用本地发布脚本（支持 --dry-run 预演）\nset -euo pipefail\n\nENV=\"${1:-test}\"\nTARGET=\"${2:-all}\"\nARTIFACT=\"${3:-}\"\nDRY_RUN=0\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --dry-run|-n) DRY_RUN=1 ;;\n  esac\ndone\n\necho \"[deploy] env=$ENV target=$TARGET artifact=$ARTIFACT dry_run=$DRY_RUN\"\nif [ \"$DRY_RUN\" -eq 1 ]; then\n  echo \"[deploy] 预演完成\"\n  exit 0\nfi\n\n# 在此处补充上传或部署步骤\necho \"[deploy] TODO: 实现实际发布逻辑\"\n"
+            }
+            Self::ServerDeploy => {
+                "#!/usr/bin/env bash\n# 通用服务器部署脚本（deploy / rollback / list-backups / status / service logs）\nset -euo pipefail\n\nCMD=\"${1:-status}\"\nshift || true\n\ncase \"$CMD\" in\n  deploy)\n    echo \"[server] deploy args=$*\"\n    ;;\n  rollback)\n    echo \"[server] rollback version=${1:-previous}\"\n    ;;\n  list-backups)\n    echo \"[server] list-backups\"\n    ;;\n  status)\n    echo \"[server] status ok\"\n    ;;\n  service)\n    echo \"[server] service logs\"\n    ;;\n  *)\n    echo \"用法: $0 {deploy|rollback|list-backups|status|service logs}\" >&2\n    exit 2\n    ;;\nesac\n"
+            }
+            Self::Blank => {
+                "#!/usr/bin/env bash\n# 自定义部署辅助脚本\nset -euo pipefail\n\necho \"hello from $(basename \"$0\")\"\n"
+            }
+        }
+    }
+}
+
+/// 安全读取外部 Bash 脚本正文（仅限常规非软链文件且不超过 `512 KiB`）。
+pub fn read_bash_script_content(path: &Path) -> io::Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::other(format!(
+            "脚本须为常规文件（拒绝目录或符号链接）· {}",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_SCRIPT_BYTES {
+        return Err(io::Error::other(format!(
+            "脚本体积超出编辑上限（{} B）· {}",
+            MAX_SCRIPT_BYTES,
+            path.display()
+        )));
+    }
+    let bytes = fs::read(path)?;
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "脚本文件不是有效 UTF-8 文本"))
+}
+
+/// 原子保存外部 Bash 脚本正文，保留原 Unix 权限位（或按需添加可执行位）。
+pub fn save_bash_script_content(
+    path: &Path,
+    content: &str,
+    make_executable: bool,
+) -> io::Result<()> {
+    let existing_mode = if path.exists() {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::other(format!(
+                "目标不是常规文件（拒绝目录或符号链接）· {}",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    } else {
+        None
+    };
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("script.sh");
+    let pid = std::process::id();
+    let tmp = parent.join(format!(".{fname}.tmp-{pid}"));
+    let _ = fs::remove_file(&tmp);
+    fs::write(&tmp, content.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let target_mode = match (existing_mode, make_executable) {
+            (Some(m), true) => m | 0o111,
+            (Some(m), false) => m,
+            (None, _) => 0o755,
+        };
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(target_mode));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 从通用模板创建新的外部 Bash 脚本（自动补 `.sh` 后缀，拒绝 `..` 与覆盖已有文件）。
+pub fn create_bash_script_from_template(
+    workspace_root: &Path,
+    rel_or_abs_path: &str,
+    template: BashScriptTemplate,
+) -> io::Result<PathBuf> {
+    let trimmed = rel_or_abs_path.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "脚本路径不能为空",
+        ));
+    }
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "脚本路径包含非法控制字符",
+        ));
+    }
+    let normalized = if trimmed.ends_with(".sh") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.sh")
+    };
+    let candidate = PathBuf::from(&normalized);
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "脚本路径禁止包含 .. 路径穿越段",
+        ));
+    }
+    let target = if candidate.is_absolute() {
+        candidate
+    } else {
+        workspace_root.join(candidate)
+    };
+    if target.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("脚本文件已存在 · {}", target.display()),
+        ));
+    }
+    save_bash_script_content(&target, template.body(), true)?;
+    Ok(target.canonicalize().unwrap_or(target))
+}
+
+/// 从工作区 `deploy/` 目录提取配置的变更摘要。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConfigExtractSummary {
+    /// 填充了非密服务器配置的环境数量。
+    pub environments_updated: usize,
+    /// 填充了分支/目录/打包建议的目标数量。
+    pub targets_updated: usize,
+    /// 是否更新了日志/产物/部署仓库根目录。
+    pub dirs_updated: bool,
+    /// 发现并关联的外部 `.conf` 路径（若有）。
+    pub conf_path: Option<String>,
+    /// 发现并解析的锁定仓库条目数。
+    pub lock_entries_found: usize,
+}
+
+/// 从工作区 `deploy/` 中的 `.conf`、Bash 脚本与锁定清单自动提取非密 CI/CD 配置（绝不写入密码）。
+pub fn extract_cicd_config_from_deploy_dir(
+    workspace_root: &Path,
+    cfg: &mut CicdWorkspaceConfig,
+    repo_current_branches: &std::collections::BTreeMap<String, String>,
+) -> ConfigExtractSummary {
+    let mut summary = ConfigExtractSummary::default();
+    let scripts = discover_bash_deploy_scripts(workspace_root, &cfg.external_bash_scripts);
+
+    // 1. 探测候选 `.conf`（优先环境已配置的 config_path，次选脚本引用，兜底 deploy/deploy.conf）
+    let mut conf_candidate: Option<PathBuf> = cfg
+        .environments
+        .iter()
+        .find_map(|e| {
+            e.config_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .filter(|p| p.is_file());
+    if conf_candidate.is_none() {
+        for sc in &scripts {
+            if let Some(p) = sc
+                .referenced_conf_files
+                .iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+            {
+                conf_candidate = Some(p);
+                break;
+            }
+        }
+    }
+    if conf_candidate.is_none() {
+        let def = workspace_root.join("deploy").join("deploy.conf");
+        if def.is_file() {
+            conf_candidate = Some(def);
+        }
+    }
+    if let Some(ref cp) = conf_candidate {
+        summary.conf_path = Some(cp.display().to_string());
+    }
+
+    // 2. 为各环境补齐非密 `ServerSshConfig`（严禁写入任何密码）
+    let local_script_fallback = {
+        let p = workspace_root.join("deploy").join("deploy-local.sh");
+        p.is_file().then(|| p.display().to_string())
+    };
+    for env in &mut cfg.environments {
+        let mut changed = false;
+        if env
+            .config_path
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(ref cp) = conf_candidate
+        {
+            env.config_path = Some(cp.display().to_string());
+            changed = true;
+        }
+        if env
+            .deploy_script
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(ref ls) = local_script_fallback
+        {
+            env.deploy_script = Some(ls.clone());
+            changed = true;
+        }
+        if env.server.as_ref().is_none_or(|s| s.host.trim().is_empty())
+            && let Some(cp_str) = env.config_path.as_deref()
+        {
+            let prefix = normalize_conf_prefix("", &env.id);
+            if let Ok((mut srv, _creds)) = load_env_from_conf(Path::new(cp_str), &prefix, false)
+                && !srv.host.trim().is_empty()
+            {
+                if srv.remote_script_args.is_empty() && !srv.remote_script.trim().is_empty() {
+                    srv.remote_script_args = vec![
+                        "deploy".into(),
+                        "{target}".into(),
+                        "{remote_artifact}".into(),
+                    ];
+                }
+                env.server = Some(srv);
+                changed = true;
+            }
+        }
+        if changed {
+            summary.environments_updated += 1;
+        }
+    }
+
+    // 3. 提取默认日志/产物/独立部署仓库目录
+    let deploy_dir = workspace_root.join("deploy");
+    if cfg.log_dir.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        let picked = scripts
+            .iter()
+            .find_map(|s| s.log_dirs.first().cloned())
+            .or_else(|| {
+                let d = deploy_dir.join("logs");
+                d.is_dir().then(|| d.display().to_string())
+            });
+        if let Some(ld) = picked {
+            cfg.log_dir = Some(ld);
+            summary.dirs_updated = true;
+        }
+    }
+    if cfg
+        .artifact_dir
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        let picked = scripts
+            .iter()
+            .find_map(|s| s.artifact_dirs.first().cloned())
+            .or_else(|| {
+                let d = deploy_dir.join("artifacts");
+                d.is_dir().then(|| d.display().to_string())
+            });
+        if let Some(ad) = picked {
+            cfg.artifact_dir = Some(ad);
+            summary.dirs_updated = true;
+        }
+    }
+    if cfg
+        .deploy_repos_root
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        let picked = scripts
+            .iter()
+            .find_map(|s| s.deploy_repos_dirs.first().cloned())
+            .or_else(|| {
+                let d = deploy_dir.join("repos");
+                d.is_dir().then(|| d.display().to_string())
+            });
+        if let Some(dr) = picked {
+            cfg.deploy_repos_root = Some(dr);
+            summary.dirs_updated = true;
+        }
+    }
+
+    // 4. 汇总锁定清单条目（`deploy/repos.lock.conf` + 脚本引用的 lock 文件）
+    let mut lock_entries: Vec<RepoLockEntry> = Vec::new();
+    let default_lock = deploy_dir.join("repos.lock.conf");
+    if default_lock.is_file()
+        && let Ok(list) = parse_repos_lock_file(&default_lock)
+    {
+        lock_entries.extend(list);
+    }
+    for sc in &scripts {
+        for e in &sc.lock_entries {
+            if !lock_entries
+                .iter()
+                .any(|x| x.key == e.key && x.branch == e.branch && x.rel_dir == e.rel_dir)
+            {
+                lock_entries.push(e.clone());
+            }
+        }
+    }
+    summary.lock_entries_found = lock_entries.len();
+
+    // 5. 为各仓库目标补齐开发分支、存在的独立部署目录、目录打 ZIP 与缓存开关
+    let repos_root = cfg.deploy_repos_root.as_deref().map(PathBuf::from);
+    for t in &mut cfg.targets {
+        let mut t_changed = false;
+        let cur_br = repo_current_branches
+            .get(&t.repo_rel)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty() && *s != "当前" && *s != "游离");
+        let matched_lock = lock_entries
+            .iter()
+            .find(|e| cur_br.is_some() && e.branch.as_deref() == cur_br)
+            .or_else(|| {
+                let repo_leaf = Path::new(&t.repo_rel)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&t.repo_rel);
+                lock_entries.iter().find(|e| e.key == repo_leaf)
+            });
+
+        if t.dev_branch.as_deref().is_none_or(|s| s.trim().is_empty())
+            && let Some(br) = matched_lock
+                .and_then(|e| e.branch.clone())
+                .or_else(|| cur_br.map(str::to_owned))
+        {
+            t.dev_branch = Some(br);
+            t_changed = true;
+        }
+        if t.reusable_deploy_dir
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+            && let Some(ref root) = repos_root
+            && let Some(rel) = matched_lock.and_then(|e| e.rel_dir.as_deref())
+        {
+            let candidate = root.join(rel);
+            if candidate.join(".git").exists() {
+                t.reusable_deploy_dir = Some(candidate.display().to_string());
+                t_changed = true;
+            }
+        }
+        let art = t.artifact_path.trim();
+        let is_dir_artifact = !art.is_empty()
+            && !art.contains('*')
+            && !art.ends_with(".jar")
+            && !art.ends_with(".zip")
+            && !art.ends_with(".war")
+            && !art.ends_with(".tar.gz");
+        if is_dir_artifact && !t.package_as_zip {
+            t.package_as_zip = true;
+            t.forbid_symlinks = true;
+            t_changed = true;
+        }
+        if !t.use_build_cache && !t.build_cmd.is_empty() {
+            t.use_build_cache = true;
+            t_changed = true;
+        }
+        if t_changed {
+            summary.targets_updated += 1;
+        }
+    }
+
+    summary
 }

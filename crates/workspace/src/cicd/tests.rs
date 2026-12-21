@@ -82,6 +82,7 @@ fn test_ctx(root: &Path) -> CicdRunContext {
         keep_runs: 5,
         manual_protected: false,
         cd_tools: CdToolOverrides::default(),
+        toolchain: CicdToolchainConfig::default(),
     }
 }
 
@@ -197,8 +198,13 @@ fn git_selective_release_branch_drops_middle_commit_and_detects_patch_match() ->
     )?;
     let oid_e = commit_file(&repo, "e.txt", "E\n", "feat: E")?;
 
-    let report =
-        compare_branch_with_deployed(&repo, &oid_e, Some(&release_oid), &[oid_b.clone()], 20)?;
+    let report = compare_branch_with_deployed(
+        &repo,
+        &oid_e,
+        Some(&release_oid),
+        std::slice::from_ref(&oid_b),
+        20,
+    )?;
     assert!(report.deployed_reachable);
     let status_of = |oid: &str| {
         report
@@ -555,7 +561,7 @@ fn selective_release_branch_end_to_end_and_log_version_diff() -> io::Result<()> 
         &repo,
         &oid_d,
         &[],
-        &[ctx.log_root.clone()],
+        std::slice::from_ref(&ctx.log_root),
         "test",
         "svc",
         "svc",
@@ -1862,5 +1868,289 @@ fn read_log_tail_lines_returns_bounded_tail() -> io::Result<()> {
     let tail = read_log_tail_lines(&log, 4)?;
     assert_eq!(tail, vec!["line-9", "line-10", "line-11", "line-12"]);
     assert!(read_log_tail_lines(&temp.path().join("missing.log"), 10).is_err());
+    Ok(())
+}
+
+// ============================================================================
+// Stage 4：服务器预览水合、脚本编辑/模板创建、配置提取与工具链环境装配测试
+// ============================================================================
+
+#[test]
+fn load_env_from_conf_infers_default_remote_script_from_app_dir() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let conf_path = temp.path().join("deploy.conf");
+    fs::write(
+        &conf_path,
+        concat!(
+            "TEST_SERVER_HOST='demo-host.example.invalid'\n",
+            "TEST_SERVER_PORT='2222'\n",
+            "TEST_SERVER_USER='deployer'\n",
+            "TEST_REMOTE_APP_DIR='/opt/demo-app/'\n",
+        ),
+    )?;
+    fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600))?;
+
+    let (srv, creds) = load_env_from_conf(&conf_path, "TEST", true)?;
+    assert_eq!(srv.host, "demo-host.example.invalid");
+    assert_eq!(srv.port, 2222);
+    assert_eq!(srv.user, "deployer");
+    assert_eq!(srv.remote_app_dir, "/opt/demo-app/");
+    assert_eq!(srv.remote_script, "/opt/demo-app/deploy.sh");
+    assert!(creds.ssh_password.is_none());
+    Ok(())
+}
+
+#[test]
+fn resolve_env_server_preview_hydrates_from_conf_without_exposing_passwords() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let conf_path = temp.path().join("deploy.conf");
+    let secret = "stub-ssh-secret-value";
+    let sudo_secret = "stub-sudo-secret-value";
+    fs::write(
+        &conf_path,
+        format!(
+            "TEST_SERVER_HOST='preview.example.invalid'\n\
+             TEST_SERVER_PORT='2200'\n\
+             TEST_SERVER_USER='ops'\n\
+             TEST_SERVER_PASSWORD='{secret}'\n\
+             TEST_SERVER_SUDO_PASSWORD='{sudo_secret}'\n\
+             TEST_REMOTE_APP_DIR='/srv/sample'\n"
+        ),
+    )?;
+    fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600))?;
+
+    let env = DeployEnv {
+        id: "test".into(),
+        name: "测试环境".into(),
+        production: false,
+        config_path: Some(conf_path.display().to_string()),
+        require_0600: true,
+        deploy_script: None,
+        deploy_args: vec![],
+        server: None,
+    };
+
+    let preview = resolve_env_server_preview(&env)
+        .ok_or_else(|| io::Error::other("预期能从外部 .conf 自动水合服务器预览"))?;
+    assert!(preview.from_conf_fallback);
+    assert!(preview.conf_exists);
+    assert!(preview.conf_is_0600);
+    assert!(preview.has_ssh_password);
+    assert!(preview.has_sudo_password);
+    assert_eq!(preview.server.host, "preview.example.invalid");
+    assert_eq!(preview.server.port, 2200);
+    assert_eq!(preview.server.user, "ops");
+    assert_eq!(preview.server.remote_script, "/srv/sample/deploy.sh");
+    let debug_str = format!("{preview:?}");
+    assert!(!debug_str.contains(secret));
+    assert!(!debug_str.contains(sudo_secret));
+    Ok(())
+}
+
+#[test]
+fn bash_discovery_skips_hidden_dotfiles_and_parses_quoted_lock_array() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let deploy_dir = temp.path().join("deploy");
+    fs::create_dir_all(&deploy_dir)?;
+    let visible = deploy_dir.join("deploy-demo.sh");
+    let hidden = deploy_dir.join(".codex-temp-build.sh");
+    write_exec_script(
+        &visible,
+        "#!/usr/bin/env bash\nTARGET_KEYS=(api web)\necho ok\n",
+    )?;
+    write_exec_script(&hidden, "#!/usr/bin/env bash\necho hidden\n")?;
+
+    let lock_file = deploy_dir.join("repos.lock.conf");
+    fs::write(
+        &lock_file,
+        concat!(
+            "REPOSITORY_LOCKS=(\n",
+            "  'backend/demo-api|https://example.invalid/org/demo-api.git|demo/develop'\n",
+            "  'frontend/demo-web|https://example.invalid/org/demo-web.git|main'\n",
+            ")\n",
+        ),
+    )?;
+
+    let found = discover_bash_deploy_scripts(temp.path(), &[]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "deploy-demo.sh");
+    assert_eq!(found[0].targets, vec!["api", "web"]);
+
+    let locks = parse_repos_lock_file(&lock_file)?;
+    assert_eq!(locks.len(), 2);
+    assert_eq!(locks[0].key, "demo-api");
+    assert_eq!(locks[0].rel_dir.as_deref(), Some("backend/demo-api"));
+    assert_eq!(locks[0].branch.as_deref(), Some("demo/develop"));
+    assert_eq!(locks[1].key, "demo-web");
+    assert_eq!(locks[1].branch.as_deref(), Some("main"));
+    Ok(())
+}
+
+#[test]
+fn bash_script_create_read_save_preserves_executable_mode() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let created = create_bash_script_from_template(
+        temp.path(),
+        "deploy/custom",
+        BashScriptTemplate::LocalDeploy,
+    )?;
+    assert!(created.ends_with("deploy/custom.sh"));
+    assert!(created.is_file());
+    let mode_before = fs::metadata(&created)?.permissions().mode() & 0o777;
+    assert_ne!(mode_before & 0o111, 0);
+
+    // 禁止覆盖已存在脚本与包含 .. 路径穿越
+    assert!(
+        create_bash_script_from_template(
+            temp.path(),
+            "deploy/custom.sh",
+            BashScriptTemplate::Blank
+        )
+        .is_err()
+    );
+    assert!(
+        create_bash_script_from_template(temp.path(), "../escape.sh", BashScriptTemplate::Blank)
+            .is_err()
+    );
+
+    let initial = read_bash_script_content(&created)?;
+    assert!(initial.contains("#!/usr/bin/env bash"));
+    let updated = format!("{initial}\n# custom-marker\n");
+    save_bash_script_content(&created, &updated, false)?;
+    assert_eq!(read_bash_script_content(&created)?, updated);
+    let mode_after = fs::metadata(&created)?.permissions().mode() & 0o777;
+    assert_ne!(mode_after & 0o111, 0);
+    Ok(())
+}
+
+#[test]
+fn extract_cicd_config_from_deploy_dir_populates_non_secret_server_and_branches() -> io::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let deploy_dir = temp.path().join("deploy");
+    let logs_dir = deploy_dir.join("logs");
+    let artifacts_dir = deploy_dir.join("artifacts");
+    let repos_dir = deploy_dir.join("repos");
+    let api_reusable = repos_dir.join("backend/demo-api");
+    fs::create_dir_all(&logs_dir)?;
+    fs::create_dir_all(&artifacts_dir)?;
+    fs::create_dir_all(api_reusable.join(".git"))?;
+
+    let conf_path = deploy_dir.join("deploy.conf");
+    let secret = "extract-never-persist-secret";
+    fs::write(
+        &conf_path,
+        format!(
+            "TEST_SERVER_HOST='extract.example.invalid'\n\
+             TEST_SERVER_PORT='22'\n\
+             TEST_SERVER_USER='ops'\n\
+             TEST_SERVER_PASSWORD='{secret}'\n\
+             TEST_REMOTE_APP_DIR='/opt/extract-app'\n"
+        ),
+    )?;
+    fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600))?;
+
+    fs::write(
+        deploy_dir.join("repos.lock.conf"),
+        "REPOSITORY_LOCKS=(\n  'backend/demo-api|https://example.invalid/org/demo-api.git|release/dev'\n)\n",
+    )?;
+    write_exec_script(
+        &deploy_dir.join("deploy-local.sh"),
+        "#!/usr/bin/env bash\nCONF_FILE=\"$SCRIPT_DIR/deploy.conf\"\necho ok\n",
+    )?;
+
+    let mut cfg = CicdWorkspaceConfig {
+        environments: vec![DeployEnv {
+            id: "test".into(),
+            name: "测试环境".into(),
+            production: false,
+            config_path: None,
+            require_0600: true,
+            deploy_script: None,
+            deploy_args: vec![],
+            server: None,
+        }],
+        targets: vec![
+            CicdTargetConfig {
+                id: "demo-api".into(),
+                label: "demo-api".into(),
+                repo_rel: "demo-api".into(),
+                build_cmd: vec!["mvn".into(), "package".into()],
+                artifact_path: "target/app.jar".into(),
+                ..base_target_config("demo-api", "demo-api".into())
+            },
+            CicdTargetConfig {
+                id: "demo-web".into(),
+                label: "demo-web".into(),
+                repo_rel: "demo-web".into(),
+                build_cmd: vec!["pnpm".into(), "build".into()],
+                artifact_path: "dist".into(),
+                ..base_target_config("demo-web", "demo-web".into())
+            },
+        ],
+        ..CicdWorkspaceConfig::default()
+    };
+
+    let mut cur_branches = BTreeMap::new();
+    cur_branches.insert("demo-web".into(), "web/develop".into());
+    let summary = extract_cicd_config_from_deploy_dir(temp.path(), &mut cfg, &cur_branches);
+    assert_eq!(summary.environments_updated, 1);
+    assert_eq!(summary.targets_updated, 2);
+    assert!(summary.dirs_updated);
+    assert_eq!(summary.lock_entries_found, 1);
+
+    let srv = cfg.environments[0]
+        .server
+        .as_ref()
+        .ok_or_else(|| io::Error::other("预期环境已填充非密 server 配置"))?;
+    assert_eq!(srv.host, "extract.example.invalid");
+    assert_eq!(srv.remote_script, "/opt/extract-app/deploy.sh");
+    assert_eq!(cfg.targets[0].dev_branch.as_deref(), Some("release/dev"));
+    assert!(cfg.targets[0].reusable_deploy_dir.is_some());
+    assert!(cfg.targets[0].use_build_cache);
+    assert!(!cfg.targets[0].package_as_zip);
+    assert_eq!(cfg.targets[1].dev_branch.as_deref(), Some("web/develop"));
+    assert!(cfg.targets[1].package_as_zip);
+    assert!(cfg.targets[1].forbid_symlinks);
+
+    let serialized =
+        serde_json::to_string(&cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    assert!(!serialized.contains(secret));
+    Ok(())
+}
+
+#[test]
+fn toolchain_env_merges_extra_paths_mise_and_resolves_executable() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let custom_bin = temp.path().join("custom-bin");
+    fs::create_dir_all(&custom_bin)?;
+    let tool = custom_bin.join("fake-gitspace-tool");
+    write_exec_script(&tool, "#!/bin/sh\necho ok\n")?;
+
+    let conf_bin = temp.path().join("conf-bin");
+    fs::create_dir_all(&conf_bin)?;
+    let conf_tool = conf_bin.join("fake-conf-tool");
+    write_exec_script(&conf_tool, "#!/bin/sh\necho conf\n")?;
+
+    let cfg = CicdToolchainConfig {
+        inherit_login_shell_env: false,
+        use_mise: false,
+        extra_path_dirs: vec![custom_bin.display().to_string()],
+        env_overrides: BTreeMap::from([("DEMO_TOOLCHAIN_FLAG".into(), "enabled".into())]),
+    };
+    let (path_val, env_map) = build_effective_toolchain_env(&cfg, &[conf_tool]);
+    let parts: Vec<&str> = path_val.split(':').collect();
+    assert_eq!(parts[0], custom_bin.display().to_string());
+    assert!(parts.contains(&conf_bin.display().to_string().as_str()));
+    assert_eq!(
+        env_map.get("DEMO_TOOLCHAIN_FLAG").map(String::as_str),
+        Some("enabled")
+    );
+    let resolved = resolve_executable_in_path("fake-gitspace-tool", &path_val);
+    assert_eq!(resolved, tool.display().to_string());
+    assert_eq!(
+        resolve_executable_in_path("nonexistent-gitspace-tool-xyz", &path_val),
+        "nonexistent-gitspace-tool-xyz"
+    );
     Ok(())
 }
