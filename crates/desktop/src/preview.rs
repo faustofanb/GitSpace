@@ -1,5 +1,6 @@
 //! 工作区会话实体。每个已打开的工作区拥有独立的视图状态、异步任务通道、缓存和受限登记句柄。
 
+mod bg_jobs;
 mod cache;
 mod documents;
 mod git;
@@ -309,8 +310,12 @@ pub(super) struct WorkspacePreview {
     ops_panes: Entity<ResizableState>,
     mcp: Option<mcp::Panel>,
     mcp_panes: Entity<ResizableState>,
+    git_term_split: Entity<ResizableState>,
     servers: Vec<gitspace_workspace::mcp::Server>,
     console: ops::services::Console,
+    bg_runs: Vec<bg_jobs::BackgroundRun>,
+    next_bg_run_id: u64,
+    pending_bg_run: Option<u64>,
     verification: Option<LocalWorkspace>,
     desk: Option<documents::Desk>,
     git: Option<git::GitPage>,
@@ -432,6 +437,7 @@ impl WorkspacePreview {
         let focus = cx.focus_handle();
         let ops_panes = cx.new(|_| ResizableState::default());
         let mcp_panes = cx.new(|_| ResizableState::default());
+        let git_term_split = cx.new(|_| ResizableState::default());
         let mut view = Self {
             registry: Ok(registry),
             global_catalog: catalog,
@@ -457,8 +463,12 @@ impl WorkspacePreview {
             ops_panes,
             mcp: None,
             mcp_panes,
+            git_term_split,
             servers: vec![],
             console: Default::default(),
+            bg_runs: vec![],
+            next_bg_run_id: 1,
+            pending_bg_run: None,
             verification: None,
             desk: None,
             git: None,
@@ -496,6 +506,7 @@ impl WorkspacePreview {
         let focus = cx.focus_handle();
         let ops_panes = cx.new(|_| ResizableState::default());
         let mcp_panes = cx.new(|_| ResizableState::default());
+        let git_term_split = cx.new(|_| ResizableState::default());
         let mut view = Self {
             registry: Ok(registry),
             global_catalog: catalog.clone(),
@@ -520,8 +531,12 @@ impl WorkspacePreview {
             ops_panes,
             mcp: None,
             mcp_panes,
+            git_term_split,
             servers: vec![],
             console: Default::default(),
+            bg_runs: vec![],
+            next_bg_run_id: 1,
+            pending_bg_run: None,
             verification: None,
             desk: None,
             git: None,
@@ -656,7 +671,8 @@ impl WorkspacePreview {
                     .count()
             })
             .unwrap_or(0);
-        let owned_services = self.ops.as_ref().map(|o| o.owned_count()).unwrap_or(0);
+        let owned_services =
+            self.ops.as_ref().map(|o| o.owned_count()).unwrap_or(0) + self.running_bg_count();
         CloseGuards {
             writing: self.tasks.write_label(),
             running_job: self.ops.as_ref().is_some_and(|o| o.running.is_some()),
@@ -1761,6 +1777,7 @@ impl Render for WorkspacePreview {
                 self.status(),
                 loading,
                 self.error.is_some(),
+                self.render_bg_status_pill(cx),
                 hints,
                 cx,
             ))

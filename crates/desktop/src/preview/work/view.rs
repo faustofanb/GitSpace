@@ -556,8 +556,250 @@ impl WorkspacePreview {
         card
     }
 
+    /// 渲染侧栏紧凑版「关联工作树」卡片（两行布局，避免在 300px 侧栏内挤压按钮）。
+    fn render_linked_worktrees_sidebar(&self, links: &[WorktreeLink], cx: &Context<Self>) -> Div {
+        let busy = self.busy();
+        let mut card = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(shell::section_header("关联工作树", Some(links.len()), cx));
+        for (idx, wt) in links.iter().enumerate() {
+            let co_git = wt.checkout.clone();
+            let repo_ops = wt.repo.clone();
+            let path_ops = wt.path.clone();
+            let path_term = wt.path.clone();
+            let repo_term = wt.repo.clone();
+            let br_term = wt.branch.clone();
+            let br_tip = wt.branch.clone();
+            card = card.child(
+                v_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .gap_1p5()
+                    .when(idx > 0, |r| {
+                        r.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .items_center()
+                            .child(shell::badge(wt.repo.clone(), shell::Tone::Primary, cx))
+                            .child(
+                                div()
+                                    .id(("wt-side-br", idx))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .tooltip(move |w, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(br_tip.clone())
+                                            .build(w, cx)
+                                    })
+                                    .child(wt.branch.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(("wt-side-git", idx))
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(busy)
+                                    .icon(shell::icon("git-branch").size(px(12.)))
+                                    .label("Git")
+                                    .tooltip("在 Git 视图打开该工作树")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_git(
+                                            crate::preview::git::Query::new(co_git.clone()),
+                                            w,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(
+                                Button::new(("wt-side-ops", idx))
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(busy)
+                                    .icon(shell::icon("cpu").size(px(12.)))
+                                    .label("运维")
+                                    .tooltip("在运维视图切换至该仓库与工作树执行命令")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_ops_for_checkout(
+                                            repo_ops.clone(),
+                                            path_ops.clone(),
+                                            w,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(
+                                Button::new(("wt-side-term", idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("square-terminal").size(px(12.)))
+                                    .label("终端")
+                                    .tooltip("在外部默认终端打开该工作树目录")
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.open_path_in_external(
+                                            path_term.clone(),
+                                            &repo_term,
+                                            Some(&br_term),
+                                            None,
+                                            true,
+                                            cx,
+                                        )
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        card
+    }
+
+    /// 渲染「会话目录文档」卡片（右侧栏使用紧凑铺满宽度，窄屏回退到正文上方）。
+    fn render_session_docs_card(
+        &self,
+        b: &Board,
+        page: &Page,
+        compact_sidebar: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let doc = &page.document;
+        let req_dir = page.path.parent().map(Path::to_path_buf)?;
+        let session_docs = b.library().requirement_docs(&doc.key.id);
+        let req_id_md = doc.key.id.clone();
+        let req_dir_md = req_dir.clone();
+        let req_id_sql = doc.key.id.clone();
+        let req_dir_sql = req_dir;
+        let id_prefix = if compact_sidebar { "side" } else { "work" };
+        let mut card = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .when(!compact_sidebar, |el| el.max_w(px(760.)))
+            .gap_1p5()
+            .p_2p5()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(if compact_sidebar {
+                cx.theme().background
+            } else {
+                cx.theme().muted.opacity(0.22)
+            })
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(shell::icon("folder-open").size(px(13.)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child("会话目录文档"),
+                            )
+                            .child(shell::count_badge(session_docs.len(), cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!("{id_prefix}-add-subdoc")))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("file-plus").size(px(12.)))
+                                    .label("+ 子文档")
+                                    .disabled(self.busy())
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_new_session_doc_from_work(
+                                            crate::preview::documents::EditorMode::Markdown,
+                                            req_id_md.clone(),
+                                            req_dir_md.clone(),
+                                            "md",
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("{id_prefix}-add-script")))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("file-code").size(px(12.)))
+                                    .label("+ 脚本")
+                                    .disabled(self.busy())
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_new_session_doc_from_work(
+                                            crate::preview::documents::EditorMode::Script,
+                                            req_id_sql.clone(),
+                                            req_dir_sql.clone(),
+                                            "sql",
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            );
+        if !session_docs.is_empty() {
+            let mut list = h_flex().flex_wrap().gap_1p5();
+            for (idx, sub_page) in session_docs.iter().enumerate() {
+                let open_id = sub_page.document.key.id.clone();
+                let fname = sub_page
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&sub_page.document.title)
+                    .to_owned();
+                let badge = if sub_page.document.format.is_markdown() {
+                    if sub_page.document.kind == Kind::Requirement {
+                        "主".to_owned()
+                    } else {
+                        "MD".to_owned()
+                    }
+                } else {
+                    sub_page.document.format.badge_label()
+                };
+                let is_primary = open_id == doc.key.id;
+                list = list.child(
+                    Button::new(SharedString::from(format!("{id_prefix}-session-doc-{idx}")))
+                        .xsmall()
+                        .outline()
+                        .when(is_primary, |btn| btn.primary())
+                        .icon(shell::icon(shell::file_icon(&sub_page.path)).size(px(12.)))
+                        .label(format!("[{badge}] {fname}"))
+                        .disabled(self.busy())
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.open_document_by_id(open_id.clone(), w, cx);
+                        })),
+                );
+            }
+            card = card.child(list);
+        }
+        Some(card)
+    }
+
     /// 只读声明须先核对凭据，不能单凭 YAML 已写 done 显示业务完成。
-    fn work_reader(&self, b: &Board, cx: &Context<Self>) -> Div {
+    fn work_reader(&self, b: &Board, docked: bool, cx: &Context<Self>) -> Div {
         let panel = shell::pane(cx);
         let mut bar = shell::toolbar(cx);
         let mut body = v_flex()
@@ -955,124 +1197,17 @@ impl WorkspacePreview {
                         .child("声明与证据不符 · 请核对主记录及确认收据"),
                 );
             }
-            if let Some(req) = b.data.worktree_reqs.get(&doc.key.id)
-                && !req.worktrees.is_empty()
-            {
-                body = body.child(self.render_linked_worktrees(&req.worktrees, cx));
-            }
-            let session_docs = b.library().requirement_docs(&doc.key.id);
-            let req_dir_opt = page.path.parent().map(Path::to_path_buf);
-            if let Some(req_dir) = req_dir_opt {
-                let req_id_md = doc.key.id.clone();
-                let req_dir_md = req_dir.clone();
-                let req_id_sql = doc.key.id.clone();
-                let req_dir_sql = req_dir.clone();
-                let mut card = v_flex()
-                    .w_full()
-                    .max_w(px(760.))
-                    .gap_1p5()
-                    .p_2p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().muted.opacity(0.22))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(shell::icon("folder-open").size(px(13.)))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("会话目录文档"),
-                                    )
-                                    .child(shell::count_badge(session_docs.len(), cx)),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("work-add-subdoc")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(shell::icon("file-plus").size(px(12.)))
-                                            .label("+ 子文档")
-                                            .disabled(self.busy())
-                                            .on_click(cx.listener(move |v, _, w, cx| {
-                                                v.open_new_session_doc_from_work(
-                                                    crate::preview::documents::EditorMode::Markdown,
-                                                    req_id_md.clone(),
-                                                    req_dir_md.clone(),
-                                                    "md",
-                                                    w,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("work-add-script")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(shell::icon("file-code").size(px(12.)))
-                                            .label("+ 脚本")
-                                            .disabled(self.busy())
-                                            .on_click(cx.listener(move |v, _, w, cx| {
-                                                v.open_new_session_doc_from_work(
-                                                    crate::preview::documents::EditorMode::Script,
-                                                    req_id_sql.clone(),
-                                                    req_dir_sql.clone(),
-                                                    "sql",
-                                                    w,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            ),
-                    );
-                if !session_docs.is_empty() {
-                    let mut list = h_flex().flex_wrap().gap_1p5();
-                    for (idx, sub_page) in session_docs.iter().enumerate() {
-                        let open_id = sub_page.document.key.id.clone();
-                        let fname = sub_page
-                            .path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(&sub_page.document.title)
-                            .to_owned();
-                        let badge = if sub_page.document.format.is_markdown() {
-                            if sub_page.document.kind == Kind::Requirement {
-                                "主".to_owned()
-                            } else {
-                                "MD".to_owned()
-                            }
-                        } else {
-                            sub_page.document.format.badge_label()
-                        };
-                        let is_primary = open_id == doc.key.id;
-                        list = list.child(
-                            Button::new(("work-session-doc", idx))
-                                .xsmall()
-                                .outline()
-                                .when(is_primary, |btn| btn.primary())
-                                .icon(shell::icon(shell::file_icon(&sub_page.path)).size(px(12.)))
-                                .label(format!("[{badge}] {fname}"))
-                                .disabled(self.busy())
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.open_document_by_id(open_id.clone(), w, cx);
-                                })),
-                        );
-                    }
-                    card = card.child(list);
+            if !docked {
+                if let Some(req) = b.data.worktree_reqs.get(&doc.key.id)
+                    && !req.worktrees.is_empty()
+                {
+                    body = body.child(self.render_linked_worktrees(&req.worktrees, cx));
                 }
-                body = body.child(card);
+                if let Some(card) = self.render_session_docs_card(b, page, false, cx) {
+                    body = body.child(card);
+                }
+                body = body.child(self.relations(b, page, cx));
             }
-            body = body.child(self.relations(b, page, cx));
             let owner_md = cx.weak_entity();
             let from_id_md = doc.key.id.clone();
             let link_handler: crate::preview::documents::LinkHandler =
@@ -1086,9 +1221,10 @@ impl WorkspacePreview {
                 div()
                     .w_full()
                     .max_w(px(760.))
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .pt_3()
+                    .when(!docked, |el| {
+                        el.border_t_1().border_color(cx.theme().border).pt_3()
+                    })
+                    .when(docked, |el| el.pt_1())
                     .child(crate::preview::documents::render_markdown_interactive(
                         &format!("work-md-{}", doc.key.id),
                         page.body(),
@@ -1308,7 +1444,7 @@ impl WorkspacePreview {
         } else if let Some(form) = &b.form {
             self.work_editor(form, cx)
         } else {
-            self.work_reader(b, cx)
+            self.work_reader(b, docked, cx)
         };
         let mut group = h_resizable("work-columns")
             .with_state(&b.panes)
@@ -1325,11 +1461,53 @@ impl WorkspacePreview {
                     .child(center),
             );
         if docked {
-            let mut details = v_flex()
-                .id("work-details")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
+            let mut details_inner = v_flex().w_full().p_2p5().gap_2p5();
+            // 顶部功能区：关联工作树、会话目录文档、关联需求
+            if let Some(page) = b.page() {
+                if let Some(req) = b.data.worktree_reqs.get(&page.document.key.id)
+                    && !req.worktrees.is_empty()
+                {
+                    details_inner = details_inner
+                        .child(self.render_linked_worktrees_sidebar(&req.worktrees, cx));
+                }
+                if let Some(session_card) = self.render_session_docs_card(b, page, true, cx) {
+                    details_inner = details_inner.child(session_card);
+                }
+                let active_id = &page.document.key.id;
+                let rel_count = b
+                    .data
+                    .shelf
+                    .library
+                    .edges
+                    .iter()
+                    .filter(|e| &e.from == active_id || &e.to == active_id)
+                    .count();
+                let rel_card = v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(shell::section_header(
+                        "关联需求",
+                        (rel_count > 0).then_some(rel_count),
+                        cx,
+                    ))
+                    .child(div().w_full().p_2().child(self.relations(b, page, cx)));
+                details_inner = details_inner.child(rel_card);
+            }
+
+            let mut meta_card = v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .py_1()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .overflow_hidden()
                 .child(shell::field(
                     0,
                     "文档根",
@@ -1337,7 +1515,7 @@ impl WorkspacePreview {
                     cx,
                 ));
             if let Some(page) = b.page() {
-                details = details
+                meta_card = meta_card
                     .child(shell::field(1, "需求 ID", page.document.key.id.clone(), cx))
                     .child(shell::field(
                         2,
@@ -1352,7 +1530,8 @@ impl WorkspacePreview {
                     if links.is_empty() {
                         continue;
                     }
-                    details = details.child(shell::section_header(title, Some(links.len()), cx));
+                    meta_card =
+                        meta_card.child(shell::section_header(title, Some(links.len()), cx));
                     for target_id in links {
                         let Some(target) = lib.pages.get(&target_id) else {
                             continue;
@@ -1380,7 +1559,7 @@ impl WorkspacePreview {
                         } else {
                             "arrow-up-right"
                         };
-                        details = details.child(
+                        meta_card = meta_card.child(
                             shell::row(row_el_id, false, false, cx)
                                 .flex_shrink_0()
                                 .gap_1p5()
@@ -1418,7 +1597,7 @@ impl WorkspacePreview {
                 }
             }
             if let Some(profile) = &self.session.profile {
-                details = details
+                meta_card = meta_card
                     .child(shell::field(
                         4,
                         "客户目录",
@@ -1427,13 +1606,15 @@ impl WorkspacePreview {
                     ))
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .px_3()
                             .py_2()
                             .items_center()
                             .justify_between()
                             .gap_2()
+                            .border_t_1()
                             .border_b_1()
-                            .border_color(cx.theme().border)
+                            .border_color(cx.theme().border.opacity(0.6))
                             .child(
                                 div()
                                     .text_xs()
@@ -1450,7 +1631,7 @@ impl WorkspacePreview {
                             ),
                     );
                 for (i, row) in profile.repositories.iter().enumerate() {
-                    details = details.child(shell::field(
+                    meta_card = meta_card.child(shell::field(
                         6 + i,
                         "已登记仓",
                         self.repo_display_name(&row.relative_path),
@@ -1458,14 +1639,22 @@ impl WorkspacePreview {
                     ));
                 }
             }
+            details_inner = details_inner.child(meta_card);
+            let details = div()
+                .id("work-details")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(details_inner);
             group = group.child(
                 resizable_panel()
-                    .size(px(268.))
+                    .size(px(316.))
                     .flex_grow_0()
-                    .size_range(px(210.)..px(460.))
+                    .size_range(px(250.)..px(500.))
                     .child(
                         shell::pane(cx)
-                            .child(shell::toolbar(cx).child(shell::title("详情")))
+                            .child(shell::toolbar(cx).child(shell::title("工作与详情")))
                             .child(details),
                     ),
             );
