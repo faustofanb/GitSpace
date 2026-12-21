@@ -7,8 +7,8 @@ use crate::{
     LocalRegistry, LocalWorkspace, VaultStatus,
     registry::documents::LocalVault,
     repo_ops::{
-        RepoCommand, assemble_repo_commands, normalize_repo_command_spec,
-        run_repo_command_blocking, upsert_repo_command_policy,
+        CommandOrigin, RepoCommand, apply_command_origins, assemble_repo_commands,
+        normalize_repo_command_spec, run_repo_command_blocking, upsert_repo_command_policy,
     },
 };
 use gitspace_application::{
@@ -19,12 +19,13 @@ use gitspace_application::{
     },
     mcp::workspace::{WorkspaceHandler, WorkspaceSession},
     policy::{PolicyStore, Source},
+    work::{Action as WorkAction, Proposal, TaskInput},
 };
 use gitspace_domain::{
     CheckoutIdentity, Head, WorkspaceKey,
     discovery::{Evidence, Layer, Override},
     documents::{
-        Changes, DocFormat, DocKey, Draft, EXTRA_PREFIX, Kind, Layout, is_extra_path,
+        Changes, DocFormat, DocKey, Draft, EXTRA_PREFIX, Kind, Layout, Workflow, is_extra_path,
         is_project_path, is_sensitive_doc_name, parse_numeric_prefix, strip_project_prefix,
         valid_extension,
     },
@@ -538,6 +539,123 @@ impl WorkspaceMcpHandler<'_> {
             "layout": layout,
             "effective_script_extensions": exts,
         }))
+    }
+
+    /// 为已有未立项需求提交跨仓研发立项草案（仅写入 `work-drafts.json`，不自动签发审批回执）。
+    fn tool_requirement_plan_draft(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let raw_repos: Vec<String> = args
+            .get("repos")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "参数 repos 必须是字符串数组".to_owned())?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let workflow = match opt_str(args, "workflow")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("development")
+        {
+            "development" => Workflow::Development,
+            "investigation" => Workflow::Investigation,
+            other => {
+                return Err(format!(
+                    "不支持的 workflow：{other}（仅允许 development / investigation）"
+                ));
+            }
+        };
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, library) = self.open_vault_and_library(&entry)?;
+            let profile = self.read_profile(&entry)?;
+            let page = library
+                .pages
+                .get(req_id)
+                .ok_or_else(|| format!("未找到需求：{req_id}"))?;
+            let mut draft = Proposal::from_page(page).map_err(|e| e.to_string())?;
+            if draft.action != WorkAction::Adopt {
+                return Err(format!("需求 {req_id} 已立项或不可提交立项草案"));
+            }
+            draft.workflow = workflow;
+            draft.tasks.clear();
+            let mut repos_out = Vec::with_capacity(raw_repos.len());
+            for raw in &raw_repos {
+                let (repo_query, desc) = if let Some((l, r)) = raw.split_once(':') {
+                    (l.trim(), r.trim())
+                } else if let Some((l, r)) = raw.split_once('：') {
+                    (l.trim(), r.trim())
+                } else {
+                    (raw.trim(), "")
+                };
+                if repo_query.is_empty() {
+                    return Err(format!("无效的分工条目：{raw}"));
+                }
+                let co = pick_repo(&profile.repositories, Some(repo_query))?;
+                let repo_rel = co.relative_path.display().to_string();
+                if draft.tasks.contains_key(&repo_rel) {
+                    return Err(format!("分工仓重复：{repo_rel}"));
+                }
+                let mut task = TaskInput::for_checkout(co)
+                    .map_err(|e| format!("构造仓库身份失败 · {e}"))?;
+                task.item = if desc.is_empty() {
+                    format!("{} · {repo_rel} 实现", page.document.title)
+                } else {
+                    desc.to_owned()
+                };
+                repos_out.push(json!({
+                    "repo": repo_rel,
+                    "item": task.item,
+                }));
+                draft.tasks.insert(repo_rel, task);
+            }
+            if workflow == Workflow::Development && draft.tasks.is_empty() {
+                return Err("研发立项草案至少需指定一个已登记仓库".into());
+            }
+            let mut book = vault
+                .notebook()
+                .map_err(|e| format!("读取立项草稿本失败 · {e}"))?;
+            let existing_token = book
+                .drafts
+                .values()
+                .find(|d| d.action == WorkAction::Adopt && d.id == req_id)
+                .map(|d| d.token);
+            let action_label = if let Some(tok) = existing_token {
+                draft.token = tok;
+                "updated"
+            } else {
+                "created"
+            };
+            let draft_token = draft.token;
+            book.drafts.insert(draft_token, draft);
+            vault
+                .save_notebook(book)
+                .map_err(|e| format!("保存立项草案失败 · {e}"))?;
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "req_id": req_id,
+                "draft_token": draft_token.to_string(),
+                "action": action_label,
+                "workflow": match workflow {
+                    Workflow::Development => "development",
+                    Workflow::Investigation => "investigation",
+                },
+                "repos": repos_out,
+                "status": "draft_pending_human_confirmation",
+                "next_step": "请在 GitSpace 桌面端「需求」页核对「审核立项草案」并点击确认立项，随后即可进入受管任务树流程。",
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_plan_draft",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
     }
 
     fn tool_requirement_doc_list(&self, args: &Value) -> Result<Value, String> {
@@ -1488,7 +1606,9 @@ impl WorkspaceMcpHandler<'_> {
                 })
                 .collect();
             let root = entry.root.path.join(&co.relative_path);
-            let (commands, detected) = assemble_repo_commands(&root, &rel, &policy);
+            let (mut commands, detected) = assemble_repo_commands(&root, &rel, &policy);
+            let origins = self.db.load_command_origins(entry.key).unwrap_or_default();
+            apply_command_origins(&mut commands, &rel, &origins);
             let cmds_json: Vec<Value> = commands.iter().map(repo_command_json).collect();
             repos_out.push(json!({
                 "repo": rel,
@@ -1547,10 +1667,19 @@ impl WorkspaceMcpHandler<'_> {
                 Some(Override::Set(values)),
             )
             .map_err(|e| format!("写入策略草稿失败 · {e}"))?;
+            let scope_key = if is_repo_scope { &repo_rel } else { "" };
+            let _ = self.db.set_command_origin(
+                entry.key,
+                scope_key,
+                &policy_key,
+                Some(CommandOrigin::Ai),
+            );
             let command = if is_repo_scope {
                 let policy = self.load_ops_policy(&entry);
                 let root = entry.root.path.join(&repo_rel);
-                let (commands, _) = assemble_repo_commands(&root, &repo_rel, &policy);
+                let (mut commands, _) = assemble_repo_commands(&root, &repo_rel, &policy);
+                let origins = self.db.load_command_origins(entry.key).unwrap_or_default();
+                apply_command_origins(&mut commands, &repo_rel, &origins);
                 commands
                     .iter()
                     .find(|c| c.key == policy_key)
@@ -1646,6 +1775,12 @@ impl WorkspaceMcpHandler<'_> {
                 value,
             )
             .map_err(|e| format!("更新策略草稿失败 · {e}"))?;
+            if action == "reset" {
+                let scope_key = if is_repo_scope { &repo_rel } else { "" };
+                let _ = self
+                    .db
+                    .set_command_origin(entry.key, scope_key, &policy_key, None);
+            }
             let changed = if action == "reset" { existed } else { true };
             Ok(json!({
                 "workspace": entry.key.0.to_string(),
@@ -1685,7 +1820,9 @@ impl WorkspaceMcpHandler<'_> {
                 opt_str(args, "worktree_path"),
             )?;
             let policy = self.load_ops_policy(&entry);
-            let (commands, _) = assemble_repo_commands(&target_dir, &repo_rel, &policy);
+            let (mut commands, _) = assemble_repo_commands(&target_dir, &repo_rel, &policy);
+            let origins = self.db.load_command_origins(entry.key).unwrap_or_default();
+            apply_command_origins(&mut commands, &repo_rel, &origins);
             let cmd = if let Some(exact) = commands.iter().find(|c| c.key == raw_key) {
                 exact
             } else {
@@ -1822,6 +1959,7 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "requirement_get" => self.tool_requirement_get(args),
             "requirement_create" => self.tool_requirement_create(client, args),
             "requirement_set_state" => self.tool_requirement_set_state(client, args),
+            "requirement_plan_draft" => self.tool_requirement_plan_draft(client, args),
             "doc_config_get" => self.tool_doc_config_get(args),
             "requirement_doc_list" => self.tool_requirement_doc_list(args),
             "requirement_doc_upsert" => self.tool_requirement_doc_upsert(client, args),
@@ -1847,6 +1985,7 @@ fn repo_command_json(cmd: &RepoCommand) -> Value {
         "kind": cmd.kind_key,
         "args": cmd.args,
         "source": cmd.source,
+        "origin": cmd.origin,
         "disabled": cmd.disabled,
         "repo_override": cmd.repo_override,
         "ws_override": cmd.ws_override,
@@ -2327,7 +2466,7 @@ mod tests {
         assert_eq!(replies.len(), 18);
         assert_eq!(
             replies[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(19)
+            Some(20)
         );
 
         let ws_list = call_payload(&replies[2]).map_err(io::Error::other)?;
@@ -2842,6 +2981,93 @@ mod tests {
         let sql_raw = fs::read_to_string(&sql_disk)?;
         assert!(sql_raw.starts_with("-- 关联"));
         assert!(!sql_raw.contains("schema_version"));
+        Ok(())
+    }
+
+    /// 验证 `requirement_plan_draft` 仅写入待人工确认草案、支持幂等更新且绝不自批 `vault.approved`。
+    #[test]
+    fn mcp_requirement_plan_draft_persists_without_self_approval() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let db = LocalRegistry::at(root.join("registry"));
+        let ws = root.join("ws");
+        let backend = ws.join("backend");
+        let web = ws.join("web");
+        fs::create_dir_all(&backend)?;
+        fs::create_dir_all(&web)?;
+        for repo in [&backend, &web] {
+            let status = std::process::Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(repo)
+                .status()?;
+            assert!(status.success());
+        }
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: crate::identity(&ws)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = gitspace_application::Registration {
+            workspace: entry.clone(),
+            repositories: vec![
+                CheckoutIdentity {
+                    repo: gitspace_domain::RepoKey {
+                        workspace: ws_key,
+                        common: crate::identity(&backend.join(".git"))?,
+                    },
+                    git_dir: backend.join(".git"),
+                    relative_path: "backend".into(),
+                },
+                CheckoutIdentity {
+                    repo: gitspace_domain::RepoKey {
+                        workspace: ws_key,
+                        common: crate::identity(&web.join(".git"))?,
+                    },
+                    git_dir: web.join(".git"),
+                    relative_path: "web".into(),
+                },
+            ],
+        };
+        let catalog = gitspace_application::Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        db.publish(&gitspace_application::Catalog::default(), &catalog, Some(&profile))?;
+        let plan = match db.inspect_vault(&entry)? {
+            VaultStatus::Proposed(p) => p,
+            VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
+        };
+        let vault = db.enable_vault(plan)?;
+
+        let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"跨仓立项测试","slug":"立项测试","state":"active","body":"跨仓诉求"}}});
+        let first_lines = send(&db, &[init_msg.clone(), create_req])?;
+        let created = call_payload(&first_lines[1]).map_err(io::Error::other)?;
+        let req_id = created["id"].as_str().unwrap_or("").to_owned();
+        assert!(!req_id.is_empty());
+
+        let d1_msg = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["backend: 新增接口","web: 对接页面"]}}});
+        let d2_msg = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["backend: 补充单测"]}}});
+        let d_bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["nonexistent: bad"]}}});
+        let lines2 = send(&db, &[init_msg, d1_msg, d2_msg, d_bad])?;
+        let r1 = call_payload(&lines2[1]).map_err(io::Error::other)?;
+        assert_eq!(r1["action"], "created");
+        assert_eq!(r1["status"], "draft_pending_human_confirmation");
+        assert_eq!(r1["repos"].as_array().map(Vec::len), Some(2));
+        let r2 = call_payload(&lines2[2]).map_err(io::Error::other)?;
+        assert_eq!(r2["action"], "updated");
+        assert_eq!(r2["draft_token"], r1["draft_token"]);
+        assert_eq!(r2["repos"].as_array().map(Vec::len), Some(1));
+        assert!(call_payload(&lines2[3]).is_err());
+
+        // 绝不签发审批收据或篡改原文为已立项
+        let book = vault.notebook()?;
+        assert_eq!(book.drafts.len(), 1);
+        let shelf = vault.refresh(None, false)?;
+        let page = &shelf.library.pages[&req_id];
+        assert!(page.document.project.is_none());
+        assert!(!gitspace_application::work::WorkStore::approved(&vault, page)?);
         Ok(())
     }
 }

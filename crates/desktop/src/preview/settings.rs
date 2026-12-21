@@ -140,6 +140,8 @@ struct FormInputs {
     ai_api_key_env: Entity<InputState>,
     ai_api_key_raw: Entity<InputState>,
     ai_commit_prompt: Entity<TextareaState>,
+    ui_font: Entity<InputState>,
+    code_font: Entity<InputState>,
 }
 
 impl FormInputs {
@@ -202,6 +204,8 @@ impl FormInputs {
                     .rows(5)
                     .default_value(gitspace_workspace::default_commit_prompt())
             }),
+            ui_font: cx.new(|cx| InputState::new(w, cx).placeholder("留空使用系统默认字体")),
+            code_font: cx.new(|cx| InputState::new(w, cx).placeholder("留空使用默认等宽字体 Menlo")),
         }
     }
 
@@ -262,6 +266,8 @@ pub(super) struct SettingsPage {
     docs: DocSettingsDraft,
     external_apps: gitspace_workspace::ExternalAppsConfig,
     ai_agents: gitspace_workspace::AiAgentsConfig,
+    appearance: gitspace_workspace::AppearanceConfig,
+    installed_fonts: Arc<Vec<String>>,
     ai_api_kind: gitspace_workspace::AiAgentKind,
     ai_testing: bool,
     preview: Option<PolicyPlan>,
@@ -713,6 +719,22 @@ impl WorkspacePreview {
             let policy_editor = cx.new(|cx| EditorState::new(w, cx).line_number(true));
             let documents_editor = cx.new(|cx| EditorState::new(w, cx).line_number(true));
             let inputs = FormInputs::new(w, cx);
+            let appearance = self
+                .workspace_db()
+                .ok()
+                .and_then(|db| db.load_appearance().ok())
+                .unwrap_or_default();
+            let ui_init = appearance.ui_font_family.clone();
+            let code_init = appearance.code_font_family.clone();
+            inputs
+                .ui_font
+                .update(cx, |s, cx| s.set_value(ui_init, w, cx));
+            inputs
+                .code_font
+                .update(cx, |s, cx| s.set_value(code_init, w, cx));
+            let mut installed_fonts = cx.text_system().all_font_names();
+            installed_fonts.sort_unstable();
+            installed_fonts.dedup();
             self.settings = Some(SettingsPage {
                 section,
                 panes,
@@ -733,6 +755,8 @@ impl WorkspacePreview {
                     .ok()
                     .and_then(|db| db.load_ai_agents().ok())
                     .unwrap_or_default(),
+                appearance,
+                installed_fonts: Arc::new(installed_fonts),
                 ai_api_kind: gitspace_workspace::AiAgentKind::OpenAiCompat,
                 ai_testing: false,
                 preview: None,
@@ -1778,12 +1802,62 @@ impl WorkspacePreview {
             .child(foot)
     }
 
-    /// 通用与外观设置（原生 Switch + 分段控件 + 分组白底卡片）。
+    /// 持久化并即时应用全局外观字体与字号配置。
+    fn save_and_apply_appearance(
+        &mut self,
+        next: gitspace_workspace::AppearanceConfig,
+        sync_inputs: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = next.normalized();
+        if let Ok(db) = self.workspace_db()
+            && let Err(e) = db.save_appearance(&clean)
+        {
+            self.error = Some(format!("保存字体配置失败 · {e}"));
+            cx.notify();
+            return;
+        }
+        if let Some(page) = &mut self.settings {
+            page.appearance = clean.clone();
+            if sync_inputs {
+                let ui = clean.ui_font_family.clone();
+                let code = clean.code_font_family.clone();
+                page.inputs
+                    .ui_font
+                    .update(cx, |s, cx| s.set_value(ui, w, cx));
+                page.inputs
+                    .code_font
+                    .update(cx, |s, cx| s.set_value(code, w, cx));
+            }
+        }
+        self.error = None;
+        self.receipt = Some(format!(
+            "已更新字体 · 页面 {}px / 代码 {}px",
+            clean.ui_font_size, clean.code_font_size
+        ));
+        Self::apply_appearance(&clean, Some(w), cx);
+        cx.notify();
+    }
+
+    /// 通用与外观设置（原生 Switch + 分段控件 + 分组白底卡片 + 字体与字号定制）。
     fn settings_appearance(&self, cx: &Context<Self>) -> Stateful<Div> {
         let dark = cx.theme().is_dark();
         let cur_view = self.ui_state.default_view.clone();
         let cur_mb = self.ui_state.cache_budget_mb;
         let cur_c = self.ui_state.read_concurrency;
+        let app_cfg = self
+            .settings
+            .as_ref()
+            .map(|s| s.appearance.clone())
+            .unwrap_or_default();
+        let installed_fonts = self
+            .settings
+            .as_ref()
+            .map(|s| s.installed_fonts.clone())
+            .unwrap_or_default();
+        let ui_font_input = self.settings.as_ref().map(|s| s.inputs.ui_font.clone());
+        let code_font_input = self.settings.as_ref().map(|s| s.inputs.code_font.clone());
 
         let theme_card = card("外观", None, None, cx)
             .child(card_row(
@@ -1795,7 +1869,8 @@ impl WorkspacePreview {
                             .child(shell::icon("sun").size(px(13.)))
                             .child("浅色")
                             .on_click(cx.listener(|_, _, w, cx| {
-                                Theme::change(ThemeMode::Light, Some(w), cx)
+                                Theme::change(ThemeMode::Light, Some(w), cx);
+                                Self::reapply_persisted_appearance(Some(w), cx);
                             })),
                     )
                     .child(
@@ -1803,7 +1878,8 @@ impl WorkspacePreview {
                             .child(shell::icon("moon").size(px(13.)))
                             .child("深色")
                             .on_click(cx.listener(|_, _, w, cx| {
-                                Theme::change(ThemeMode::Dark, Some(w), cx)
+                                Theme::change(ThemeMode::Dark, Some(w), cx);
+                                Self::reapply_persisted_appearance(Some(w), cx);
                             })),
                     ),
                 false,
@@ -1901,9 +1977,459 @@ impl WorkspacePreview {
             cx,
         ));
 
+        let ui_font_cur = if app_cfg.ui_font_family.is_empty() {
+            "系统默认".to_owned()
+        } else {
+            app_cfg.ui_font_family.clone()
+        };
+        let code_font_cur = if app_cfg.code_font_family.is_empty() {
+            "Menlo（默认）".to_owned()
+        } else {
+            app_cfg.code_font_family.clone()
+        };
+        let ui_presets: Vec<&'static str> = ["PingFang SC", "Hiragino Sans GB", "SF Pro", "Helvetica Neue", "Noto Sans SC"]
+            .into_iter()
+            .filter(|name| installed_fonts.iter().any(|f| f.eq_ignore_ascii_case(name)))
+            .collect();
+        let code_presets: Vec<&'static str> = [
+            "JetBrains Mono",
+            "Fira Code",
+            "Cascadia Code",
+            "SF Mono",
+            "Menlo",
+            "Monaco",
+            "Hack",
+            "Source Code Pro",
+            "Maple Mono",
+            "Sarasa Mono SC",
+            "MesloLGS NF",
+        ]
+        .into_iter()
+        .filter(|name| installed_fonts.iter().any(|f| f.eq_ignore_ascii_case(name)))
+        .collect();
+        let owner_font = cx.weak_entity();
+        let cfg_ui_menu = app_cfg.clone();
+        let cfg_code_menu = app_cfg.clone();
+        let fonts_ui = installed_fonts.clone();
+        let fonts_code = installed_fonts;
+        let cfg_ui_apply = app_cfg.clone();
+        let cfg_code_apply = app_cfg.clone();
+        let ui_in_apply = ui_font_input.clone();
+        let code_in_apply = code_font_input.clone();
+        let ui_sz = app_cfg.ui_font_size;
+        let code_sz = app_cfg.code_font_size;
+        let cfg_ui_dec = app_cfg.clone();
+        let cfg_ui_inc = app_cfg.clone();
+        let cfg_code_dec = app_cfg.clone();
+        let cfg_code_inc = app_cfg.clone();
+
+        let font_card = card(
+            "字体与字号",
+            Some("全局应用于全部工作区：页面字体同步缩放界面层级，代码字体作用于差异、文件预览、文档代码与终端。"),
+            Some(
+                Button::new("font-reset-default")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("rotate-ccw").size(px(12.)))
+                    .label("恢复默认")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.save_and_apply_appearance(
+                            gitspace_workspace::AppearanceConfig::default(),
+                            true,
+                            w,
+                            cx,
+                        );
+                    }))
+                    .into_any_element(),
+            ),
+            cx,
+        )
+        .child(card_row(
+            "页面字体",
+            "支持下拉选择本机已安装字体，或在右侧输入自定义字体族名后点击应用。",
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .when_some(ui_font_input.clone(), |row, input| {
+                    row.child(div().w(px(180.)).child(Input::new(&input).xsmall()))
+                })
+                .child(
+                    Button::new("ui-font-apply")
+                        .xsmall()
+                        .outline()
+                        .label("应用")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if let Some(inp) = &ui_in_apply {
+                                let mut next = cfg_ui_apply.clone();
+                                next.ui_font_family = inp.read(cx).value().trim().to_owned();
+                                v.save_and_apply_appearance(next, true, w, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("ui-font-pick")
+                        .xsmall()
+                        .outline()
+                        .label(ui_font_cur)
+                        .child(shell::icon("chevron-down").size(px(12.)))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let o_def = owner_font.clone();
+                            let c_def = cfg_ui_menu.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("系统默认")
+                                    .checked(c_def.ui_font_family.is_empty())
+                                    .on_click(move |_, w, cx| {
+                                        let mut next = c_def.clone();
+                                        next.ui_font_family.clear();
+                                        let _ = o_def.update(cx, |v, cx| {
+                                            v.save_and_apply_appearance(next, true, w, cx);
+                                        });
+                                    }),
+                            );
+                            if !ui_presets.is_empty() {
+                                menu = menu.separator();
+                                for name in &ui_presets {
+                                    let o = owner_font.clone();
+                                    let c = cfg_ui_menu.clone();
+                                    let nm = (*name).to_owned();
+                                    let is_cur = c.ui_font_family.eq_ignore_ascii_case(&nm);
+                                    menu = menu.item(
+                                        PopupMenuItem::new(nm.clone())
+                                            .checked(is_cur)
+                                            .on_click(move |_, w, cx| {
+                                                let mut next = c.clone();
+                                                next.ui_font_family = nm.clone();
+                                                let _ = o.update(cx, |v, cx| {
+                                                    v.save_and_apply_appearance(next, true, w, cx);
+                                                });
+                                            }),
+                                    );
+                                }
+                            }
+                            if !fonts_ui.is_empty() {
+                                menu = menu.separator();
+                                for name in fonts_ui.iter() {
+                                    let o = owner_font.clone();
+                                    let c = cfg_ui_menu.clone();
+                                    let nm = name.clone();
+                                    let is_cur = c.ui_font_family.eq_ignore_ascii_case(&nm);
+                                    menu = menu.item(
+                                        PopupMenuItem::new(nm.clone())
+                                            .checked(is_cur)
+                                            .on_click(move |_, w, cx| {
+                                                let mut next = c.clone();
+                                                next.ui_font_family = nm.clone();
+                                                let _ = o.update(cx, |v, cx| {
+                                                    v.save_and_apply_appearance(next, true, w, cx);
+                                                });
+                                            }),
+                                    );
+                                }
+                            }
+                            menu.scrollable(true).max_h(px(340.))
+                        }),
+                ),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "页面字号",
+            "范围 11–18 px，调整后实时同步窗口文字与根 rem 比例。",
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("ui-size-dec")
+                                .xsmall()
+                                .outline()
+                                .icon(shell::icon("minus").size(px(12.)))
+                                .disabled(ui_sz <= 11)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    let mut next = cfg_ui_dec.clone();
+                                    next.ui_font_size = next.ui_font_size.saturating_sub(1).clamp(11, 18);
+                                    v.save_and_apply_appearance(next, false, w, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(46.))
+                                .text_center()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .child(format!("{ui_sz} px")),
+                        )
+                        .child(
+                            Button::new("ui-size-inc")
+                                .xsmall()
+                                .outline()
+                                .icon(shell::icon("plus").size(px(12.)))
+                                .disabled(ui_sz >= 18)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    let mut next = cfg_ui_inc.clone();
+                                    next.ui_font_size = next.ui_font_size.saturating_add(1).clamp(11, 18);
+                                    v.save_and_apply_appearance(next, false, w, cx);
+                                })),
+                        ),
+                )
+                .child({
+                    let mut seg = shell::segmented_wrap(cx);
+                    for sz in [12u16, 13, 14, 15, 16] {
+                        let c = app_cfg.clone();
+                        seg = seg.child(
+                            shell::segmented_item(
+                                SharedString::from(format!("ui-sz-{sz}")),
+                                ui_sz == sz,
+                                cx,
+                            )
+                            .child(format!("{sz}"))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                let mut next = c.clone();
+                                next.ui_font_size = sz;
+                                v.save_and_apply_appearance(next, false, w, cx);
+                            })),
+                        );
+                    }
+                    seg
+                }),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "代码字体",
+            "推荐编程等宽字体（如 JetBrains Mono、Fira Code、Menlo、SF Mono）。",
+            {
+                let owner_cf = cx.weak_entity();
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .when_some(code_font_input.clone(), |row, input| {
+                        row.child(div().w(px(180.)).child(Input::new(&input).xsmall()))
+                    })
+                    .child(
+                        Button::new("code-font-apply")
+                            .xsmall()
+                            .outline()
+                            .label("应用")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                if let Some(inp) = &code_in_apply {
+                                    let mut next = cfg_code_apply.clone();
+                                    next.code_font_family = inp.read(cx).value().trim().to_owned();
+                                    v.save_and_apply_appearance(next, true, w, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("code-font-pick")
+                            .xsmall()
+                            .outline()
+                            .label(code_font_cur)
+                            .child(shell::icon("chevron-down").size(px(12.)))
+                            .dropdown_menu(move |mut menu, _, _| {
+                                let o_def = owner_cf.clone();
+                                let c_def = cfg_code_menu.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new("系统默认 (Menlo)")
+                                        .checked(c_def.code_font_family.is_empty())
+                                        .on_click(move |_, w, cx| {
+                                            let mut next = c_def.clone();
+                                            next.code_font_family.clear();
+                                            let _ = o_def.update(cx, |v, cx| {
+                                                v.save_and_apply_appearance(next, true, w, cx);
+                                            });
+                                        }),
+                                );
+                                if !code_presets.is_empty() {
+                                    menu = menu.separator();
+                                    for name in &code_presets {
+                                        let o = owner_cf.clone();
+                                        let c = cfg_code_menu.clone();
+                                        let nm = (*name).to_owned();
+                                        let is_cur = c.code_font_family.eq_ignore_ascii_case(&nm);
+                                        menu = menu.item(
+                                            PopupMenuItem::new(nm.clone())
+                                                .checked(is_cur)
+                                                .on_click(move |_, w, cx| {
+                                                    let mut next = c.clone();
+                                                    next.code_font_family = nm.clone();
+                                                    let _ = o.update(cx, |v, cx| {
+                                                        v.save_and_apply_appearance(
+                                                            next, true, w, cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                }
+                                if !fonts_code.is_empty() {
+                                    menu = menu.separator();
+                                    for name in fonts_code.iter() {
+                                        let o = owner_cf.clone();
+                                        let c = cfg_code_menu.clone();
+                                        let nm = name.clone();
+                                        let is_cur = c.code_font_family.eq_ignore_ascii_case(&nm);
+                                        menu = menu.item(
+                                            PopupMenuItem::new(nm.clone())
+                                                .checked(is_cur)
+                                                .on_click(move |_, w, cx| {
+                                                    let mut next = c.clone();
+                                                    next.code_font_family = nm.clone();
+                                                    let _ = o.update(cx, |v, cx| {
+                                                        v.save_and_apply_appearance(
+                                                            next, true, w, cx,
+                                                        );
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                }
+                                menu.scrollable(true).max_h(px(340.))
+                            }),
+                    )
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "代码字号",
+            "范围 10–20 px，实时作用于差异视图、文件预览、文档代码与内置终端。",
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("code-size-dec")
+                                .xsmall()
+                                .outline()
+                                .icon(shell::icon("minus").size(px(12.)))
+                                .disabled(code_sz <= 10)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    let mut next = cfg_code_dec.clone();
+                                    next.code_font_size = next.code_font_size.saturating_sub(1).clamp(10, 20);
+                                    v.save_and_apply_appearance(next, false, w, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(46.))
+                                .text_center()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .child(format!("{code_sz} px")),
+                        )
+                        .child(
+                            Button::new("code-size-inc")
+                                .xsmall()
+                                .outline()
+                                .icon(shell::icon("plus").size(px(12.)))
+                                .disabled(code_sz >= 20)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    let mut next = cfg_code_inc.clone();
+                                    next.code_font_size = next.code_font_size.saturating_add(1).clamp(10, 20);
+                                    v.save_and_apply_appearance(next, false, w, cx);
+                                })),
+                        ),
+                )
+                .child({
+                    let mut seg = shell::segmented_wrap(cx);
+                    for sz in [11u16, 12, 13, 14, 15, 16] {
+                        let c = app_cfg.clone();
+                        seg = seg.child(
+                            shell::segmented_item(
+                                SharedString::from(format!("code-sz-{sz}")),
+                                code_sz == sz,
+                                cx,
+                            )
+                            .child(format!("{sz}"))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                let mut next = c.clone();
+                                next.code_font_size = sz;
+                                v.save_and_apply_appearance(next, false, w, cx);
+                            })),
+                        );
+                    }
+                    seg
+                }),
+            false,
+            cx,
+        ))
+        .child(
+            v_flex()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .bg(cx.theme().muted.opacity(0.32))
+                .child(
+                    div()
+                        .font_family(cx.theme().font_family.clone())
+                        .text_size(cx.theme().font_size)
+                        .text_color(cx.theme().foreground)
+                        .child("界面预览：变更文件支持更多文件操作，支持选择复制与全部复制。"),
+                )
+                .child(
+                    v_flex()
+                        .px_3()
+                        .py_2()
+                        .gap(px(2.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(cx.theme().mono_font_size)
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(20.))
+                                        .text_right()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("1"),
+                                )
+                                .child("pub fn copy_selection(text: &str) -> usize {"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .bg(cx.theme().success.opacity(0.12))
+                                .child(
+                                    div()
+                                        .w(px(20.))
+                                        .text_right()
+                                        .text_color(cx.theme().success)
+                                        .child("+"),
+                                )
+                                .child("    let chars = text.chars().count(); // 0123456789 Il1 O0"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(20.))
+                                        .text_right()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("3"),
+                                )
+                                .child("    chars"),
+                        ),
+                ),
+        );
+
         scroll_column(
             "settings-appearance",
-            vec![theme_card.into_any_element(), perf_card.into_any_element()],
+            vec![
+                theme_card.into_any_element(),
+                font_card.into_any_element(),
+                perf_card.into_any_element(),
+            ],
             cx,
         )
     }

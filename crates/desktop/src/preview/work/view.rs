@@ -1188,7 +1188,16 @@ impl WorkspacePreview {
                             .on_click(cx.listener(|v, _, w, cx| v.restore_or_pick_git(w, cx))),
                     );
                 if doc.state.as_deref() != Some("done") {
-                    action = Some("补充立项");
+                    let has_adopt_draft = b.data.book.drafts.values().any(|d| {
+                        d.action == gitspace_application::work::Action::Adopt
+                            && d.id == doc.key.id
+                    });
+                    if has_adopt_draft {
+                        bar = bar.child(shell::badge("有立项草案", shell::Tone::Primary, cx));
+                        action = Some("审核立项草案");
+                    } else {
+                        action = Some("补充立项");
+                    }
                 }
             } else {
                 body = body.child(

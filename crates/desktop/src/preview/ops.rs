@@ -6,6 +6,7 @@ pub(super) mod repo_ops;
 pub(super) mod services;
 use super::*;
 use gitspace_application::{
+    Registry,
     editor::{self, EditorPort},
     jobs::{self, Board, Location, Plan, Report},
     work::WorkStore,
@@ -28,6 +29,38 @@ pub(in crate::preview) struct Group {
     result: Report,
 }
 
+/// 轻量跨仓需求下的单仓工作树及可用命令快照。
+#[derive(Clone, Debug)]
+pub(in crate::preview) struct LightRepoTask {
+    /// 登记仓库相对路径（如 `backend`、`web`）。
+    pub(super) repo_rel: String,
+    /// 工作树真实检出身份。
+    pub(super) checkout: gitspace_domain::CheckoutIdentity,
+    /// 当前分支名或游离标签。
+    pub(super) branch: String,
+    /// 工作树绝对路径。
+    pub(super) cwd: PathBuf,
+    /// 已启用且按来源与自定义顺序排列的命令清单。
+    pub(super) commands: Vec<repo_ops::RepoCommand>,
+}
+
+/// 由活跃隔离工作树自动聚合的轻量跨仓需求分组（未立项或尚未签署审批回执）。
+#[derive(Clone, Debug)]
+pub(in crate::preview) struct LightReqGroup {
+    /// 需求编号（如 `REQ-20261221-003`）。
+    pub(super) id: String,
+    /// 需求标题（优先读取主文档标题，缺失时取工作树简称）。
+    pub(super) title: String,
+    /// 轻量文档状态（`new` / `active` / `review`）。
+    pub(super) state: Option<String>,
+    /// 文档库中是否已存在主需求文档。
+    pub(super) has_doc: bool,
+    /// 是否存在待人工审核的立项草案（`Action::Adopt`）。
+    pub(super) has_draft: bool,
+    /// 聚合出的跨仓工作树列表（按仓库相对路径排序）。
+    pub(super) repos: Vec<LightRepoTask>,
+}
+
 /// 四个视图共用同一需求过滤与返回位置。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -43,10 +76,16 @@ pub(super) struct Ops {
     mode: Mode,
     key: WorkspaceKey,
     groups: Vec<Group>,
+    light_groups: Vec<LightReqGroup>,
     manual: bool,
     current: usize,
     all: bool,
+    filter_req_id: Option<String>,
     selected: Option<(usize, String)>,
+    selected_light: Option<(String, String)>,
+    pub(super) selected_bg_run: Option<u64>,
+    pub(super) svc_panes: Entity<gpui_kit::component::resizable::ResizableState>,
+    pub(super) _svc_sizing: Subscription,
     pub(super) running: Option<LocalWorkspace>,
     repo_ops: repo_ops::RepoOpsState,
     cicd: cicd::CicdState,
@@ -62,6 +101,7 @@ pub(super) enum Reply {
         key: WorkspaceKey,
         live: Vec<gitspace_application::services::View>,
         groups: Vec<Group>,
+        light_groups: Vec<LightReqGroup>,
         manual: bool,
         current: usize,
         all: bool,
@@ -108,10 +148,27 @@ impl Ops {
         let (cicd_cfg, cicd_choices, cicd_runs, cicd_scripts) =
             cicd::CicdState::scan(&db, &catalog, key)?;
         let mut groups = vec![];
-        if let VaultStatus::Ready(vault) = db.inspect_vault(catalog.find(key)?)? {
-            let port = LocalWorkspace::new(db.clone(), catalog);
+        let mut draft_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut doc_map: std::collections::BTreeMap<String, (String, Option<String>)> =
+            std::collections::BTreeMap::new();
+        let entry = catalog.find(key)?;
+        if let VaultStatus::Ready(vault) = db.inspect_vault(entry)? {
+            let port = LocalWorkspace::new(db.clone(), catalog.clone());
             let shelf = vault.refresh(None, false)?;
+            if let Ok(book) = vault.notebook() {
+                for d in book.drafts.values() {
+                    if d.action == gitspace_application::work::Action::Adopt {
+                        draft_ids.insert(d.id.clone());
+                    }
+                }
+            }
             for page in shelf.library.pages.values() {
+                if page.document.kind == gitspace_domain::documents::Kind::Requirement {
+                    doc_map.insert(
+                        page.document.key.id.clone(),
+                        (page.document.title.clone(), page.document.state.clone()),
+                    );
+                }
                 if !page
                     .document
                     .project
@@ -155,6 +212,71 @@ impl Ops {
                 });
             }
         }
+        // 自动聚合未立项（或未签收）轻量跨仓需求的活跃隔离工作树。
+        let managed_ids: std::collections::BTreeSet<String> = groups
+            .iter()
+            .map(|g| g.board.page.document.key.id.clone())
+            .collect();
+        let mut light_groups = vec![];
+        if let Ok(profile) = db.read(entry) {
+            let policy = db
+                .read_policy_draft_text(key)
+                .ok()
+                .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
+                .unwrap_or_default();
+            let origins = db.load_command_origins(key).unwrap_or_default();
+            let ui_state = db.load_ui_state(key).unwrap_or_default();
+            let wt_map = super::work::scan_worktree_reqs(&db, &catalog, &profile);
+            for (req_id, disc) in wt_map {
+                if managed_ids.contains(&req_id) {
+                    continue;
+                }
+                let doc_info = doc_map.get(&req_id);
+                if doc_info.is_some_and(|(_, st)| st.as_deref() == Some("done")) {
+                    continue;
+                }
+                let mut repo_tasks: Vec<LightRepoTask> = disc
+                    .worktrees
+                    .into_iter()
+                    .map(|wt| {
+                        let (mut cmds, _) =
+                            repo_ops::assemble_repo_commands(&wt.path, &wt.repo, &policy);
+                        gitspace_workspace::apply_command_origins(&mut cmds, &wt.repo, &origins);
+                        if let Some(order) = ui_state.repo_command_order.get(&wt.repo) {
+                            gitspace_workspace::apply_repo_command_order(&mut cmds, order);
+                        }
+                        let enabled = cmds
+                            .into_iter()
+                            .filter(|c| !c.disabled && !c.args.is_empty())
+                            .collect();
+                        LightRepoTask {
+                            repo_rel: wt.repo,
+                            checkout: wt.checkout,
+                            branch: wt.branch,
+                            cwd: wt.path,
+                            commands: enabled,
+                        }
+                    })
+                    .collect();
+                repo_tasks.sort_by(|a, b| a.repo_rel.cmp(&b.repo_rel));
+                if repo_tasks.is_empty() {
+                    continue;
+                }
+                let (title, state, has_doc) = match doc_info {
+                    Some((t, st)) => (t.clone(), st.clone(), true),
+                    None => (disc.title, None, false),
+                };
+                light_groups.push(LightReqGroup {
+                    has_draft: draft_ids.contains(&req_id),
+                    id: req_id,
+                    title,
+                    state,
+                    has_doc,
+                    repos: repo_tasks,
+                });
+            }
+            light_groups.sort_by(|a, b| b.id.cmp(&a.id));
+        }
         let current = groups
             .iter()
             .position(|g| Some(&g.board.page.document.key.id) == id.as_ref())
@@ -163,6 +285,7 @@ impl Ops {
             key,
             live: db.services(key)?,
             groups,
+            light_groups,
             manual,
             current,
             all,
@@ -333,6 +456,7 @@ impl WorkspacePreview {
                 key,
                 live,
                 groups,
+                light_groups,
                 manual,
                 current,
                 all,
@@ -344,52 +468,103 @@ impl WorkspacePreview {
                 cicd_runs,
                 cicd_scripts,
             } => {
-                let (mode, selected, repo_selected, prev_run, log_scroll, panes, sizing, mut cicd_state) =
-                    if let Some(old) = self.ops.take().filter(|o| o.key == key) {
-                        let sel = old.selected.filter(|(i, id)| {
-                            groups.get(*i).is_some_and(|g| {
-                                g.board.graph.contains_key(id)
-                                    && old.groups.get(*i).is_some_and(|a| {
-                                        a.board.page.document.key == g.board.page.document.key
-                                    })
-                            })
-                        });
-                        (
-                            preferred_mode.unwrap_or(old.mode),
-                            sel,
-                            old.repo_ops.selected_key,
-                            old.repo_ops.run,
-                            old.repo_ops.log_scroll,
-                            old.repo_ops.panes,
-                            old.repo_ops._sizing,
-                            Some(old.cicd),
-                        )
-                    } else {
-                        let panes =
-                            cx.new(|_| gpui_kit::component::resizable::ResizableState::default());
-                        let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
-                        let default_mode = preferred_mode.unwrap_or(if groups.is_empty() {
+                let (
+                    mode,
+                    selected,
+                    selected_light,
+                    filter_req_id,
+                    selected_bg_run,
+                    svc_panes,
+                    svc_sizing,
+                    repo_selected,
+                    origin_filter,
+                    group_by_origin,
+                    collapsed_origins,
+                    prev_run,
+                    log_scroll,
+                    panes,
+                    sizing,
+                    mut cicd_state,
+                ) = if let Some(old) = self.ops.take().filter(|o| o.key == key) {
+                    let sel = old.selected.filter(|(i, id)| {
+                        groups.get(*i).is_some_and(|g| {
+                            g.board.graph.contains_key(id)
+                                && old.groups.get(*i).is_some_and(|a| {
+                                    a.board.page.document.key == g.board.page.document.key
+                                })
+                        })
+                    });
+                    let sel_light = old.selected_light.filter(|(rid, rrel)| {
+                        light_groups
+                            .iter()
+                            .any(|g| &g.id == rid && g.repos.iter().any(|r| &r.repo_rel == rrel))
+                    });
+                    let keep_filter = old.filter_req_id.filter(|fid| {
+                        groups.iter().any(|g| &g.board.page.document.key.id == fid)
+                            || light_groups.iter().any(|g| &g.id == fid)
+                    });
+                    (
+                        preferred_mode.unwrap_or(old.mode),
+                        sel,
+                        sel_light,
+                        keep_filter,
+                        old.selected_bg_run,
+                        old.svc_panes,
+                        old._svc_sizing,
+                        old.repo_ops.selected_key,
+                        old.repo_ops.origin_filter,
+                        old.repo_ops.group_by_origin,
+                        old.repo_ops.collapsed_origins,
+                        old.repo_ops.run,
+                        old.repo_ops.log_scroll,
+                        old.repo_ops.panes,
+                        old.repo_ops._sizing,
+                        Some(old.cicd),
+                    )
+                } else {
+                    let panes =
+                        cx.new(|_| gpui_kit::component::resizable::ResizableState::default());
+                    let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
+                    let svc_panes =
+                        cx.new(|_| gpui_kit::component::resizable::ResizableState::default());
+                    let svc_sizing = cx.observe(&svc_panes, |_, _, cx| cx.notify());
+                    let default_mode =
+                        preferred_mode.unwrap_or(if groups.is_empty() && light_groups.is_empty() {
                             Mode::Repos
                         } else {
                             Mode::Jobs
                         });
-                        (
-                            default_mode,
-                            None,
-                            None,
-                            None,
-                            ScrollHandle::new(),
-                            panes,
-                            sizing,
-                            None,
-                        )
-                    };
+                    (
+                        default_mode,
+                        None,
+                        None,
+                        None,
+                        None,
+                        svc_panes,
+                        svc_sizing,
+                        None,
+                        None,
+                        true,
+                        std::collections::BTreeSet::new(),
+                        None,
+                        ScrollHandle::new(),
+                        panes,
+                        sizing,
+                        None,
+                    )
+                };
                 let cicd = if let Some(mut st) = cicd_state.take() {
                     st.merge_refresh(*cicd_cfg, cicd_choices, cicd_runs, cicd_scripts);
                     st
                 } else {
                     cicd::CicdState::new(*cicd_cfg, cicd_choices, cicd_runs, cicd_scripts, cx)
                 };
+                let mut repos = repos;
+                for repo in &mut repos {
+                    if let Some(order) = self.ui_state.repo_command_order.get(&repo.rel) {
+                        gitspace_workspace::apply_repo_command_order(&mut repo.commands, order);
+                    }
+                }
                 let selected_key = repo_selected
                     .filter(|k| {
                         repos
@@ -406,15 +581,24 @@ impl WorkspacePreview {
                     mode,
                     key,
                     groups,
+                    light_groups,
                     manual,
                     current,
                     all,
+                    filter_req_id,
                     selected,
+                    selected_light,
+                    selected_bg_run,
+                    svc_panes,
+                    _svc_sizing: svc_sizing,
                     running: None,
                     repo_ops: repo_ops::RepoOpsState {
                         repos,
                         active_repo,
                         selected_key,
+                        origin_filter,
+                        group_by_origin,
+                        collapsed_origins,
                         running: false,
                         cancel: None,
                         run: prev_run,
@@ -663,6 +847,79 @@ impl WorkspacePreview {
         });
     }
 
+    /// 核对并运行轻量跨仓需求中某个工作树的仓库命令，启动后自动切至「服务与终端」查看实时 PTY 输出。
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_light_req_command(
+        &mut self,
+        req_id: String,
+        repo_rel: String,
+        checkout: gitspace_domain::CheckoutIdentity,
+        cwd: PathBuf,
+        cmd: repo_ops::RepoCommand,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ops.as_ref().is_some_and(|o| o.manual) && !cmd.allowed_under_manual() {
+            self.error = Some("人工验收保护开启中，仅允许运行构建（compile）类命令".into());
+            cx.notify();
+            return;
+        }
+        let cmd_text = cmd.args.join(" ");
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o_go = owner.clone();
+            let co = checkout.clone();
+            let dir = cwd.clone();
+            let c = cmd.clone();
+            let ct = cmd_text.clone();
+            let rows = [
+                ("关联需求", req_id.clone()),
+                ("目标仓库", repo_rel.clone()),
+                ("工作目录", cwd.display().to_string()),
+                ("命令与参数", cmd_text.clone()),
+                ("来源", cmd.source.clone()),
+            ];
+            dialog
+                .title(format!("运行命令 · {}", cmd.name))
+                .child(shell::dialog_kv_card(&rows, true, cx))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("lrc-cancel")
+                                .small()
+                                .outline()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("lrc-run")
+                                .small()
+                                .primary()
+                                .label("启动并查看终端")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = o_go.update(cx, |v, cx| {
+                                        let id = v.start_background_run(
+                                            Some(c.name.clone()),
+                                            ct.clone(),
+                                            co.clone(),
+                                            dir.clone(),
+                                            Ok(c.args.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                        if let Some(o) = &mut v.ops {
+                                            o.selected_bg_run = Some(id);
+                                            o.mode = Mode::Services;
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// 保留执行器直到后台确认中止或完成。
     fn run_jobs(&mut self, i: usize, plan: Plan, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
@@ -689,6 +946,7 @@ impl WorkspacePreview {
             .min_h_0()
             .overflow_y_scroll()
             .gap_1();
+        let active_filter = ops.filter_req_id.as_deref();
         let mut filter = h_flex()
             .id("ops-context")
             .overflow_x_scroll()
@@ -696,34 +954,44 @@ impl WorkspacePreview {
             .gap_1()
             .p_2()
             .child(
-                shell::pill("all-ops", "本区".into(), ops.all)
+                shell::pill("all-ops", "本区".into(), active_filter.is_none() && ops.all)
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, _, cx| {
                         if let Some(p) = &mut v.ops {
                             p.all = true;
+                            p.filter_req_id = None;
                             cx.notify()
                         }
                     })),
             );
         for (i, g) in ops.groups.iter().enumerate() {
             let doc = &g.board.page.document;
+            let fid_btn = doc.key.id.clone();
+            let selected_pill = active_filter == Some(doc.key.id.as_str())
+                || (active_filter.is_none() && !ops.all && ops.current == i);
             filter = filter.child(
                 Button::new(("filter", i))
                     .small()
                     .rounded(px(14.))
                     .label(doc.key.id.clone())
                     .disabled(busy)
-                    .when(!ops.all && ops.current == i, |b| b.primary())
+                    .when(selected_pill, |b| b.primary())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(p) = &mut v.ops {
                             p.current = i;
                             p.all = false;
+                            p.filter_req_id = Some(fid_btn.clone());
                             p.selected = None;
+                            p.selected_light = None;
                             cx.notify()
                         }
                     })),
             );
-            if !ops.all && i != ops.current {
+            if let Some(fid) = active_filter {
+                if fid != doc.key.id {
+                    continue;
+                }
+            } else if !ops.all && i != ops.current {
                 continue;
             }
             list = list.child(
@@ -848,6 +1116,7 @@ impl WorkspacePreview {
                             if let Some(p) = &mut v.ops {
                                 p.current = i;
                                 p.selected = Some(key.clone());
+                                p.selected_light = None;
                                 v.pinned = Some(true);
                                 cx.notify()
                             }
@@ -855,6 +1124,224 @@ impl WorkspacePreview {
                 );
             }
         }
+        // 自动聚合的轻量跨仓需求工作树分组
+        for (li, lg) in ops.light_groups.iter().enumerate() {
+            let fid_btn = lg.id.clone();
+            let selected_pill = active_filter == Some(lg.id.as_str());
+            filter = filter.child(
+                Button::new(("filter-light", li))
+                    .small()
+                    .rounded(px(14.))
+                    .label(format!("{} ({})", lg.id, lg.repos.len()))
+                    .disabled(busy)
+                    .when(selected_pill, |b| b.primary())
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(p) = &mut v.ops {
+                            p.all = false;
+                            p.filter_req_id = Some(fid_btn.clone());
+                            p.selected = None;
+                            p.selected_light = None;
+                            cx.notify()
+                        }
+                    })),
+            );
+            if let Some(fid) = active_filter
+                && fid != lg.id
+            {
+                continue;
+            }
+            let st_badge = lg.state.as_deref().map(|s| match s {
+                "active" => ("进行中", shell::Tone::Primary),
+                "review" => ("待验收", shell::Tone::Warning),
+                "new" => ("新建", shell::Tone::Neutral),
+                other => (other, shell::Tone::Neutral),
+            });
+            let id_jump = lg.id.clone();
+            let id_view = lg.id.clone();
+            let mut hdr = shell::section_header(
+                format!("{} · {}", lg.id, lg.title),
+                Some(lg.repos.len()),
+                cx,
+            )
+            .when_some(st_badge, |bar, (lbl, tone)| {
+                bar.child(shell::badge(lbl, tone, cx))
+            })
+            .when(lg.has_draft, |bar| {
+                bar.child(shell::badge("有立项草案", shell::Tone::Primary, cx))
+            });
+            if lg.has_doc {
+                hdr = hdr
+                    .child(
+                        Button::new(("lg-view", li))
+                            .xsmall()
+                            .ghost()
+                            .label("查看需求")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.jump_to_work(
+                                    WorkJump {
+                                        req_id: Some(id_view.clone()),
+                                        repo: None,
+                                        kind: WorkJumpKind::View,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new(("lg-adopt", li))
+                            .xsmall()
+                            .outline()
+                            .label(if lg.has_draft {
+                                "审核立项草案"
+                            } else {
+                                "补充立项"
+                            })
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.jump_to_work(
+                                    WorkJump {
+                                        req_id: Some(id_jump.clone()),
+                                        repo: None,
+                                        kind: WorkJumpKind::View,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    );
+            }
+            list = list.child(hdr);
+
+            for (ri, rt) in lg.repos.iter().enumerate() {
+                let row_selected = ops
+                    .selected_light
+                    .as_ref()
+                    .is_some_and(|(rid, rr)| rid == &lg.id && rr == &rt.repo_rel);
+                let live_on_wt = self
+                    .bg_runs
+                    .iter()
+                    .any(|r| r.is_running() && r.cwd == rt.cwd);
+                let sel_req = lg.id.clone();
+                let sel_repo = rt.repo_rel.clone();
+                let co_git = rt.checkout.clone();
+                let ops_rel = rt.repo_rel.clone();
+                let ops_cwd = rt.cwd.clone();
+                let mut row = shell::row(
+                    SharedString::from(format!("lg-row-{li}-{ri}")),
+                    row_selected,
+                    false,
+                    cx,
+                )
+                .px_3()
+                .gap_2()
+                .child(
+                    shell::icon("folder-git-2")
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(rt.repo_rel.clone()),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            shell::icon("git-branch")
+                                .size(px(11.))
+                                .flex_shrink_0()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(rt.branch.clone()),
+                        ),
+                )
+                .when(live_on_wt, |r| {
+                    r.child(shell::pulse_dot(
+                        SharedString::from(format!("lg-live-{li}-{ri}")),
+                        cx.theme().success,
+                    ))
+                })
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if let Some(p) = &mut v.ops {
+                        p.selected = None;
+                        p.selected_light = Some((sel_req.clone(), sel_repo.clone()));
+                        v.pinned = Some(true);
+                        cx.notify();
+                    }
+                }));
+
+                for (ci, cmd) in rt.commands.iter().take(3).enumerate() {
+                    let blocked = ops.manual && !cmd.allowed_under_manual();
+                    let req_c = lg.id.clone();
+                    let repo_c = rt.repo_rel.clone();
+                    let co_c = rt.checkout.clone();
+                    let cwd_c = rt.cwd.clone();
+                    let cmd_c = cmd.clone();
+                    row = row.child(
+                        Button::new(SharedString::from(format!("lg-cmd-{li}-{ri}-{ci}")))
+                            .xsmall()
+                            .outline()
+                            .disabled(blocked)
+                            .icon(shell::icon("play").size(px(11.)))
+                            .label(cmd.name.clone())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                cx.stop_propagation();
+                                v.confirm_light_req_command(
+                                    req_c.clone(),
+                                    repo_c.clone(),
+                                    co_c.clone(),
+                                    cwd_c.clone(),
+                                    cmd_c.clone(),
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                row = row
+                    .child(
+                        Button::new(SharedString::from(format!("lg-git-{li}-{ri}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Git")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                cx.stop_propagation();
+                                v.open_git(crate::preview::git::Query::new(co_git.clone()), w, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("lg-ops-{li}-{ri}")))
+                            .xsmall()
+                            .ghost()
+                            .label("命令")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                cx.stop_propagation();
+                                v.open_ops_for_checkout(ops_rel.clone(), ops_cwd.clone(), w, cx);
+                            })),
+                    );
+                list = list.child(row);
+            }
+        }
+        let total_managed_jobs: usize = ops.groups.iter().map(|g| g.board.graph.len()).sum();
+        let total_jobs = total_managed_jobs + ops.light_groups.len();
+        let running_bg = self.running_bg_count();
+        let live_managed = ops.live.iter().filter(|v| !v.instance.ended).count();
+        let total_bg = self.bg_runs.len();
+        let svc_live = running_bg + live_managed;
+        let svc_total = total_bg + live_managed;
         let mode_bar = shell::segmented_wrap(cx).children(
             [
                 ("repos-mode", "仓库命令", Mode::Repos),
@@ -866,6 +1353,17 @@ impl WorkspacePreview {
             .map(|(id, label, mode)| {
                 shell::segmented_item(id, ops.mode == mode, cx)
                     .child(label)
+                    .when(mode == Mode::Jobs && total_jobs > 0, |el| {
+                        el.child(shell::count_badge(total_jobs, cx))
+                    })
+                    .when(mode == Mode::Services && svc_live > 0, |el| {
+                        el.child(shell::pulse_dot("ops-svc-tab-dot", cx.theme().success))
+                            .child(shell::count_badge(svc_live, cx))
+                    })
+                    .when(
+                        mode == Mode::Services && svc_live == 0 && svc_total > 0,
+                        |el| el.child(shell::count_badge(svc_total, cx)),
+                    )
                     .when(!busy && ops.mode != mode, |el| {
                         el.on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(p) = &mut v.ops {
@@ -923,17 +1421,58 @@ impl WorkspacePreview {
         if ops.mode == Mode::Pipelines {
             return self.cicd_body(ops, top_bar, filter, cx);
         }
-        let mut main = shell::pane(cx).child(top_bar).child(filter);
         if ops.mode == Mode::Services {
-            return self.service_body(ops, main, cx);
+            return self.service_body(ops, top_bar, cx);
         }
-        main = if ops.groups.is_empty() {
-            main.child(shell::empty(
-                "server",
-                "暂无已立项的研发需求",
-                "请先从需求页确认分工并准备任务树。",
-                cx,
-            ))
+        let mut main = shell::pane(cx).child(top_bar).child(filter);
+        main = if ops.groups.is_empty() && ops.light_groups.is_empty() {
+            main.child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(shell::empty(
+                        "server",
+                        "暂无受管研发需求任务",
+                        "「需求任务」用于展示受管研发需求（在需求页确认跨仓分工与任务树后自动装配）的依赖执行图与验收证据。日常单仓命令请在「仓库命令」维护，后台快捷命令与终端会话请在「服务与终端」查看。",
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("jobs-goto-repos")
+                                    .small()
+                                    .outline()
+                                    .icon(shell::icon("terminal").size(px(13.)))
+                                    .label("前往仓库命令")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        if let Some(o) = &mut v.ops {
+                                            o.mode = Mode::Repos;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("jobs-goto-services")
+                                    .small()
+                                    .ghost()
+                                    .icon(shell::icon("square-terminal").size(px(13.)))
+                                    .label(if svc_total > 0 {
+                                        format!("前往服务与终端 ({svc_total})")
+                                    } else {
+                                        "前往服务与终端".into()
+                                    })
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        if let Some(o) = &mut v.ops {
+                                            o.mode = Mode::Services;
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
         } else {
             main.child(list)
         };
@@ -964,10 +1503,162 @@ impl WorkspacePreview {
     fn job_details(&self, ops: &Ops, cx: &Context<Self>) -> Div {
         let panel = shell::pane(cx);
         let Some((i, id)) = ops.selected.clone() else {
+            if let Some((req_id, repo_rel)) = ops.selected_light.as_ref()
+                && let Some(lg) = ops.light_groups.iter().find(|g| &g.id == req_id)
+                && let Some(rt) = lg.repos.iter().find(|r| &r.repo_rel == repo_rel)
+            {
+                let mut detail = v_flex()
+                    .id("light-job-info")
+                    .gap_2()
+                    .p_3()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(shell::dialog_kv_card(
+                        &[
+                            ("关联需求", format!("{} · {}", lg.id, lg.title)),
+                            ("目标仓库", rt.repo_rel.clone()),
+                            ("分支", rt.branch.clone()),
+                            ("工作树路径", rt.cwd.display().to_string()),
+                        ],
+                        true,
+                        cx,
+                    ))
+                    .child(shell::section_header(
+                        "可用仓库命令",
+                        Some(rt.commands.len()),
+                        cx,
+                    ));
+                if rt.commands.is_empty() {
+                    detail = detail.child(
+                        div()
+                            .px_2()
+                            .py_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("暂无启用命令，可前往「仓库命令」新增或配置。"),
+                    );
+                } else {
+                    for (ci, cmd) in rt.commands.iter().enumerate() {
+                        let blocked = ops.manual && !cmd.allowed_under_manual();
+                        let req_c = lg.id.clone();
+                        let repo_c = rt.repo_rel.clone();
+                        let co_c = rt.checkout.clone();
+                        let cwd_c = rt.cwd.clone();
+                        let cmd_c = cmd.clone();
+                        detail = detail.child(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.))
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(cmd.name.clone()),
+                                                )
+                                                .child(shell::badge(
+                                                    cmd.source.clone(),
+                                                    shell::Tone::Neutral,
+                                                    cx,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_size(px(11.))
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(cmd.args.join(" ")),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(("lg-det-run", ci))
+                                        .xsmall()
+                                        .primary()
+                                        .disabled(blocked)
+                                        .icon(shell::icon("play").size(px(11.)))
+                                        .label("运行")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.confirm_light_req_command(
+                                                req_c.clone(),
+                                                repo_c.clone(),
+                                                co_c.clone(),
+                                                cwd_c.clone(),
+                                                cmd_c.clone(),
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        );
+                    }
+                }
+                let co_git = rt.checkout.clone();
+                let req_jump = lg.id.clone();
+                let has_doc = lg.has_doc;
+                return panel
+                    .child(
+                        shell::toolbar(cx)
+                            .child(shell::title(format!("{} · {}", lg.id, rt.repo_rel))),
+                    )
+                    .child(detail)
+                    .child(
+                        shell::footer_bar(cx)
+                            .child(
+                                Button::new("lg-det-git")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(shell::icon("git-branch").size(px(12.)))
+                                    .label("在 Git 工作树中查看")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_git(
+                                            crate::preview::git::Query::new(co_git.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .when(has_doc, |bar| {
+                                bar.child(
+                                    Button::new("lg-det-req")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(shell::icon("book-open").size(px(12.)))
+                                        .label("前往需求详情")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.jump_to_work(
+                                                WorkJump {
+                                                    req_id: Some(req_jump.clone()),
+                                                    repo: None,
+                                                    kind: WorkJumpKind::View,
+                                                },
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    );
+            }
             return panel.child(shell::empty(
                 "server",
                 "任务详情",
-                "选择任务查看依赖、来源与日志。",
+                "选择受管任务或轻量跨仓工作树查看详情、命令与运行入口。",
                 cx,
             ));
         };

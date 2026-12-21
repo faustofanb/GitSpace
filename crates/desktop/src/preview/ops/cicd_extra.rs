@@ -764,72 +764,11 @@ impl WorkspacePreview {
         reveal_in_finder: bool,
         cx: &mut Context<Self>,
     ) {
-        if !path.is_file() {
-            self.error = Some(format!("文件不存在 · {}", path.display()));
-            cx.notify();
-            return;
-        }
         if reveal_in_finder {
-            match std::process::Command::new("open")
-                .arg("-R")
-                .arg(path)
-                .spawn()
-            {
-                Ok(_) => {
-                    self.error = None;
-                    self.receipt = Some(format!("已在 Finder 中定位 · {}", path.display()));
-                }
-                Err(e) => {
-                    self.error = Some(format!("无法打开 Finder · {e}"));
-                }
-            }
-            cx.notify();
-            return;
-        }
-        let resolved = self.resolved_openers_for(".");
-        let launched = if let Some(app) = resolved.editor {
-            let target = app.target.trim();
-            if target.ends_with(".app") {
-                std::process::Command::new("open")
-                    .arg("-a")
-                    .arg(target)
-                    .arg(path)
-                    .spawn()
-                    .map(|_| app.name)
-            } else if !target.is_empty() {
-                std::process::Command::new(target)
-                    .arg(path)
-                    .spawn()
-                    .map(|_| app.name)
-            } else {
-                Err(io::Error::new(io::ErrorKind::NotFound, "编辑器目标为空"))
-            }
+            self.reveal_path_in_finder(path.to_path_buf(), cx);
         } else {
-            Err(io::Error::new(io::ErrorKind::NotFound, "未配置默认编辑器"))
-        };
-        match launched {
-            Ok(name) => {
-                self.error = None;
-                self.receipt = Some(format!("已用「{name}」打开 · {}", path.display()));
-            }
-            Err(_) => {
-                match std::process::Command::new("open")
-                    .arg("-t")
-                    .arg(path)
-                    .spawn()
-                {
-                    Ok(_) => {
-                        self.error = None;
-                        self.receipt =
-                            Some(format!("已用系统默认文本编辑器打开 · {}", path.display()));
-                    }
-                    Err(e) => {
-                        self.error = Some(format!("外部软件打开失败 · {e}"));
-                    }
-                }
-            }
+            self.open_file_in_text_editor_or_default(path.to_path_buf(), ".", cx);
         }
-        cx.notify();
     }
 
     /// 打开内置 Bash 脚本查看/编辑弹窗（带行号、搜索、原子保存、外部软件打开与 Finder 定位）。

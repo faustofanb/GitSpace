@@ -2,6 +2,8 @@
 
 mod commands;
 pub(super) mod diff;
+mod diff_selection;
+mod file_menu;
 mod refs;
 pub(in crate::preview) mod syntax;
 mod view;
@@ -27,7 +29,7 @@ pub(super) use refs::DEFAULT_REF_GROUPS;
 use refs::{Navigator, TreeRow, tree_with_prefs};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use view::Layout;
+use view::{FileEntry, Layout, build_file_tree};
 pub(super) use view::change_text;
 
 const MAX_CACHED_REPO_TABS: usize = 6;
@@ -181,7 +183,7 @@ pub(super) struct GitPage {
     pub(super) query: Query,
     tabs: Vec<CheckoutIdentity>,
     inactive: Vec<SavedTab>,
-    snapshot: Arc<History>,
+    pub(super) snapshot: Arc<History>,
     tree: Vec<TreeRow>,
     nav: Navigator,
     pub(super) layout: Layout,
@@ -215,6 +217,8 @@ pub(super) struct GitPage {
     changes_filter: Entity<InputState>,
     _changes_filter_sub: Subscription,
     changes_folded_dirs: BTreeSet<String>,
+    changes_selected: BTreeSet<usize>,
+    changes_anchor: Option<usize>,
     staged_folded: bool,
     unstaged_folded: bool,
     repo_files: Arc<Vec<PathBuf>>,
@@ -226,12 +230,19 @@ pub(super) struct GitPage {
     repo_file_selected: Option<PathBuf>,
     repo_file_preview: Option<gitspace_workspace::RepoFilePreview>,
     repo_file_scroll: UniformListScrollHandle,
+    repo_file_sel: diff_selection::PlainSelectionState,
     repo_files_loaded_oid: Option<Oid>,
     repo_files_loaded: bool,
     repo_file_origins: Vec<LineOrigin>,
     repo_file_annotate: bool,
+    diff_find_open: bool,
+    diff_find_input: Entity<InputState>,
+    _diff_find_sub: Subscription,
+    diff_find_matches: Vec<(usize, std::ops::Range<usize>)>,
+    diff_find_cursor: usize,
     file_history: Option<FileHistoryState>,
     pub(super) term_open: bool,
+    pub(super) term_expanded: bool,
     pub(super) active_bg_run: Option<u64>,
     term_history: Vec<String>,
     quick_cmds: Vec<super::ops::repo_ops::RepoCommand>,
@@ -298,6 +309,49 @@ impl GitPage {
                 .filter(|p| p.display().to_string().to_lowercase().contains(&q))
                 .cloned()
                 .collect();
+        }
+    }
+
+    /// 计算「仓库文件」树或平铺列表中的目标行下标并滚动到可见区域。
+    fn scroll_to_repo_file(&self, target: &Path) {
+        let Some(idx) = self.repo_files_filtered.iter().position(|p| p == target) else {
+            return;
+        };
+        let row = if self.file_tree_mode {
+            let synthetic: Vec<Change> = self
+                .repo_files_filtered
+                .iter()
+                .map(|path| Change {
+                    side: Side::Working,
+                    code: ' ',
+                    path: path.clone(),
+                    previous: None,
+                })
+                .collect();
+            let entries = build_file_tree(&synthetic, &self.repo_files_folded);
+            entries
+                .iter()
+                .position(|e| matches!(e, FileEntry::File { index, .. } if *index == idx))
+                .unwrap_or(idx)
+        } else {
+            idx
+        };
+        self.repo_files_scroll
+            .scroll_to_item(row, ScrollStrategy::Center);
+    }
+
+    /// 按当前差异搜索框重新扫描命中区间（大小写不敏感，上限 10,000 条）。
+    fn recompute_diff_find(&mut self, cx: &App) {
+        let query = self.diff_find_input.read(cx).value().to_string();
+        let needle = query.trim();
+        if !self.diff_find_open || needle.is_empty() {
+            self.diff_find_matches.clear();
+            self.diff_find_cursor = 0;
+            return;
+        }
+        self.diff_find_matches = self.detail.patch.find_matches(needle);
+        if self.diff_find_cursor >= self.diff_find_matches.len() {
+            self.diff_find_cursor = 0;
         }
     }
 
@@ -586,6 +640,11 @@ pub(super) enum Response {
         affected_path: Option<PathBuf>,
         was_staged: Option<bool>,
     },
+    /// 异步读取指定文件差异后回填剪贴板（用于右键复制未当前打开文件的差异）。
+    CopiedText {
+        text: String,
+        receipt: String,
+    },
     Executed(Result<String, String>),
 }
 
@@ -818,6 +877,9 @@ impl WorkspacePreview {
                 let repo_files_search =
                     cx.new(|cx| InputState::new(w, cx).placeholder("搜索仓库文件路径…"));
                 let repo_files_sub = self.subscribe_repo_files_search(&repo_files_search, cx);
+                let diff_find_input =
+                    cx.new(|cx| InputState::new(w, cx).placeholder("在差异内容中查找…"));
+                let diff_find_sub = self.subscribe_diff_find(&diff_find_input, cx);
                 let pending_bg = self.pending_bg_run.take();
                 let active_bg_run = pending_bg
                     .filter(|id| self.bg_run_by_id(*id).is_some())
@@ -863,6 +925,8 @@ impl WorkspacePreview {
                     changes_filter,
                     _changes_filter_sub: changes_filter_sub,
                     changes_folded_dirs: BTreeSet::new(),
+                    changes_selected: BTreeSet::new(),
+                    changes_anchor: None,
                     staged_folded: false,
                     unstaged_folded: false,
                     repo_files: Arc::new(vec![]),
@@ -874,12 +938,19 @@ impl WorkspacePreview {
                     repo_file_selected: None,
                     repo_file_preview: None,
                     repo_file_scroll: UniformListScrollHandle::new(),
+                    repo_file_sel: diff_selection::PlainSelectionState::default(),
                     repo_files_loaded_oid: None,
                     repo_files_loaded: false,
                     repo_file_origins: vec![],
                     repo_file_annotate: false,
+                    diff_find_open: false,
+                    diff_find_input,
+                    _diff_find_sub: diff_find_sub,
+                    diff_find_matches: vec![],
+                    diff_find_cursor: 0,
                     file_history: None,
                     term_open,
+                    term_expanded: false,
                     active_bg_run,
                     term_history: vec![],
                     quick_cmds: vec![],
@@ -911,6 +982,76 @@ impl WorkspacePreview {
                 cx.notify();
             }
         })
+    }
+
+    /// 订阅差异页内搜索框（实时匹配、回车跳下一处、`Shift+Enter` 跳上一处）。
+    fn subscribe_diff_find(
+        &self,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(input, |v, src, event: &InputEvent, cx| {
+            let is_match = v.git.as_ref().is_some_and(|p| src == p.diff_find_input);
+            if !is_match {
+                return;
+            }
+            match event {
+                InputEvent::Change => {
+                    if let Some(p) = &mut v.git {
+                        p.recompute_diff_find(cx);
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, .. } => {
+                    v.step_diff_find(!*secondary, cx);
+                }
+                _ => {}
+            }
+        })
+    }
+
+    /// 打开并聚焦差异页内搜索条。
+    pub(super) fn open_diff_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.git {
+            p.diff_find_open = true;
+            p.recompute_diff_find(cx);
+            let input = p.diff_find_input.clone();
+            input.update(cx, |s, cx| s.focus(w, cx));
+            cx.notify();
+        }
+    }
+
+    /// 关闭差异页内搜索条并恢复焦点。
+    pub(super) fn close_diff_find(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let was_open = self.git.as_ref().is_some_and(|p| p.diff_find_open);
+        if !was_open {
+            return false;
+        }
+        if let Some(p) = &mut self.git {
+            p.diff_find_open = false;
+            p.diff_find_matches.clear();
+            p.diff_find_cursor = 0;
+        }
+        w.focus(&self.focus, cx);
+        cx.notify();
+        true
+    }
+
+    /// 在差异页内搜索命中项间循环跳转，必要时自动展开所在折叠区间并居中滚动。
+    pub(super) fn step_diff_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.git else { return };
+        let count = p.diff_find_matches.len();
+        if count == 0 {
+            return;
+        }
+        p.diff_find_cursor = (p.diff_find_cursor + if forward { 1 } else { count - 1 }) % count;
+        if let Some(line_idx) = p.diff_find_matches.get(p.diff_find_cursor).map(|(i, _)| *i)
+            && let Some(row_idx) = p.detail.patch.reveal_and_row_for_line_idx(line_idx)
+        {
+            p.patch_scroll
+                .scroll_to_item_strict(row_idx, ScrollStrategy::Center);
+        }
+        cx.notify();
     }
 
     /// 根据检出路径和分支名匹配已加载需求文档库中的对应需求及分工仓。
@@ -1293,6 +1434,9 @@ impl WorkspacePreview {
                 let repo_files_search =
                     cx.new(|cx| InputState::new(w, cx).placeholder("搜索仓库文件路径…"));
                 let repo_files_sub = self.subscribe_repo_files_search(&repo_files_search, cx);
+                let diff_find_input =
+                    cx.new(|cx| InputState::new(w, cx).placeholder("在差异内容中查找…"));
+                let diff_find_sub = self.subscribe_diff_find(&diff_find_input, cx);
                 let mode = location.as_ref().map_or(GitMode::History, |p| p.mode);
                 let selected_oid = location.as_ref().and_then(|p| p.commit.clone());
                 let prev_parent = location.as_ref().map_or(0, |p| p.parent);
@@ -1368,6 +1512,8 @@ impl WorkspacePreview {
                     changes_filter,
                     _changes_filter_sub: changes_filter_sub,
                     changes_folded_dirs: BTreeSet::new(),
+                    changes_selected: BTreeSet::new(),
+                    changes_anchor: None,
                     staged_folded: false,
                     unstaged_folded: false,
                     repo_files: Arc::new(vec![]),
@@ -1379,12 +1525,19 @@ impl WorkspacePreview {
                     repo_file_selected: None,
                     repo_file_preview: None,
                     repo_file_scroll: UniformListScrollHandle::new(),
+                    repo_file_sel: diff_selection::PlainSelectionState::default(),
                     repo_files_loaded_oid: None,
                     repo_files_loaded: false,
                     repo_file_origins: vec![],
                     repo_file_annotate: false,
+                    diff_find_open: false,
+                    diff_find_input,
+                    _diff_find_sub: diff_find_sub,
+                    diff_find_matches: vec![],
+                    diff_find_cursor: 0,
                     file_history: None,
                     term_open,
+                    term_expanded: false,
                     active_bg_run,
                     term_history,
                     quick_cmds: vec![],
@@ -1527,6 +1680,7 @@ impl WorkspacePreview {
                     p.detail.row = Some(row);
                     p.detail.patch = *patch;
                     p.patch_scroll = UniformListScrollHandle::new();
+                    p.recompute_diff_find(cx);
                     p.files_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
                     self.focus_if_active(w, cx);
                 }
@@ -1637,7 +1791,11 @@ impl WorkspacePreview {
                     p.repo_files_loaded_oid = oid;
                     p.repo_files_loaded = true;
                     p.filter_repo_files(cx);
-                    p.repo_files_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    if let Some(sel) = p.repo_file_selected.clone() {
+                        p.scroll_to_repo_file(&sel);
+                    } else {
+                        p.repo_files_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    }
                 }
             }
             Response::RepoFilePreview {
@@ -1650,8 +1808,12 @@ impl WorkspacePreview {
                     && p.repo_file_selected.as_ref() == Some(&path)
                 {
                     p.repo_file_preview = Some(preview);
+                    p.repo_file_sel.clear();
                     p.repo_file_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 }
+            }
+            Response::CopiedText { text, receipt } => {
+                self.copy_with_receipt(text, receipt, cx);
             }
             Response::WorktreeResolved(checkout) => {
                 self.open_or_switch_git(Query::new(checkout), w, cx);
@@ -1674,6 +1836,8 @@ impl WorkspacePreview {
                         let prev_row = p.detail.row;
                         let prev_change = prev_row.and_then(|i| p.detail.files.get(i)).cloned();
                         p.detail.files = p.snapshot.status.changes.clone();
+                        p.changes_selected.clear();
+                        p.changes_anchor = None;
                         if p.detail.files.is_empty() {
                             p.detail.row = None;
                             p.detail.patch = Patch::default();
@@ -1971,6 +2135,7 @@ impl WorkspacePreview {
         {
             p.detail.patch = Patch::from_cached(cached);
             p.patch_scroll = UniformListScrollHandle::new();
+            p.recompute_diff_find(cx);
             self.focus_if_active(w, cx);
             cx.notify();
             return;
@@ -2110,6 +2275,7 @@ impl WorkspacePreview {
         p.mode = GitMode::Files;
         p.repo_file_selected = Some(path.clone());
         p.repo_file_preview = None;
+        p.repo_file_sel.clear();
         p.repo_file_origins.clear();
         p.repo_file_annotate = false;
         let checkout = p.query.checkout.clone();
@@ -2258,8 +2424,76 @@ impl WorkspacePreview {
         );
     }
 
-    /// 键盘移动和单击使用相同的文件及提交选择逻辑。
-    pub(super) fn navigate_git(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+    /// 键盘移动、差异/文件选择复制（`⌘C` / `⌘A`）和单击使用相同的文件及提交选择逻辑。
+    pub(super) fn navigate_git(
+        &mut self,
+        event: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        if mods.platform && !mods.alt && !mods.control {
+            match key {
+                "c" => {
+                    if self.git.as_ref().is_some_and(|p| p.mode == GitMode::Files) {
+                        if self.copy_repo_file_selection(cx) {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    if self.copy_diff_selection(false, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some((line_no, text)) = self.git.as_ref().and_then(|p| {
+                        p.detail
+                            .patch
+                            .selected_line
+                            .as_ref()
+                            .map(|s| (s.line_no, p.detail.patch.line_raw_text(s.index).unwrap_or_else(|| s.snippet.clone())))
+                    }) {
+                        self.copy_with_receipt(
+                            text,
+                            format!("已复制当前行 (L{line_no})"),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                "a" => {
+                    if let Some(p) = &mut self.git {
+                        if p.mode == GitMode::Files {
+                            let lines: Vec<String> = p
+                                .repo_file_preview
+                                .as_ref()
+                                .filter(|prev| !prev.binary)
+                                .and_then(|prev| prev.text.as_deref())
+                                .map(|t| t.lines().map(str::to_owned).collect())
+                                .unwrap_or_default();
+                            if p.repo_file_sel.select_all(&lines) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let split = p.layout.split.unwrap_or(false);
+                        let actual_split = p.detail.patch.layout.map_or(split, |l| l.0);
+                        if p.detail.patch.select_all(actual_split) {
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
+        if mods.platform || mods.control || mods.alt {
+            return;
+        }
         let Some(p) = &self.git else { return };
         if key == "space" && p.mode == GitMode::Changes {
             self.change_index(false, w, cx);
@@ -2864,15 +3098,23 @@ impl WorkspacePreview {
         let ws_key = prof.workspace.key;
         let checkout_root = prof.workspace.root.path.join(&co.relative_path);
         let repo_rel = self.primary_repo_rel(co);
-        let policy = self
-            .workspace_db()
-            .ok()
-            .and_then(|db| db.read_policy_draft_text(ws_key).ok())
-            .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
-            .unwrap_or_default();
-        super::ops::repo_ops::assemble_repo_commands(&checkout_root, &repo_rel, &policy)
-            .0
-            .into_iter()
+        let (policy, origins) = match self.workspace_db().ok() {
+            Some(db) => (
+                db.read_policy_draft_text(ws_key)
+                    .ok()
+                    .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
+                    .unwrap_or_default(),
+                db.load_command_origins(ws_key).unwrap_or_default(),
+            ),
+            None => (Default::default(), Default::default()),
+        };
+        let mut cmds =
+            super::ops::repo_ops::assemble_repo_commands(&checkout_root, &repo_rel, &policy).0;
+        gitspace_workspace::apply_command_origins(&mut cmds, &repo_rel, &origins);
+        if let Some(order) = self.ui_state.repo_command_order.get(&repo_rel) {
+            gitspace_workspace::apply_repo_command_order(&mut cmds, order);
+        }
+        cmds.into_iter()
             .filter(|cmd| !cmd.disabled && !cmd.args.is_empty())
             .collect()
     }

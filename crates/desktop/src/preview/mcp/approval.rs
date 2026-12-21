@@ -4,16 +4,17 @@ use gitspace_application::mcp::approval::Ticket;
 use gitspace_workspace::mcp::Operator;
 use std::time::{Duration, SystemTime};
 
-/// 将工具标识映射为简短中文用途标签（覆盖 19 项工作区常驻工具与单仓协作工具）。
+/// 将工具标识映射为简短中文用途标签（覆盖 20 项工作区常驻工具与单仓协作工具）。
 pub(super) fn tool_cn_label(command: &str) -> &'static str {
     match command {
-        // 工作区级常驻 MCP（19 项）
+        // 工作区级常驻 MCP（20 项）
         "workspace_list" => "列出已登记工作区",
         "workspace_overview" => "查看工作区概况",
         "requirement_list" => "列出需求",
         "requirement_get" => "查看需求详情",
         "requirement_create" => "新建需求",
         "requirement_set_state" => "更新需求状态",
+        "requirement_plan_draft" => "提交需求立项草案",
         "doc_config_get" => "读取文档配置",
         "requirement_doc_list" => "列出需求子文档",
         "requirement_doc_upsert" => "写入需求子文档",

@@ -6,7 +6,7 @@ use crate::{LocalRegistry, cicd::toolchain};
 use gitspace_domain::{
     WorkspaceKey, discovery::Override, jobs::command as valid_command, policy::Policy,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -19,6 +19,48 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// 仓库命令来源分类（用于在运维页按来源分组与筛选）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOrigin {
+    /// 用户通过桌面端界面手动新增或编辑维护的命令。
+    Manual,
+    /// 工作区级策略配置（`policy.json -> workspace`）定义的共享命令。
+    Workspace,
+    /// 单仓级策略配置（`policy.json -> repositories`）定义的仓库命令。
+    Repo,
+    /// 根据仓库清单文件自动装配的默认命令。
+    #[default]
+    Auto,
+    /// 由外部 AI 客户端经 MCP 新增或维护的命令。
+    Ai,
+}
+
+impl CommandOrigin {
+    /// 全部分类顺序（按展示优先级排列：人工维护 → 单仓 → 工作区 → 自动装配 → AI 新增）。
+    pub const ALL: [CommandOrigin; 5] = [
+        CommandOrigin::Manual,
+        CommandOrigin::Repo,
+        CommandOrigin::Workspace,
+        CommandOrigin::Auto,
+        CommandOrigin::Ai,
+    ];
+
+    /// 中文来源名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            CommandOrigin::Manual => "手动维护",
+            CommandOrigin::Workspace => "工作区配置",
+            CommandOrigin::Repo => "仓库配置",
+            CommandOrigin::Auto => "自动装配",
+            CommandOrigin::Ai => "AI 新增",
+        }
+    }
+}
+
+/// 命令来源标记表（外层键 `""` 表示工作区级，其余为仓库相对路径；内层为策略键到显式来源）。
+pub type CommandOrigins = BTreeMap<String, BTreeMap<String, CommandOrigin>>;
+
 /// 单条可配置或自动装配的仓库命令。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RepoCommand {
@@ -30,8 +72,10 @@ pub struct RepoCommand {
     pub kind_key: String,
     /// 实际可执行程序与参数列表。
     pub args: Vec<String>,
-    /// 来源说明（如 `自动装配 · pom.xml`、`工作区配置`、`单仓覆写`）。
+    /// 来源说明（如 `自动装配 · pom.xml`、`工作区配置`、`单仓覆写`、`AI 新增（单仓）`）。
     pub source: String,
+    /// 结构化来源分类。
+    pub origin: CommandOrigin,
     /// 是否已在当前作用域被显式禁用。
     pub disabled: bool,
     /// 是否存在单仓级覆写。
@@ -175,6 +219,7 @@ pub fn assemble_repo_commands(
                 kind_key: kind_key.to_owned(),
                 args: args.iter().map(|s| (*s).to_owned()).collect(),
                 source: format!("自动装配 · {origin}"),
+                origin: CommandOrigin::Auto,
                 disabled: false,
                 repo_override: false,
                 ws_override: false,
@@ -285,11 +330,21 @@ pub fn assemble_repo_commands(
                         },
                         args: vec![],
                         source: src_label.into(),
+                        origin: if is_repo {
+                            CommandOrigin::Repo
+                        } else {
+                            CommandOrigin::Workspace
+                        },
                         disabled: true,
                         repo_override: false,
                         ws_override: false,
                     });
                     entry.disabled = true;
+                    entry.origin = if is_repo {
+                        CommandOrigin::Repo
+                    } else {
+                        CommandOrigin::Workspace
+                    };
                     entry.source = format!("{src_label}（已禁用）");
                     if is_repo {
                         entry.repo_override = true;
@@ -301,6 +356,11 @@ pub fn assemble_repo_commands(
                     if let Some(entry) = map.get_mut(k) {
                         entry.args.clear();
                         entry.disabled = true;
+                        entry.origin = if is_repo {
+                            CommandOrigin::Repo
+                        } else {
+                            CommandOrigin::Workspace
+                        };
                         entry.source = format!("{src_label}（已清空）");
                         if is_repo {
                             entry.repo_override = true;
@@ -333,6 +393,11 @@ pub fn assemble_repo_commands(
                         kind_key,
                         args,
                         source: src_label.into(),
+                        origin: if is_repo {
+                            CommandOrigin::Repo
+                        } else {
+                            CommandOrigin::Workspace
+                        },
                         disabled: false,
                         repo_override: is_repo,
                         ws_override: !is_repo || map.get(k).is_some_and(|old| old.ws_override),
@@ -365,6 +430,51 @@ pub fn assemble_repo_commands(
             .then_with(|| a.name.cmp(&b.name))
     });
     (commands, detected)
+}
+
+/// 将持久化记录的显式来源标记（手动维护 / AI 新增）应用到已装配命令，
+/// 并稳定重排使 `AI 新增` 默认排在非 AI 命令之后，避免临时验证命令挤占快捷命令栏。
+pub fn apply_command_origins(
+    commands: &mut [RepoCommand],
+    repo_rel: &str,
+    origins: &CommandOrigins,
+) {
+    let repo_map = origins.get(repo_rel);
+    let ws_map = origins.get("");
+    for cmd in commands.iter_mut() {
+        let matched = if cmd.repo_override {
+            repo_map
+                .and_then(|m| m.get(&cmd.key).copied())
+                .filter(|o| matches!(o, CommandOrigin::Manual | CommandOrigin::Ai))
+                .map(|o| (o, "单仓"))
+        } else if cmd.ws_override {
+            ws_map
+                .and_then(|m| m.get(&cmd.key).copied())
+                .filter(|o| matches!(o, CommandOrigin::Manual | CommandOrigin::Ai))
+                .map(|o| (o, "工作区"))
+        } else {
+            None
+        };
+        if let Some((origin, scope_label)) = matched {
+            cmd.origin = origin;
+            let suffix = if cmd.disabled { "（已禁用）" } else { "" };
+            cmd.source = format!("{}（{scope_label}）{suffix}", origin.label());
+        }
+    }
+    commands.sort_by_key(|c| u8::from(c.origin == CommandOrigin::Ai));
+}
+
+/// 按用户自定义的命令策略键顺序对已装配命令列表进行稳定排序；未收录的命令保持原相对顺序追加在后。
+pub fn apply_repo_command_order(commands: &mut [RepoCommand], order: &[String]) {
+    if order.is_empty() || commands.len() <= 1 {
+        return;
+    }
+    let rank: BTreeMap<&str, usize> = order
+        .iter()
+        .enumerate()
+        .map(|(idx, key)| (key.as_str(), idx))
+        .collect();
+    commands.sort_by_key(|c| rank.get(c.key.as_str()).copied().unwrap_or(usize::MAX));
 }
 
 /// 校验并规范化仓库命令配置为 `(policy_key, override_values)`。
@@ -1311,5 +1421,96 @@ mod tests {
         let (streamed, _) = live.snapshot();
         assert!(streamed.iter().any(|l| l.contains("got:hello-pty")));
         Ok(())
+    }
+
+    /// 验证自定义命令顺序按已知键稳定置前，未收录的新增命令保持原顺序追加在后，空顺序不改动列表。
+    #[test]
+    fn apply_repo_command_order_sorts_known_and_appends_new() {
+        let mk = |key: &str| RepoCommand {
+            key: key.to_owned(),
+            name: key.split_once('.').map_or(key, |(_, n)| n).to_owned(),
+            kind_key: "check".into(),
+            args: vec!["echo".into(), key.to_owned()],
+            source: "测试".into(),
+            origin: CommandOrigin::Auto,
+            disabled: false,
+            repo_override: false,
+            ws_override: false,
+        };
+        let mut cmds = vec![
+            mk("job.build"),
+            mk("service.dev"),
+            mk("job.lint"),
+            mk("job.test"),
+            mk("job.extra"),
+        ];
+        apply_repo_command_order(&mut cmds, &[]);
+        let keys: Vec<&str> = cmds.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["job.build", "service.dev", "job.lint", "job.test", "job.extra"]
+        );
+
+        let order = vec![
+            "job.test".to_owned(),
+            "job.missing".to_owned(),
+            "service.dev".to_owned(),
+        ];
+        apply_repo_command_order(&mut cmds, &order);
+        let keys: Vec<&str> = cmds.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["job.test", "service.dev", "job.build", "job.lint", "job.extra"]
+        );
+    }
+
+    /// 验证来源标记识别单仓/工作区作用域并将 AI 新增命令默认排在非 AI 命令之后。
+    #[test]
+    fn apply_command_origins_classifies_and_defers_ai_commands() {
+        let mk = |key: &str, repo_override: bool, ws_override: bool, origin: CommandOrigin| {
+            RepoCommand {
+                key: key.to_owned(),
+                name: key.split_once('.').map_or(key, |(_, n)| n).to_owned(),
+                kind_key: "check".into(),
+                args: vec!["echo".into(), key.to_owned()],
+                source: origin.label().into(),
+                origin,
+                disabled: false,
+                repo_override,
+                ws_override,
+            }
+        };
+        let mut cmds = vec![
+            mk("job.ai-check", true, false, CommandOrigin::Repo),
+            mk("job.manual-build", true, false, CommandOrigin::Repo),
+            mk("job.ws-lint", false, true, CommandOrigin::Workspace),
+            mk("job.auto-test", false, false, CommandOrigin::Auto),
+        ];
+        let mut origins = CommandOrigins::new();
+        origins.insert(
+            "frontend".into(),
+            BTreeMap::from([
+                ("job.ai-check".into(), CommandOrigin::Ai),
+                ("job.manual-build".into(), CommandOrigin::Manual),
+            ]),
+        );
+        origins.insert(
+            "".into(),
+            BTreeMap::from([("job.ws-lint".into(), CommandOrigin::Manual)]),
+        );
+        apply_command_origins(&mut cmds, "frontend", &origins);
+
+        let keys: Vec<&str> = cmds.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec!["job.manual-build", "job.ws-lint", "job.auto-test", "job.ai-check"]
+        );
+        assert_eq!(cmds[0].origin, CommandOrigin::Manual);
+        assert_eq!(cmds[0].source, "手动维护（单仓）");
+        assert_eq!(cmds[1].origin, CommandOrigin::Manual);
+        assert_eq!(cmds[1].source, "手动维护（工作区）");
+        assert_eq!(cmds[2].origin, CommandOrigin::Auto);
+        assert_eq!(cmds[3].origin, CommandOrigin::Ai);
+        assert_eq!(cmds[3].source, "AI 新增（单仓）");
     }
 }

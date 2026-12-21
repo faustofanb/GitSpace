@@ -511,6 +511,159 @@ impl WorkspacePreview {
         });
     }
 
+    /// 将指定文件的完整统一差异文本（含 `+/-` 标记）复制到系统剪贴板。
+    pub(super) fn copy_file_diff(&mut self, row: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.git else { return };
+        let Some(change) = p.detail.files.get(row).cloned() else {
+            return;
+        };
+        let file_name = change
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        if p.detail.row == Some(row)
+            && let Some(text) = p.detail.patch.full_diff_text()
+        {
+            self.copy_with_receipt(text, format!("已复制文件差异 · {file_name}"), cx);
+            return;
+        }
+        let checkout = p.query.checkout.clone();
+        let snapshot = p.snapshot.clone();
+        let catalog = self.session.catalog.clone();
+        let dedup = Some(format!(
+            "copy-diff:{}:{}:{:?}",
+            checkout.git_dir.display(),
+            change.path.display(),
+            change.side
+        ));
+        self.run_read(
+            Lane::GitFile,
+            "读取文件差异",
+            dedup,
+            w,
+            cx,
+            move |db, cancel| {
+                let reader = LocalWorkspace::with_cancel(db, catalog, cancel);
+                let patch = Patch::read_pair(&reader, &snapshot, &change, ConflictView::default());
+                let text = patch
+                    .full_diff_text()
+                    .ok_or_else(|| io::Error::other("该文件暂无可复制的文本差异"))?;
+                Ok(Response::CopiedText {
+                    text,
+                    receipt: format!("已复制文件差异 · {file_name}"),
+                }
+                .outcome())
+            },
+        );
+    }
+
+    /// 将指定未跟踪文件安全追加到仓库 `.gitignore` 并刷新工作区状态。
+    pub(super) fn ignore_untracked_file(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_batch_index_op(
+            gitspace_workspace::QuickIndexOp::IgnorePath(path),
+            "正在添加到 .gitignore",
+            None,
+            w,
+            cx,
+        );
+    }
+
+    /// 读取当前检出目录下的工作区文本文件并复制到剪贴板（校验相对路径与 2 MiB 上限）。
+    pub(super) fn copy_checkout_file_content(
+        &mut self,
+        rel_path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.git_checkout_root() else {
+            return;
+        };
+        if !gitspace_domain::history::work_path(&rel_path) {
+            self.error = Some("文件路径非法，无法读取".into());
+            cx.notify();
+            return;
+        }
+        let file_name = rel_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let dedup = Some(format!("copy-content:{}:{}", root.display(), rel_path.display()));
+        self.run_read(
+            Lane::GitFile,
+            "读取文件内容",
+            dedup,
+            w,
+            cx,
+            move |_, _| {
+                let full = root.join(&rel_path);
+                let meta = std::fs::symlink_metadata(&full)
+                    .map_err(|e| io::Error::other(format!("无法访问文件 · {e}")))?;
+                if !meta.file_type().is_file() {
+                    return Err(io::Error::other("目标不是普通文件，无法复制全文"));
+                }
+                if meta.len() > 2 * 1024 * 1024 {
+                    return Err(io::Error::other("文件超过 2 MiB，请用外部编辑器打开复制"));
+                }
+                let text = std::fs::read_to_string(&full)
+                    .map_err(|_| io::Error::other("文件非 UTF-8 文本或包含二进制内容"))?;
+                let lines = text.lines().count();
+                let chars = text.chars().count();
+                Ok(Response::CopiedText {
+                    text,
+                    receipt: format!("已复制文件全文 · {file_name}（{lines} 行，{chars} 字符）"),
+                }
+                .outcome())
+            },
+        );
+    }
+
+    /// 切换至「仓库文件」视图并展开祖先目录、清理阻挡过滤、滚动定位并预览目标路径。
+    pub(super) fn open_in_repo_files(
+        &mut self,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut need_clear_filter = false;
+        if let Some(p) = &mut self.git {
+            let mut cur = path.parent();
+            while let Some(dir) = cur {
+                let s = dir.display().to_string();
+                if !s.is_empty() {
+                    p.repo_files_folded.remove(&s);
+                }
+                cur = dir.parent();
+            }
+            let q = p.repo_files_search.read(cx).value().trim().to_lowercase();
+            if !q.is_empty() && !path.display().to_string().to_lowercase().contains(&q) {
+                need_clear_filter = true;
+            }
+        }
+        if need_clear_filter
+            && let Some(p) = &mut self.git
+        {
+            p.repo_files_search
+                .update(cx, |s, cx| s.set_value(String::new(), w, cx));
+            p.filter_repo_files(cx);
+        }
+        let need_list = self.git.as_ref().is_some_and(|p| !p.repo_files_loaded);
+        if need_list {
+            self.load_repo_files(w, cx);
+        }
+        self.load_repo_file_preview(path.clone(), w, cx);
+        if let Some(p) = &mut self.git {
+            p.scroll_to_repo_file(&path);
+        }
+    }
+
     /// 弹出目录级破坏性操作（批量丢弃修改或删除未跟踪文件）确认弹窗，展示受影响路径清单。
     pub(super) fn confirm_batch_dir_destructive(
         &self,
@@ -739,16 +892,66 @@ impl WorkspacePreview {
                         )
                     }),
             );
+        let t = cx.theme();
+        let branch_name = head(&p.snapshot.head);
+        let branch_tip = format!(
+            "当前检出：{}\n分支：{}\n点击切换仓库或工作树",
+            p.snapshot.checkout.relative_path.display(),
+            branch_name
+        );
+        let branch_pill = h_flex()
+            .id("checkout")
+            .h(px(24.))
+            .px_2()
+            .gap_1p5()
+            .flex_shrink_1()
+            .min_w_0()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.border.opacity(0.6))
+            .bg(t.muted.opacity(0.45))
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.foreground)
+            .hover(|s| s.bg(t.muted.opacity(0.75)))
+            .tooltip(move |w, cx| Tooltip::new(branch_tip.clone()).build(w, cx))
+            .when(!busy, |el| {
+                el.on_click(cx.listener(|v, _, w, cx| v.pick_checkout(w, cx)))
+            })
+            .child(
+                shell::icon("git-branch")
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(t.muted_foreground),
+            )
+            .child(
+                div()
+                    .max_w(px(240.))
+                    .truncate()
+                    .child(branch_name),
+            )
+            .child(
+                shell::icon("chevron-down")
+                    .size(px(11.))
+                    .flex_shrink_0()
+                    .text_color(t.muted_foreground),
+            );
+
         let mut bar = h_flex()
             .h(px(38.))
-            .px_1()
-            .gap_1()
+            .px_2p5()
+            .gap_1p5()
             .flex_shrink_0()
             .items_center()
+            .border_b_1()
+            .border_color(t.border.opacity(0.65))
             .when(p.mode != GitMode::Changes, |b| {
                 b.child(
-                    shell::tool("toggle-refs", "panel-left", "显示或收起引用树").on_click(
-                        cx.listener(move |v, _, w, cx| {
+                    shell::tool("toggle-refs", "panel-left", "显示或收起引用树")
+                        .xsmall()
+                        .on_click(cx.listener(move |v, _, w, cx| {
                             if let Some(p) = &mut v.git {
                                 p.layout.focus_diff = false;
                                 p.layout.refs = Some(!show_refs);
@@ -758,90 +961,10 @@ impl WorkspacePreview {
                                 v.persist_ui_state(cx);
                                 cx.notify();
                             }
-                        }),
-                    ),
+                        })),
                 )
             })
-            .child(
-                Button::new("checkout")
-                    .small()
-                    .ghost()
-                    .disabled(busy)
-                    .icon(shell::icon("folder-git-2"))
-                    .label("切仓")
-                    .on_click(cx.listener(|v, _, w, cx| v.pick_checkout(w, cx))),
-            )
-            .child(
-                shell::icon("git-branch")
-                    .size(px(14.))
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(shell::text("checked-out", head(&p.snapshot.head)))
-            .child(shell::divider_v(cx))
-            .child(mode_switch);
-        bar = bar.child(shell::divider_v(cx));
-        for (a, n) in [(Fetch, 0), (Pull, behind), (Push, ahead)] {
-            let text = match a {
-                Fetch => "获取",
-                Pull => "拉取",
-                Push => "推送",
-                _ => a.label(),
-            };
-            let label = if n > 0 {
-                format!("{text} {n}")
-            } else {
-                text.to_owned()
-            };
-            bar = bar.child(
-                Button::new(a.key())
-                    .small()
-                    .ghost()
-                    .disabled(busy)
-                    .label(label)
-                    .icon(shell::icon(glyph(a)))
-                    .tooltip(a.effect())
-                    .on_click(
-                        cx.listener(move |v, _, w, cx| v.choose_action(a, None, None, w, cx)),
-                    ),
-            );
-        }
-        bar = bar.child(shell::divider_v(cx)).child(
-            Button::new("git-actions")
-                .small()
-                .ghost()
-                .disabled(busy)
-                .icon(shell::icon("git-pull-request"))
-                .label("操作")
-                .child(shell::icon("chevron-down").size(px(14.)))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (name, list) in [
-                        (
-                            "分支",
-                            &[NewBranch, Switch, Merge, Rebase, DeleteBranch][..],
-                        ),
-                        (
-                            "提交与历史",
-                            &[
-                                AmendCommit,
-                                Pick,
-                                Revert,
-                                DropCommit,
-                                ResetSoft,
-                                ResetMixed,
-                                ResetHard,
-                            ][..],
-                        ),
-                        ("储藏", &[SaveStash, ApplyStash, PopStash, DropStash][..]),
-                        ("标签", &[CreateTag, DeleteTag][..]),
-                    ] {
-                        menu = menu.separator().label(name);
-                        for &action in list {
-                            menu = menu.item(item(&owner, ticket, action, None, None));
-                        }
-                    }
-                    menu.max_h(px(480.)).scrollable(true)
-                }),
-        );
+            .child(branch_pill);
         if !p.primary()
             && let Some(primary) = self
                 .session
@@ -860,7 +983,7 @@ impl WorkspacePreview {
                     .xsmall()
                     .ghost()
                     .disabled(busy)
-                    .icon(shell::icon("folder-git-2"))
+                    .icon(shell::icon("folder-git-2").size(px(12.)))
                     .label("主仓")
                     .tooltip(if self.ui_state.git_reuse_tab {
                         "切回该仓已打开的主检出页签（未打开则新建）"
@@ -896,9 +1019,107 @@ impl WorkspacePreview {
                     })),
             );
         }
+        bar = bar
+            .child(div().flex_1().min_w_0())
+            .child(mode_switch)
+            .child(div().flex_1().min_w_0());
+
+        let mut git_group = h_flex()
+            .flex_shrink_0()
+            .gap(px(2.))
+            .p(px(2.))
+            .items_center()
+            .rounded(px(6.))
+            .bg(t.muted.opacity(0.30));
+        for (a, n) in [(Fetch, 0), (Pull, behind), (Push, ahead)] {
+            let text = match a {
+                Fetch => "获取",
+                Pull => "拉取",
+                Push => "推送",
+                _ => a.label(),
+            };
+            let label = if n > 0 {
+                format!("{text} {n}")
+            } else {
+                text.to_owned()
+            };
+            git_group = git_group.child(
+                Button::new(a.key())
+                    .xsmall()
+                    .ghost()
+                    .when(n > 0, |b| b.outline())
+                    .disabled(busy)
+                    .label(label)
+                    .icon(shell::icon(glyph(a)).size(px(12.)))
+                    .tooltip(a.effect())
+                    .on_click(
+                        cx.listener(move |v, _, w, cx| v.choose_action(a, None, None, w, cx)),
+                    ),
+            );
+        }
+        git_group = git_group.child(
+            Button::new("git-actions")
+                .xsmall()
+                .ghost()
+                .disabled(busy)
+                .icon(shell::icon("git-pull-request").size(px(12.)))
+                .label("操作")
+                .child(shell::icon("chevron-down").size(px(11.)))
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (name, list) in [
+                        (
+                            "分支",
+                            &[NewBranch, Switch, Merge, Rebase, DeleteBranch][..],
+                        ),
+                        (
+                            "提交与历史",
+                            &[
+                                AmendCommit,
+                                Pick,
+                                Revert,
+                                DropCommit,
+                                ResetSoft,
+                                ResetMixed,
+                                ResetHard,
+                            ][..],
+                        ),
+                        ("储藏", &[SaveStash, ApplyStash, PopStash, DropStash][..]),
+                        ("标签", &[CreateTag, DeleteTag][..]),
+                    ] {
+                        menu = menu.separator().label(name);
+                        for &action in list {
+                            menu = menu.item(item(&owner, ticket, action, None, None));
+                        }
+                    }
+                    menu.max_h(px(480.)).scrollable(true)
+                }),
+        );
+
+        let term_active = p.term_open;
+        let term_btn = shell::tool("git-term", "terminal", "切换单仓内置终端")
+            .xsmall()
+            .when(term_active, |el| {
+                el.bg(t.primary.opacity(0.12)).text_color(t.primary)
+            })
+            .on_click(cx.listener(|v, _, w, cx| {
+                let opening = match &mut v.git {
+                    Some(p) => {
+                        p.term_open = !p.term_open;
+                        p.term_open
+                    }
+                    None => return,
+                };
+                if opening {
+                    v.ensure_active_terminal_shell(w, cx);
+                } else {
+                    cx.notify();
+                }
+            }));
+
         bar.when(self.is_loading(Lane::GitRepo), |b| {
             b.child(Spinner::new().xsmall())
         })
+        .child(git_group)
         .child(shell::divider_v(cx))
         .when_some(self.session.profile.as_ref(), |b, prof| {
             let cwd = prof
@@ -946,34 +1167,20 @@ impl WorkspacePreview {
                         "详情停靠下方"
                     },
                 )
+                .xsmall()
                 .on_click(cx.listener(|v, _, _, cx| v.toggle_detail_bottom(cx))),
             )
         })
-        .child(
-            shell::tool("git-term", "terminal", "切换单仓内置终端").on_click(cx.listener(
-                |v, _, w, cx| {
-                    let opening = match &mut v.git {
-                        Some(p) => {
-                            p.term_open = !p.term_open;
-                            p.term_open
-                        }
-                        None => return,
-                    };
-                    if opening {
-                        v.ensure_active_terminal_shell(w, cx);
-                    } else {
-                        cx.notify();
-                    }
-                },
-            )),
-        )
+        .child(term_btn)
         .child(
             shell::tool("git-palette", "command", "查找 Git 命令   ⌘K")
+                .xsmall()
                 .disabled(busy)
                 .on_click(cx.listener(|v, _, w, cx| v.git_palette(false, w, cx))),
         )
         .child(
             shell::tool("git-refresh", "refresh-cw", "重新核对 Git   ⌘R")
+                .xsmall()
                 .disabled(busy)
                 .on_click(cx.listener(|v, _, w, cx| v.refresh(w, cx))),
         )

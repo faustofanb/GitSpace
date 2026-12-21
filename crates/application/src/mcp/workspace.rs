@@ -1,5 +1,5 @@
 //! 工作区级常驻 MCP 协议层（纯逻辑、零 I/O）。
-//! 提供工作区发现、需求建档/状态流转/会话目录子文档管理、文档配置与检索/读写、隔离工作树管理、仓库只读状态查询及运维命令管理/受控执行共 19 项工具。
+//! 提供工作区发现、需求建档/状态流转/立项草案/会话目录子文档管理、文档配置与检索/读写、隔离工作树管理、仓库只读状态查询及运维命令管理/受控执行共 20 项工具。
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -180,6 +180,29 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("id", "需求编号", true),
             p_str("state", "目标状态：new / active / review / done", true),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "requirement_plan_draft",
+        description: "为已有未立项需求提交跨仓研发立项草案（写入待人工确认草稿，不自动签发审批回执）；用户在桌面端「需求」页核对后一键确认立项即可进入受管任务树流程。",
+        write: true,
+        params: &[
+            p_str("req_id", "已有未立项需求编号（如 REQ-20261221-003）", true),
+            p_str_array(
+                "repos",
+                "跨仓分工数组，每项为 '仓库相对路径: 分工说明'（或仅仓库相对路径，如 'backend: 新增接口'、'web: 对接页面'）",
+                true,
+            ),
+            p_str(
+                "workflow",
+                "工作流：development（默认）或 investigation",
+                false,
+            ),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -828,7 +851,7 @@ mod tests {
                 .is_none()
         );
 
-        // tools/list 完整导出 19 项工具
+        // tools/list 完整导出 20 项工具
         let listed = session.handle(
             &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
             &handler,
@@ -837,8 +860,8 @@ mod tests {
             .as_ref()
             .and_then(|v| v["result"]["tools"].as_array())
             .map(Vec::len);
-        assert_eq!(count, Some(19));
-        assert_eq!(tool_names().len(), 19);
+        assert_eq!(count, Some(20));
+        assert_eq!(tool_names().len(), 20);
 
         // 校验 Bool 与 IntRange 参数约束
         let bad_bool = session.handle(

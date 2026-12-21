@@ -739,6 +739,7 @@ fn flush_code(
     let mut code_lines = v_flex()
         .w_full()
         .font_family(cx.theme().mono_font_family.clone())
+        .text_size(cx.theme().mono_font_size)
         .text_xs()
         .line_height(px(19.));
     for line in buf.drain(..) {

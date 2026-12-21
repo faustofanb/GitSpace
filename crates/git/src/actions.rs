@@ -796,6 +796,75 @@ pub fn delete_untracked_paths(
     super::history::read_status_after_filter_check(root, git_dir, None)
 }
 
+/// 将相对路径安全追加至仓库根 `.gitignore`（规范化路径、防越界、防重复写入），并返回最新工作区状态。
+pub fn append_gitignore(
+    root: &Path,
+    git_dir: &Path,
+    rel_path: &Path,
+) -> io::Result<gitspace_domain::history::Status> {
+    use std::path::Component;
+    if let Some(op) = super::history::active_operation(git_dir)? {
+        return Err(io::Error::other(format!(
+            "仓库正处于 {op} 中，请先处理当前操作"
+        )));
+    }
+    if !gitspace_domain::history::work_path(rel_path) || rel_path == Path::new(".gitignore") {
+        return Err(denied());
+    }
+    let mut parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(s) => {
+                let seg = s.to_str().ok_or_else(denied)?;
+                if seg.contains('\n') || seg.contains('\r') {
+                    return Err(denied());
+                }
+                parts.push(seg);
+            }
+            _ => return Err(denied()),
+        }
+    }
+    if parts.is_empty() {
+        return Err(denied());
+    }
+    let pattern = parts.join("/");
+    let root_canon = root.canonicalize()?;
+    let ignore_path = root.join(".gitignore");
+    let mut content = match std::fs::symlink_metadata(&ignore_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                let target_canon = ignore_path.canonicalize()?;
+                if !target_canon.starts_with(&root_canon) || !target_canon.is_file() {
+                    return Err(denied());
+                }
+                std::fs::read_to_string(&target_canon)?
+            } else if meta.file_type().is_file() {
+                std::fs::read_to_string(&ignore_path)?
+            } else {
+                return Err(denied());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let rooted = format!("/{pattern}");
+    let exists = content
+        .lines()
+        .any(|line| {
+            let trimmed = line.trim();
+            trimmed == pattern || trimmed == rooted
+        });
+    if !exists {
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(&pattern);
+        content.push('\n');
+        std::fs::write(&ignore_path, content)?;
+    }
+    super::history::read_status_after_filter_check(root, git_dir, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1200,6 +1269,71 @@ mod tests {
             let h3 = super::super::history::read(&canon, &co, None, 10)?;
             assert_eq!(h3.oid, Some(c1));
             assert!(!canon.join("c3.txt").exists());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    /// 验证 `append_gitignore` 可新建规则、去重、拒绝越界与 `.gitignore` 自身并更新状态。
+    #[test]
+    fn append_gitignore_creates_dedups_and_rejects_escape() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-gitignore-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<()> {
+                let out = Command::new("git")
+                    .current_dir(&base)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(())
+            };
+            run_git(&["init", "-b", "main"])?;
+            std::fs::create_dir_all(base.join("logs"))?;
+            std::fs::write(base.join("logs/dev.log"), "hello\n")?;
+            let canon = base.canonicalize()?;
+            let git_dir = canon.join(".git");
+
+            // 拒绝越界与 .gitignore 自身
+            assert!(append_gitignore(&canon, &git_dir, Path::new("../escape.log")).is_err());
+            assert!(append_gitignore(&canon, &git_dir, Path::new(".gitignore")).is_err());
+
+            // 首次写入应创建 .gitignore 并忽略目标未跟踪文件
+            let st = append_gitignore(&canon, &git_dir, Path::new("logs/dev.log"))?;
+            let raw = std::fs::read_to_string(canon.join(".gitignore"))?;
+            assert_eq!(raw, "logs/dev.log\n");
+            assert!(
+                !st.changes
+                    .iter()
+                    .any(|c| c.path == Path::new("logs/dev.log"))
+            );
+
+            // 重复写入应去重，不产生重复行
+            let _ = append_gitignore(&canon, &git_dir, Path::new("logs/dev.log"))?;
+            let raw_after = std::fs::read_to_string(canon.join(".gitignore"))?;
+            assert_eq!(raw_after, "logs/dev.log\n");
+
+            // 原文件无末尾换行时应先补换行再追加
+            std::fs::write(canon.join(".gitignore"), "logs/dev.log")?;
+            let _ = append_gitignore(&canon, &git_dir, Path::new("tmp.out"))?;
+            assert_eq!(
+                std::fs::read_to_string(canon.join(".gitignore"))?,
+                "logs/dev.log\ntmp.out\n"
+            );
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&base);

@@ -91,6 +91,7 @@ pub(crate) struct AppShell {
 impl AppShell {
     /// 启动窗口时仅读取全局登记索引和标签顺序，仅对最后活动标签执行按需核验与恢复。
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        WorkspacePreview::reapply_persisted_appearance(Some(window), cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut shell = Self {
@@ -1706,7 +1707,8 @@ impl Render for AppShell {
             .track_focus(&self.focus)
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
-            .text_size(px(13.))
+            .font_family(cx.theme().font_family.clone())
+            .text_size(cx.theme().font_size)
             .on_action(cx.listener(|this, _: &ChooseRoot, w, cx| this.choose_root(w, cx)))
             .on_action(cx.listener(|this, _: &NewWorkspaceTab, w, cx| this.open_launcher(w, cx)))
             .on_action(cx.listener(|this, _: &CloseWorkspaceTab, w, cx| match this.active {

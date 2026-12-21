@@ -35,8 +35,9 @@ pub use cicd::{
 };
 pub use external::{
     ExternalApp, ExternalAppKind, ExternalAppsConfig, ResolvedOpeners, detect_installed_apps,
-    infer_app_from_path, launch_external_app, make_custom_app_id, merge_available_apps,
-    resolve_repo_openers,
+    infer_app_from_path, launch_external_app, launch_external_file, make_custom_app_id,
+    merge_available_apps, open_file_in_text_editor, open_file_with_system_default,
+    resolve_repo_openers, reveal_in_file_manager,
 };
 use gitspace_application::RuleReader;
 use gitspace_application::{Catalog, WorkspaceReader};
@@ -59,10 +60,12 @@ pub use registry::mcp;
 pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
 pub use registry::{
-    DocSettingsDraft, GitLineAnnotation, LocalRegistry, WindowTabs, WorkspaceUiState,
+    AppearanceConfig, DocSettingsDraft, GitLineAnnotation, LocalRegistry, WindowTabs,
+    WorkspaceUiState,
 };
 pub use repo_ops::{
-    LiveLogBuffer, LiveStdinHandle, RepoCommand, RepoCommandOutput, assemble_repo_commands,
+    CommandOrigin, CommandOrigins, LiveLogBuffer, LiveStdinHandle, RepoCommand, RepoCommandOutput,
+    apply_command_origins, apply_repo_command_order, assemble_repo_commands,
     collect_descendant_tree, normalize_repo_command_spec, parse_diagnostic_locations,
     run_repo_command_blocking, run_repo_command_streaming, run_repo_command_with_stdin,
     run_shell_command_streaming, run_shell_command_with_stdin, upsert_repo_command_policy,

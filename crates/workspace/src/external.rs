@@ -571,6 +571,117 @@ pub fn launch_external_app(
     Ok(())
 }
 
+/// 使用指定外部软件打开单个普通文件（结构化参数，不经过 shell 拼接）。
+pub fn launch_external_file(app: &ExternalApp, file: &Path) -> io::Result<()> {
+    if !file.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("目标文件不存在 · {}", file.display()),
+        ));
+    }
+    let target = app.target.trim();
+    if target.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("软件「{}」未配置启动目标", app.name),
+        ));
+    }
+    let is_mac_bundle = cfg!(target_os = "macos")
+        && (target.ends_with(".app") || target.ends_with(".app/") || !target.contains('/'));
+    if is_mac_bundle {
+        let mut cmd = Command::new("open");
+        cmd.args(["-a", target]).arg(file);
+        cmd.spawn()
+            .map_err(|e| io::Error::other(format!("无法用「{}」打开文件 · {e}", app.name)))?;
+        return Ok(());
+    }
+    let mut cmd = Command::new(target);
+    if let Some(parent) = file.parent()
+        && parent.is_dir()
+    {
+        cmd.current_dir(parent);
+    }
+    cmd.arg(file);
+    cmd.spawn()
+        .map_err(|e| io::Error::other(format!("无法用「{}」打开文件 · {e}", app.name)))?;
+    Ok(())
+}
+
+/// 使用系统默认应用打开单个普通文件（macOS 为 `open`，其他平台回退 `xdg-open`）。
+pub fn open_file_with_system_default(file: &Path) -> io::Result<()> {
+    if !file.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("目标文件不存在 · {}", file.display()),
+        ));
+    }
+    let mut cmd = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else {
+        Command::new("xdg-open")
+    };
+    cmd.arg(file);
+    cmd.spawn()
+        .map_err(|e| io::Error::other(format!("无法用系统默认应用打开文件 · {e}")))?;
+    Ok(())
+}
+
+/// 使用系统默认纯文本编辑器打开文件（macOS 为 `open -t`，绝不执行 `.sh` 等脚本）。
+pub fn open_file_in_text_editor(file: &Path) -> io::Result<()> {
+    if !file.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("目标文件不存在 · {}", file.display()),
+        ));
+    }
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg("-t");
+        c
+    } else {
+        Command::new("xdg-open")
+    };
+    cmd.arg(file);
+    cmd.spawn()
+        .map_err(|e| io::Error::other(format!("无法用系统文本编辑器打开文件 · {e}")))?;
+    Ok(())
+}
+
+/// 在系统文件管理器中显示目标：文件或符号链接高亮定位，目录直接打开。
+pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("目标路径不存在 · {}", path.display()),
+            )
+        } else {
+            e
+        }
+    })?;
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        if meta.file_type().is_file() || meta.file_type().is_symlink() {
+            c.arg("-R");
+        }
+        c.arg(path);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        if meta.file_type().is_dir() {
+            c.arg(path);
+        } else if let Some(parent) = path.parent() {
+            c.arg(parent);
+        } else {
+            c.arg(path);
+        }
+        c
+    };
+    cmd.spawn()
+        .map_err(|e| io::Error::other(format!("无法打开文件管理器 · {e}")))?;
+    Ok(())
+}
+
 /// 从原生文件弹窗选中的 `.app` 包或可执行文件路径自动推断显示名、分类与稳定 ID。
 pub fn infer_app_from_path(path: &Path) -> ExternalApp {
     let raw_name = path
@@ -642,5 +753,32 @@ pub fn make_custom_app_id(name: &str) -> String {
         )
     } else {
         trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证单文件打开、系统默认打开与访达定位均拒绝不存在路径且返回 `NotFound`。
+    #[test]
+    fn file_openers_reject_missing_paths() {
+        let missing = Path::new("/nonexistent-gitspace-test-dir-000/missing-file.txt");
+        let app = ExternalApp {
+            id: "test-editor".into(),
+            name: "TestEditor".into(),
+            kind: ExternalAppKind::Editor,
+            target: "/Applications/TestEditor.app".into(),
+            args: Vec::new(),
+            custom: true,
+        };
+        let e1 = launch_external_file(&app, missing);
+        assert_eq!(e1.err().map(|e| e.kind()), Some(io::ErrorKind::NotFound));
+        let e2 = open_file_with_system_default(missing);
+        assert_eq!(e2.err().map(|e| e.kind()), Some(io::ErrorKind::NotFound));
+        let e3 = open_file_in_text_editor(missing);
+        assert_eq!(e3.err().map(|e| e.kind()), Some(io::ErrorKind::NotFound));
+        let e4 = reveal_in_file_manager(missing);
+        assert_eq!(e4.err().map(|e| e.kind()), Some(io::ErrorKind::NotFound));
     }
 }

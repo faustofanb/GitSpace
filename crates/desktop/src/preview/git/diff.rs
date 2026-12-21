@@ -1,4 +1,8 @@
 //! 原始两侧走现有审阅模型。显示投影只保留索引、换行和高亮范围，不从屏幕字串构造补丁。
+use super::diff_selection::{
+    DiffPoint, DiffSelSide, DiffSelection, PlainSelectionState, clamp_char_boundary,
+    display_slice_to_raw, line_visible_on_side, word_range_at,
+};
 use super::*;
 use gitspace_domain::review::{Comparison, Line};
 use std::ops::Range;
@@ -240,16 +244,28 @@ pub(in crate::preview) struct Patch {
     conflict: ConflictView,
     rows: Vec<Row>,
     expanded: BTreeSet<usize>,
-    layout: Option<(bool, bool, usize)>,
+    pub(super) layout: Option<(bool, bool, usize)>,
     hunks: Vec<(usize, usize)>,
     cursor: usize,
     added: usize,
     removed: usize,
     widest: usize,
     raw: Option<Arc<str>>,
+    /// 行尾缺少换行符的源码行索引（仅作视觉标注，不写入 `line.text`）。
+    no_eof_newline: Arc<BTreeSet<usize>>,
+    /// 包含原始 `\t` 的行文本映射（仅在文件含 Tab 时非空，供复制时保真还原 `\t`）。
+    tab_lines: Arc<BTreeMap<usize, String>>,
     origins: Vec<LineOrigin>,
     annotate: bool,
     pub(super) selected_line: Option<SelectedDiffLine>,
+    /// 当前差异文本选区。
+    pub(super) selection: Option<DiffSelection>,
+    /// 是否正在进行鼠标左键拖选。
+    pub(super) dragging: bool,
+    /// 当前拖选是否为行号列发起的整行拖选。
+    pub(super) line_drag: bool,
+    /// 回退纯文本模式（`diff.is_none()`）下的选区状态。
+    pub(super) fallback_sel: PlainSelectionState,
 }
 
 /// 对齐行中仅强调首尾公共串之间的部分，索引始终落在 UTF-8 边界。超长压缩行跳过字符级比对以保障流畅度。
@@ -317,6 +333,8 @@ impl Patch {
             diff: self.diff.clone(),
             note: self.note.clone(),
             raw: self.raw.clone(),
+            no_eof_newline: self.no_eof_newline.clone(),
+            tab_lines: self.tab_lines.clone(),
             added: self.added,
             removed: self.removed,
             widest: self.widest,
@@ -330,6 +348,8 @@ impl Patch {
             diff: cached.diff,
             note: cached.note,
             raw: cached.raw,
+            no_eof_newline: cached.no_eof_newline,
+            tab_lines: cached.tab_lines,
             added: cached.added,
             removed: cached.removed,
             widest: cached.widest,
@@ -372,24 +392,31 @@ impl Patch {
             Err(e) => result.note = e.to_string(),
         }
         if let Some(mut diff) = built_diff {
-            for line in &mut diff.0 {
+            let mut no_eof = BTreeSet::new();
+            let mut tab_lines = BTreeMap::new();
+            for (idx, line) in diff.0.iter_mut().enumerate() {
                 match line.sign() {
                     '+' => result.added += 1,
                     '-' => result.removed += 1,
                     _ => {}
                 }
                 // 仅修改投影的显示文本。真实暂存重新取原件，保留行尾、制表符及空行。
+                // 行尾无换行仅记录索引作弱色标注；含 `\t` 的原始行写入 `tab_lines` 供复制保真还原。
                 let has_lf = line.text.ends_with('\n');
-                line.text = line
-                    .text
-                    .trim_end_matches('\n')
-                    .trim_end_matches('\r')
-                    .replace('\t', "    ");
+                let raw_no_eol = line.text.trim_end_matches('\n').trim_end_matches('\r');
+                if raw_no_eol.contains('\t') {
+                    tab_lines.insert(idx, raw_no_eol.to_owned());
+                    line.text = raw_no_eol.replace('\t', "    ");
+                } else {
+                    line.text = raw_no_eol.to_owned();
+                }
                 if !has_lf {
-                    line.text.push_str("  〔行尾无换行〕");
+                    no_eof.insert(idx);
                 }
                 result.widest = result.widest.max(line.text.len());
             }
+            result.no_eof_newline = Arc::new(no_eof);
+            result.tab_lines = Arc::new(tab_lines);
             result.diff = Some(Arc::new(diff));
         } else if change.side != Side::Conflict
             && let Ok(bytes) = reader.diff(&h.checkout, change)
@@ -416,6 +443,382 @@ impl Patch {
             return None;
         }
         self.hunks.get(self.cursor).map(|pair| pair.0)
+    }
+
+    /// 当前是否存在非空差异文本选区。
+    pub(super) fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|s| !s.is_empty())
+    }
+
+    /// 当前非空选区覆盖的源码行数（按当前视图侧过滤）。
+    pub(super) fn selected_line_count(&self) -> usize {
+        let Some(sel) = self.selection.filter(|s| !s.is_empty()) else {
+            return 0;
+        };
+        let Some(diff) = &self.diff else {
+            return 0;
+        };
+        let (start, end) = sel.normalized();
+        let hi = end.line_idx.min(diff.0.len().saturating_sub(1));
+        if start.line_idx > hi {
+            return 0;
+        }
+        (start.line_idx..=hi)
+            .filter(|&i| {
+                if i == end.line_idx && i > start.line_idx && end.byte_offset == 0 {
+                    return false;
+                }
+                diff.0
+                    .get(i)
+                    .is_some_and(|l| line_visible_on_side(l, sel.side))
+            })
+            .count()
+    }
+
+    /// 计算某个显示分段在当前选区下的高亮字节区间（相对于 `cell.text` 切片），
+    /// 同时返回空行是否处于跨行选区中。
+    fn selection_range_for_cell(
+        &self,
+        cell: &Cell,
+        cell_side: DiffSelSide,
+    ) -> (Option<Range<usize>>, bool) {
+        let Some(sel) = self.selection.filter(|s| !s.is_empty()) else {
+            return (None, false);
+        };
+        if sel.side != cell_side {
+            return (None, false);
+        }
+        let Some(diff) = &self.diff else {
+            return (None, false);
+        };
+        let Some(line) = diff.0.get(cell.index) else {
+            return (None, false);
+        };
+        if !line_visible_on_side(line, sel.side) {
+            return (None, false);
+        }
+        let (start, end) = sel.normalized();
+        if cell.index < start.line_idx || cell.index > end.line_idx {
+            return (None, false);
+        }
+        let line_len = line.text.len();
+        let sel_s = if cell.index == start.line_idx {
+            clamp_char_boundary(&line.text, start.byte_offset)
+        } else {
+            0
+        };
+        let sel_e = if cell.index == end.line_idx {
+            clamp_char_boundary(&line.text, end.byte_offset)
+        } else {
+            line_len
+        };
+        let slice_len = cell.text.len();
+        if slice_len == 0 {
+            let empty_in_multi =
+                start.line_idx < end.line_idx && (cell.index < end.line_idx || end.byte_offset > 0);
+            return (None, empty_in_multi);
+        }
+        let rel_s = sel_s.max(cell.text.start).saturating_sub(cell.text.start);
+        let rel_e = sel_e.min(cell.text.end).saturating_sub(cell.text.start);
+        let slice = &line.text[cell.text.clone()];
+        let rel_s = clamp_char_boundary(slice, rel_s);
+        let rel_e = clamp_char_boundary(slice, rel_e);
+        if rel_s < rel_e {
+            (Some(rel_s..rel_e), false)
+        } else {
+            (None, false)
+        }
+    }
+
+    /// 提取当前选区内的文本内容（软换行自动合并为完整源码行）。
+    pub(super) fn selected_text(&self, with_signs: bool) -> Option<String> {
+        let sel = self.selection.filter(|s| !s.is_empty())?;
+        let diff = self.diff.as_ref()?;
+        let (start, end) = sel.normalized();
+        if diff.0.is_empty() || start.line_idx >= diff.0.len() {
+            return None;
+        }
+        let hi = end.line_idx.min(diff.0.len() - 1);
+        let mut out = Vec::new();
+        for idx in start.line_idx..=hi {
+            let Some(line) = diff.0.get(idx) else {
+                continue;
+            };
+            if !line_visible_on_side(line, sel.side) {
+                continue;
+            }
+            if idx == end.line_idx && idx > start.line_idx && end.byte_offset == 0 {
+                continue;
+            }
+            let s = if idx == start.line_idx {
+                clamp_char_boundary(&line.text, start.byte_offset)
+            } else {
+                0
+            };
+            let e = if idx == end.line_idx {
+                clamp_char_boundary(&line.text, end.byte_offset)
+            } else {
+                line.text.len()
+            };
+            if s > e {
+                continue;
+            }
+            let part = if let Some(raw) = self.tab_lines.get(&idx) {
+                display_slice_to_raw(raw, s, e)
+            } else {
+                line.text[s..e].to_owned()
+            };
+            if with_signs {
+                out.push(format!("{}{part}", line.sign()));
+            } else {
+                out.push(part);
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out.join("\n"))
+        }
+    }
+
+    /// 判断当前选区内是否包含 `+`/`-` 变更行。
+    pub(super) fn selected_has_diff_signs(&self) -> bool {
+        let Some(sel) = self.selection.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(diff) = &self.diff else {
+            return false;
+        };
+        let (start, end) = sel.normalized();
+        let hi = end.line_idx.min(diff.0.len().saturating_sub(1));
+        (start.line_idx..=hi).any(|idx| {
+            if idx == end.line_idx && idx > start.line_idx && end.byte_offset == 0 {
+                return false;
+            }
+            diff.0
+                .get(idx)
+                .is_some_and(|l| line_visible_on_side(l, sel.side) && l.sign() != ' ')
+        })
+    }
+
+    /// 获取指定源码行保留原始 `\t` 的整行文本。
+    pub(super) fn line_raw_text(&self, idx: usize) -> Option<String> {
+        if let Some(raw) = self.tab_lines.get(&idx) {
+            return Some(raw.clone());
+        }
+        self.diff.as_ref()?.0.get(idx).map(|l| l.text.clone())
+    }
+
+    /// 构造回退纯文本模式的行列表（保留原始 `\t`）。
+    fn fallback_raw_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.note.is_empty() {
+            out.extend(self.note.lines().map(str::to_owned));
+        }
+        if let Some(raw) = self.raw.as_ref().filter(|s| s.as_ref() != self.note.as_str()) {
+            out.extend(raw.lines().map(str::to_owned));
+        }
+        out
+    }
+
+    /// 在当前差异行中执行大小写不敏感查找（上限 10,000 条命中），返回 `(line_idx, display_byte_range)`。
+    pub(super) fn find_matches(&self, needle: &str) -> Vec<(usize, Range<usize>)> {
+        let Some(diff) = &self.diff else {
+            return Vec::new();
+        };
+        let q = needle.to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for (idx, line) in diff.0.iter().enumerate() {
+            let text = &line.text;
+            let lower = text.to_lowercase();
+            // 仅当大小写转换不改变字节长度时直接复用区间，避免 Unicode 长度偏移错位。
+            let same_len = lower.len() == text.len();
+            let mut from = 0usize;
+            while let Some(pos) = lower[from..].find(&q) {
+                let start = from + pos;
+                let end = start + q.len();
+                if same_len && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                    hits.push((idx, start..end));
+                } else {
+                    hits.push((idx, 0..text.len()));
+                }
+                if hits.len() >= 10_000 {
+                    return hits;
+                }
+                from = start + q.len().max(1);
+            }
+        }
+        hits
+    }
+
+    /// 若目标源码行位于折叠区间内则展开并重新投影，返回该行在 `self.rows` 中的下标。
+    pub(super) fn reveal_and_row_for_line_idx(&mut self, line_idx: usize) -> Option<usize> {
+        if let Some(start) = self.rows.iter().find_map(|r| match r {
+            Row::Fold(s, e) if line_idx >= *s && line_idx < *e => Some(*s),
+            _ => None,
+        }) {
+            self.expanded.insert(start);
+            if let Some((split, full, cols)) = self.layout {
+                self.layout = None;
+                self.project(split, full, cols);
+            }
+        }
+        self.rows.iter().position(|r| match r {
+            Row::Code(l, r) => [l.as_ref(), r.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|c| c.index == line_idx),
+            Row::Fold(..) => false,
+        })
+    }
+
+    /// 全部复制当前文件纯净代码：优先复制新版本全文，全删文件自动回退旧版本全文；
+    /// 无结构化差异时回退原始文本或说明。复制结果保留原始 `\t`。
+    pub(super) fn full_copy_text(&self) -> Option<(String, &'static str)> {
+        if let Some(diff) = &self.diff {
+            let has_new = diff.0.iter().any(|l| l.new.is_some());
+            if has_new {
+                let text = diff
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.new.is_some())
+                    .map(|(idx, l)| self.tab_lines.get(&idx).map_or(l.text.as_str(), String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Some((text, "新版本全文"));
+            }
+            let has_old = diff.0.iter().any(|l| l.old.is_some());
+            if has_old {
+                let text = diff
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| l.old.is_some())
+                    .map(|(idx, l)| self.tab_lines.get(&idx).map_or(l.text.as_str(), String::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Some((text, "旧版本全文"));
+            }
+            return None;
+        }
+        if let Some(raw) = &self.raw
+            && !raw.is_empty()
+        {
+            return Some((raw.to_string(), "原始内容"));
+        }
+        if !self.note.is_empty() {
+            return Some((self.note.clone(), "提示内容"));
+        }
+        None
+    }
+
+    /// 返回带 `+/-`/` ` 前缀的完整统一差异文本（保留原始 `\t`）；无结构化差异时回退原始补丁文本。
+    pub(super) fn full_diff_text(&self) -> Option<String> {
+        if let Some(diff) = &self.diff {
+            let text = diff
+                .0
+                .iter()
+                .enumerate()
+                .map(|(idx, l)| {
+                    let body = self.tab_lines.get(&idx).map_or(l.text.as_str(), String::as_str);
+                    format!("{}{body}", l.sign())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Some(text);
+        }
+        self.raw
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    }
+
+    /// 提取指定变更块的文本内容（保留原始 `\t`）。
+    pub(super) fn hunk_text(&self, hunk_id: usize, with_signs: bool) -> Option<String> {
+        let diff = self.diff.as_ref()?;
+        let lines: Vec<String> = diff
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.hunk == Some(hunk_id))
+            .map(|(idx, l)| {
+                let body = self.tab_lines.get(&idx).map_or(l.text.as_str(), String::as_str);
+                if with_signs {
+                    format!("{}{body}", l.sign())
+                } else {
+                    body.to_owned()
+                }
+            })
+            .collect();
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    /// 按当前单栏或双栏视图全选可见侧全部代码。
+    pub(super) fn select_all(&mut self, split: bool) -> bool {
+        let Some(diff) = &self.diff else {
+            let lines = self.fallback_raw_lines();
+            return self.fallback_sel.select_all(&lines);
+        };
+        if diff.0.is_empty() {
+            return false;
+        }
+        let side = if !split {
+            DiffSelSide::Unified
+        } else if let Some(existing) = self.selection {
+            match existing.side {
+                DiffSelSide::SplitLeft => DiffSelSide::SplitLeft,
+                DiffSelSide::SplitRight | DiffSelSide::Unified => {
+                    if diff.0.iter().any(|l| l.new.is_some()) {
+                        DiffSelSide::SplitRight
+                    } else {
+                        DiffSelSide::SplitLeft
+                    }
+                }
+            }
+        } else if diff.0.iter().any(|l| l.new.is_some()) {
+            DiffSelSide::SplitRight
+        } else {
+            DiffSelSide::SplitLeft
+        };
+        let Some(first) = diff.0.iter().position(|l| line_visible_on_side(l, side)) else {
+            return false;
+        };
+        let Some(last) = diff.0.iter().rposition(|l| line_visible_on_side(l, side)) else {
+            return false;
+        };
+        let end_len = diff.0[last].text.len();
+        self.selection = Some(DiffSelection {
+            side,
+            anchor: DiffPoint {
+                line_idx: first,
+                byte_offset: 0,
+            },
+            focus: DiffPoint {
+                line_idx: last,
+                byte_offset: end_len,
+            },
+        });
+        self.dragging = false;
+        self.line_drag = false;
+        true
+    }
+
+    /// 清空差异文本选区与拖拽状态，返回此前是否存在非空选区。
+    pub(super) fn clear_selection(&mut self) -> bool {
+        let had = self.has_selection();
+        self.selection = None;
+        self.dragging = false;
+        self.line_drag = false;
+        let had_fb = self.fallback_sel.clear();
+        had || had_fb
     }
 
     /// 先折叠相同区间，再按连续增删行配对。保持原 Git 顺序和各侧绝对行号。
@@ -546,7 +949,7 @@ impl Patch {
         })
     }
 
-    /// 左右侧的行号和底色独立。统一视图显示两列行号，行来源支持单击定位对应提交。
+    /// 左右侧的行号、底色与右键菜单各自独立。统一视图显示两列行号，行来源支持单击定位对应提交。
     #[allow(clippy::too_many_arguments)]
     fn cell(
         &self,
@@ -560,9 +963,13 @@ impl Patch {
         prev_visible_oid: Option<&Oid>,
         has_prev_visible: bool,
         anno_map: &BTreeMap<(bool, usize), (bool, usize)>,
+        file_path: &str,
+        side_key_str: &str,
+        search_matches: &[(usize, Range<usize>)],
+        search_cursor: usize,
         owner: &WeakEntity<WorkspacePreview>,
         cx: &App,
-    ) -> Div {
+    ) -> AnyElement {
         let theme = cx.theme();
         let mut area = h_flex()
             .h_full()
@@ -574,7 +981,7 @@ impl Patch {
             });
         let Some((c, line)) = cell.and_then(|c| Some((c, self.diff.as_ref()?.0.get(c.index)?)))
         else {
-            return area.bg(theme.muted.opacity(0.55));
+            return area.bg(theme.muted.opacity(0.55)).into_any_element();
         };
         let sign = line.sign();
         let color = match sign {
@@ -586,6 +993,32 @@ impl Patch {
             area = area.bg(color.opacity(if theme.is_dark() { 0.17 } else { 0.105 }));
         }
         let first = c.text.start == 0;
+        let is_last_seg = c.text.end == line.text.len();
+        let no_eof = is_last_seg && self.no_eof_newline.contains(&c.index);
+        let cell_side = if !split {
+            DiffSelSide::Unified
+        } else if right {
+            DiffSelSide::SplitRight
+        } else {
+            DiffSelSide::SplitLeft
+        };
+        let (sel_range, empty_sel_bg) = self.selection_range_for_cell(c, cell_side);
+        let line_len = line.text.len();
+        let line_idx = c.index;
+        let line_hunk = line.hunk;
+        let line_snippet = line.text.clone();
+        let line_target_for_row = if split {
+            if right {
+                line.new.map(|n| (false, n))
+            } else {
+                line.old.map(|o| (true, o))
+            }
+        } else {
+            match line.new {
+                Some(n) => Some((false, n)),
+                None => line.old.map(|o| (true, o)),
+            }
+        };
         let num_cols: Vec<(bool, Option<usize>)> = [
             (!split || !right).then_some((true, line.old)),
             (!split || right).then_some((false, line.new)),
@@ -598,16 +1031,150 @@ impl Patch {
                 .then_some(n)
                 .flatten()
                 .and_then(|ln| anno_map.get(&(is_left_col, ln)).copied());
+            let o_ln_down = owner.clone();
+            let o_ln_move = owner.clone();
+            let lt_ln = line_target_for_row;
+            let sn_ln = line_snippet.clone();
+            let ln_elem_id = (
+                if is_left_col {
+                    "diff-ln-l"
+                } else {
+                    "diff-ln-r"
+                },
+                row_idx,
+            );
             area = area.child(
                 h_flex()
+                    .id(ln_elem_id)
                     .flex_shrink_0()
                     .w(px(44.))
+                    .h_full()
                     .pr_1()
                     .justify_end()
                     .items_center()
                     .gap(px(3.))
+                    .cursor_pointer()
                     .text_size(px(11.))
                     .text_color(theme.muted_foreground)
+                    .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        let sn = sn_ln.clone();
+                        let _ = o_ln_down.update(cx, |v, cx| {
+                            w.focus(&v.focus, cx);
+                            if let Some(p) = &mut v.git {
+                                let patch = &mut p.detail.patch;
+                                if let Some(h) = line_hunk
+                                    && let Some(pos) = patch.hunks.iter().position(|(id, _)| *id == h)
+                                {
+                                    patch.cursor = pos;
+                                }
+                                if let Some((left, line_no)) = lt_ln {
+                                    patch.selected_line = Some(SelectedDiffLine {
+                                        index: line_idx,
+                                        left,
+                                        line_no,
+                                        snippet: sn,
+                                    });
+                                }
+                                let start_pt = DiffPoint {
+                                    line_idx,
+                                    byte_offset: 0,
+                                };
+                                let end_pt = DiffPoint {
+                                    line_idx,
+                                    byte_offset: line_len,
+                                };
+                                let anchor = if ev.modifiers.shift
+                                    && let Some(existing) = patch.selection
+                                    && existing.side == cell_side
+                                {
+                                    if end_pt >= existing.anchor {
+                                        DiffPoint {
+                                            line_idx: existing.anchor.line_idx,
+                                            byte_offset: 0,
+                                        }
+                                    } else {
+                                        DiffPoint {
+                                            line_idx: existing.anchor.line_idx,
+                                            byte_offset: patch
+                                                .diff
+                                                .as_ref()
+                                                .and_then(|d| d.0.get(existing.anchor.line_idx))
+                                                .map_or(0, |l| l.text.len()),
+                                        }
+                                    }
+                                } else {
+                                    start_pt
+                                };
+                                let focus = if anchor.line_idx <= line_idx {
+                                    end_pt
+                                } else {
+                                    start_pt
+                                };
+                                patch.selection = Some(DiffSelection {
+                                    side: cell_side,
+                                    anchor,
+                                    focus,
+                                });
+                                patch.dragging = true;
+                                patch.line_drag = true;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                        let is_dragging = o_ln_move.upgrade().is_some_and(|v| {
+                            v.read(cx)
+                                .git
+                                .as_ref()
+                                .is_some_and(|p| p.detail.patch.dragging)
+                        });
+                        if !is_dragging {
+                            return;
+                        }
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            let _ = o_ln_move.update(cx, |v, cx| v.end_diff_drag(cx));
+                            return;
+                        }
+                        let _ = o_ln_move.update(cx, |v, cx| {
+                            if let Some(p) = &mut v.git {
+                                let patch = &mut p.detail.patch;
+                                let anchor_line = patch.selection.map(|s| s.anchor.line_idx);
+                                let anchor_len = anchor_line
+                                    .and_then(|al| patch.diff.as_ref()?.0.get(al))
+                                    .map_or(0, |l| l.text.len());
+                                if let Some(sel) = &mut patch.selection
+                                    && sel.side == cell_side
+                                {
+                                    let (new_anchor_off, target) =
+                                        if line_idx >= sel.anchor.line_idx {
+                                            (
+                                                0,
+                                                DiffPoint {
+                                                    line_idx,
+                                                    byte_offset: line_len,
+                                                },
+                                            )
+                                        } else {
+                                            (
+                                                anchor_len,
+                                                DiffPoint {
+                                                    line_idx,
+                                                    byte_offset: 0,
+                                                },
+                                            )
+                                        };
+                                    if sel.anchor.byte_offset != new_anchor_off
+                                        || sel.focus != target
+                                    {
+                                        sel.anchor.byte_offset = new_anchor_off;
+                                        sel.focus = target;
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        });
+                    })
                     .when_some(anno_info, |el, (has_open, count)| {
                         el.child(
                             div()
@@ -665,13 +1232,46 @@ impl Patch {
         } else {
             None
         };
+        let sel_mark = sel_range.map(|r| (r, theme.selection));
+        let mut search_marks: Vec<(Range<usize>, Hsla)> = Vec::new();
+        if !search_matches.is_empty() {
+            for (mi, (m_line, m_range)) in search_matches.iter().enumerate() {
+                if *m_line == c.index {
+                    let s = m_range.start.max(c.text.start);
+                    let e = m_range.end.min(c.text.end);
+                    if s < e {
+                        let rs = clamp_char_boundary(slice, s - c.text.start);
+                        let re = clamp_char_boundary(slice, e - c.text.start);
+                        if rs < re {
+                            let bg = if mi == search_cursor {
+                                theme.warning.opacity(0.55)
+                            } else {
+                                theme.warning.opacity(0.24)
+                            };
+                            search_marks.push((rs..re, bg));
+                        }
+                    }
+                }
+            }
+        }
         let syntax_hl = if highlight_syntax {
             syntax::highlight_line(lang, slice, theme.is_dark())
         } else {
             vec![]
         };
-        let merged = syntax::merge_with_mark(syntax_hl, mark);
+        let merged = syntax::merge_highlights_with_search(syntax_hl, mark, &search_marks, sel_mark);
         let text = StyledText::new(slice.to_owned()).with_highlights(merged);
+        let layout_down = text.layout().clone();
+        let layout_move = text.layout().clone();
+        let seg_start = c.text.start;
+        let slice_len = slice.len();
+        let slice_owned = slice.to_owned();
+        let line_text_word = line.text.clone();
+        let o_code_down = owner.clone();
+        let o_code_move = owner.clone();
+        let lt_code = line_target_for_row;
+        let sn_code = line_snippet;
+        let code_id = (if right { "diff-code-r" } else { "diff-code-l" }, row_idx);
         let area = if marker.show_sign() {
             area.child(
                 div()
@@ -698,7 +1298,362 @@ impl Patch {
             )
             .child(div().w(px(6.)).flex_shrink_0())
         };
-        area.child(div().whitespace_nowrap().flex_shrink_0().child(text))
+        let area = area.child(
+            h_flex()
+                .id(code_id)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .items_center()
+                .cursor_text()
+                .when(empty_sel_bg, |e| e.bg(theme.selection.opacity(0.65)))
+                .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    let rel = if slice_len == 0 {
+                        0
+                    } else {
+                        let raw_ix = match layout_down.index_for_position(ev.position) {
+                            Ok(i) | Err(i) => i,
+                        };
+                        clamp_char_boundary(&slice_owned, raw_ix)
+                    };
+                    let offset = seg_start + rel;
+                    let clicked = DiffPoint {
+                        line_idx,
+                        byte_offset: offset,
+                    };
+                    let sn = sn_code.clone();
+                    let full_line = line_text_word.clone();
+                    let _ = o_code_down.update(cx, |v, cx| {
+                        w.focus(&v.focus, cx);
+                        if let Some(p) = &mut v.git {
+                            let patch = &mut p.detail.patch;
+                            let prev_selected_idx = patch.selected_line.as_ref().map(|s| s.index);
+                            if let Some(h) = line_hunk
+                                && let Some(pos) = patch.hunks.iter().position(|(id, _)| *id == h)
+                            {
+                                patch.cursor = pos;
+                            }
+                            if let Some((left, line_no)) = lt_code {
+                                patch.selected_line = Some(SelectedDiffLine {
+                                    index: line_idx,
+                                    left,
+                                    line_no,
+                                    snippet: sn,
+                                });
+                            }
+                            if ev.click_count >= 3 {
+                                patch.selection = Some(DiffSelection {
+                                    side: cell_side,
+                                    anchor: DiffPoint {
+                                        line_idx,
+                                        byte_offset: 0,
+                                    },
+                                    focus: DiffPoint {
+                                        line_idx,
+                                        byte_offset: line_len,
+                                    },
+                                });
+                                patch.dragging = false;
+                                patch.line_drag = false;
+                            } else if ev.click_count == 2 {
+                                let wr = word_range_at(&full_line, offset);
+                                patch.selection = Some(DiffSelection {
+                                    side: cell_side,
+                                    anchor: DiffPoint {
+                                        line_idx,
+                                        byte_offset: wr.start,
+                                    },
+                                    focus: DiffPoint {
+                                        line_idx,
+                                        byte_offset: wr.end,
+                                    },
+                                });
+                                patch.dragging = false;
+                                patch.line_drag = false;
+                            } else if ev.modifiers.shift {
+                                let anchor = patch
+                                    .selection
+                                    .filter(|s| s.side == cell_side)
+                                    .map(|s| s.anchor)
+                                    .or_else(|| {
+                                        prev_selected_idx.map(|idx| DiffPoint {
+                                            line_idx: idx,
+                                            byte_offset: 0,
+                                        })
+                                    })
+                                    .unwrap_or(clicked);
+                                patch.selection = Some(DiffSelection {
+                                    side: cell_side,
+                                    anchor,
+                                    focus: clicked,
+                                });
+                                patch.dragging = true;
+                                patch.line_drag = false;
+                            } else {
+                                patch.selection = Some(DiffSelection {
+                                    side: cell_side,
+                                    anchor: clicked,
+                                    focus: clicked,
+                                });
+                                patch.dragging = true;
+                                patch.line_drag = false;
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                    let drag_state = o_code_move.upgrade().and_then(|v| {
+                        let p = v.read(cx).git.as_ref()?;
+                        let patch = &p.detail.patch;
+                        if !patch.dragging {
+                            return None;
+                        }
+                        let sel = patch.selection?;
+                        if sel.side != cell_side {
+                            return None;
+                        }
+                        Some((patch.line_drag, sel.anchor.line_idx))
+                    });
+                    let Some((line_drag, anchor_line)) = drag_state else {
+                        return;
+                    };
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        let _ = o_code_move.update(cx, |v, cx| v.end_diff_drag(cx));
+                        return;
+                    }
+                    let target = if line_drag {
+                        if line_idx >= anchor_line {
+                            DiffPoint {
+                                line_idx,
+                                byte_offset: line_len,
+                            }
+                        } else {
+                            DiffPoint {
+                                line_idx,
+                                byte_offset: 0,
+                            }
+                        }
+                    } else {
+                        let rel = if slice_len == 0 {
+                            0
+                        } else {
+                            let raw_ix = match layout_move.index_for_position(ev.position) {
+                                Ok(i) | Err(i) => i,
+                            };
+                            raw_ix.min(slice_len)
+                        };
+                        DiffPoint {
+                            line_idx,
+                            byte_offset: seg_start + rel,
+                        }
+                    };
+                    let _ = o_code_move.update(cx, |v, cx| {
+                        if let Some(p) = &mut v.git {
+                            let patch = &mut p.detail.patch;
+                            let anchor_len = patch
+                                .diff
+                                .as_ref()
+                                .and_then(|d| d.0.get(anchor_line))
+                                .map_or(0, |l| l.text.len());
+                            if let Some(sel) = &mut patch.selection
+                                && sel.side == cell_side
+                            {
+                                if line_drag {
+                                    let new_anchor_off = if line_idx >= sel.anchor.line_idx {
+                                        0
+                                    } else {
+                                        anchor_len
+                                    };
+                                    if sel.anchor.byte_offset != new_anchor_off
+                                        || sel.focus != target
+                                    {
+                                        sel.anchor.byte_offset = new_anchor_off;
+                                        sel.focus = target;
+                                        cx.notify();
+                                    }
+                                } else {
+                                    let b = patch
+                                        .diff
+                                        .as_ref()
+                                        .and_then(|d| d.0.get(target.line_idx))
+                                        .map(|l| clamp_char_boundary(&l.text, target.byte_offset))
+                                        .unwrap_or(0);
+                                    let clamped = DiffPoint {
+                                        line_idx: target.line_idx,
+                                        byte_offset: b,
+                                    };
+                                    if sel.focus != clamped {
+                                        sel.focus = clamped;
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }
+                    });
+                })
+                .child(div().whitespace_nowrap().flex_shrink_0().child(text))
+                .when(no_eof, |el| {
+                    el.child(
+                        div()
+                            .ml_2()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted_foreground.opacity(0.75))
+                            .child("〔行尾无换行〕"),
+                    )
+                }),
+        );
+        // 双栏模式下右键菜单按格精准绑定（左格→旧版本，右格→新版本）；菜单项全部惰性调用复制命令。
+        if let Some((left, ln)) = line_target_for_row {
+            let owner_ctx = owner.clone();
+            let fp_row = file_path.to_owned();
+            let sk_row = side_key_str.to_owned();
+            let sn_row = self.line_raw_text(line_idx).unwrap_or_default();
+            let has_sel_cell = self.has_selection();
+            let sel_unified_signs = self
+                .selection
+                .is_some_and(|s| s.side == DiffSelSide::Unified)
+                && self.selected_has_diff_signs();
+            let ctx_id = (if right { "diff-cell-r" } else { "diff-cell-l" }, row_idx);
+            area.id(ctx_id)
+                .context_menu(move |mut menu, _, _| {
+                    let o_note = owner_ctx.clone();
+                    let o_copy_sel = owner_ctx.clone();
+                    let o_copy_sel_diff = owner_ctx.clone();
+                    let o_copy_line = owner_ctx.clone();
+                    let o_copy_hunk = owner_ctx.clone();
+                    let o_copy_all = owner_ctx.clone();
+                    let o_copy_diff = owner_ctx.clone();
+                    let o_sel_all = owner_ctx.clone();
+                    let o_loc = owner_ctx.clone();
+                    let fp_n = fp_row.clone();
+                    let sk_n = sk_row.clone();
+                    let sn_n = sn_row.clone();
+                    let loc_copy = format!("{fp_row}:{ln}");
+                    let line_copy = sn_row.clone();
+                    if has_sel_cell {
+                        menu = menu.item(
+                            PopupMenuItem::new("复制选中内容   ⌘C")
+                                .icon(shell::icon("copy"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = o_copy_sel.update(cx, |v, cx| {
+                                        v.copy_diff_selection(false, cx);
+                                    });
+                                }),
+                        );
+                        if sel_unified_signs {
+                            menu = menu.item(
+                                PopupMenuItem::new("复制选中差异（含 +/-）")
+                                    .icon(shell::icon("file-diff"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o_copy_sel_diff.update(cx, |v, cx| {
+                                            v.copy_diff_selection(true, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu = menu.separator();
+                    }
+                    menu = menu.item(
+                        PopupMenuItem::new("复制当前行")
+                            .icon(shell::icon("copy"))
+                            .on_click(move |_, _, cx| {
+                                let _ = o_copy_line.update(cx, |v, cx| {
+                                    v.copy_with_receipt(
+                                        line_copy.clone(),
+                                        format!("已复制当前行 (L{ln})"),
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                    if let Some(h) = line_hunk {
+                        menu = menu.item(
+                            PopupMenuItem::new("复制当前变更块（含 +/-）")
+                                .icon(shell::icon("file-diff"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = o_copy_hunk.update(cx, |v, cx| {
+                                        v.copy_diff_hunk(h, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu.item(
+                        PopupMenuItem::new("全部复制")
+                            .icon(shell::icon("clipboard-copy"))
+                            .on_click(move |_, _, cx| {
+                                let _ = o_copy_all.update(cx, |v, cx| {
+                                    v.copy_diff_all(cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("复制全部差异（含 +/-）")
+                            .icon(shell::icon("file-diff"))
+                            .on_click(move |_, _, cx| {
+                                let _ = o_copy_diff.update(cx, |v, cx| {
+                                    v.copy_diff_unified_all(cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("全选   ⌘A")
+                            .icon(shell::icon("check"))
+                            .on_click(move |_, _, cx| {
+                                let _ = o_sel_all.update(cx, |v, cx| {
+                                    if let Some(p) = &mut v.git {
+                                        let sp = p.detail.patch.layout.is_some_and(|s| s.0);
+                                        if p.detail.patch.select_all(sp) {
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(format!(
+                            "在此行写批注 ({}{ln})",
+                            if left { "旧 L" } else { "L" }
+                        ))
+                        .icon(shell::icon("file-pen-line"))
+                        .on_click(move |_, w, cx| {
+                            let _ = o_note.update(cx, |v, cx| {
+                                v.open_line_annotation_dialog(
+                                    fp_n.clone(),
+                                    sk_n.clone(),
+                                    left,
+                                    ln,
+                                    sn_n.clone(),
+                                    None,
+                                    w,
+                                    cx,
+                                );
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(format!("复制位置 ({loc_copy})"))
+                            .icon(shell::icon("copy"))
+                            .on_click(move |_, _, cx| {
+                                let _ = o_loc.update(cx, |v, cx| {
+                                    v.copy_with_receipt(
+                                        loc_copy.clone(),
+                                        format!("已复制位置 · {loc_copy}"),
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .scrollable(true)
+                    .max_h(px(420.))
+                })
+                .into_any_element()
+        } else {
+            area.into_any_element()
+        }
     }
 }
 
@@ -728,9 +1683,10 @@ impl GitPage {
             } else {
                 0.
             };
+        let code_px = f32::from(cx.theme().mono_font_size).clamp(10.0, 20.0);
         let usable = f32::from(width) / if split { 2. } else { 1. };
         let cols = if self.layout.wrap {
-            ((usable - gutter) / 7.7).max(8.) as usize
+            ((usable - gutter) / (code_px * 0.62)).max(8.) as usize
         } else {
             0
         };
@@ -802,6 +1758,112 @@ impl WorkspacePreview {
         );
     }
 
+    /// 结束当前差异文本拖选。
+    pub(super) fn end_diff_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.git
+            && (p.detail.patch.dragging
+                || p.detail.patch.line_drag
+                || p.detail.patch.fallback_sel.end_drag())
+        {
+            p.detail.patch.dragging = false;
+            p.detail.patch.line_drag = false;
+            cx.notify();
+        }
+    }
+
+    /// 惰性复制指定变更块内容（含 `+/-` 前缀），避免渲染热路径预拷贝。
+    pub(super) fn copy_diff_hunk(&mut self, hunk_id: usize, cx: &mut Context<Self>) {
+        let extracted = self
+            .git
+            .as_ref()
+            .and_then(|p| p.detail.patch.hunk_text(hunk_id, true));
+        let Some(text) = extracted else {
+            return;
+        };
+        let lines = text.lines().count();
+        self.copy_with_receipt(text, format!("已复制当前变更块 · {lines} 行"), cx);
+    }
+
+    /// 惰性复制完整统一差异文本（含 `+/-` 前缀），避免渲染热路径预拷贝。
+    pub(super) fn copy_diff_unified_all(&mut self, cx: &mut Context<Self>) {
+        let extracted = self
+            .git
+            .as_ref()
+            .and_then(|p| p.detail.patch.full_diff_text());
+        let Some(text) = extracted else {
+            return;
+        };
+        let lines = text.lines().count();
+        self.copy_with_receipt(text, format!("已复制全部差异 · {lines} 行"), cx);
+    }
+
+    /// 清空差异文本选区（供 `Esc` 调用），返回此前是否存在非空选区。
+    pub(in crate::preview) fn clear_diff_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(p) = &mut self.git else {
+            return false;
+        };
+        if p.detail.patch.clear_selection() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 复制差异视图中当前选中的文本（或指定模式携带 `+/-` 前缀）。
+    pub(super) fn copy_diff_selection(
+        &mut self,
+        with_signs: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let extracted = self.git.as_ref().and_then(|p| {
+            let patch = &p.detail.patch;
+            if patch.has_selection() {
+                let text = patch.selected_text(with_signs)?;
+                let lines = patch.selected_line_count();
+                Some((text, lines))
+            } else if patch.diff.is_none() && patch.fallback_sel.has_selection() {
+                let raw = patch.fallback_raw_lines();
+                let text = patch.fallback_sel.selected_text(&raw)?;
+                let lines = patch.fallback_sel.selected_line_count(raw.len());
+                Some((text, lines))
+            } else {
+                None
+            }
+        });
+        let Some((text, lines)) = extracted else {
+            return false;
+        };
+        let chars = text.chars().count();
+        let label = if with_signs {
+            format!("已复制选中差异 · {lines} 行（{chars} 字符）")
+        } else {
+            format!("已复制选中内容 · {lines} 行（{chars} 字符）")
+        };
+        self.copy_with_receipt(text, label, cx);
+        true
+    }
+
+    /// 全部复制当前差异文件代码（优先新版本全文，全删文件回退旧版本全文，无 diff 时回退 raw/note）。
+    pub(super) fn copy_diff_all(&mut self, cx: &mut Context<Self>) {
+        let extracted = self
+            .git
+            .as_ref()
+            .and_then(|p| p.detail.patch.full_copy_text());
+        let Some((text, kind_label)) = extracted else {
+            self.error = Some("当前差异暂无可复制的文本内容".into());
+            cx.notify();
+            return;
+        };
+        let lines = text.lines().count();
+        let chars = text.chars().count();
+        self.copy_with_receipt(
+            text,
+            format!("已复制{kind_label} · {lines} 行（{chars} 字符）"),
+            cx,
+        );
+    }
+
     /// 键盘和工具栏共用同一组可见变更块，循环跳转。
     pub(super) fn jump_change(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(p) = &mut self.git else { return };
@@ -818,7 +1880,13 @@ impl WorkspacePreview {
 
     /// 顶栏切换单栏、双栏、折叠和换行。文件夹层级仅作提示，保留文件名可见。
     pub(super) fn diff_panel(&self, p: &GitPage, cx: &Context<Self>) -> Div {
-        let mut panel = v_flex().flex_1().min_w_0().min_h_0().overflow_hidden();
+        let mut panel = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| v.end_diff_drag(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, cx| v.end_diff_drag(cx)));
         let Some(file) = p.detail.row.and_then(|i| p.detail.files.get(i)) else {
             return panel.child(shell::empty(
                 "file-diff",
@@ -837,6 +1905,9 @@ impl WorkspacePreview {
             .to_string();
         let full_path = change_text(file);
         let path = file.path.display().to_string();
+        let ed_rel_path = file.path.clone();
+        let reveal_rel_path = file.path.clone();
+        let is_deleted = file.code == 'D';
         let count = patch.hunks.len();
         let loading_diff = self.is_loading(Lane::GitDiff);
         let loading_blame = self.is_loading(Lane::GitBlame);
@@ -866,10 +1937,54 @@ impl WorkspacePreview {
                     .ghost()
                     .icon(shell::icon("copy"))
                     .tooltip("复制相对路径")
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
-                    }),
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.copy_with_receipt(path.clone(), format!("已复制相对路径 · {path}"), cx);
+                    })),
             )
+            .when(!is_deleted, |bar| {
+                bar.child(
+                    Button::new("diff-open-editor")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("code"))
+                        .tooltip("用默认编辑器打开")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let (Some((_, repo_rel, _)), Some(abs)) = (
+                                v.git_checkout_open_context(),
+                                v.resolve_checkout_path(&ed_rel_path),
+                            ) {
+                                v.open_file_in_external(abs, &repo_rel, None, false, cx);
+                            }
+                        })),
+                )
+            })
+            .child(
+                Button::new("diff-reveal")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("folder-open"))
+                    .tooltip(if is_deleted {
+                        "在访达中显示所在目录"
+                    } else {
+                        "在访达中显示"
+                    })
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(abs) = v.resolve_checkout_path(&reveal_rel_path) {
+                            v.reveal_path_in_finder(abs, cx);
+                        }
+                    })),
+            )
+            .when(patch.diff.is_none() && patch.full_copy_text().is_some(), |bar| {
+                bar.child(
+                    Button::new("diff-fallback-copy-all")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("clipboard-copy"))
+                        .label("全部复制")
+                        .tooltip("复制当前全部文本内容")
+                        .on_click(cx.listener(|v, _, _, cx| v.copy_diff_all(cx))),
+                )
+            })
             .when(patch.diff.is_some(), |bar| {
                 bar.child(
                     div()
@@ -992,20 +2107,205 @@ impl WorkspacePreview {
             );
         }
         if patch.diff.is_none() {
-            return panel.child(
-                v_flex()
-                    .id("diff-fallback")
+            let fb_lines = Arc::new(patch.fallback_raw_lines());
+            let fb_count = fb_lines.len();
+            let code_size = cx.theme().mono_font_size;
+            let code_px = f32::from(code_size).clamp(10.0, 20.0);
+            let row_h = px((code_px * 1.65).round().max(18.0));
+            let owner_fb = cx.weak_entity();
+            return panel
+                .when(patch.fallback_sel.has_selection(), |pl| {
+                    let cnt = patch.fallback_sel.selected_line_count(fb_count);
+                    pl.child(
+                        h_flex()
+                            .h(px(28.))
+                            .px_2()
+                            .gap_1()
+                            .bg(cx.theme().muted.opacity(0.6))
+                            .child(
+                                Button::new("fb-copy-sel")
+                                    .xsmall()
+                                    .primary()
+                                    .icon(shell::icon("copy").size(px(12.)))
+                                    .label(if cnt > 1 {
+                                        format!("复制选中 ({cnt} 行)")
+                                    } else {
+                                        "复制选中".to_owned()
+                                    })
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.copy_diff_selection(false, cx);
+                                    })),
+                            ),
+                    )
+                })
+                .child(
+                    uniform_list(
+                        "diff-fallback",
+                        fb_count,
+                        cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
+                            let Some(p) = &v.git else { return vec![] };
+                            let sel = &p.detail.patch.fallback_sel;
+                            let theme = cx.theme();
+                            range
+                                .filter_map(|i| {
+                                    let raw = fb_lines.get(i)?;
+                                    let disp = if raw.contains('\t') {
+                                        raw.replace('\t', "    ")
+                                    } else {
+                                        raw.clone()
+                                    };
+                                    let (hl_range, empty_bg) =
+                                        sel.selection_range_for_line(i, &disp);
+                                    let hl = hl_range
+                                        .map(|r| {
+                                            vec![(
+                                                r,
+                                                HighlightStyle {
+                                                    background_color: Some(theme.selection),
+                                                    ..Default::default()
+                                                },
+                                            )]
+                                        })
+                                        .unwrap_or_default();
+                                    let styled =
+                                        StyledText::new(disp.clone()).with_highlights(hl);
+                                    let layout_down = styled.layout().clone();
+                                    let layout_move = styled.layout().clone();
+                                    let disp_len = disp.len();
+                                    let disp_owned = disp.clone();
+                                    let o_d = owner_fb.clone();
+                                    let o_m = owner_fb.clone();
+                                    Some(
+                                        h_flex()
+                                            .id(("fb-row", i))
+                                            .h(row_h)
+                                            .px_2()
+                                            .items_center()
+                                            .cursor_text()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_size(code_size)
+                                            .line_height(row_h)
+                                            .when(empty_bg, |e| {
+                                                e.bg(theme.selection.opacity(0.65))
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                move |ev: &MouseDownEvent, w, cx| {
+                                                    cx.stop_propagation();
+                                                    let rel = if disp_len == 0 {
+                                                        0
+                                                    } else {
+                                                        let raw_ix =
+                                                            match layout_down
+                                                                .index_for_position(ev.position)
+                                                            {
+                                                                Ok(k) | Err(k) => k,
+                                                            };
+                                                        clamp_char_boundary(&disp_owned, raw_ix)
+                                                    };
+                                                    let pt = DiffPoint {
+                                                        line_idx: i,
+                                                        byte_offset: rel,
+                                                    };
+                                                    let _ = o_d.update(cx, |v, cx| {
+                                                        w.focus(&v.focus, cx);
+                                                        if let Some(p) = &mut v.git {
+                                                            let fs = &mut p.detail.patch.fallback_sel;
+                                                            fs.selected_line = Some(i);
+                                                            if ev.click_count >= 3 {
+                                                                fs.selection = Some((
+                                                                    DiffPoint {
+                                                                        line_idx: i,
+                                                                        byte_offset: 0,
+                                                                    },
+                                                                    DiffPoint {
+                                                                        line_idx: i,
+                                                                        byte_offset: disp_len,
+                                                                    },
+                                                                ));
+                                                                fs.dragging = false;
+                                                            } else if ev.click_count == 2 {
+                                                                let wr = word_range_at(
+                                                                    &disp_owned,
+                                                                    rel,
+                                                                );
+                                                                fs.selection = Some((
+                                                                    DiffPoint {
+                                                                        line_idx: i,
+                                                                        byte_offset: wr.start,
+                                                                    },
+                                                                    DiffPoint {
+                                                                        line_idx: i,
+                                                                        byte_offset: wr.end,
+                                                                    },
+                                                                ));
+                                                                fs.dragging = false;
+                                                            } else if ev.modifiers.shift {
+                                                                let anchor = fs
+                                                                    .selection
+                                                                    .map(|(a, _)| a)
+                                                                    .unwrap_or(pt);
+                                                                fs.selection = Some((anchor, pt));
+                                                                fs.dragging = true;
+                                                            } else {
+                                                                fs.selection = Some((pt, pt));
+                                                                fs.dragging = true;
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                },
+                                            )
+                                            .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                                                let dragging = o_m.upgrade().is_some_and(|v| {
+                                                    v.read(cx).git.as_ref().is_some_and(|p| {
+                                                        p.detail.patch.fallback_sel.dragging
+                                                    })
+                                                });
+                                                if !dragging {
+                                                    return;
+                                                }
+                                                if ev.pressed_button != Some(MouseButton::Left) {
+                                                    let _ = o_m.update(cx, |v, cx| {
+                                                        v.end_diff_drag(cx)
+                                                    });
+                                                    return;
+                                                }
+                                                let rel = if disp_len == 0 {
+                                                    0
+                                                } else {
+                                                    let raw_ix = match layout_move
+                                                        .index_for_position(ev.position)
+                                                    {
+                                                        Ok(k) | Err(k) => k,
+                                                    };
+                                                    raw_ix.min(disp_len)
+                                                };
+                                                let pt = DiffPoint {
+                                                    line_idx: i,
+                                                    byte_offset: rel,
+                                                };
+                                                let _ = o_m.update(cx, |v, cx| {
+                                                    if let Some(p) = &mut v.git {
+                                                        let fs = &mut p.detail.patch.fallback_sel;
+                                                        if let Some((_, focus)) = &mut fs.selection
+                                                            && *focus != pt
+                                                        {
+                                                            *focus = pt;
+                                                            cx.notify();
+                                                        }
+                                                    }
+                                                });
+                                            })
+                                            .child(div().whitespace_nowrap().child(styled)),
+                                    )
+                                })
+                                .collect()
+                        }),
+                    )
                     .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .p_2()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
-                    .child(patch.note.clone())
-                    .when_some(patch.raw.as_ref().filter(|s| s.as_ref() != patch.note.as_str()), |e, s| {
-                        e.child(SharedString::from(s.to_string()))
-                    }),
-            );
+                    .min_h_0(),
+                );
         }
         let versions = if file.side == Side::Conflict {
             patch.note.clone()
@@ -1044,6 +2344,17 @@ impl WorkspacePreview {
         };
         let quick_fp = cur_file_path.clone();
         let quick_sk = cur_side_key.clone();
+        let has_sel = patch.has_selection();
+        let sel_line_count = if has_sel {
+            patch.selected_line_count()
+        } else {
+            0
+        };
+        let copy_sel_label = if sel_line_count > 1 {
+            format!("复制选中 ({sel_line_count} 行)")
+        } else {
+            "复制选中".to_owned()
+        };
         panel = panel.child(
             h_flex()
                 .px_2()
@@ -1054,6 +2365,42 @@ impl WorkspacePreview {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(shell::text("diff-from", versions))
+                .when(has_sel, |bar| {
+                    bar.child(
+                        Button::new("diff-copy-sel")
+                            .xsmall()
+                            .primary()
+                            .icon(shell::icon("copy").size(px(12.)))
+                            .label(copy_sel_label.clone())
+                            .tooltip("复制当前选中内容   ⌘C")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.copy_diff_selection(false, cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("diff-copy-all")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("clipboard-copy").size(px(12.)))
+                        .label("全部复制")
+                        .tooltip("复制全部新版本代码（删除文件则复制旧版本）")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.copy_diff_all(cx);
+                        })),
+                )
+                .child(
+                    shell::tool("diff-find-toggle", "search", "差异内查找   ⌘F")
+                        .xsmall()
+                        .when(p.diff_find_open, Button::primary)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            if v.git.as_ref().is_some_and(|p| p.diff_find_open) {
+                                v.close_diff_find(w, cx);
+                            } else {
+                                v.open_diff_find(w, cx);
+                            }
+                        })),
+                )
                 .when_some(quick_anno_target, |bar, tgt| {
                     bar.child(
                         Button::new("diff-add-note")
@@ -1228,6 +2575,7 @@ impl WorkspacePreview {
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(p) = &mut v.git {
                             p.layout.split = Some(!split);
+                            p.detail.patch.clear_selection();
                             v.persist_ui_state(cx);
                             cx.notify();
                         }
@@ -1274,15 +2622,78 @@ impl WorkspacePreview {
                     })),
                 ),
         );
+        if p.diff_find_open {
+            let match_count = p.diff_find_matches.len();
+            let count_label = if match_count == 0 {
+                "0 / 0".to_owned()
+            } else {
+                format!("{} / {match_count}", p.diff_find_cursor + 1)
+            };
+            panel = panel.child(
+                h_flex()
+                    .h(px(32.))
+                    .px_2()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .items_center()
+                    .bg(cx.theme().background)
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.6))
+                    .child(
+                        shell::icon("search")
+                            .size(px(13.))
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(div().w(px(220.)).child(Input::new(&p.diff_find_input).xsmall()))
+                    .child(
+                        div()
+                            .min_w(px(46.))
+                            .text_center()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(count_label),
+                    )
+                    .child(
+                        Button::new("diff-find-prev")
+                            .xsmall()
+                            .ghost()
+                            .disabled(match_count == 0)
+                            .icon(shell::icon("chevron-up").size(px(12.)))
+                            .tooltip("上一处匹配   Shift+Enter")
+                            .on_click(cx.listener(|v, _, _, cx| v.step_diff_find(false, cx))),
+                    )
+                    .child(
+                        Button::new("diff-find-next")
+                            .xsmall()
+                            .ghost()
+                            .disabled(match_count == 0)
+                            .icon(shell::icon("chevron-down").size(px(12.)))
+                            .tooltip("下一处匹配   Enter")
+                            .on_click(cx.listener(|v, _, _, cx| v.step_diff_find(true, cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        shell::tool("diff-find-close", "x", "关闭查找   Esc")
+                            .xsmall()
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.close_diff_find(w, cx);
+                            })),
+                    ),
+            );
+        }
         let wide = !p.layout.wrap;
         let lang = syntax::Lang::from_path(&file.path);
         let syntax_on = self.ui_state.git_syntax_highlight;
+        let code_size = cx.theme().mono_font_size;
+        let code_px = f32::from(code_size).clamp(10.0, 20.0);
+        let row_h = px((code_px * 1.65).round().max(18.0));
         let blame_w = if patch.annotate {
             BLAME_GUTTER_WIDTH
         } else {
             0.
         };
-        let width = px(((patch.widest as f32 * 8. + 220. + blame_w)
+        let width = px(((patch.widest as f32 * (code_px * 0.64) + 220. + blame_w)
             * if split { 2. } else { 1. })
         .min(1_000_000.));
         let anno_map_list = anno_map.clone();
@@ -1294,6 +2705,8 @@ impl WorkspacePreview {
             cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
                 let Some(p) = &v.git else { return vec![] };
                 let patch = &p.detail.patch;
+                let search_matches = p.diff_find_matches.as_slice();
+                let search_cursor = p.diff_find_cursor;
                 range
                     .filter_map(|i| {
                         let (prev_visible_oid, has_prev_visible) =
@@ -1314,12 +2727,12 @@ impl WorkspacePreview {
                                 Some(Row::Fold(..)) | None => (None, false),
                             };
                         let mut row = h_flex()
-                            .h(px(20.))
+                            .h(row_h)
                             .w_full()
                             .when(wide, |e| e.min_w(width))
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(12.))
-                            .line_height(px(20.));
+                            .text_size(code_size)
+                            .line_height(row_h);
                         let mut line_target: Option<SelectedDiffLine> = None;
                         match patch.rows.get(i)? {
                             Row::Fold(start, end) => {
@@ -1375,6 +2788,10 @@ impl WorkspacePreview {
                                         prev_visible_oid,
                                         has_prev_visible,
                                         &anno_map_list,
+                                        &fp_list,
+                                        &sk_list,
+                                        search_matches,
+                                        search_cursor,
                                         &owner,
                                         cx,
                                     ))
@@ -1389,6 +2806,10 @@ impl WorkspacePreview {
                                         prev_visible_oid,
                                         has_prev_visible,
                                         &anno_map_list,
+                                        &fp_list,
+                                        &sk_list,
+                                        search_matches,
+                                        search_cursor,
                                         &owner,
                                         cx,
                                     ));
@@ -1420,6 +2841,10 @@ impl WorkspacePreview {
                                     prev_visible_oid,
                                     has_prev_visible,
                                     &anno_map_list,
+                                    &fp_list,
+                                    &sk_list,
+                                    search_matches,
+                                    search_cursor,
                                     &owner,
                                     cx,
                                 ))
@@ -1437,11 +2862,7 @@ impl WorkspacePreview {
                                 sel.index == t.index && sel.left == t.left
                             })
                         });
-                        let owner_ctx = cx.weak_entity();
-                        let fp_row = fp_list.clone();
-                        let sk_row = sk_list.clone();
                         let lt_click = line_target.clone();
-                        let lt_ctx = line_target.clone();
                         let row = row
                             .id(("diff-row", i))
                             .when(is_selected_line, |r| {
@@ -1478,48 +2899,7 @@ impl WorkspacePreview {
                                     },
                                 ))
                             });
-                        let elem = if let Some(tgt) = lt_ctx {
-                            row.context_menu(move |menu, _, _| {
-                                let o_note = owner_ctx.clone();
-                                let fp_n = fp_row.clone();
-                                let sk_n = sk_row.clone();
-                                let sn_n = tgt.snippet.clone();
-                                let loc_copy = format!("{fp_row}:{}", tgt.line_no);
-                                let ln = tgt.line_no;
-                                let left = tgt.left;
-                                menu.item(
-                                    PopupMenuItem::new(format!("在此行写批注 (L{ln})"))
-                                        .icon(shell::icon("file-pen-line"))
-                                        .on_click(move |_, w, cx| {
-                                            let _ = o_note.update(cx, |v, cx| {
-                                                v.open_line_annotation_dialog(
-                                                    fp_n.clone(),
-                                                    sk_n.clone(),
-                                                    left,
-                                                    ln,
-                                                    sn_n.clone(),
-                                                    None,
-                                                    w,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new(format!("复制位置 ({loc_copy})"))
-                                        .icon(shell::icon("copy"))
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                loc_copy.clone(),
-                                            ));
-                                        }),
-                                )
-                            })
-                            .into_any_element()
-                        } else {
-                            row.into_any_element()
-                        };
-                        Some(elem)
+                        Some(row.into_any_element())
                     })
                     .collect()
             }),
@@ -1819,5 +3199,207 @@ mod tests {
             assert_eq!(parsed.show_sign(), sign);
         }
         assert_eq!(DiffMarkerStyle::from_key("unknown"), DiffMarkerStyle::Both);
+    }
+
+    /// 单行部分选区、多行选区、中文 UTF-8 边界与软换行合并还原单行。
+    #[::core::prelude::v1::test]
+    fn selection_copy_single_line_multiline_wrapped_and_unicode() {
+        let old = "你好世界\nabcdefghij\n第三行\n".as_bytes();
+        let new = "你好中文\nabcdefghij\n第三行\n".as_bytes();
+        let mut patch = Patch {
+            diff: Comparison::text(old, new).map(Arc::new),
+            can_hunk: true,
+            ..Default::default()
+        };
+        if let Some(diff) = patch.diff.as_mut().and_then(Arc::get_mut) {
+            for line in &mut diff.0 {
+                line.text = line.text.trim_end_matches('\n').to_owned();
+            }
+        }
+        // 在统一视图中以极窄列宽投影（产生软换行），验证复制仍还原为完整单行
+        patch.project(false, true, 4);
+        let idx_new = patch
+            .diff
+            .as_ref()
+            .and_then(|d| d.0.iter().position(|l| l.sign() == '+'));
+        assert!(idx_new.is_some());
+        if let Some(i) = idx_new {
+            // "你好中文" 中截取 "好中"
+            let start = "你".len();
+            let end = "你好中".len();
+            patch.selection = Some(DiffSelection {
+                side: DiffSelSide::Unified,
+                anchor: DiffPoint {
+                    line_idx: i,
+                    byte_offset: start,
+                },
+                focus: DiffPoint {
+                    line_idx: i,
+                    byte_offset: end,
+                },
+            });
+            assert_eq!(patch.selected_text(false).as_deref(), Some("好中"));
+            assert_eq!(patch.selected_line_count(), 1);
+            // 跨多行选中（含反向拖拽 anchor > focus）
+            patch.selection = Some(DiffSelection {
+                side: DiffSelSide::Unified,
+                anchor: DiffPoint {
+                    line_idx: i + 1,
+                    byte_offset: 3,
+                },
+                focus: DiffPoint {
+                    line_idx: i,
+                    byte_offset: start,
+                },
+            });
+            assert_eq!(patch.selected_text(false).as_deref(), Some("好中文\nabc"));
+            assert_eq!(patch.selected_line_count(), 2);
+            // 全行跨软换行复制
+            patch.selection = Some(DiffSelection {
+                side: DiffSelSide::Unified,
+                anchor: DiffPoint {
+                    line_idx: i + 1,
+                    byte_offset: 0,
+                },
+                focus: DiffPoint {
+                    line_idx: i + 1,
+                    byte_offset: 10,
+                },
+            });
+            assert_eq!(patch.selected_text(false).as_deref(), Some("abcdefghij"));
+        }
+    }
+
+    /// 双栏模式下左栏选区仅复制旧侧行，右栏选区仅复制新侧行，绝不串行。
+    #[::core::prelude::v1::test]
+    fn selection_copy_split_sides_isolated() {
+        let mut patch = Patch {
+            diff: Comparison::text(b"old1\nkeep\nold2\n", b"new1\nkeep\nnew2\n").map(Arc::new),
+            can_hunk: true,
+            ..Default::default()
+        };
+        if let Some(diff) = patch.diff.as_mut().and_then(Arc::get_mut) {
+            for line in &mut diff.0 {
+                line.text = line.text.trim_end_matches('\n').to_owned();
+            }
+        }
+        assert!(patch.select_all(true));
+        // select_all 双栏默认选右栏（新版本）
+        assert_eq!(patch.selected_text(false).as_deref(), Some("new1\nkeep\nnew2"));
+        // 显式切到左栏全选（旧版本）
+        patch.selection = Some(DiffSelection {
+            side: DiffSelSide::SplitLeft,
+            anchor: DiffPoint {
+                line_idx: 0,
+                byte_offset: 0,
+            },
+            focus: DiffPoint {
+                line_idx: 0,
+                byte_offset: 0,
+            },
+        });
+        assert!(patch.select_all(true));
+        assert_eq!(patch.selected_text(false).as_deref(), Some("old1\nkeep\nold2"));
+    }
+
+    /// 全部复制优先新版本纯净代码（不含 `+` 与无换行提示）；全删文件回退旧版本；diff 文本保留 `+/-`。
+    #[::core::prelude::v1::test]
+    fn full_copy_prefers_new_side_and_falls_back_to_old_on_delete() {
+        let mut patch = Patch {
+            diff: Comparison::text(b"a\nb\n", b"a\nc").map(Arc::new),
+            can_hunk: true,
+            ..Default::default()
+        };
+        let mut no_eof = BTreeSet::new();
+        if let Some(diff) = patch.diff.as_mut().and_then(Arc::get_mut) {
+            for (idx, line) in diff.0.iter_mut().enumerate() {
+                if !line.text.ends_with('\n') {
+                    no_eof.insert(idx);
+                }
+                line.text = line.text.trim_end_matches('\n').to_owned();
+            }
+        }
+        patch.no_eof_newline = Arc::new(no_eof);
+        let full = patch.full_copy_text();
+        assert_eq!(full.as_ref().map(|(s, l)| (s.as_str(), *l)), Some(("a\nc", "新版本全文")));
+        assert!(
+            full.as_ref()
+                .is_some_and(|(s, _)| !s.contains("行尾无换行"))
+        );
+        assert_eq!(patch.full_diff_text().as_deref(), Some(" a\n-b\n+c"));
+
+        // 全删文件：无 new 行，回退旧版本全文
+        let mut deleted = Patch {
+            diff: Comparison::text(b"gone1\ngone2\n", b"").map(Arc::new),
+            can_hunk: true,
+            ..Default::default()
+        };
+        if let Some(diff) = deleted.diff.as_mut().and_then(Arc::get_mut) {
+            for line in &mut diff.0 {
+                line.text = line.text.trim_end_matches('\n').to_owned();
+            }
+        }
+        assert_eq!(
+            deleted.full_copy_text().as_ref().map(|(s, l)| (s.as_str(), *l)),
+            Some(("gone1\ngone2", "旧版本全文"))
+        );
+    }
+
+    /// 双击选词边界支持 ASCII 标识符、空白与中文连续段。
+    #[::core::prelude::v1::test]
+    fn word_range_at_handles_ascii_and_unicode() {
+        let s = "let foo_bar = 123;";
+        assert_eq!(&s[word_range_at(s, 5)], "foo_bar");
+        assert_eq!(&s[word_range_at(s, 14)], "123");
+        assert_eq!(&s[word_range_at(s, 3)], " ");
+        let zh = "前缀 中文 测试";
+        assert_eq!(&zh[word_range_at(zh, "前缀 ".len())], "中文");
+    }
+
+    /// 含 Tab 的行在 `selected_text`、`full_copy_text`、`full_diff_text` 与 `hunk_text` 中均保留真实 `\t`。
+    #[::core::prelude::v1::test]
+    fn diff_copy_preserves_original_tabs() {
+        let mut patch = Patch {
+            diff: Comparison::text(b"\told\n", b"\tnew\n").map(Arc::new),
+            can_hunk: true,
+            ..Default::default()
+        };
+        let mut tabs = BTreeMap::new();
+        if let Some(diff) = patch.diff.as_mut().and_then(Arc::get_mut) {
+            for (idx, line) in diff.0.iter_mut().enumerate() {
+                let raw = line.text.trim_end_matches('\n');
+                if raw.contains('\t') {
+                    tabs.insert(idx, raw.to_owned());
+                    line.text = raw.replace('\t', "    ");
+                }
+            }
+        }
+        patch.tab_lines = Arc::new(tabs);
+        assert!(patch.select_all(true));
+        assert_eq!(patch.selected_text(false).as_deref(), Some("\tnew"));
+        assert_eq!(
+            patch.full_copy_text().as_ref().map(|(s, _)| s.as_str()),
+            Some("\tnew")
+        );
+        assert_eq!(patch.full_diff_text().as_deref(), Some("-\told\n+\tnew"));
+        assert_eq!(patch.hunk_text(1, true).as_deref(), Some("-\told\n+\tnew"));
+    }
+
+    /// 差异页内搜索支持大小写不敏感匹配并定位正确显示字节区间。
+    #[::core::prelude::v1::test]
+    fn diff_find_matches_case_insensitive() {
+        let mut patch = Patch {
+            diff: Comparison::text(b"Alpha\nhello WORLD\n", b"Alpha\nhello world\n").map(Arc::new),
+            ..Default::default()
+        };
+        if let Some(diff) = patch.diff.as_mut().and_then(Arc::get_mut) {
+            for line in &mut diff.0 {
+                line.text = line.text.trim_end_matches('\n').to_owned();
+            }
+        }
+        let hits = patch.find_matches("WoRlD");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].1, 6..11);
+        assert_eq!(hits[1].1, 6..11);
     }
 }

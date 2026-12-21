@@ -6,18 +6,62 @@ use crate::preview::settings::SettingsSection;
 use gitspace_application::Registry;
 use gitspace_domain::{discovery::Override, jobs::command as valid_command};
 use gitspace_workspace::{
-    LiveLogBuffer, parse_diagnostic_locations, run_repo_command_streaming,
-    upsert_repo_command_policy,
+    CommandOrigin, LiveLogBuffer, apply_command_origins, apply_repo_command_order,
+    parse_diagnostic_locations, run_repo_command_streaming, upsert_repo_command_policy,
 };
 pub(in crate::preview) use gitspace_workspace::{RepoCommand, assemble_repo_commands};
 use gpui_kit::component::{
     input::{Input, InputState},
+    menu::ContextMenuExt,
     resizable::{ResizableState, h_resizable, resizable_panel},
+    tooltip::Tooltip,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
+
+/// 拖拽仓库命令排序时的载荷（Ops 列表与 Git 快捷命令栏共享）。
+#[derive(Clone)]
+pub(in crate::preview) struct DragRepoCommand {
+    /// 所属仓库相对路径（禁止跨仓误拖）。
+    pub(in crate::preview) repo_rel: String,
+    /// 命令策略键（如 `job.build`、`service.dev`）。
+    pub(in crate::preview) key: String,
+    /// 展示短名。
+    pub(in crate::preview) name: String,
+    /// 中文类别标签。
+    pub(in crate::preview) kind_label: &'static str,
+}
+
+/// 拖拽仓库命令时跟随指针的轻量预览卡片。
+pub(in crate::preview) struct DragRepoCommandPreview {
+    /// 展示短名。
+    pub(in crate::preview) name: String,
+    /// 中文类别标签。
+    pub(in crate::preview) kind_label: &'static str,
+}
+
+impl Render for DragRepoCommandPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .px_2()
+            .h(px(26.))
+            .gap_1p5()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(cx.theme().primary.opacity(0.45))
+            .bg(cx.theme().background)
+            .text_xs()
+            .text_color(cx.theme().foreground)
+            .child(shell::badge(self.kind_label, shell::Tone::Primary, cx))
+            .child(div().font_weight(FontWeight::MEDIUM).child(self.name.clone()))
+    }
+}
 
 /// 仓库命令类别徽章色调。
 fn repo_cmd_kind_tone(cmd: &RepoCommand) -> shell::Tone {
@@ -65,12 +109,26 @@ pub(super) struct RepoOpsState {
     pub(super) repos: Vec<RepoOpsEntry>,
     pub(super) active_repo: usize,
     pub(super) selected_key: Option<String>,
+    pub(super) origin_filter: Option<CommandOrigin>,
+    pub(super) group_by_origin: bool,
+    pub(super) collapsed_origins: BTreeSet<CommandOrigin>,
     pub(super) running: bool,
     pub(super) cancel: Option<Arc<AtomicBool>>,
     pub(super) run: Option<RunSnapshot>,
     pub(super) log_scroll: ScrollHandle,
     pub(super) panes: Entity<ResizableState>,
     pub(super) _sizing: Subscription,
+}
+
+/// 命令来源对应的图标名与徽章语义色。
+fn origin_style(origin: CommandOrigin) -> (&'static str, shell::Tone) {
+    match origin {
+        CommandOrigin::Manual => ("user", shell::Tone::Primary),
+        CommandOrigin::Repo => ("folder-git-2", shell::Tone::Success),
+        CommandOrigin::Workspace => ("layers", shell::Tone::Neutral),
+        CommandOrigin::Auto => ("package", shell::Tone::Neutral),
+        CommandOrigin::Ai => ("bot", shell::Tone::Warning),
+    }
 }
 
 impl RepoOpsState {
@@ -89,6 +147,8 @@ impl RepoOpsState {
             .ok()
             .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
             .unwrap_or_default();
+        let ui_state = db.load_ui_state(key).unwrap_or_default();
+        let origins = db.load_command_origins(key).unwrap_or_default();
         let port = LocalWorkspace::new(db.clone(), catalog.clone());
         let canon_want = preferred_checkout.and_then(|p| p.canonicalize().ok());
         let mut repos = Vec::with_capacity(profile.repositories.len());
@@ -108,7 +168,11 @@ impl RepoOpsState {
                     })
                 })
                 .unwrap_or(0);
-            let (commands, detected) = assemble_repo_commands(&root, &rel, &policy);
+            let (mut commands, detected) = assemble_repo_commands(&root, &rel, &policy);
+            apply_command_origins(&mut commands, &rel, &origins);
+            if let Some(order) = ui_state.repo_command_order.get(&rel) {
+                apply_repo_command_order(&mut commands, order);
+            }
             repos.push(RepoOpsEntry {
                 rel,
                 checkout: co.clone(),
@@ -340,6 +404,7 @@ impl WorkspacePreview {
                                             is_repo_scope,
                                             policy_key,
                                             Some(Override::Set(values)),
+                                            Some(Some(CommandOrigin::Manual)),
                                             w,
                                             cx,
                                         );
@@ -350,13 +415,387 @@ impl WorkspacePreview {
         });
     }
 
+    /// 读取指定仓库当前完整的命令策略键顺序（含自定义排序）。
+    fn full_repo_command_keys(&self, repo_rel: &str) -> Vec<String> {
+        if let Some(repo) = self
+            .ops
+            .as_ref()
+            .and_then(|ops| ops.repo_ops.repos.iter().find(|r| r.rel == repo_rel))
+        {
+            return repo.commands.iter().map(|c| c.key.clone()).collect();
+        }
+        let Some(prof) = &self.session.profile else {
+            return vec![];
+        };
+        let ws_key = prof.workspace.key;
+        let root = prof.workspace.root.path.join(repo_rel);
+        let (policy, origins) = match self.workspace_db().ok() {
+            Some(db) => (
+                db.read_policy_draft_text(ws_key)
+                    .ok()
+                    .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
+                    .unwrap_or_default(),
+                db.load_command_origins(ws_key).unwrap_or_default(),
+            ),
+            None => (Default::default(), Default::default()),
+        };
+        let (mut cmds, _) = assemble_repo_commands(&root, repo_rel, &policy);
+        apply_command_origins(&mut cmds, repo_rel, &origins);
+        if let Some(order) = self.ui_state.repo_command_order.get(repo_rel) {
+            apply_repo_command_order(&mut cmds, order);
+        }
+        cmds.into_iter().map(|c| c.key).collect()
+    }
+
+    /// 持久化仓库命令自定义顺序，并即时同步运维页列表与 Git 快捷命令栏。
+    fn commit_repo_command_order(
+        &mut self,
+        repo_rel: &str,
+        order: Vec<String>,
+        receipt: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_state
+            .repo_command_order
+            .insert(repo_rel.to_owned(), order.clone());
+        self.persist_ui_state(cx);
+        if let Some(ops) = &mut self.ops
+            && let Some(repo) = ops.repo_ops.repos.iter_mut().find(|r| r.rel == repo_rel)
+        {
+            apply_repo_command_order(&mut repo.commands, &order);
+        }
+        self.refresh_changes_context(w, cx);
+        self.receipt = Some(receipt.into());
+        cx.notify();
+    }
+
+    /// 拖拽重排仓库命令顺序，并同步至 Git 快捷命令栏。
+    pub(in crate::preview) fn reorder_repo_command(
+        &mut self,
+        repo_rel: &str,
+        from_key: &str,
+        to_key: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if from_key == to_key {
+            return;
+        }
+        let mut order = self.full_repo_command_keys(repo_rel);
+        let Some(from_idx) = order.iter().position(|k| k == from_key) else {
+            return;
+        };
+        let Some(to_idx) = order.iter().position(|k| k == to_key) else {
+            return;
+        };
+        let item = order.remove(from_idx);
+        order.insert(to_idx, item);
+        self.commit_repo_command_order(
+            repo_rel,
+            order,
+            "已更新命令顺序并同步至快捷命令",
+            w,
+            cx,
+        );
+    }
+
+    /// 相对移动或置顶仓库命令（`delta == isize::MIN` 表示置顶到首位）。
+    pub(in crate::preview) fn move_repo_command(
+        &mut self,
+        repo_rel: &str,
+        key: &str,
+        delta: isize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut order = self.full_repo_command_keys(repo_rel);
+        let Some(pos) = order.iter().position(|k| k == key) else {
+            return;
+        };
+        if delta == isize::MIN {
+            if pos == 0 {
+                return;
+            }
+            let item = order.remove(pos);
+            order.insert(0, item);
+        } else {
+            let next = pos as isize + delta;
+            if next < 0 || next as usize >= order.len() {
+                return;
+            }
+            order.swap(pos, next as usize);
+        }
+        self.commit_repo_command_order(
+            repo_rel,
+            order,
+            "已更新命令顺序并同步至快捷命令",
+            w,
+            cx,
+        );
+    }
+
+    /// 清除指定仓库的自定义命令顺序，恢复默认分类排序。
+    pub(in crate::preview) fn reset_repo_command_order(
+        &mut self,
+        repo_rel: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.repo_command_order.remove(repo_rel).is_none() {
+            return;
+        }
+        self.persist_ui_state(cx);
+        self.refresh_changes_context(w, cx);
+        self.receipt = Some("已恢复默认命令顺序".into());
+        if self.ops.is_some()
+            && let Some(ws_key) = self.workspace_key()
+            && let Ok(db) = self.workspace_db()
+        {
+            let catalog = self.session.catalog.clone();
+            let repo_owned = repo_rel.to_owned();
+            let task = cx.background_spawn(async move {
+                RepoOpsState::scan(&db, &catalog, ws_key, Some(&repo_owned), None)
+            });
+            cx.spawn_in(w, async move |owner, cx| {
+                let res = task.await;
+                let _ = cx.update(|_, cx| {
+                    let _ = owner.update(cx, |v, cx| {
+                        if let Ok((mut repos, active_repo)) = res {
+                            for repo in &mut repos {
+                                if let Some(order) = v.ui_state.repo_command_order.get(&repo.rel) {
+                                    apply_repo_command_order(&mut repo.commands, order);
+                                }
+                            }
+                            if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.repos = repos;
+                                ops.repo_ops.active_repo = active_repo;
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// 手动调整某条命令的来源分类标记（`Manual` / `Ai` / 清除恢复策略默认）。
+    fn set_repo_command_origin(
+        &mut self,
+        repo_rel: String,
+        is_repo_scope: bool,
+        policy_key: String,
+        origin: Option<CommandOrigin>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws_key) = self.workspace_key() else {
+            return;
+        };
+        let Ok(db) = self.workspace_db() else { return };
+        let catalog = self.session.catalog.clone();
+        let scope_key = if is_repo_scope {
+            repo_rel.clone()
+        } else {
+            String::new()
+        };
+        let task = cx.background_spawn(async move {
+            db.set_command_origin(ws_key, &scope_key, &policy_key, origin)?;
+            RepoOpsState::scan(&db, &catalog, ws_key, Some(&repo_rel), None)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    match res {
+                        Ok((mut repos, active_repo)) => {
+                            for repo in &mut repos {
+                                if let Some(order) = v.ui_state.repo_command_order.get(&repo.rel) {
+                                    apply_repo_command_order(&mut repo.commands, order);
+                                }
+                            }
+                            if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.repos = repos;
+                                ops.repo_ops.active_repo = active_repo;
+                            }
+                            v.refresh_changes_context(w, cx);
+                            v.receipt = Some(match origin {
+                                Some(o) => format!("已归类为「{}」", o.label()),
+                                None => "已恢复默认来源归类".into(),
+                            });
+                        }
+                        Err(e) => {
+                            v.error = Some(format!("更新来源分类失败 · {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 弹窗确认后批量清理指定仓库下所有标记为「AI 新增」的命令覆写。
+    fn confirm_clean_ai_commands(
+        &self,
+        repo_rel: String,
+        targets: Vec<(bool, String, String)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        let owner = cx.weak_entity();
+        let count = targets.len();
+        let names_preview: String = targets
+            .iter()
+            .take(8)
+            .map(|(_, _, name)| name.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        let suffix = if count > 8 { " 等" } else { "" };
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o_go = owner.clone();
+            let repo = repo_rel.clone();
+            let list = targets.clone();
+            dialog
+                .title(format!("清理 {count} 条 AI 新增命令"))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            "将从策略草稿中移除以下由 AI 新增的命令覆写（不影响手动维护与自动装配命令）：",
+                        )
+                        .child(
+                            div()
+                                .p_2()
+                                .rounded(px(6.))
+                                .bg(cx.theme().muted.opacity(0.45))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .whitespace_normal()
+                                .child(format!("{names_preview}{suffix}")),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cai-cancel")
+                                .small()
+                                .outline()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("cai-confirm")
+                                .small()
+                                .danger()
+                                .label(format!("确认清理 ({count})"))
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let repo_in = repo.clone();
+                                    let list_in = list.clone();
+                                    let _ = o_go.update(cx, |v, cx| {
+                                        let Some(ws_key) = v.workspace_key() else {
+                                            return;
+                                        };
+                                        let Ok(db) = v.workspace_db() else { return };
+                                        let catalog = v.session.catalog.clone();
+                                        let task = cx.background_spawn(async move {
+                                            for (is_repo, key, _) in &list_in {
+                                                let scope_rel = if *is_repo {
+                                                    repo_in.as_str()
+                                                } else {
+                                                    ""
+                                                };
+                                                upsert_repo_command_policy(
+                                                    &db,
+                                                    ws_key,
+                                                    &repo_in,
+                                                    *is_repo,
+                                                    key,
+                                                    None,
+                                                )?;
+                                                let _ = db.set_command_origin(
+                                                    ws_key,
+                                                    scope_rel,
+                                                    key,
+                                                    None,
+                                                );
+                                            }
+                                            RepoOpsState::scan(
+                                                &db,
+                                                &catalog,
+                                                ws_key,
+                                                Some(&repo_in),
+                                                None,
+                                            )
+                                        });
+                                        cx.spawn_in(w, async move |owner, cx| {
+                                            let res = task.await;
+                                            let _ = cx.update(|w, cx| {
+                                                let _ = owner.update(cx, |v, cx| {
+                                                    match res {
+                                                        Ok((mut repos, active_repo)) => {
+                                                            for r in &mut repos {
+                                                                if let Some(order) = v
+                                                                    .ui_state
+                                                                    .repo_command_order
+                                                                    .get(&r.rel)
+                                                                {
+                                                                    apply_repo_command_order(
+                                                                        &mut r.commands,
+                                                                        order,
+                                                                    );
+                                                                }
+                                                            }
+                                                            if let Some(ops) = &mut v.ops {
+                                                                ops.repo_ops.repos = repos;
+                                                                ops.repo_ops.active_repo =
+                                                                    active_repo;
+                                                                if ops.repo_ops.origin_filter
+                                                                    == Some(CommandOrigin::Ai)
+                                                                {
+                                                                    ops.repo_ops.origin_filter =
+                                                                        None;
+                                                                }
+                                                            }
+                                                            v.refresh_changes_context(w, cx);
+                                                            v.receipt = Some(format!(
+                                                                "已清理 {count} 条 AI 新增命令"
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            v.error = Some(format!(
+                                                                "清理 AI 命令失败 · {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// 异步写入单条命令覆写或恢复到本区 `policy.json` 草稿并即时重新装配命令清单。
+    #[allow(clippy::too_many_arguments)]
     fn update_repo_policy(
         &mut self,
         repo_rel: String,
         repo_scope: bool,
         policy_key: String,
         value: Option<Override>,
+        origin_mark: Option<Option<CommandOrigin>>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -367,6 +806,10 @@ impl WorkspacePreview {
         let catalog = self.session.catalog.clone();
         let task = cx.background_spawn(async move {
             upsert_repo_command_policy(&db, ws_key, &repo_rel, repo_scope, &policy_key, value)?;
+            if let Some(mark) = origin_mark {
+                let scope_key = if repo_scope { repo_rel.as_str() } else { "" };
+                let _ = db.set_command_origin(ws_key, scope_key, &policy_key, mark);
+            }
             RepoOpsState::scan(&db, &catalog, ws_key, Some(&repo_rel), None)
         });
         cx.spawn_in(w, async move |owner, cx| {
@@ -374,7 +817,12 @@ impl WorkspacePreview {
             let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
                     match res {
-                        Ok((repos, active_repo)) => {
+                        Ok((mut repos, active_repo)) => {
+                            for repo in &mut repos {
+                                if let Some(order) = v.ui_state.repo_command_order.get(&repo.rel) {
+                                    apply_repo_command_order(&mut repo.commands, order);
+                                }
+                            }
                             if let Some(ops) = &mut v.ops {
                                 ops.repo_ops.repos = repos;
                                 ops.repo_ops.active_repo = active_repo;
@@ -811,6 +1259,23 @@ impl WorkspacePreview {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child(active_co_path.display().to_string()),
+                )
+                .when(
+                    self.ui_state.repo_command_order.contains_key(&repo_rel),
+                    |bar| {
+                        let r_reset = repo_rel.clone();
+                        bar.child(
+                            Button::new("ops-reset-cmd-order")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("rotate-ccw").size(px(12.)))
+                                .label("恢复默认排序")
+                                .tooltip("清除本仓自定义命令顺序，恢复默认分类排序")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.reset_repo_command_order(&r_reset, w, cx);
+                                })),
+                        )
+                    },
                 );
 
             let linked_req = super::super::work::extract_req_from_worktree(
@@ -949,6 +1414,119 @@ impl WorkspacePreview {
                         })),
                 );
 
+            let mut origin_counts: std::collections::BTreeMap<CommandOrigin, usize> =
+                std::collections::BTreeMap::new();
+            let mut ai_targets: Vec<(bool, String, String)> = Vec::new();
+            for cmd in &repo.commands {
+                *origin_counts.entry(cmd.origin).or_insert(0) += 1;
+                if cmd.origin == CommandOrigin::Ai && (cmd.repo_override || cmd.ws_override) {
+                    ai_targets.push((cmd.repo_override, cmd.key.clone(), cmd.name.clone()));
+                }
+            }
+            let cur_filter = state.origin_filter;
+            let group_by_origin = state.group_by_origin;
+            let total_all = repo.commands.len();
+            let mut filter_pills = h_flex()
+                .id("ops-origin-filters")
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .items_center()
+                .overflow_x_scroll()
+                .child(
+                    Button::new("ops-orig-all")
+                        .xsmall()
+                        .when(cur_filter.is_none(), |b| b.outline())
+                        .when(cur_filter.is_some(), |b| b.ghost())
+                        .label(format!("全部 {total_all}"))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.origin_filter = None;
+                                cx.notify();
+                            }
+                        })),
+                );
+            for origin in CommandOrigin::ALL {
+                let cnt = origin_counts.get(&origin).copied().unwrap_or(0);
+                if cnt == 0 {
+                    continue;
+                }
+                let active = cur_filter == Some(origin);
+                let (icon_name, _) = origin_style(origin);
+                filter_pills = filter_pills.child(
+                    Button::new(SharedString::from(format!("ops-orig-{:?}", origin)))
+                        .xsmall()
+                        .when(active, |b| b.outline())
+                        .when(!active, |b| b.ghost())
+                        .icon(shell::icon(icon_name).size(px(11.)))
+                        .label(format!("{} {cnt}", origin.label()))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.origin_filter =
+                                    if ops.repo_ops.origin_filter == Some(origin) {
+                                        None
+                                    } else {
+                                        Some(origin)
+                                    };
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            let view_toggle = shell::segmented_wrap(cx)
+                .child(
+                    shell::segmented_item("ops-view-grouped", group_by_origin, cx)
+                        .child("按来源分类")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.group_by_origin = true;
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    shell::segmented_item("ops-view-flat", !group_by_origin, cx)
+                        .child("快捷排序")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.group_by_origin = false;
+                                ops.repo_ops.origin_filter = None;
+                                cx.notify();
+                            }
+                        })),
+                );
+            let filter_bar = h_flex()
+                .flex_shrink_0()
+                .h(px(30.))
+                .px_2p5()
+                .gap_1p5()
+                .items_center()
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.6))
+                .bg(cx.theme().muted.opacity(0.14))
+                .child(filter_pills)
+                .when(!ai_targets.is_empty(), |bar| {
+                    let r_clean = repo_rel.clone();
+                    let t_clean = ai_targets.clone();
+                    bar.child(
+                        Button::new("ops-clean-ai")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("trash").size(px(11.)))
+                            .label(format!("清理 AI ({})", t_clean.len()))
+                            .tooltip("批量移除本仓所有 AI 新增的命令覆写")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.confirm_clean_ai_commands(
+                                    r_clean.clone(),
+                                    t_clean.clone(),
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .child(view_toggle);
+
             let mut cmd_list = v_flex()
                 .id("ops-cmd-list")
                 .flex_1()
@@ -981,7 +1559,20 @@ impl WorkspacePreview {
                         }),
                 );
             } else {
-                for (ci, cmd) in repo.commands.iter().enumerate() {
+                let has_custom_order = self.ui_state.repo_command_order.contains_key(&repo_rel);
+                let mut quick_slots: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::new();
+                let mut enabled_seen = 0usize;
+                for cmd in &repo.commands {
+                    if !cmd.disabled && !cmd.args.is_empty() {
+                        if enabled_seen < 4 {
+                            quick_slots.insert(cmd.key.clone(), enabled_seen + 1);
+                        }
+                        enabled_seen += 1;
+                    }
+                }
+                let total_cmds = repo.commands.len();
+                let render_cmd_card = |ci: usize, cmd: &RepoCommand| -> AnyElement {
                     let selected = state.selected_key.as_deref() == Some(cmd.key.as_str());
                     let manual_blocked = ops.manual && !cmd.allowed_under_manual();
                     let can_run = !busy
@@ -989,6 +1580,7 @@ impl WorkspacePreview {
                         && !cmd.disabled
                         && !manual_blocked
                         && !cmd.args.is_empty();
+                    let quick_slot = quick_slots.get(&cmd.key).copied();
                     let sel_key = cmd.key.clone();
                     let c_run = cmd.clone();
                     let r_run = repo_rel.clone();
@@ -999,158 +1591,480 @@ impl WorkspacePreview {
                     let r_toggle = repo_rel.clone();
                     let is_disabled = cmd.disabled;
                     let has_override = cmd.repo_override;
-
-                    cmd_list = cmd_list.child(
+                    let is_repo_ov = cmd.repo_override;
+                    let has_any_ov = cmd.repo_override || cmd.ws_override;
+                    let drag_payload = DragRepoCommand {
+                        repo_rel: repo_rel.clone(),
+                        key: cmd.key.clone(),
+                        name: cmd.name.clone(),
+                        kind_label: cmd.kind_label(),
+                    };
+                    let drop_repo = repo_rel.clone();
+                    let drop_key = cmd.key.clone();
+                    let ctx_repo = repo_rel.clone();
+                    let ctx_key = cmd.key.clone();
+                    let owner_ctx = cx.weak_entity();
+                    let dot_color = cx.theme().muted_foreground.opacity(0.55);
+                    let grip = v_flex()
+                        .id(SharedString::from(format!("ops-grip-{ci}")))
+                        .flex_shrink_0()
+                        .gap(px(3.))
+                        .px(px(2.))
+                        .py(px(3.))
+                        .cursor_grab()
+                        .tooltip(|w, cx| {
+                            Tooltip::new(
+                                "拖动调整排序（前 4 条启用命令会优先显示在快捷命令栏）",
+                            )
+                            .build(w, cx)
+                        })
+                        .children((0..3).map(|_| {
+                            h_flex()
+                                .gap(px(3.))
+                                .child(div().size(px(2.5)).rounded_full().bg(dot_color))
+                                .child(div().size(px(2.5)).rounded_full().bg(dot_color))
+                        }));
+                    let (orig_icon, orig_tone) = origin_style(cmd.origin);
+                    let src_tone = if cmd.disabled {
+                        shell::Tone::Danger
+                    } else {
+                        orig_tone
+                    };
+                    let src_badge = if cmd.origin == CommandOrigin::Ai && !cmd.disabled {
                         h_flex()
-                            .id(SharedString::from(format!("ops-rcmd-{ci}")))
-                            .w_full()
-                            .px_3()
-                            .py_2()
-                            .gap_2p5()
+                            .flex_shrink_0()
+                            .h(px(19.))
+                            .px(px(6.))
+                            .gap(px(3.))
                             .items_center()
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(if selected {
-                                cx.theme().primary.opacity(0.45)
-                            } else {
-                                cx.theme().border
+                            .rounded(px(5.))
+                            .bg(cx.theme().warning.opacity(0.14))
+                            .text_color(cx.theme().warning)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(shell::icon(orig_icon).size(px(11.)))
+                            .child(cmd.source.clone())
+                            .into_any_element()
+                    } else {
+                        shell::badge(cmd.source.clone(), src_tone, cx).into_any_element()
+                    };
+
+                    h_flex()
+                        .id(SharedString::from(format!("ops-rcmd-{ci}")))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_2p5()
+                        .items_center()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(if selected {
+                            cx.theme().primary.opacity(0.45)
+                        } else {
+                            cx.theme().border
+                        })
+                        .bg(if selected {
+                            cx.theme().list_active
+                        } else {
+                            cx.theme().background
+                        })
+                        .when(!selected, |e| e.hover(|s| s.bg(cx.theme().list_hover)))
+                        .cursor_pointer()
+                        .on_drag(drag_payload, |drag, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.new(|_| DragRepoCommandPreview {
+                                name: drag.name.clone(),
+                                kind_label: drag.kind_label,
                             })
-                            .bg(if selected {
-                                cx.theme().list_active
+                        })
+                        .drag_over::<DragRepoCommand>(|style, _, _, cx| {
+                            style
+                                .border_t_2()
+                                .border_color(cx.theme().primary)
+                                .bg(cx.theme().primary.opacity(0.06))
+                        })
+                        .on_drop(cx.listener(move |v, drag: &DragRepoCommand, w, cx| {
+                            if drag.repo_rel == drop_repo {
+                                v.reorder_repo_command(&drag.repo_rel, &drag.key, &drop_key, w, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.selected_key = Some(sel_key.clone());
+                                cx.notify();
+                            }
+                        }))
+                        .context_menu(move |mut menu, _, _| {
+                            let o_top = owner_ctx.clone();
+                            let o_up = owner_ctx.clone();
+                            let o_down = owner_ctx.clone();
+                            let o_reset = owner_ctx.clone();
+                            let r_top = ctx_repo.clone();
+                            let k_top = ctx_key.clone();
+                            let r_up = ctx_repo.clone();
+                            let k_up = ctx_key.clone();
+                            let r_down = ctx_repo.clone();
+                            let k_down = ctx_key.clone();
+                            let r_reset = ctx_repo.clone();
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new("置顶（显示到快捷命令第一位）")
+                                        .icon(shell::icon("pin"))
+                                        .disabled(ci == 0)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_top.update(cx, |v, cx| {
+                                                v.move_repo_command(
+                                                    &r_top,
+                                                    &k_top,
+                                                    isize::MIN,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("上移")
+                                        .icon(shell::icon("arrow-up"))
+                                        .disabled(ci == 0)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_up.update(cx, |v, cx| {
+                                                v.move_repo_command(&r_up, &k_up, -1, w, cx);
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("下移")
+                                        .icon(shell::icon("arrow-down"))
+                                        .disabled(ci + 1 >= total_cmds)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_down.update(cx, |v, cx| {
+                                                v.move_repo_command(&r_down, &k_down, 1, w, cx);
+                                            });
+                                        }),
+                                );
+                            if has_any_ov {
+                                let o_m = owner_ctx.clone();
+                                let o_a = owner_ctx.clone();
+                                let o_c = owner_ctx.clone();
+                                let r_m = ctx_repo.clone();
+                                let k_m = ctx_key.clone();
+                                let r_a = ctx_repo.clone();
+                                let k_a = ctx_key.clone();
+                                let r_c = ctx_repo.clone();
+                                let k_c = ctx_key.clone();
+                                menu = menu
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new("归类为「手动维护」")
+                                            .icon(shell::icon("user"))
+                                            .on_click(move |_, w, cx| {
+                                                let _ = o_m.update(cx, |v, cx| {
+                                                    v.set_repo_command_origin(
+                                                        r_m.clone(),
+                                                        is_repo_ov,
+                                                        k_m.clone(),
+                                                        Some(CommandOrigin::Manual),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("归类为「AI 新增」")
+                                            .icon(shell::icon("bot"))
+                                            .on_click(move |_, w, cx| {
+                                                let _ = o_a.update(cx, |v, cx| {
+                                                    v.set_repo_command_origin(
+                                                        r_a.clone(),
+                                                        is_repo_ov,
+                                                        k_a.clone(),
+                                                        Some(CommandOrigin::Ai),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("恢复默认来源归类")
+                                            .icon(shell::icon("rotate-ccw"))
+                                            .on_click(move |_, w, cx| {
+                                                let _ = o_c.update(cx, |v, cx| {
+                                                    v.set_repo_command_origin(
+                                                        r_c.clone(),
+                                                        is_repo_ov,
+                                                        k_c.clone(),
+                                                        None,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    );
+                            }
+                            if has_custom_order {
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new("恢复默认排序")
+                                        .icon(shell::icon("rotate-ccw"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_reset.update(cx, |v, cx| {
+                                                v.reset_repo_command_order(&r_reset, w, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .child(grip)
+                        .child(shell::badge(cmd.kind_label(), repo_cmd_kind_tone(cmd), cx))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .when(is_disabled, |d| {
+                                                    d.text_color(cx.theme().muted_foreground)
+                                                })
+                                                .child(cmd.name.clone()),
+                                        )
+                                        .when_some(quick_slot, |row, slot| {
+                                            row.child(shell::badge(
+                                                format!("快捷 #{slot}"),
+                                                shell::Tone::Primary,
+                                                cx,
+                                            ))
+                                        })
+                                        .child(src_badge),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .truncate()
+                                        .child(if cmd.args.is_empty() {
+                                            "（已清空或禁用）".into()
+                                        } else {
+                                            cmd.args.join(" ")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .child(
+                                    Button::new(SharedString::from(format!("ops-edit-{ci}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("编辑")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            cx.stop_propagation();
+                                            v.open_repo_cmd_dialog(
+                                                r_edit.clone(),
+                                                Some(c_edit.clone()),
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("ops-dis-{ci}")))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if is_disabled || has_override {
+                                            "恢复"
+                                        } else {
+                                            "禁用"
+                                        })
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            cx.stop_propagation();
+                                            let clearing = is_disabled || has_override;
+                                            let val = if clearing {
+                                                None
+                                            } else {
+                                                Some(Override::Disable)
+                                            };
+                                            let orig_mark = if clearing {
+                                                Some(None)
+                                            } else {
+                                                None
+                                            };
+                                            v.update_repo_policy(
+                                                r_toggle.clone(),
+                                                true,
+                                                k_toggle.clone(),
+                                                val,
+                                                orig_mark,
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!("ops-run-{ci}")))
+                                        .xsmall()
+                                        .primary()
+                                        .icon(shell::icon("play").size(px(12.)))
+                                        .label(if running && selected {
+                                            "运行中"
+                                        } else {
+                                            "运行"
+                                        })
+                                        .disabled(!can_run)
+                                        .tooltip(if manual_blocked {
+                                            "人工验收保护中，仅允许运行构建（compile）"
+                                        } else if cmd.disabled {
+                                            "该命令已被禁用"
+                                        } else {
+                                            "在选定目录内核对并运行"
+                                        })
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            cx.stop_propagation();
+                                            v.confirm_repo_command(
+                                                r_run.clone(),
+                                                d_run.clone(),
+                                                c_run.clone(),
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .into_any_element()
+                };
+
+                if cur_filter.is_none() && group_by_origin {
+                    for origin in CommandOrigin::ALL {
+                        let members: Vec<(usize, &RepoCommand)> = repo
+                            .commands
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| c.origin == origin)
+                            .collect();
+                        if members.is_empty() {
+                            continue;
+                        }
+                        let collapsed = state.collapsed_origins.contains(&origin);
+                        let (icon_name, _) = origin_style(origin);
+                        let header = h_flex()
+                            .id(SharedString::from(format!("ops-grp-{:?}", origin)))
+                            .w_full()
+                            .h(px(26.))
+                            .px_2()
+                            .mt_1()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded(px(5.))
+                            .bg(if origin == CommandOrigin::Ai {
+                                cx.theme().warning.opacity(0.08)
                             } else {
-                                cx.theme().background
+                                cx.theme().muted.opacity(0.32)
                             })
-                            .when(!selected, |e| e.hover(|s| s.bg(cx.theme().list_hover)))
                             .cursor_pointer()
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if let Some(ops) = &mut v.ops {
-                                    ops.repo_ops.selected_key = Some(sel_key.clone());
+                                    if !ops.repo_ops.collapsed_origins.remove(&origin) {
+                                        ops.repo_ops.collapsed_origins.insert(origin);
+                                    }
                                     cx.notify();
                                 }
                             }))
-                            .child(shell::badge(cmd.kind_label(), repo_cmd_kind_tone(cmd), cx))
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .when(is_disabled, |d| {
-                                                        d.text_color(cx.theme().muted_foreground)
-                                                    })
-                                                    .child(cmd.name.clone()),
-                                            )
-                                            .child(shell::badge(
-                                                cmd.source.clone(),
-                                                if cmd.disabled {
-                                                    shell::Tone::Danger
-                                                } else if cmd.repo_override {
-                                                    shell::Tone::Success
-                                                } else {
-                                                    shell::Tone::Neutral
-                                                },
-                                                cx,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .truncate()
-                                            .child(if cmd.args.is_empty() {
-                                                "（已清空或禁用）".into()
-                                            } else {
-                                                cmd.args.join(" ")
-                                            }),
-                                    ),
+                                shell::icon(if collapsed {
+                                    "chevron-right"
+                                } else {
+                                    "chevron-down"
+                                })
+                                .size(px(12.))
+                                .text_color(cx.theme().muted_foreground),
                             )
                             .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .gap_1()
-                                    .child(
-                                        Button::new(SharedString::from(format!("ops-edit-{ci}")))
-                                            .xsmall()
-                                            .ghost()
-                                            .label("编辑")
-                                            .on_click(cx.listener(move |v, _, w, cx| {
-                                                cx.stop_propagation();
-                                                v.open_repo_cmd_dialog(
-                                                    r_edit.clone(),
-                                                    Some(c_edit.clone()),
-                                                    w,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("ops-dis-{ci}")))
-                                            .xsmall()
-                                            .ghost()
-                                            .label(if is_disabled || has_override {
-                                                "恢复"
-                                            } else {
-                                                "禁用"
-                                            })
-                                            .on_click(cx.listener(move |v, _, w, cx| {
-                                                cx.stop_propagation();
-                                                let val = if is_disabled || has_override {
-                                                    None
-                                                } else {
-                                                    Some(Override::Disable)
-                                                };
-                                                v.update_repo_policy(
-                                                    r_toggle.clone(),
-                                                    true,
-                                                    k_toggle.clone(),
-                                                    val,
-                                                    w,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("ops-run-{ci}")))
-                                            .xsmall()
-                                            .primary()
-                                            .icon(shell::icon("play").size(px(12.)))
-                                            .label(if running && selected {
-                                                "运行中"
-                                            } else {
-                                                "运行"
-                                            })
-                                            .disabled(!can_run)
-                                            .tooltip(if manual_blocked {
-                                                "人工验收保护中，仅允许运行构建（compile）"
-                                            } else if cmd.disabled {
-                                                "该命令已被禁用"
-                                            } else {
-                                                "在选定目录内核对并运行"
-                                            })
-                                            .on_click(cx.listener(move |v, _, w, cx| {
-                                                cx.stop_propagation();
-                                                v.confirm_repo_command(
-                                                    r_run.clone(),
-                                                    d_run.clone(),
-                                                    c_run.clone(),
-                                                    w,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            ),
-                    );
+                                shell::icon(icon_name)
+                                    .size(px(12.))
+                                    .text_color(if origin == CommandOrigin::Ai {
+                                        cx.theme().warning
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground.opacity(0.9))
+                                    .child(origin.label()),
+                            )
+                            .child(shell::count_badge(members.len(), cx))
+                            .child(div().flex_1())
+                            .when(origin == CommandOrigin::Ai && !ai_targets.is_empty(), |row| {
+                                let r_clean = repo_rel.clone();
+                                let t_clean = ai_targets.clone();
+                                row.child(
+                                    Button::new("ops-grp-clean-ai")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("清理")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            cx.stop_propagation();
+                                            v.confirm_clean_ai_commands(
+                                                r_clean.clone(),
+                                                t_clean.clone(),
+                                                w,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            });
+                        cmd_list = cmd_list.child(header);
+                        if !collapsed {
+                            for (ci, cmd) in members {
+                                cmd_list = cmd_list.child(render_cmd_card(ci, cmd));
+                            }
+                        }
+                    }
+                } else {
+                    if !group_by_origin && cur_filter.is_none() {
+                        cmd_list = cmd_list.child(
+                            h_flex()
+                                .w_full()
+                                .px_1()
+                                .pb_1()
+                                .gap_1p5()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(shell::icon("info").size(px(12.)))
+                                .child(
+                                    "拖动命令可调整排序，前 4 条启用命令将优先显示在 Git 快捷命令栏",
+                                ),
+                        );
+                    }
+                    for (ci, cmd) in repo.commands.iter().enumerate() {
+                        if let Some(f) = cur_filter
+                            && cmd.origin != f
+                        {
+                            continue;
+                        }
+                        cmd_list = cmd_list.child(render_cmd_card(ci, cmd));
+                    }
                 }
             }
-            center_pane = center_pane.child(sub_bar).child(co_bar).child(cmd_list);
+            center_pane = center_pane
+                .child(sub_bar)
+                .child(co_bar)
+                .child(filter_bar)
+                .child(cmd_list);
         } else {
             center_pane = center_pane.child(shell::empty(
                 "folder-git-2",
@@ -1196,9 +2110,13 @@ impl WorkspacePreview {
                         .ghost()
                         .icon(shell::icon("copy").size(px(12.)))
                         .tooltip("复制完整输出")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                        }),
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.copy_with_receipt(
+                                copy_text.clone(),
+                                "已复制命令输出",
+                                cx,
+                            );
+                        })),
                 )
                 .child(
                     Button::new("ops-rcmd-term")
@@ -1268,6 +2186,7 @@ impl WorkspacePreview {
                         .child(snap.cwd.display().to_string()),
                 );
             let diag_locs = parse_diagnostic_locations(&snap.cwd, &snap.lines, 8);
+            let code_px = f32::from(cx.theme().mono_font_size).clamp(10.0, 20.0);
             let mut log = v_flex()
                 .id("ops-rcmd-log")
                 .flex_1()
@@ -1277,8 +2196,8 @@ impl WorkspacePreview {
                 .p_3()
                 .gap(px(2.))
                 .font_family(cx.theme().mono_font_family.clone())
-                .text_xs()
-                .line_height(px(18.))
+                .text_size(px(code_px))
+                .line_height(px((code_px * 1.55).round()))
                 .bg(cx.theme().muted.opacity(0.2));
             for line in &snap.lines {
                 let lower = line.to_lowercase();
@@ -1370,95 +2289,10 @@ impl WorkspacePreview {
                     .child(right_pane),
             );
 
-        let running_bg: Vec<(u64, String, String, u64)> = self
-            .bg_runs
-            .iter()
-            .filter(|r| r.is_running())
-            .map(|r| {
-                (
-                    r.id,
-                    r.checkout_label.clone(),
-                    r.title.clone(),
-                    r.elapsed_ms(cx),
-                )
-            })
-            .collect();
-        let bg_strip = if running_bg.is_empty() {
-            None
-        } else {
-            let mut row = h_flex()
-                .w_full()
-                .flex_shrink_0()
-                .flex_wrap()
-                .px_3()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(cx.theme().success.opacity(0.3))
-                .bg(cx.theme().success.opacity(0.06))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().foreground)
-                        .child(format!("后台运行中的快捷命令 ({})", running_bg.len())),
-                );
-            for (i, (id, co_label, title, ms)) in running_bg.into_iter().enumerate() {
-                row = row.child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .gap_1p5()
-                        .items_center()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
-                        .child(shell::pulse_dot(("ops-bg-live", i), cx.theme().success))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(format!("{co_label} · {title}")),
-                        )
-                        .child(
-                            div()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(crate::preview::bg_jobs::format_bg_elapsed(ms)),
-                        )
-                        .child(
-                            Button::new(("ops-bg-view", i))
-                                .xsmall()
-                                .ghost()
-                                .label("查看日志")
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.focus_bg_run(id, w, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(("ops-bg-stop", i))
-                                .xsmall()
-                                .outline()
-                                .label("停止")
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.stop_background_run(id, cx);
-                                })),
-                        ),
-                );
-            }
-            Some(row)
-        };
-
         shell::panel(cx)
             .flex_1()
             .w_full()
             .child(top_bar)
-            .when_some(bg_strip, |el, s| el.child(s))
             .child(div().flex_1().min_h_0().w_full().child(group))
             .into_any_element()
     }
