@@ -40,7 +40,7 @@ pub use logs::{
 pub use toolchain::{
     CicdToolchainConfig, DetectedTool, ToolchainStatus, build_effective_toolchain_env,
     build_effective_toolchain_env_for_dir, detect_toolchains, install_tool_with_mise,
-    resolve_executable_in_path,
+    resolve_executable_in_path, resolve_shell_env_var,
 };
 
 use crate::registry::{LocalRegistry, read_json, require_directory, write_json};

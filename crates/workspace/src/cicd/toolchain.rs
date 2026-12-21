@@ -19,7 +19,7 @@ fn default_true() -> bool {
     true
 }
 
-/// 仅从用户登录 Shell 抓取的工具链相关变量白名单。
+/// 仅从用户登录 Shell 抓取的工具链与代理相关变量白名单。
 const ALLOWED_SHELL_VARS: &[&str] = &[
     "PATH",
     "JAVA_HOME",
@@ -37,6 +37,18 @@ const ALLOWED_SHELL_VARS: &[&str] = &[
     "SDKMAN_DIR",
     "MISE_DATA_DIR",
     "MISE_CONFIG_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
 ];
 
 /// CI/CD 构建工具链与环境继承配置。
@@ -200,6 +212,119 @@ fn capture_login_shell_env() -> BTreeMap<String, String> {
         }
     }
     BTreeMap::new()
+}
+
+/// 校验环境变量名是否合法（首字符为 ASCII 字母或 `_`，其余为 ASCII 字母、数字或 `_`，长度 `1..=64`）。
+fn is_valid_env_var_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// 解析单个环境变量探测输出中最后一个 `__GITSPACE_VAL__\0` 标记后的非空值。
+fn parse_shell_single_var_output(raw: &[u8]) -> Option<String> {
+    let marker = b"__GITSPACE_VAL__\0";
+    let pos = raw.windows(marker.len()).rposition(|w| w == marker)?;
+    let val = String::from_utf8_lossy(&raw[pos + marker.len()..]);
+    let trimmed = val.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// 按给定参数执行 Shell 并有界读取标准输出（用于单变量探测）。
+fn probe_shell_single_var_args(shell: &str, args: &[&str]) -> Option<String> {
+    let mut child = Command::new(shell)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take().or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    })?;
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let buf_t = Arc::clone(&buf);
+    let reader = std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        let _ = stdout.take(64 * 1024).read_to_end(&mut raw);
+        if let Ok(mut g) = buf_t.lock() {
+            *g = raw;
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut ok = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                ok = st.success();
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let _ = reader.join();
+    if !ok {
+        return None;
+    }
+    let raw = buf.lock().map(|g| g.clone()).unwrap_or_default();
+    parse_shell_single_var_output(&raw)
+}
+
+/// 解析指定环境变量值：优先读取当前进程环境，未命中时从交互式登录 Shell 按名读取（绝不打印或写入日志）。
+pub fn resolve_shell_env_var(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if !is_valid_env_var_name(trimmed) {
+        return None;
+    }
+    if let Ok(val) = std::env::var(trimmed)
+        && !val.trim().is_empty()
+    {
+        return Some(val);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(sh) = std::env::var("SHELL")
+        && !sh.trim().is_empty()
+    {
+        candidates.push(sh);
+    }
+    for fallback in ["/bin/zsh", "/bin/bash"] {
+        if !candidates.iter().any(|s| s == fallback) && Path::new(fallback).is_file() {
+            candidates.push(fallback.into());
+        }
+    }
+    let script = format!("printf '__GITSPACE_VAL__\\0%s' \"${{{trimmed}:-}}\"");
+    for shell in candidates {
+        for args in [
+            &["-l", "-i", "-c", script.as_str()][..],
+            &["-l", "-c", script.as_str()][..],
+        ] {
+            if let Some(val) = probe_shell_single_var_args(&shell, args) {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 /// 按顺序向去重目录列表追加非空路径。
@@ -633,4 +758,31 @@ pub fn install_tool_with_mise(
         }
     }
     Ok(status.code().unwrap_or(-1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_env_var_names_strictly() {
+        assert!(is_valid_env_var_name("OPENAI_API_KEY"));
+        assert!(is_valid_env_var_name("_LOCAL_TOKEN_2"));
+        assert!(!is_valid_env_var_name(""));
+        assert!(!is_valid_env_var_name("1INVALID"));
+        assert!(!is_valid_env_var_name("BAD-NAME"));
+        assert!(!is_valid_env_var_name("FOO;rm -rf /"));
+        assert!(!is_valid_env_var_name(&"A".repeat(65)));
+    }
+
+    #[test]
+    fn parses_single_var_marker_output() {
+        let raw = b"shell banner\n__GITSPACE_VAL__\0secret-token-value\n";
+        assert_eq!(
+            parse_shell_single_var_output(raw).as_deref(),
+            Some("secret-token-value")
+        );
+        assert_eq!(parse_shell_single_var_output(b"__GITSPACE_VAL__\0"), None);
+        assert_eq!(parse_shell_single_var_output(b"no marker here"), None);
+    }
 }
