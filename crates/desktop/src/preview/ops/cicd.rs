@@ -15,10 +15,15 @@ use gitspace_workspace::{
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
+    hover_card::HoverCard,
     input::{Input, InputState},
-    resizable::{ResizableState, h_resizable, resizable_panel},
+    progress::ProgressCircle,
+    shimmer::ShimmerText,
     switch::Switch,
 };
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -31,7 +36,7 @@ use std::{
 #[derive(Clone, Debug, Default)]
 pub(in crate::preview) struct RepoSourceChoices {
     pub(super) repo_root: PathBuf,
-    pub(super) checkouts: Vec<CheckoutOption>,
+    pub(in crate::preview) checkouts: Vec<CheckoutOption>,
     pub(super) branches: Vec<String>,
 }
 
@@ -54,36 +59,52 @@ pub(super) enum LogViewTab {
 }
 
 /// 本区本地 CI/CD 运行时状态（严格隔离在单一工作区内）。
-pub(super) struct CicdState {
+pub(in crate::preview) struct CicdState {
     pub(super) tab: CicdTab,
-    pub(super) config: CicdWorkspaceConfig,
-    pub(super) active_env: usize,
+    pub(in crate::preview) config: CicdWorkspaceConfig,
+    pub(in crate::preview) active_env: usize,
     /// 各仓库当前选中的打包部署源码来源（键：`repo_rel`）。
     pub(super) sources: BTreeMap<String, CicdSource>,
     /// 各仓库可切换的工作树与本地分支清单（键：`repo_rel`）。
-    pub(super) choices: BTreeMap<String, RepoSourceChoices>,
+    pub(in crate::preview) choices: BTreeMap<String, RepoSourceChoices>,
     /// 当前勾选的主目标 ID 集合。
     pub(super) selected: BTreeSet<String>,
     /// 当前勾选附属产物的目标 ID 集合。
     pub(super) extras: BTreeSet<String>,
     /// 正在运行或最近一次查看的运行记录。
-    pub(super) live_targets: Vec<TargetRunRecord>,
+    pub(in crate::preview) live_targets: Vec<TargetRunRecord>,
     pub(super) live_logs: Vec<String>,
     pub(super) active_run: Option<CicdRunRecord>,
-    pub(super) runs: Vec<CicdRunRecord>,
+    pub(in crate::preview) runs: Vec<CicdRunRecord>,
     /// 静态发现的外部独立 Bash CI/CD 脚本列表。
-    pub(super) bash_scripts: Vec<ParsedBashScript>,
+    pub(in crate::preview) bash_scripts: Vec<ParsedBashScript>,
     /// 各环境对应的非敏感服务器部署目标预览缓存（与 `config.environments` 等长）。
-    pub(super) env_previews: Vec<Option<EnvServerPreview>>,
+    pub(in crate::preview) env_previews: Vec<Option<EnvServerPreview>>,
     /// 日志区当前展示的分目标标签。
     pub(super) log_tab: LogViewTab,
     /// 当前分目标日志标签读取的日志尾部行。
     pub(super) tab_log_lines: Vec<String>,
-    pub(super) show_history: bool,
-    pub(super) running: bool,
+    /// 用户手动拖拽调整后的摘要/态势区高度（px）；`None` 时按编排/战情模式自动取默认高度。
+    pub(in crate::preview) summary_height: Option<f32>,
+    /// 当前正在拖拽日志分栏分割线时的起始 `(mouse_y, start_summary_h)`。
+    pub(in crate::preview) dragging_log_split: Option<(f32, f32)>,
+    /// 是否将日志区最大化（隐藏上方摘要面板）。
+    pub(super) log_maximized: bool,
+    /// 服务器运维台抽屉当前标签（0 状态 / 1 备份与回滚 / 2 服务日志 / 3 快捷启停）。
+    pub(super) remote_ops_tab: u8,
+    /// 服务器运维台当前选中模块（`jar` / `frontend` / `service`）。
+    pub(super) remote_ops_module: String,
+    /// 服务器运维台当前输入的目标名或版本号。
+    pub(super) remote_ops_target: String,
+    /// 服务器运维台最近一次脱敏且去除 ANSI 控制符的输出行。
+    pub(super) remote_ops_output: Vec<String>,
+    /// 服务器运维台当前是否正在执行远端命令。
+    pub(super) remote_ops_busy: bool,
+    /// 服务器运维台最近一次远端命令退出码。
+    pub(super) remote_ops_exit: Option<i32>,
+    pub(in crate::preview) war_room: bool,
+    pub(in crate::preview) running: bool,
     pub(super) cancel: Option<Arc<AtomicBool>>,
-    pub(super) panes: Entity<ResizableState>,
-    pub(super) _sizing: Subscription,
 }
 
 /// `CicdState::scan` 返回的只读扫描结果元组。
@@ -150,7 +171,7 @@ impl CicdState {
         choices: BTreeMap<String, RepoSourceChoices>,
         runs: Vec<CicdRunRecord>,
         bash_scripts: Vec<ParsedBashScript>,
-        cx: &mut Context<WorkspacePreview>,
+        _cx: &mut Context<WorkspacePreview>,
     ) -> Self {
         let mut sources = BTreeMap::new();
         let mut selected = BTreeSet::new();
@@ -183,8 +204,6 @@ impl CicdState {
             .as_ref()
             .map(|r| r.log_tail.clone())
             .unwrap_or_default();
-        let panes = cx.new(|_| ResizableState::default());
-        let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
         let env_previews = config
             .environments
             .iter()
@@ -206,11 +225,18 @@ impl CicdState {
             env_previews,
             log_tab: LogViewTab::Summary,
             tab_log_lines: Vec::new(),
-            show_history: false,
+            summary_height: None,
+            dragging_log_split: None,
+            log_maximized: false,
+            remote_ops_tab: 0,
+            remote_ops_module: "jar".into(),
+            remote_ops_target: String::new(),
+            remote_ops_output: Vec::new(),
+            remote_ops_busy: false,
+            remote_ops_exit: None,
+            war_room: false,
             running: false,
             cancel: None,
-            panes,
-            _sizing: sizing,
         }
     }
 
@@ -269,7 +295,7 @@ impl CicdState {
     }
 
     /// 返回当前活动环境引用。
-    pub(super) fn current_env(&self) -> Option<&DeployEnv> {
+    pub(in crate::preview) fn current_env(&self) -> Option<&DeployEnv> {
         self.config.environments.get(self.active_env)
     }
 
@@ -308,7 +334,7 @@ impl CicdState {
 }
 
 /// 阶段徽章颜色映射。
-fn stage_tone(stage: TargetStage) -> shell::Tone {
+pub(in crate::preview) fn stage_tone(stage: TargetStage) -> shell::Tone {
     match stage {
         TargetStage::Passed => shell::Tone::Success,
         TargetStage::Failed => shell::Tone::Danger,
@@ -366,7 +392,7 @@ impl WorkspacePreview {
 
     /// 调用系统原生文件/目录选择窗口，并将选中的路径回填至指定输入框。
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pick_path_into_input(
+    pub(in crate::preview) fn pick_path_into_input(
         &self,
         input: Entity<InputState>,
         files: bool,
@@ -405,7 +431,7 @@ impl WorkspacePreview {
     }
 
     /// 打开保存当前工作区 CI/CD 配置。
-    pub(super) fn persist_cicd_config(&mut self, msg: &str, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn persist_cicd_config(&mut self, msg: &str, cx: &mut Context<Self>) {
         let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
             return;
         };
@@ -460,6 +486,7 @@ impl WorkspacePreview {
             keep_runs: old_cfg.keep_runs,
             keep_logs: old_cfg.keep_logs,
             cache_enabled: old_cfg.cache_enabled,
+            pull_before_primary_build: old_cfg.pull_before_primary_build,
             external_bash_scripts: old_cfg.external_bash_scripts,
             toolchain: old_cfg.toolchain,
         };
@@ -533,18 +560,47 @@ impl WorkspacePreview {
         } else {
             format!("确认{} · {}", mode.label(), env.name)
         };
+        let any_pull_primary = mode != CicdRunMode::DeployOnly
+            && requests.iter().any(|r| {
+                matches!(r.source, CicdSource::CurrentCheckout { .. })
+                    && r.config
+                        .should_pull_primary(ops.cicd.config.pull_before_primary_build)
+                    && ops
+                        .cicd
+                        .choices
+                        .get(&r.config.repo_rel)
+                        .and_then(|c| c.checkouts.iter().find(|co| co.is_primary))
+                        .is_some_and(|co| match &r.source {
+                            CicdSource::CurrentCheckout { path, .. } => path == &co.path,
+                            _ => false,
+                        })
+            });
         let desc = if env.production && is_real_deploy {
-            "即将向正式环境执行发布，任一目标构建或上传失败将阻断全部发布。请逐仓核对源码来源（工作树或本地分支）。"
+            if any_pull_primary {
+                "即将向正式环境执行发布，标记「构建前拉取远程」的主检出将先执行 ff-only 拉取，任一目标失败将阻断全部发布。"
+            } else {
+                "即将向正式环境执行发布，任一目标构建或上传失败将阻断全部发布。请逐仓核对源码来源（工作树或本地分支）。"
+            }
         } else if mode == CicdRunMode::DryRun {
-            "仅执行配置、0600 权限、分支/工作树与已有制品校验，并透传预演参数，不执行耗时构建或真实上传。"
+            if any_pull_primary {
+                "仅执行配置、0600 权限、分支/工作树与已有制品校验（主检出仅做远程拉取预检，不改写代码），不执行耗时构建或真实上传。"
+            } else {
+                "仅执行配置、0600 权限、分支/工作树与已有制品校验，并透传预演参数，不执行耗时构建或真实上传。"
+            }
         } else if mode == CicdRunMode::BuildOnly {
-            "按本机并发与堆内存预算在选定工作树或临时隔离分支目录内构建并校验制品，不触发发布。"
+            if any_pull_primary {
+                "标记「构建前拉取远程」的主检出将先执行 ff-only 拉取（脏工作区或分叉将安全拦截），再按资源预算构建并校验制品。"
+            } else {
+                "按本机并发与堆内存预算在选定工作树或临时隔离分支目录内构建并校验制品，不触发发布。"
+            }
         } else if mode == CicdRunMode::DeployOnly {
             "跳过编译构建，直接校验既有制品后执行并发上传与串行远端部署。"
+        } else if any_pull_primary {
+            "按五段式流水线顺序执行：预检（含主检出 ff-only 拉取） → 全部构建 → 制品校验 → 并发上传 → 串行发布。"
         } else {
             "按五段式流水线顺序执行：预检 → 全部构建 → 制品校验 → 并发上传 → 串行发布。"
         };
-        let summary: Vec<(String, String, bool)> = requests
+        let summary: Vec<(String, String, bool, bool)> = requests
             .iter()
             .map(|r| {
                 let extra = if r.include_extra {
@@ -555,6 +611,18 @@ impl WorkspacePreview {
                 } else {
                     String::new()
                 };
+                let will_pull_primary = mode != CicdRunMode::DeployOnly
+                    && r.config
+                        .should_pull_primary(ops.cicd.config.pull_before_primary_build)
+                    && ops
+                        .cicd
+                        .choices
+                        .get(&r.config.repo_rel)
+                        .and_then(|c| c.checkouts.iter().find(|co| co.is_primary))
+                        .is_some_and(|co| match &r.source {
+                            CicdSource::CurrentCheckout { path, .. } => path == &co.path,
+                            _ => false,
+                        });
                 (
                     format!("{}{extra}", r.config.label),
                     r.source.label(),
@@ -564,6 +632,7 @@ impl WorkspacePreview {
                             | CicdSource::DevBranchLatest { .. }
                             | CicdSource::SelectiveReleaseBranch { .. }
                     ),
+                    will_pull_primary,
                 )
             })
             .collect();
@@ -671,13 +740,13 @@ impl WorkspacePreview {
                 .border_1()
                 .border_color(cx.theme().border)
                 .overflow_hidden();
-            for (idx, (label, src, isolated)) in summary.iter().enumerate() {
+            for (idx, (label, src, isolated, will_pull)) in summary.iter().enumerate() {
                 body = body.child(
                     h_flex()
                         .w_full()
                         .px_3()
                         .py_2()
-                        .gap_3()
+                        .gap_2()
                         .items_center()
                         .when(idx > 0, |r| {
                             r.border_t_1().border_color(cx.theme().border.opacity(0.6))
@@ -686,10 +755,14 @@ impl WorkspacePreview {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(label.clone()),
                         )
+                        .when(*will_pull, |r| {
+                            r.child(shell::badge("构建前拉取远程", shell::Tone::Warning, cx))
+                        })
                         .child(shell::badge(
                             src.clone(),
                             if *isolated {
@@ -711,7 +784,7 @@ impl WorkspacePreview {
                     let env = env.clone();
                     w.close_dialog(cx);
                     let _ = owner.update(cx, |v, cx| {
-                        v.start_cicd_run(env, mode, reqs, cx);
+                        v.start_cicd_run(env, mode, reqs, w, cx);
                     });
                 });
             dialog
@@ -744,6 +817,7 @@ impl WorkspacePreview {
         env: DeployEnv,
         mode: CicdRunMode,
         requests: Vec<CicdTargetRequest>,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
@@ -765,11 +839,20 @@ impl WorkspacePreview {
             manual_protected: ops.manual,
             cd_tools: CdToolOverrides::default(),
             toolchain: ops.cicd.config.toolchain.clone(),
+            pull_before_primary_build: ops.cicd.config.pull_before_primary_build,
         };
         let resources = ops.cicd.config.resources.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<CicdEvent>();
         ops.cicd.running = true;
+        let run_env_name = env.name.clone();
+        self.runtime
+            .publish(crate::preview::runtime::DomainEvent::CicdStageUpdated {
+                env_name: run_env_name,
+                running: true,
+                passed: None,
+            });
+        ops.cicd.war_room = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
         ops.cicd.live_logs.clear();
         ops.cicd.log_tab = LogViewTab::Summary;
@@ -804,7 +887,7 @@ impl WorkspacePreview {
         });
 
         let owner = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
+        cx.spawn_in(w, async move |_, cx| {
             let mut finished: Option<CicdRunRecord> = None;
             loop {
                 cx.background_executor()
@@ -828,7 +911,7 @@ impl WorkspacePreview {
                 if has_update {
                     let fin = finished.clone();
                     let alive = cx
-                        .update(|cx| {
+                        .update(|window, cx| {
                             owner.update(cx, |v, cx| {
                                 if let Some(ops) = &mut v.ops {
                                     for l in logs_batch {
@@ -855,6 +938,102 @@ impl WorkspacePreview {
                                         ops.cicd.active_run = Some(rec.clone());
                                         ops.cicd.runs.insert(0, rec.clone());
                                         ops.cicd.runs.truncate(30);
+                                        v.runtime.publish(
+                                            crate::preview::runtime::DomainEvent::CicdStageUpdated {
+                                                env_name: rec.env_name.clone(),
+                                                running: false,
+                                                passed: Some(rec.passed),
+                                            },
+                                        );
+                                        if rec.passed {
+                                            let msg = format!(
+                                                "CI/CD {}通过（{} · {} 仓）",
+                                                rec.mode.label(),
+                                                rec.env_name,
+                                                rec.targets.len()
+                                            );
+                                            v.error = None;
+                                            v.receipt = Some(msg.clone());
+                                            v.last_toasted_error = None;
+                                            v.last_toasted_receipt = v.receipt.clone();
+                                            window.push_notification(
+                                                Notification::success(msg)
+                                                    .title("CI/CD 执行通过")
+                                                    .in_app_and_system(),
+                                                cx,
+                                            );
+                                        } else if rec.cancelled {
+                                            let msg = "CI/CD 执行已中止".to_owned();
+                                            v.error = None;
+                                            v.receipt = Some(msg.clone());
+                                            v.last_toasted_error = None;
+                                            v.last_toasted_receipt = v.receipt.clone();
+                                            window.push_notification(
+                                                Notification::warning(msg)
+                                                    .title("CI/CD 已中止")
+                                                    .in_app_and_system(),
+                                                cx,
+                                            );
+                                        } else if let Some(failed) = rec
+                                            .targets
+                                            .iter()
+                                            .find(|t| t.stage == TargetStage::Failed)
+                                        {
+                                            let jump_tab = failed_log_tab_for(failed);
+                                            if let Some((tab, path)) = &jump_tab {
+                                                ops.cicd.log_tab = tab.clone();
+                                                ops.cicd.tab_log_lines =
+                                                    read_log_tail_lines(Path::new(path), 1500)
+                                                        .unwrap_or_else(|e| {
+                                                            vec![format!("读取失败日志失败 · {e}")]
+                                                        });
+                                            }
+                                            let reason = failed
+                                                .error
+                                                .as_deref()
+                                                .unwrap_or("请查看右侧目标日志");
+                                            let err_msg = format!(
+                                                "CI/CD 失败 · {}：{reason}",
+                                                failed.label
+                                            );
+                                            v.receipt = None;
+                                            v.error = Some(err_msg.clone());
+                                            v.last_toasted_receipt = None;
+                                            v.last_toasted_error = v.error.clone();
+                                            let click_owner = owner.clone();
+                                            window.push_notification(
+                                                Notification::error(err_msg)
+                                                    .title(format!("CI/CD 失败 · {}", failed.label))
+                                                    .autohide(false)
+                                                    .in_app_and_system()
+                                                    .on_click(move |_, w, cx| {
+                                                        let _ = click_owner.update(cx, |v, cx| {
+                                                            v.open_ops_cicd(w, cx);
+                                                        });
+                                                    }),
+                                                cx,
+                                            );
+                                        } else {
+                                            let err_msg =
+                                                "CI/CD 执行失败，请查看右侧总日志诊断汇总".to_owned();
+                                            v.receipt = None;
+                                            v.error = Some(err_msg.clone());
+                                            v.last_toasted_receipt = None;
+                                            v.last_toasted_error = v.error.clone();
+                                            let click_owner = owner.clone();
+                                            window.push_notification(
+                                                Notification::error(err_msg)
+                                                    .title("CI/CD 执行失败")
+                                                    .autohide(false)
+                                                    .in_app_and_system()
+                                                    .on_click(move |_, w, cx| {
+                                                        let _ = click_owner.update(cx, |v, cx| {
+                                                            v.open_ops_cicd(w, cx);
+                                                        });
+                                                    }),
+                                                cx,
+                                            );
+                                        }
                                         Some((ops.key, rec))
                                     } else {
                                         None
@@ -867,9 +1046,10 @@ impl WorkspacePreview {
                             })
                         })
                         .ok()
+                        .and_then(Result::ok)
                         .flatten();
                     if let Some((key, rec)) = alive {
-                        cx.update(|cx| {
+                        let _ = cx.update(|_, cx| {
                             let _ = owner.update(cx, |v, _| {
                                 if let Ok(db) = v.workspace_db() {
                                     let _ = db.append_cicd_run(key, rec);
@@ -983,6 +1163,7 @@ impl WorkspacePreview {
         let zip_state = std::rc::Rc::new(std::cell::Cell::new(target.package_as_zip));
         let nosym_state = std::rc::Rc::new(std::cell::Cell::new(target.forbid_symlinks));
         let cache_state = std::rc::Rc::new(std::cell::Cell::new(target.use_build_cache));
+        let pull_state = std::rc::Rc::new(std::cell::Cell::new(target.pull_before_primary_build));
         let owner = cx.weak_entity();
         let repo_rel = target.repo_rel.clone();
         let repo_label = match self.workspace_root_path() {
@@ -1015,13 +1196,14 @@ impl WorkspacePreview {
             })
             .unwrap_or_else(|| "当前环境尚未配置原生 SSH/SCP 服务器信息".into());
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (owner, verify_s, req_s, zip_s, nosym_s, cache_s) = (
+            let (owner, verify_s, req_s, zip_s, nosym_s, cache_s, pull_s) = (
                 owner.clone(),
                 verify_state.clone(),
                 req_pri_state.clone(),
                 zip_state.clone(),
                 nosym_state.clone(),
                 cache_state.clone(),
+                pull_state.clone(),
             );
             let (l, b, a, el, ec, ea, k, d) = (
                 label_in.clone(),
@@ -1066,6 +1248,9 @@ impl WorkspacePreview {
                 (art_in.clone(), extra_art_in.clone(), reusable_dir_in.clone());
             let (rr1, rr2) = (repo_root_for_pick.clone(), repo_root_for_pick.clone());
             let inh_line = inherited_summary.clone();
+            let pull_cur = pull_s.get();
+            let (pull_c1, pull_c2, pull_c3) = (pull_s.clone(), pull_s.clone(), pull_s.clone());
+            let (o_pull1, o_pull2, o_pull3) = (owner.clone(), owner.clone(), owner.clone());
             let body = v_flex()
                 .id("cicd-target-form")
                 .w_full()
@@ -1154,6 +1339,55 @@ impl WorkspacePreview {
                         .gap_2()
                         .child(div().flex_1().child(field("默认开发分支", &dev_br_in)))
                         .child(div().w(px(120.)).child(field("远端名", &remote_in))),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("主检出构建前拉取远程"),
+                        )
+                        .child(
+                            shell::segmented_wrap(cx)
+                                .child(
+                                    shell::segmented_item(
+                                        "cicd-t-pull-inherit",
+                                        pull_cur.is_none(),
+                                        cx,
+                                    )
+                                    .child("继承工作区默认")
+                                    .on_click(move |_, _, cx| {
+                                        pull_c1.set(None);
+                                        let _ = o_pull1.update(cx, |_, cx| cx.notify());
+                                    }),
+                                )
+                                .child(
+                                    shell::segmented_item(
+                                        "cicd-t-pull-on",
+                                        pull_cur == Some(true),
+                                        cx,
+                                    )
+                                    .child("始终拉取")
+                                    .on_click(move |_, _, cx| {
+                                        pull_c2.set(Some(true));
+                                        let _ = o_pull2.update(cx, |_, cx| cx.notify());
+                                    }),
+                                )
+                                .child(
+                                    shell::segmented_item(
+                                        "cicd-t-pull-off",
+                                        pull_cur == Some(false),
+                                        cx,
+                                    )
+                                    .child("不拉取")
+                                    .on_click(move |_, _, cx| {
+                                        pull_c3.set(Some(false));
+                                        let _ = o_pull3.update(cx, |_, cx| cx.notify());
+                                    }),
+                                ),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -1302,6 +1536,7 @@ impl WorkspacePreview {
                                     let pk_zip = zip_s.get();
                                     let nosym = nosym_s.get();
                                     let ucache = cache_s.get();
+                                    let pull_override = pull_s.get();
                                     w.close_dialog(cx);
                                     let _ = owner.update(cx, |v, cx| {
                                         if let Some(ops) = &mut v.ops
@@ -1322,6 +1557,7 @@ impl WorkspacePreview {
                                             t.package_as_zip = pk_zip;
                                             t.forbid_symlinks = nosym;
                                             t.use_build_cache = ucache;
+                                            t.pull_before_primary_build = pull_override;
                                             t.dev_branch = (!dev_br.is_empty()).then_some(dev_br);
                                             t.remote_name = if rname.is_empty() {
                                                 "origin".into()
@@ -1351,11 +1587,26 @@ impl WorkspacePreview {
     }
 
     /// 打开环境配置弹窗（支持修改发布脚本、外部 `.conf` 0600 同步以及服务器 SSH/CD 配置）。
-    fn edit_cicd_env(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some((idx, env)) = self
+    pub(in crate::preview) fn edit_cicd_env(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let idx = self
             .ops
             .as_ref()
-            .and_then(|o| o.cicd.current_env().map(|e| (o.cicd.active_env, e.clone())))
+            .map(|o| o.cicd.active_env)
+            .unwrap_or(0);
+        self.edit_cicd_env_at(idx, w, cx);
+    }
+
+    /// 打开指定索引环境的配置弹窗。
+    pub(in crate::preview) fn edit_cicd_env_at(
+        &self,
+        idx: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(env) = self
+            .ops
+            .as_ref()
+            .and_then(|o| o.cicd.config.environments.get(idx).cloned())
         else {
             return;
         };
@@ -1521,6 +1772,32 @@ impl WorkspacePreview {
             let kp_c = keep_s.clone();
 
             let load_owner = owner.clone();
+            let test_owner = owner.clone();
+            let (t_hi, t_pi, t_ui, t_ki, t_cfg, t_pfx, t_udi, t_adi, t_rsi, t_rai, t_hli) = (
+                host_in.clone(),
+                port_in.clone(),
+                user_in.clone(),
+                key_in.clone(),
+                cfg_in.clone(),
+                prefix_in.clone(),
+                upload_dir_in.clone(),
+                app_dir_in.clone(),
+                rscript_in.clone(),
+                rargs_in.clone(),
+                health_in.clone(),
+            );
+            let (t_spw, t_sdpw, t_pm, t_sd, t_kp, t_r600) = (
+                ssh_pw_in.clone(),
+                sudo_pw_in.clone(),
+                pw_mode_s.clone(),
+                sudo_s.clone(),
+                keep_s.clone(),
+                mode_s.clone(),
+            );
+            let st_test = st_rc.clone();
+            let env_id_for_test = env_id_str.clone();
+            let ops_for_test = existing_ops.clone();
+            let preflight_for_test = existing_preflight.clone();
             let (lc, lpf, lhi, lpi, lui, lki, ludi, ladi, lrsi, lrai, lhli) = (
                 cfg_in.clone(),
                 prefix_in.clone(),
@@ -1552,373 +1829,685 @@ impl WorkspacePreview {
                     .child(Input::new(input).small())
             };
             let cur_status_text = st_rc.borrow().clone();
+            let t_dlg = cx.theme();
+            let card_bg = t_dlg.muted.opacity(0.22);
+            let card_border = t_dlg.border.opacity(0.75);
+            let card_hdr = |icon_name: &'static str, title: &'static str, sub: &'static str| {
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .pb_1p5()
+                    .border_b_1()
+                    .border_color(card_border)
+                    .child(shell::icon(icon_name).size(px(13.)).text_color(t_dlg.primary))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(t_dlg.muted_foreground)
+                            .child(sub),
+                    )
+            };
             dialog
                 .title(format!("环境与服务器 CD 配置 · {}", env.id))
                 .description("密码仅同步至外部 0600 .conf，绝不写入 cicd-config.json 或回填到界面。")
-                .width(px(680.))
+                .width(px(720.))
                 .child(
                     v_flex()
                         .id("cicd-env-form")
                         .w_full()
-                        .max_h(px(480.))
+                        .max_h(px(540.))
                         .overflow_y_scroll()
                         .pr_2()
-                        .gap_2p5()
+                        .pb_3()
+                        .gap_3()
                         .child(
                             div()
                                 .w_full()
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(px(6.))
-                                .bg(cx.theme().muted.opacity(0.45))
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(card_border)
+                                .bg(t_dlg.muted.opacity(0.42))
                                 .text_xs()
-                                .text_color(cx.theme().foreground)
+                                .text_color(t_dlg.foreground)
                                 .whitespace_normal()
                                 .child(cur_status_text),
                         )
-                        .child(field("环境名称", &name_in))
+                        // 卡片 1：环境与权限
                         .child(
-                            h_flex()
-                                .gap_4()
-                                .items_center()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            Switch::new("cicd-env-prod")
-                                                .checked(prod_s.get())
-                                                .on_click(move |checked, _, cx| {
-                                                    p_c.set(*checked);
-                                                    let _ = o_sw1.update(cx, |_, cx| cx.notify());
-                                                }),
-                                        )
-                                        .child(div().text_xs().child("正式环境（强警告）")),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            Switch::new("cicd-env-600")
-                                                .checked(req_s_val(&mode_s))
-                                                .on_click(move |checked, _, cx| {
-                                                    m_c.set(*checked);
-                                                    let _ = o_sw2.update(cx, |_, cx| cx.notify());
-                                                }),
-                                        )
-                                        .child(div().text_xs().child("校验 0600 权限")),
-                                ),
-                        )
-                        .child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
-                                .gap_2()
-                                .items_end()
-                                .child(div().flex_1().child(field("外部 .conf 文件路径", &cfg_in)))
+                                .p_3()
+                                .gap_2p5()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(card_border)
+                                .bg(card_bg)
+                                .child(card_hdr("shield-check", "环境与权限", "标识与外部凭据文件"))
+                                .child(field("环境名称", &name_in))
                                 .child(
-                                    Button::new("cicd-env-pick-conf")
-                                        .small()
-                                        .outline()
-                                        .label("选取…")
-                                        .on_click(move |_, w, cx| {
-                                            let inp = pk_conf_in.clone();
-                                            let _ = o_pk_conf.update(cx, |v, cx| {
-                                                v.pick_path_into_input(
-                                                    inp,
-                                                    true,
-                                                    false,
-                                                    "选择外部 .conf 配置文件",
-                                                    None,
-                                                    w,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                    h_flex()
+                                        .gap_5()
+                                        .items_center()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Switch::new("cicd-env-prod")
+                                                        .checked(prod_s.get())
+                                                        .on_click(move |checked, _, cx| {
+                                                            p_c.set(*checked);
+                                                            let _ = o_sw1
+                                                                .update(cx, |_, cx| cx.notify());
+                                                        }),
+                                                )
+                                                .child(div().text_xs().child("正式环境（强警告）")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Switch::new("cicd-env-600")
+                                                        .checked(req_s_val(&mode_s))
+                                                        .on_click(move |checked, _, cx| {
+                                                            m_c.set(*checked);
+                                                            let _ = o_sw2
+                                                                .update(cx, |_, cx| cx.notify());
+                                                        }),
+                                                )
+                                                .child(div().text_xs().child("校验 0600 权限")),
+                                        ),
                                 )
-                                .child(div().w(px(90.)).child(field("变量前缀", &prefix_in)))
                                 .child(
-                                    Button::new("cicd-env-load-conf")
-                                        .small()
-                                        .outline()
-                                        .label("从 .conf 载入")
-                                        .on_click(move |_, w, cx| {
-                                            let path_s = lc.read(cx).value().trim().to_owned();
-                                            let pfx = normalize_conf_prefix(
-                                                lpf.read(cx).value().trim(),
-                                                &env_id_for_load,
-                                            );
-                                            match load_env_from_conf(
-                                                Path::new(&path_s),
-                                                &pfx,
-                                                false,
-                                            ) {
-                                                Ok((loaded, creds)) => {
-                                                    lhi.update(cx, |s, cx| {
-                                                        s.set_value(loaded.host.clone(), w, cx)
-                                                    });
-                                                    lpi.update(cx, |s, cx| {
-                                                        s.set_value(loaded.port.to_string(), w, cx)
-                                                    });
-                                                    lui.update(cx, |s, cx| {
-                                                        s.set_value(loaded.user.clone(), w, cx)
-                                                    });
-                                                    lki.update(cx, |s, cx| {
-                                                        s.set_value(
-                                                            loaded
-                                                                .ssh_key_path
-                                                                .clone()
-                                                                .unwrap_or_default(),
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_end()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(field("外部 .conf 文件路径", &cfg_in)),
+                                        )
+                                        .child(
+                                            Button::new("cicd-env-pick-conf")
+                                                .small()
+                                                .outline()
+                                                .label("选取…")
+                                                .on_click(move |_, w, cx| {
+                                                    let inp = pk_conf_in.clone();
+                                                    let _ = o_pk_conf.update(cx, |v, cx| {
+                                                        v.pick_path_into_input(
+                                                            inp,
+                                                            true,
+                                                            false,
+                                                            "选择外部 .conf 配置文件",
+                                                            None,
                                                             w,
                                                             cx,
-                                                        )
+                                                        );
                                                     });
-                                                    ludi.update(cx, |s, cx| {
-                                                        s.set_value(
-                                                            loaded.remote_upload_dir.clone(),
-                                                            w,
-                                                            cx,
-                                                        )
-                                                    });
-                                                    ladi.update(cx, |s, cx| {
-                                                        s.set_value(
-                                                            loaded.remote_app_dir.clone(),
-                                                            w,
-                                                            cx,
-                                                        )
-                                                    });
-                                                    lrsi.update(cx, |s, cx| {
-                                                        s.set_value(
-                                                            loaded.remote_script.clone(),
-                                                            w,
-                                                            cx,
-                                                        )
-                                                    });
-                                                    lrai.update(cx, |s, cx| {
-                                                        s.set_value(
-                                                            loaded.remote_script_args.join(" "),
-                                                            w,
-                                                            cx,
-                                                        )
-                                                    });
-                                                    lhli.update(cx, |s, cx| {
-                                                        s.set_value(
-                                                            loaded
-                                                                .health_check_url
-                                                                .clone()
-                                                                .unwrap_or_default(),
-                                                            w,
-                                                            cx,
-                                                        )
-                                                    });
-                                                    l_pm.set(
-                                                        loaded.auth_mode == SshAuthMode::Password,
+                                                }),
+                                        )
+                                        .child(div().w(px(90.)).child(field("变量前缀", &prefix_in)))
+                                        .child(
+                                            Button::new("cicd-env-load-conf")
+                                                .small()
+                                                .outline()
+                                                .label("从 .conf 载入")
+                                                .on_click(move |_, w, cx| {
+                                                    let path_s =
+                                                        lc.read(cx).value().trim().to_owned();
+                                                    let pfx = normalize_conf_prefix(
+                                                        lpf.read(cx).value().trim(),
+                                                        &env_id_for_load,
                                                     );
-                                                    l_sd.set(loaded.use_sudo);
-                                                    l_kp.set(loaded.keep_uploaded_artifact);
-                                                    *st_load.borrow_mut() = format!(
-                                                        "已载入 {}@{}:{}（{} · {}），密码未回填，留空可保留原密码。",
-                                                        loaded.user,
-                                                        loaded.host,
-                                                        loaded.port,
-                                                        if creds.ssh_password.is_some() {
-                                                            "SSH 密码已配"
-                                                        } else {
-                                                            "SSH 密码未配"
-                                                        },
-                                                        if creds.sudo_password.is_some() {
-                                                            "sudo 密码已配"
-                                                        } else {
-                                                            "sudo 密码未配"
+                                                    match load_env_from_conf(
+                                                        Path::new(&path_s),
+                                                        &pfx,
+                                                        false,
+                                                    ) {
+                                                        Ok((loaded, creds)) => {
+                                                            lhi.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    loaded.host.clone(),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                            lpi.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    loaded.port.to_string(),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                            lui.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    loaded.user.clone(),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                            lki.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    loaded
+                                                                        .ssh_key_path
+                                                                        .clone()
+                                                                        .unwrap_or_default(),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                            ludi.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    loaded
+                                                                        .remote_upload_dir
+                                                                        .clone(),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                            ladi.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    loaded.remote_app_dir.clone(),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                            lrsi.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    loaded.remote_script.clone(),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                            lrai.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    loaded
+                                                                        .remote_script_args
+                                                                        .join(" "),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                            lhli.update(cx, |s, cx| {
+                                                                s.set_value(
+                                                                    loaded
+                                                                        .health_check_url
+                                                                        .clone()
+                                                                        .unwrap_or_default(),
+                                                                    w,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                            l_pm.set(
+                                                                loaded.auth_mode
+                                                                    == SshAuthMode::Password,
+                                                            );
+                                                            l_sd.set(loaded.use_sudo);
+                                                            l_kp.set(loaded.keep_uploaded_artifact);
+                                                            *st_load.borrow_mut() = format!(
+                                                                "已载入 {}@{}:{}（{} · {}），密码未回填，留空可保留原密码。",
+                                                                loaded.user,
+                                                                loaded.host,
+                                                                loaded.port,
+                                                                if creds.ssh_password.is_some() {
+                                                                    "SSH 密码已配"
+                                                                } else {
+                                                                    "SSH 密码未配"
+                                                                },
+                                                                if creds.sudo_password.is_some() {
+                                                                    "sudo 密码已配"
+                                                                } else {
+                                                                    "sudo 密码未配"
+                                                                }
+                                                            );
+                                                            let _ = load_owner.update(cx, |v, cx| {
+                                                                v.error = None;
+                                                                cx.notify();
+                                                            });
                                                         }
+                                                        Err(e) => {
+                                                            *st_load.borrow_mut() =
+                                                                format!("读取 .conf 失败 · {e}");
+                                                            let _ = load_owner.update(cx, |v, cx| {
+                                                                v.error = Some(format!(
+                                                                    "读取 .conf 失败 · {e}"
+                                                                ));
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    }
+                                                }),
+                                        ),
+                                ),
+                        )
+                        // 卡片 2：SSH 连接与认证
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .p_3()
+                                .gap_2p5()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(card_border)
+                                .bg(card_bg)
+                                .child(card_hdr(
+                                    "server",
+                                    "SSH 连接与认证",
+                                    "填写 Host 启用原生并发上传与部署",
+                                ))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(field("服务器 Host / IP", &host_in)),
+                                        )
+                                        .child(div().w(px(90.)).child(field("端口", &port_in)))
+                                        .child(div().w(px(140.)).child(field("用户名", &user_in))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_4()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            shell::segmented_wrap(cx)
+                                                .child(
+                                                    shell::segmented_item(
+                                                        "cicd-env-auth-key",
+                                                        !req_s_val(&pw_mode_s),
+                                                        cx,
+                                                    )
+                                                    .child("SSH 密钥")
+                                                    .on_click({
+                                                        let pm = pm_c.clone();
+                                                        let o = o_sw3.clone();
+                                                        move |_, _, cx| {
+                                                            pm.set(false);
+                                                            let _ = o.update(cx, |_, cx| {
+                                                                cx.notify()
+                                                            });
+                                                        }
+                                                    }),
+                                                )
+                                                .child(
+                                                    shell::segmented_item(
+                                                        "cicd-env-auth-pw",
+                                                        req_s_val(&pw_mode_s),
+                                                        cx,
+                                                    )
+                                                    .child("SSH 密码")
+                                                    .on_click(move |_, _, cx| {
+                                                        pm_c.set(true);
+                                                        let _ =
+                                                            o_sw3.update(cx, |_, cx| cx.notify());
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Switch::new("cicd-env-sudo")
+                                                        .checked(req_s_val(&sudo_s))
+                                                        .on_click(move |checked, _, cx| {
+                                                            sd_c.set(*checked);
+                                                            let _ = o_sw4
+                                                                .update(cx, |_, cx| cx.notify());
+                                                        }),
+                                                )
+                                                .child(div().text_xs().child("远端使用 sudo")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Switch::new("cicd-env-keep-up")
+                                                        .checked(req_s_val(&keep_s))
+                                                        .on_click(move |checked, _, cx| {
+                                                            kp_c.set(*checked);
+                                                            let _ = o_sw5
+                                                                .update(cx, |_, cx| cx.notify());
+                                                        }),
+                                                )
+                                                .child(div().text_xs().child("成功后保留暂存")),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_end()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(field("SSH 私钥路径（密钥模式可选）", &key_in)),
+                                        )
+                                        .child(
+                                            Button::new("cicd-env-pick-key")
+                                                .small()
+                                                .outline()
+                                                .label("选取…")
+                                                .on_click(move |_, w, cx| {
+                                                    let inp = pk_key_in.clone();
+                                                    let _ = o_pk_key.update(cx, |v, cx| {
+                                                        v.pick_path_into_input(
+                                                            inp,
+                                                            true,
+                                                            false,
+                                                            "选择 SSH 私钥文件",
+                                                            None,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(field("SSH 密码（仅同步至 .conf）", &ssh_pw_in)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(field("sudo 密码（仅同步至 .conf）", &sudo_pw_in)),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_end()
+                                        .child(
+                                            Button::new("cicd-env-test-conn")
+                                                .xsmall()
+                                                .outline()
+                                                .icon(shell::icon("activity").size(px(12.)))
+                                                .label("测试连接")
+                                                .on_click(move |_, _, cx| {
+                                                    let host =
+                                                        t_hi.read(cx).value().trim().to_owned();
+                                                    let port = t_pi
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .parse::<u16>()
+                                                        .ok()
+                                                        .filter(|&v| v > 0)
+                                                        .unwrap_or(22);
+                                                    let user =
+                                                        t_ui.read(cx).value().trim().to_owned();
+                                                    let kp =
+                                                        t_ki.read(cx).value().trim().to_owned();
+                                                    let cfg_p =
+                                                        t_cfg.read(cx).value().trim().to_owned();
+                                                    let pfx = normalize_conf_prefix(
+                                                        t_pfx.read(cx).value().trim(),
+                                                        &env_id_for_test,
                                                     );
-                                                    let _ = load_owner.update(cx, |v, cx| {
-                                                        v.error = None;
-                                                        cx.notify();
+                                                    let srv_cfg = ServerSshConfig {
+                                                        host,
+                                                        port,
+                                                        user,
+                                                        auth_mode: if t_pm.get() {
+                                                            SshAuthMode::Password
+                                                        } else {
+                                                            SshAuthMode::Key
+                                                        },
+                                                        ssh_key_path: (!kp.is_empty()).then_some(kp),
+                                                        use_sudo: t_sd.get(),
+                                                        conf_prefix: pfx.clone(),
+                                                        remote_app_dir: t_adi
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .to_owned(),
+                                                        remote_upload_dir: {
+                                                            let u = t_udi
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .to_owned();
+                                                            if u.is_empty() {
+                                                                "/tmp".into()
+                                                            } else {
+                                                                u
+                                                            }
+                                                        },
+                                                        keep_uploaded_artifact: t_kp.get(),
+                                                        remote_script: t_rsi
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .to_owned(),
+                                                        remote_script_args: split_argv(
+                                                            &t_rai.read(cx).value(),
+                                                        ),
+                                                        preflight_cmd: preflight_for_test.clone(),
+                                                        health_check_url: {
+                                                            let u = t_hli
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .to_owned();
+                                                            (!u.is_empty()).then_some(u)
+                                                        },
+                                                        health_timeout_secs: existing_timeout,
+                                                        remote_ops: ops_for_test.clone(),
+                                                    };
+                                                    if let Err(e) =
+                                                        validate_server_ssh_config(&srv_cfg)
+                                                    {
+                                                        *st_test.borrow_mut() =
+                                                            format!("配置校验未通过 · {e}");
+                                                        let _ = test_owner
+                                                            .update(cx, |_, cx| cx.notify());
+                                                        return;
+                                                    }
+                                                    let mut creds = EnvServerCredentials::default();
+                                                    if !cfg_p.is_empty()
+                                                        && let Ok((_, loaded)) = load_env_from_conf(
+                                                            Path::new(&cfg_p),
+                                                            &pfx,
+                                                            t_r600.get(),
+                                                        )
+                                                    {
+                                                        creds = loaded;
+                                                    }
+                                                    let typed_ssh =
+                                                        t_spw.read(cx).value().to_string();
+                                                    let typed_sudo =
+                                                        t_sdpw.read(cx).value().to_string();
+                                                    if !typed_ssh.is_empty() {
+                                                        creds.ssh_password = Some(typed_ssh);
+                                                    }
+                                                    if !typed_sudo.is_empty() {
+                                                        creds.sudo_password = Some(typed_sudo);
+                                                    }
+                                                    *st_test.borrow_mut() = format!(
+                                                        "正在探测 {}@{}:{} …",
+                                                        srv_cfg.user, srv_cfg.host, srv_cfg.port
+                                                    );
+                                                    let _ = test_owner
+                                                        .update(cx, |_, cx| cx.notify());
+                                                    let (tx, rx) =
+                                                        std::sync::mpsc::channel::<io::Result<(i32, Vec<String>)>>();
+                                                    std::thread::spawn(move || {
+                                                        let scrubber =
+                                                            gitspace_workspace::SecretScrubber::from_credentials(&creds);
+                                                        let cancel = Arc::new(AtomicBool::new(false));
+                                                        let res = gitspace_workspace::execute_remote_op(
+                                                            &srv_cfg,
+                                                            &creds,
+                                                            &CdToolOverrides::default(),
+                                                            &scrubber,
+                                                            RemoteOpKind::Status,
+                                                            &cancel,
+                                                        );
+                                                        let _ = tx.send(res);
                                                     });
-                                                }
-                                                Err(e) => {
-                                                    *st_load.borrow_mut() =
-                                                        format!("读取 .conf 失败 · {e}");
-                                                    let _ = load_owner.update(cx, |v, cx| {
-                                                        v.error = Some(format!(
-                                                            "读取 .conf 失败 · {e}"
-                                                        ));
-                                                        cx.notify();
-                                                    });
-                                                }
-                                            }
-                                        }),
+                                                    let st_done = st_test.clone();
+                                                    let o_done = test_owner.clone();
+                                                    cx.spawn(async move |cx| {
+                                                        loop {
+                                                            cx.background_executor()
+                                                                .timer(Duration::from_millis(120))
+                                                                .await;
+                                                            if let Ok(res) = rx.try_recv() {
+                                                                cx.update(|cx| {
+                                                                    *st_done.borrow_mut() = match res {
+                                                                        Ok((0, lines)) => format!(
+                                                                            "连接与状态探测成功（返回 {} 行）",
+                                                                            lines.len()
+                                                                        ),
+                                                                        Ok((code, lines)) => {
+                                                                            let tail = lines
+                                                                                .last()
+                                                                                .map(|s| s.as_str())
+                                                                                .unwrap_or("无输出");
+                                                                            format!(
+                                                                                "已连通但命令退出码 {code} · {tail}"
+                                                                            )
+                                                                        }
+                                                                        Err(e) => format!(
+                                                                            "连接测试失败 · {e}"
+                                                                        ),
+                                                                    };
+                                                                    let _ = o_done.update(
+                                                                        cx,
+                                                                        |_, cx| cx.notify(),
+                                                                    );
+                                                                });
+                                                                break;
+                                                            }
+                                                        }
+                                                    })
+                                                    .detach();
+                                                }),
+                                        ),
                                 ),
                         )
+                        // 卡片 3：目录、脚本与健康探针
                         .child(
-                            div()
-                                .pt_1()
-                                .border_t_1()
-                                .border_color(cx.theme().border.opacity(0.6))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("服务器 SSH 与 CD 配置（填写 Host 即启用原生并发上传与串行远端部署）"),
-                        )
-                        .child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
-                                .gap_2()
-                                .child(div().flex_1().child(field("服务器 Host / IP", &host_in)))
-                                .child(div().w(px(90.)).child(field("端口", &port_in)))
-                                .child(div().w(px(140.)).child(field("用户名", &user_in))),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_5()
-                                .items_center()
+                                .p_3()
+                                .gap_2p5()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(card_border)
+                                .bg(card_bg)
+                                .child(card_hdr(
+                                    "folder-git-2",
+                                    "目录、脚本与运维模板",
+                                    "远端路径与本地回退脚本",
+                                ))
                                 .child(
                                     h_flex()
+                                        .w_full()
                                         .gap_2()
-                                        .items_center()
                                         .child(
-                                            Switch::new("cicd-env-auth-pw")
-                                                .checked(req_s_val(&pw_mode_s))
-                                                .on_click(move |checked, _, cx| {
-                                                    pm_c.set(*checked);
-                                                    let _ = o_sw3.update(cx, |_, cx| cx.notify());
-                                                }),
+                                            div()
+                                                .flex_1()
+                                                .child(field("服务器上传暂存目录", &upload_dir_in)),
                                         )
-                                        .child(div().text_xs().child("使用密码认证（关=SSH 密钥）")),
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(field("服务器应用目录（可选）", &app_dir_in)),
+                                        ),
                                 )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            Switch::new("cicd-env-sudo")
-                                                .checked(req_s_val(&sudo_s))
-                                                .on_click(move |checked, _, cx| {
-                                                    sd_c.set(*checked);
-                                                    let _ = o_sw4.update(cx, |_, cx| cx.notify());
-                                                }),
-                                        )
-                                        .child(div().text_xs().child("远端使用 sudo")),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            Switch::new("cicd-env-keep-up")
-                                                .checked(req_s_val(&keep_s))
-                                                .on_click(move |checked, _, cx| {
-                                                    kp_c.set(*checked);
-                                                    let _ = o_sw5.update(cx, |_, cx| cx.notify());
-                                                }),
-                                        )
-                                        .child(div().text_xs().child("成功后保留暂存")),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_end()
+                                .child(field("服务器部署脚本路径（绝对路径）", &rscript_in))
+                                .child(field("服务器部署脚本参数模板", &rargs_in))
+                                .child(field("部署后 HTTP 健康检查 URL（可选）", &health_in))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .child(field("SSH 私钥路径（密钥模式可选）", &key_in)),
+                                        .pt_1()
+                                        .border_t_1()
+                                        .border_color(card_border)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t_dlg.muted_foreground)
+                                        .child("本地发布脚本回退（未填写服务器 Host 时生效）"),
                                 )
                                 .child(
-                                    Button::new("cicd-env-pick-key")
-                                        .small()
-                                        .outline()
-                                        .label("选取…")
-                                        .on_click(move |_, w, cx| {
-                                            let inp = pk_key_in.clone();
-                                            let _ = o_pk_key.update(cx, |v, cx| {
-                                                v.pick_path_into_input(
-                                                    inp,
-                                                    true,
-                                                    false,
-                                                    "选择 SSH 私钥文件",
-                                                    None,
-                                                    w,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(div().flex_1().child(field("SSH 密码（仅同步至 .conf）", &ssh_pw_in)))
-                                .child(div().flex_1().child(field("sudo 密码（仅同步至 .conf）", &sudo_pw_in))),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(div().flex_1().child(field("服务器上传暂存目录", &upload_dir_in)))
-                                .child(div().flex_1().child(field("服务器应用目录（可选）", &app_dir_in))),
-                        )
-                        .child(field("服务器部署脚本路径（绝对路径）", &rscript_in))
-                        .child(field("服务器部署脚本参数模板", &rargs_in))
-                        .child(field("部署后 HTTP 健康检查 URL（可选）", &health_in))
-                        .child(
-                            div()
-                                .pt_1()
-                                .border_t_1()
-                                .border_color(cx.theme().border.opacity(0.6))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("本地发布脚本回退（可选，未填写服务器 Host 时生效）"),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_end()
-                                .child(div().flex_1().child(field("默认本地发布脚本路径", &script_in)))
-                                .child(
-                                    Button::new("cicd-env-pick-ls")
-                                        .small()
-                                        .outline()
-                                        .label("选取…")
-                                        .on_click(move |_, w, cx| {
-                                            let inp = pk_ls_in.clone();
-                                            let _ = o_pk_ls.update(cx, |v, cx| {
-                                                v.pick_path_into_input(
-                                                    inp,
-                                                    true,
-                                                    false,
-                                                    "选择本地发布脚本",
-                                                    None,
-                                                    w,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_end()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(field("默认本地发布脚本路径", &script_in)),
+                                        )
+                                        .child(
+                                            Button::new("cicd-env-pick-ls")
+                                                .small()
+                                                .outline()
+                                                .label("选取…")
+                                                .on_click(move |_, w, cx| {
+                                                    let inp = pk_ls_in.clone();
+                                                    let _ = o_pk_ls.update(cx, |v, cx| {
+                                                        v.pick_path_into_input(
+                                                            inp,
+                                                            true,
+                                                            false,
+                                                            "选择本地发布脚本",
+                                                            None,
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("cicd-env-view-ls")
+                                                .small()
+                                                .outline()
+                                                .label("查看")
+                                                .on_click(move |_, w, cx| {
+                                                    let raw = view_ls_in
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_owned();
+                                                    if raw.is_empty() {
+                                                        return;
+                                                    }
+                                                    let _ = o_view_ls.update(cx, |v, cx| {
+                                                        v.open_bash_script_editor(
+                                                            PathBuf::from(raw),
+                                                            w,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        ),
                                 )
-                                .child(
-                                    Button::new("cicd-env-view-ls")
-                                        .small()
-                                        .outline()
-                                        .label("查看")
-                                        .on_click(move |_, w, cx| {
-                                            let raw = view_ls_in.read(cx).value().trim().to_owned();
-                                            if raw.is_empty() {
-                                                return;
-                                            }
-                                            let _ = o_view_ls.update(cx, |v, cx| {
-                                                v.open_bash_script_editor(
-                                                    PathBuf::from(raw),
-                                                    w,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                ),
-                        )
-                        .child(field("默认本地参数模板", &args_in)),
+                                .child(field("默认本地参数模板", &args_in)),
+                        ),
                 )
                 .footer(
                     DialogFooter::new()
@@ -2056,7 +2645,7 @@ impl WorkspacePreview {
     }
 
     /// 打开本机构建资源预算与日志/产物/部署仓库目录弹窗。
-    fn edit_cicd_resources(&self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn edit_cicd_resources(&self, w: &mut Window, cx: &mut Context<Self>) {
         let Some((res, log_dir, artifact_dir, repos_root)) = self.ops.as_ref().map(|o| {
             (
                 o.cicd.config.resources.clone(),
@@ -2340,13 +2929,837 @@ impl WorkspacePreview {
         });
     }
 
-    /// 渲染「CI/CD」一级子视图（顶栏切换「本地流水线」与「远端流水线」）。
+    /// 构建右侧「CI/CD 运行历史」抽屉内容，点击任意记录即可加载回看。
+    pub(in crate::preview) fn build_cicd_history_drawer_body(
+        &self,
+        owner: WeakEntity<Self>,
+        cx: &App,
+    ) -> (String, f32, AnyElement) {
+        let t = cx.theme();
+        let runs = self
+            .ops
+            .as_ref()
+            .map(|o| o.cicd.runs.clone())
+            .unwrap_or_default();
+        let mut body = v_flex().w_full().gap_2();
+        if runs.is_empty() {
+            body = body.child(
+                div()
+                    .py_6()
+                    .text_center()
+                    .text_xs()
+                    .text_color(t.muted_foreground)
+                    .child("暂无运行历史记录"),
+            );
+        } else {
+            for (hidx, rec) in runs.iter().enumerate() {
+                let rec_clone = rec.clone();
+                let o = owner.clone();
+                let failed_name = rec
+                    .targets
+                    .iter()
+                    .find(|x| x.stage == TargetStage::Failed)
+                    .map(|x| x.label.clone());
+                body = body.child(
+                    v_flex()
+                        .id(("cicd-drawer-hist", hidx))
+                        .w_full()
+                        .p_2p5()
+                        .gap_1()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if !rec.passed && !rec.cancelled {
+                            t.danger.opacity(0.32)
+                        } else {
+                            t.border
+                        })
+                        .bg(t.muted.opacity(0.14))
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(t.primary.opacity(0.5)))
+                        .on_click(move |_, _, cx| {
+                            let rc = rec_clone.clone();
+                            let _ = o.update(cx, |v, cx| {
+                                if let Some(o) = &mut v.ops {
+                                    o.cicd.active_run = Some(rc.clone());
+                                    o.cicd.live_targets = rc.targets.clone();
+                                    o.cicd.live_logs = rc.log_tail.clone();
+                                    if !rc.passed
+                                        && !rc.cancelled
+                                        && let Some(failed) = rc
+                                            .targets
+                                            .iter()
+                                            .find(|t| t.stage == TargetStage::Failed)
+                                        && let Some((tab, path)) = failed_log_tab_for(failed)
+                                    {
+                                        o.cicd.log_tab = tab;
+                                        o.cicd.tab_log_lines =
+                                            read_log_tail_lines(Path::new(&path), 1500)
+                                                .unwrap_or_else(|e| {
+                                                    vec![format!("读取失败日志失败 · {e}")]
+                                                });
+                                    } else {
+                                        o.cicd.log_tab = LogViewTab::Summary;
+                                        o.cicd.tab_log_lines.clear();
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(shell::badge(
+                                    if rec.passed {
+                                        "通过"
+                                    } else if rec.cancelled {
+                                        "中止"
+                                    } else {
+                                        "失败"
+                                    },
+                                    if rec.passed {
+                                        shell::Tone::Success
+                                    } else if rec.cancelled {
+                                        shell::Tone::Warning
+                                    } else {
+                                        shell::Tone::Danger
+                                    },
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(format!(
+                                            "{} · {}",
+                                            rec.env_name,
+                                            rec.mode.label()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .text_color(t.muted_foreground)
+                                        .child(format!("{} 仓", rec.targets.len())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_family(t.mono_font_family.clone())
+                                .text_color(t.muted_foreground)
+                                .child(rec.started_at.clone()),
+                        )
+                        .when_some(failed_name, |v, fnm| {
+                            v.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.danger)
+                                    .child(format!("失败目标：{fnm}")),
+                            )
+                        }),
+                );
+            }
+        }
+        (
+            format!("CI/CD 运行历史 ({})", runs.len()),
+            420.0,
+            body.into_any_element(),
+        )
+    }
+
+    /// 构建右侧「部署服务器详情」抽屉内容，集中展示 SSH/SCP 配置与路径。
+    pub(in crate::preview) fn build_cicd_server_drawer_body(
+        &self,
+        owner: WeakEntity<Self>,
+        cx: &App,
+    ) -> (String, f32, AnyElement) {
+        let t = cx.theme();
+        let (env_name, pv, local_script, busy) = match self.ops.as_ref() {
+            Some(ops) => (
+                ops.cicd
+                    .current_env()
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| "当前环境".into()),
+                ops.cicd.current_env_preview().cloned(),
+                ops.cicd
+                    .current_env()
+                    .and_then(|e| e.deploy_script.clone())
+                    .filter(|s| !s.trim().is_empty()),
+                ops.cicd.running,
+            ),
+            None => ("当前环境".into(), None, None, false),
+        };
+        let o_edit = owner.clone();
+        let o_script = owner.clone();
+        let o_ops = owner;
+        let mut body = v_flex().w_full().gap_3();
+        if let Some(pv) = &pv {
+            let s = &pv.server;
+            let fields = vec![
+                (
+                    0,
+                    "连接地址",
+                    format!("{}@{}:{}", s.user.trim(), s.host.trim(), s.port),
+                ),
+                (
+                    1,
+                    "认证方式",
+                    format!(
+                        "{}{}",
+                        s.auth_mode.label(),
+                        if s.use_sudo { " + sudo" } else { "" }
+                    ),
+                ),
+                (2, "上传目录", s.remote_upload_dir.clone()),
+                (3, "应用目录", s.remote_app_dir.clone()),
+                (4, "远端脚本", s.remote_script.clone()),
+            ];
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.border)
+                    .overflow_hidden()
+                    .children(
+                        fields
+                            .into_iter()
+                            .map(|(i, k, v)| shell::field(i, k, v, cx)),
+                    ),
+            );
+            body = body.child(
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(shell::badge(
+                        if pv.from_conf_fallback {
+                            "识别自 .conf"
+                        } else {
+                            "原生 SSH/SCP"
+                        },
+                        if pv.from_conf_fallback {
+                            shell::Tone::Warning
+                        } else {
+                            shell::Tone::Primary
+                        },
+                        cx,
+                    ))
+                    .when(pv.conf_exists, |r| {
+                        r.child(shell::badge(
+                            if pv.conf_is_0600 { "0600" } else { "非 0600" },
+                            if pv.conf_is_0600 {
+                                shell::Tone::Success
+                            } else {
+                                shell::Tone::Danger
+                            },
+                            cx,
+                        ))
+                    })
+                    .when(pv.has_ssh_password, |r| {
+                        r.child(shell::badge("SSH 密码已配", shell::Tone::Success, cx))
+                    }),
+            );
+        } else {
+            body = body.child(shell::dialog_notice(
+                "circle-alert",
+                "当前环境尚未配置原生 SSH/SCP 服务器信息。",
+                shell::Tone::Warning,
+                cx,
+            ));
+        }
+        if let Some(ls) = local_script {
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_1p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.muted.opacity(0.18))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("关联本地发布脚本"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(t.mono_font_family.clone())
+                            .text_color(t.muted_foreground)
+                            .whitespace_normal()
+                            .child(ls.clone()),
+                    )
+                    .child(
+                        Button::new("drawer-srv-open-script")
+                            .xsmall()
+                            .outline()
+                            .label("查看脚本")
+                            .on_click(move |_, w, cx| {
+                                let _ = o_script.update(cx, |v, cx| {
+                                    v.open_bash_script_editor(PathBuf::from(&ls), w, cx);
+                                });
+                            }),
+                    ),
+            );
+        }
+        body = body.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    Button::new("drawer-srv-ops")
+                        .small()
+                        .outline()
+                        .label("打开运维台")
+                        .disabled(pv.is_none())
+                        .on_click(move |_, _, cx| {
+                            let _ = o_ops.update(cx, |_, cx| {
+                                cx.emit(WorkspaceEvent::OpenRightDrawer(
+                                    spatial::DrawerKind::RemoteOps,
+                                ));
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("drawer-srv-edit")
+                        .small()
+                        .primary()
+                        .flex_1()
+                        .disabled(busy)
+                        .label("编辑服务器与环境配置")
+                        .on_click(move |_, w, cx| {
+                            let _ = o_edit.update(cx, |v, cx| v.edit_cicd_env(w, cx));
+                        }),
+                ),
+        );
+        (
+            format!("部署环境详情 · {env_name}"),
+            420.0,
+            body.into_any_element(),
+        )
+    }
+
+    /// 构建右侧「服务器运维台」抽屉内容，支持按模块查看状态、备份回滚、日志及快捷启停。
+    pub(in crate::preview) fn build_remote_ops_drawer_body(
+        &self,
+        owner: WeakEntity<Self>,
+        cx: &App,
+    ) -> (String, f32, AnyElement) {
+        let t = cx.theme();
+        let Some(ops) = self.ops.as_ref() else {
+            return (
+                "服务器运维台".into(),
+                480.0,
+                div()
+                    .text_xs()
+                    .text_color(t.muted_foreground)
+                    .child("尚未载入工作区运维状态")
+                    .into_any_element(),
+            );
+        };
+        let state = &ops.cicd;
+        let env_name = state
+            .current_env()
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "当前环境".into());
+        let pv = state.current_env_preview().cloned();
+        let manual_lock = ops.manual;
+        let busy = state.running || state.remote_ops_busy;
+        let active_tab = state.remote_ops_tab;
+        let active_mod = state.remote_ops_module.clone();
+        let target_arg = state.remote_ops_target.clone();
+        let target_suggestions: Vec<String> = if active_mod == "service" {
+            vec!["app".into(), "nginx".into()]
+        } else {
+            state
+                .config
+                .targets
+                .iter()
+                .map(|tg| tg.id.clone())
+                .take(8)
+                .collect()
+        };
+
+        let mut body = v_flex().w_full().gap_3();
+        if let Some(pv) = &pv {
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .p_2p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.muted.opacity(0.22))
+                    .child(shell::icon("server").size(px(14.)).text_color(t.primary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_family(t.mono_font_family.clone())
+                            .child(format!(
+                                "{}@{}:{}",
+                                pv.server.user.trim(),
+                                pv.server.host.trim(),
+                                pv.server.port
+                            )),
+                    )
+                    .child(shell::badge(
+                        if pv.conf_is_0600 { "0600" } else { "待核权限" },
+                        if pv.conf_is_0600 {
+                            shell::Tone::Success
+                        } else {
+                            shell::Tone::Warning
+                        },
+                        cx,
+                    )),
+            );
+        } else {
+            body = body.child(shell::dialog_notice(
+                "circle-alert",
+                "当前环境未识别到原生 SSH/SCP 配置，请先编辑服务器配置。",
+                shell::Tone::Warning,
+                cx,
+            ));
+        }
+
+        // 顶部 4 分类标签
+        body = body.child(
+            shell::segmented_wrap(cx).children(
+                [
+                    (0u8, "服务状态"),
+                    (1u8, "备份与回滚"),
+                    (2u8, "服务日志"),
+                    (3u8, "快捷启停"),
+                ]
+                .into_iter()
+                .map(|(tab_i, label)| {
+                    let o = owner.clone();
+                    shell::segmented_item(("rops-tab", tab_i as usize), active_tab == tab_i, cx)
+                        .child(label)
+                        .on_click(move |_, _, cx| {
+                            let _ = o.update(cx, |v, cx| {
+                                if let Some(ops) = &mut v.ops {
+                                    ops.cicd.remote_ops_tab = tab_i;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                }),
+            ),
+        );
+
+        // 模块选择：jar / frontend / service
+        body = body.child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child("模块"),
+                )
+                .child(
+                    shell::segmented_wrap(cx).children(
+                        [("jar", "JAR"), ("frontend", "前端"), ("service", "服务")]
+                            .into_iter()
+                            .map(|(m, label)| {
+                                let is_sel = active_mod == m;
+                                let o = owner.clone();
+                                shell::segmented_item(
+                                    SharedString::from(format!("rops-mod-{m}")),
+                                    is_sel,
+                                    cx,
+                                )
+                                .child(label)
+                                .on_click(move |_, _, cx| {
+                                    let _ = o.update(cx, |v, cx| {
+                                        if let Some(ops) = &mut v.ops {
+                                            ops.cicd.remote_ops_module = m.into();
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                            }),
+                    ),
+                ),
+        );
+
+        // 快捷目标选择（供 frontend/rollback 等带目标参数的命令复用）
+        if !target_suggestions.is_empty() {
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.muted_foreground)
+                                    .child(if target_arg.is_empty() {
+                                        "目标参数：默认全部（点选下方目标可限定）".to_owned()
+                                    } else {
+                                        format!("目标参数：{target_arg}")
+                                    }),
+                            )
+                            .when(!target_arg.is_empty(), |r| {
+                                let o_clr = owner.clone();
+                                r.child(
+                                    Button::new("rops-clear-target")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("清除")
+                                        .on_click(move |_, _, cx| {
+                                            let _ = o_clr.update(cx, |v, cx| {
+                                                if let Some(ops) = &mut v.ops {
+                                                    ops.cicd.remote_ops_target.clear();
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex().w_full().gap_1().flex_wrap().children(
+                            target_suggestions.into_iter().enumerate().map(|(ti, tid)| {
+                                let selected = target_arg == tid;
+                                let o = owner.clone();
+                                let tid_set = tid.clone();
+                                Button::new(("rops-tgt", ti))
+                                    .xsmall()
+                                    .when(selected, |b| b.primary())
+                                    .when(!selected, |b| b.outline())
+                                    .label(tid)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o.update(cx, |v, cx| {
+                                            if let Some(ops) = &mut v.ops {
+                                                ops.cicd.remote_ops_target = tid_set.clone();
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                            }),
+                        ),
+                    ),
+            );
+        }
+
+        // 动作按钮区
+        let mk_cmd = |id: &'static str,
+                      label: &'static str,
+                      icon_name: &'static str,
+                      primary: bool,
+                      danger: bool,
+                      disabled: bool,
+                      op: RemoteOpKind| {
+            let o = owner.clone();
+            Button::new(id)
+                .small()
+                .when(primary && !danger, |b| b.primary())
+                .when(danger, |b| b.danger())
+                .when(!primary && !danger, |b| b.outline())
+                .icon(shell::icon(icon_name).size(px(12.)))
+                .label(label)
+                .disabled(disabled || busy || pv.is_none())
+                .on_click(move |_, w, cx| {
+                    let op_c = op.clone();
+                    let _ = o.update(cx, |v, cx| v.run_remote_quick_op(op_c, w, cx));
+                })
+        };
+        let opt_target = (!target_arg.trim().is_empty()).then(|| target_arg.trim().to_owned());
+        let mod_name = active_mod.clone();
+        let action_row = match active_tab {
+            0 => h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(mk_cmd(
+                    "rops-status",
+                    "查询总状态",
+                    "activity",
+                    true,
+                    false,
+                    false,
+                    RemoteOpKind::Status,
+                ))
+                .child(mk_cmd(
+                    "rops-mod-status",
+                    "模块状态",
+                    "server",
+                    false,
+                    false,
+                    false,
+                    RemoteOpKind::ModuleCommand {
+                        module: mod_name,
+                        action: "status".into(),
+                        target: opt_target,
+                        extra: None,
+                    },
+                )),
+            1 => {
+                let o_rb = owner.clone();
+                let o_mrb = owner.clone();
+                let mrb_mod = mod_name.clone();
+                let mrb_tgt = opt_target.clone();
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(mk_cmd(
+                        "rops-backups",
+                        "列出全部备份",
+                        "clock",
+                        true,
+                        false,
+                        false,
+                        RemoteOpKind::ListBackups,
+                    ))
+                    .child(mk_cmd(
+                        "rops-mod-backups",
+                        "模块备份列表",
+                        "layers",
+                        false,
+                        false,
+                        false,
+                        RemoteOpKind::ModuleCommand {
+                            module: mod_name,
+                            action: "list-backups".into(),
+                            target: opt_target,
+                            extra: None,
+                        },
+                    ))
+                    .child(
+                        Button::new("rops-mod-rollback-dlg")
+                            .small()
+                            .outline()
+                            .icon(shell::icon("rotate-ccw").size(px(12.)))
+                            .label("模块回滚…")
+                            .disabled(manual_lock || busy || pv.is_none())
+                            .on_click(move |_, w, cx| {
+                                let m = mrb_mod.clone();
+                                let t = mrb_tgt.clone();
+                                let _ = o_mrb.update(cx, |v, cx| {
+                                    v.open_module_rollback_dialog(m, t, w, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("rops-rollback-dlg")
+                            .small()
+                            .danger()
+                            .icon(shell::icon("rotate-ccw").size(px(12.)))
+                            .label("回滚指定版本…")
+                            .disabled(manual_lock || busy || pv.is_none())
+                            .on_click(move |_, w, cx| {
+                                let _ = o_rb.update(cx, |v, cx| v.open_rollback_dialog(w, cx));
+                            }),
+                    )
+            }
+            2 => h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(mk_cmd(
+                    "rops-logs",
+                    "查看近期服务日志",
+                    "file-text",
+                    true,
+                    false,
+                    false,
+                    RemoteOpKind::ServiceLogs,
+                ))
+                .child(mk_cmd(
+                    "rops-mod-logs",
+                    "模块日志",
+                    "square-terminal",
+                    false,
+                    false,
+                    false,
+                    RemoteOpKind::ModuleCommand {
+                        module: mod_name,
+                        action: "logs".into(),
+                        target: opt_target,
+                        extra: None,
+                    },
+                )),
+            _ => h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(mk_cmd(
+                    "rops-start",
+                    "启动",
+                    "play",
+                    false,
+                    false,
+                    manual_lock,
+                    RemoteOpKind::ModuleCommand {
+                        module: mod_name.clone(),
+                        action: "start".into(),
+                        target: opt_target.clone(),
+                        extra: None,
+                    },
+                ))
+                .child(mk_cmd(
+                    "rops-restart",
+                    "重启",
+                    "refresh-cw",
+                    true,
+                    false,
+                    manual_lock,
+                    RemoteOpKind::ModuleCommand {
+                        module: mod_name.clone(),
+                        action: "restart".into(),
+                        target: opt_target.clone(),
+                        extra: None,
+                    },
+                ))
+                .child(mk_cmd(
+                    "rops-stop",
+                    "停止",
+                    "square",
+                    false,
+                    true,
+                    manual_lock,
+                    RemoteOpKind::ModuleCommand {
+                        module: mod_name,
+                        action: "stop".into(),
+                        target: opt_target,
+                        extra: None,
+                    },
+                )),
+        };
+        body = body.child(action_row);
+
+        if manual_lock && matches!(active_tab, 1 | 3) {
+            body = body.child(shell::dialog_notice(
+                "shield",
+                "当前处于人工验收保护期，回滚与启停操作已拦截。",
+                shell::Tone::Warning,
+                cx,
+            ));
+        }
+
+        // ANSI 净化输出窗口
+        let exit_badge = state.remote_ops_exit.map(|code| {
+            shell::badge(
+                format!("退出码 {code}"),
+                if code == 0 {
+                    shell::Tone::Success
+                } else {
+                    shell::Tone::Danger
+                },
+                cx,
+            )
+        });
+        let copy_out = state.remote_ops_output.join("\n");
+        let o_clr_out = owner;
+        let mut out_box = v_flex()
+            .id("rops-output-scroll")
+            .w_full()
+            .min_h(px(220.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .p_2p5()
+            .gap(px(2.))
+            .font_family(t.mono_font_family.clone())
+            .text_xs()
+            .line_height(px(17.))
+            .bg(t.muted.opacity(0.24));
+        if state.remote_ops_output.is_empty() {
+            out_box = out_box.child(
+                div()
+                    .text_color(t.muted_foreground)
+                    .child("选择上方操作按钮执行远端运维命令，输出自动脱敏并去除 ANSI 控制符。"),
+            );
+        } else {
+            for line in &state.remote_ops_output {
+                out_box = out_box.child(div().whitespace_normal().child(line.clone()));
+            }
+        }
+        body = body.child(
+            v_flex()
+                .w_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.border)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(t.border.opacity(0.7))
+                        .bg(t.muted.opacity(0.32))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("执行输出"),
+                        )
+                        .when(state.remote_ops_busy, |r| r.child(Spinner::new().xsmall()))
+                        .when_some(exit_badge, |r, b| r.child(b))
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("rops-copy-out")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("copy").size(px(11.)))
+                                .tooltip("复制全部输出")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_out.clone(),
+                                    ));
+                                }),
+                        )
+                        .child(
+                            Button::new("rops-clear-out")
+                                .xsmall()
+                                .ghost()
+                                .label("清空")
+                                .on_click(move |_, _, cx| {
+                                    let _ = o_clr_out.update(cx, |v, cx| {
+                                        if let Some(ops) = &mut v.ops {
+                                            ops.cicd.remote_ops_output.clear();
+                                            ops.cicd.remote_ops_exit = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+                .child(out_box),
+        );
+
+        (
+            format!("服务器运维台 · {env_name}"),
+            480.0,
+            body.into_any_element(),
+        )
+    }
+
+    /// 渲染「CI/CD」一级子视图（支持「编排态 ↔ 战情态」双态画布、5 阶段流光步进轨与侧滑抽屉）。
     pub(super) fn cicd_body(
         &self,
         ops: &Ops,
         top_bar: Div,
         filter: Stateful<Div>,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &ops.cicd;
         let tab_bar = shell::segmented_wrap(cx).children(
@@ -2380,58 +3793,71 @@ impl WorkspacePreview {
         let env = state.current_env();
         let is_prod = env.is_some_and(|e| e.production);
 
-        // 动作工具栏：环境选择 + 来源快捷 + 资源预算 + 执行按钮
-        let mut env_pills = h_flex().gap_1().items_center();
-        for (i, e) in state.config.environments.iter().enumerate() {
-            let active = i == state.active_env;
-            env_pills = env_pills.child(
-                Button::new(("cicd-env", i))
-                    .xsmall()
-                    .rounded(px(14.))
-                    .label(e.name.clone())
-                    .when(active, |b| b.primary())
-                    .when(!active, |b| b.outline())
-                    .disabled(busy)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(o) = &mut v.ops {
-                            o.cicd.active_env = i;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        let failed_ids: BTreeSet<String> = state
+        // 动作工具栏：环境选择 + 紧凑工具组 + 执行按钮
+        let env_pills = shell::segmented_wrap(cx).children(
+            state.config.environments.iter().enumerate().map(|(i, e)| {
+                let active = i == state.active_env;
+                let prod = e.production;
+                shell::segmented_item(("cicd-env", i), active, cx)
+                    .gap_1()
+                    .when(prod, |el| {
+                        el.child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(cx.theme().warning),
+                        )
+                    })
+                    .child(e.name.clone())
+                    .when(busy, |el| el.opacity(0.6))
+                    .when(!active && !busy, |el| {
+                        el.on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                o.cicd.active_env = i;
+                                cx.notify();
+                            }
+                        }))
+                    })
+            }),
+        );
+        let failed_only_ids: BTreeSet<String> = state
             .live_targets
             .iter()
-            .filter(|t| t.stage == TargetStage::Failed || t.stage == TargetStage::Skipped)
+            .filter(|t| t.stage == TargetStage::Failed)
             .map(|t| t.id.clone())
             .collect();
-        let mut action_bar = shell::toolbar(cx)
-            .gap_2()
-            .child(tab_bar)
-            .child(shell::divider_v(cx))
-            .child(env_pills)
-            .child(
-                Button::new("cicd-env-edit")
-                    .xsmall()
-                    .ghost()
-                    .icon(shell::icon("settings").size(px(12.)))
-                    .tooltip("配置当前环境发布脚本与 0600 校验")
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
-            )
+        let skipped_only_ids: BTreeSet<String> = state
+            .live_targets
+            .iter()
+            .filter(|t| t.stage == TargetStage::Skipped)
+            .map(|t| t.id.clone())
+            .collect();
+        let mut tools_group = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .px(px(2.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .bg(cx.theme().muted.opacity(0.32))
             .child(
                 Button::new("cicd-res-edit")
                     .xsmall()
                     .ghost()
                     .icon(shell::icon("cpu").size(px(12.)))
                     .label(format!(
-                        "并发 {} · Node {}G · JVM {}G",
+                        "并发 {} · {}G/{}G",
                         state.config.resources.build_jobs.clamp(1, 8),
                         state.config.resources.node_heap_mb / 1024,
                         state.config.resources.jvm_heap_mb / 1024
                     ))
-                    .tooltip("调整构建并发与内存预算")
+                    .tooltip(format!(
+                        "构建并发 {} · Node 堆 {}G · JVM 堆 {}G（点击调整）",
+                        state.config.resources.build_jobs.clamp(1, 8),
+                        state.config.resources.node_heap_mb / 1024,
+                        state.config.resources.jvm_heap_mb / 1024
+                    ))
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_resources(w, cx))),
             )
@@ -2440,7 +3866,7 @@ impl WorkspacePreview {
                     .xsmall()
                     .ghost()
                     .icon(shell::icon("wrench").size(px(12.)))
-                    .label("工具链 / mise")
+                    .label("工具链")
                     .tooltip("查看登录 Shell 与 mise 工具链状态，按需用 mise 安装开发工具")
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.open_toolchain_dialog(w, cx))),
@@ -2450,67 +3876,32 @@ impl WorkspacePreview {
                     .xsmall()
                     .ghost()
                     .icon(shell::icon("square-terminal").size(px(12.)))
-                    .label(format!("Bash 脚本 ({})", state.bash_scripts.len()))
+                    .label(format!("脚本 ({})", state.bash_scripts.len()))
                     .tooltip("查看、编辑、新建、扫描并受控运行工作区外部独立 Bash 部署脚本")
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.open_bash_scripts_dialog(w, cx))),
-            )
-            .when(state.current_env_preview().is_some(), |bar| {
-                let ops_owner = cx.weak_entity();
-                let manual_lock = ops.manual;
-                bar.child(
-                    Button::new("cicd-remote-ops")
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("globe").size(px(12.)))
-                        .label("服务器运维")
-                        .disabled(busy)
-                        .dropdown_menu(move |menu, _, _| {
-                            let (o1, o2, o3, o4) = (
-                                ops_owner.clone(),
-                                ops_owner.clone(),
-                                ops_owner.clone(),
-                                ops_owner.clone(),
-                            );
-                            menu.item(PopupMenuItem::new("查看服务状态").on_click(
-                                move |_, w, cx| {
-                                    let _ = o1.update(cx, |v, cx| {
-                                        v.run_remote_quick_op(RemoteOpKind::Status, w, cx);
-                                    });
-                                },
-                            ))
-                            .item(
-                                PopupMenuItem::new("列出可回滚备份").on_click(move |_, w, cx| {
-                                    let _ = o2.update(cx, |v, cx| {
-                                        v.run_remote_quick_op(RemoteOpKind::ListBackups, w, cx);
-                                    });
-                                }),
-                            )
-                            .item(PopupMenuItem::new("查看近期服务日志").on_click(
-                                move |_, w, cx| {
-                                    let _ = o3.update(cx, |v, cx| {
-                                        v.run_remote_quick_op(RemoteOpKind::ServiceLogs, w, cx);
-                                    });
-                                },
-                            ))
-                            .separator()
-                            .item(
-                                PopupMenuItem::new("回滚指定版本…")
-                                    .disabled(manual_lock)
-                                    .on_click(move |_, w, cx| {
-                                        let _ = o4.update(cx, |v, cx| {
-                                            v.open_rollback_dialog(w, cx);
-                                        });
-                                    }),
-                            )
-                        }),
-                )
-            })
-            .child(div().flex_1());
+            );
+        if state.current_env_preview().is_some() {
+            tools_group = tools_group.child(
+                Button::new("cicd-remote-ops")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("globe").size(px(12.)))
+                    .label("运维")
+                    .tooltip("打开右侧服务器运维台（状态 / 备份回滚 / 日志 / 快捷启停）")
+                    .disabled(busy)
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(WorkspaceEvent::OpenRightDrawer(
+                            spatial::DrawerKind::RemoteOps,
+                        ));
+                    })),
+            );
+        }
+        let mut right_actions = h_flex().flex_shrink_0().gap_1p5().items_center();
 
         if busy {
             let cancel_flag = state.cancel.clone();
-            action_bar = action_bar.child(Spinner::new().xsmall()).child(
+            right_actions = right_actions.child(Spinner::new().xsmall()).child(
                 Button::new("cicd-stop")
                     .small()
                     .danger()
@@ -2522,14 +3913,33 @@ impl WorkspacePreview {
                     }),
             );
         } else {
-            if !failed_ids.is_empty() {
-                let retry_set = failed_ids.clone();
-                action_bar = action_bar.child(
+            if !failed_only_ids.is_empty() {
+                let retry_set = failed_only_ids.clone();
+                right_actions = right_actions.child(
                     Button::new("cicd-retry-failed")
                         .small()
                         .outline()
                         .icon(shell::icon("rotate-ccw").size(px(12.)))
-                        .label(format!("重试失败 ({})", failed_ids.len()))
+                        .label(format!("重试失败 ({})", failed_only_ids.len()))
+                        .tooltip("仅重试真正失败的目标；如需重跑全部目标请直接点击「构建并发布」")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.confirm_cicd_run(
+                                CicdRunMode::BuildAndDeploy,
+                                Some(retry_set.clone()),
+                                w,
+                                cx,
+                            );
+                        })),
+                );
+            } else if !skipped_only_ids.is_empty() {
+                let retry_set = skipped_only_ids.clone();
+                right_actions = right_actions.child(
+                    Button::new("cicd-retry-skipped")
+                        .small()
+                        .outline()
+                        .icon(shell::icon("rotate-ccw").size(px(12.)))
+                        .label(format!("重试跳过 ({})", skipped_only_ids.len()))
+                        .tooltip("重新执行上次因闸门拦截而跳过的目标")
                         .on_click(cx.listener(move |v, _, w, cx| {
                             v.confirm_cicd_run(
                                 CicdRunMode::BuildAndDeploy,
@@ -2540,7 +3950,7 @@ impl WorkspacePreview {
                         })),
                 );
             }
-            action_bar = action_bar
+            right_actions = right_actions
                 .child(
                     Button::new("cicd-dry-run")
                         .small()
@@ -2598,135 +4008,276 @@ impl WorkspacePreview {
                         })),
                 );
         }
-
-        // 左/主区：仓库目标矩阵 + 工作树/本地分支自由选取
-        let list_header = h_flex()
-            .flex_shrink_0()
-            .px_3()
-            .py_2()
+        let mode_switch = shell::segmented_wrap(cx)
+            .child(
+                shell::segmented_item("cicd-mode-compose", !state.war_room, cx)
+                    .child(shell::icon("layout-grid").size(px(11.)))
+                    .child("编排")
+                    .tooltip(|w, cx| {
+                        Tooltip::new("编排态：展开仓库目标矩阵与完整命令参数").build(w, cx)
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(o) = &mut v.ops
+                            && o.cicd.war_room
+                        {
+                            o.cicd.war_room = false;
+                            o.cicd.summary_height = None;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                shell::segmented_item("cicd-mode-war", state.war_room, cx)
+                    .child(shell::icon("activity").size(px(11.)))
+                    .child("战情")
+                    .tooltip(|w, cx| {
+                        Tooltip::new("战情态：收缩目标栏并放大实时日志与阶段步进（⌘B）")
+                            .build(w, cx)
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(o) = &mut v.ops
+                            && !o.cicd.war_room
+                        {
+                            o.cicd.war_room = true;
+                            o.cicd.summary_height = None;
+                            cx.notify();
+                        }
+                    })),
+            );
+        let toolbar_left = h_flex()
+            .id("cicd-toolbar-left")
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
             .gap_2()
             .items_center()
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .child(div().flex_shrink_0().child(tab_bar))
+            .child(shell::divider_v(cx))
+            .child(div().flex_shrink_0().child(env_pills))
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!(
-                        "仓库目标矩阵 · 已选 {} / {}",
-                        state.selected.len(),
-                        state.config.targets.len()
-                    )),
-            )
-            .child(
-                Button::new("cicd-sel-all")
+                Button::new("cicd-env-edit")
                     .xsmall()
                     .ghost()
-                    .label("全选")
+                    .icon(shell::icon("settings").size(px(12.)))
+                    .tooltip("配置当前环境发布脚本与 0600 校验")
                     .disabled(busy)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(o) = &mut v.ops {
-                            o.cicd.selected =
-                                o.cicd.config.targets.iter().map(|t| t.id.clone()).collect();
-                            cx.notify();
-                        }
-                    })),
+                    .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
             )
-            .child(
-                Button::new("cicd-sel-none")
-                    .xsmall()
-                    .ghost()
-                    .label("清空")
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(o) = &mut v.ops {
-                            o.cicd.selected.clear();
-                            o.cicd.extras.clear();
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("cicd-src-primary")
-                    .xsmall()
-                    .ghost()
-                    .label("全部主检出")
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(o) = &mut v.ops {
-                            for t in &o.cicd.config.targets {
-                                if let Some(ch) = o.cicd.choices.get(&t.repo_rel)
-                                    && let Some(first) = ch.checkouts.first()
-                                {
-                                    o.cicd.sources.insert(
-                                        t.repo_rel.clone(),
-                                        CicdSource::CurrentCheckout {
-                                            path: first.path.clone(),
-                                            label: first.label.clone(),
-                                        },
-                                    );
-                                }
-                            }
-                            cx.notify();
-                        }
-                    })),
-            )
-            .when(!ops.groups.is_empty(), |b| {
-                b.child(
-                    Button::new("cicd-src-req")
+            .child(div().flex_shrink_0().child(mode_switch))
+            .child(tools_group);
+        let action_bar = shell::toolbar(cx)
+            .gap_2()
+            .overflow_hidden()
+            .child(toolbar_left)
+            .child(right_actions);
+
+        // 左/主区：编排态显示完整目标矩阵工具栏；战情态显示精简监控栏避免溢出裁切。
+        let list_cfg_owner = cx.weak_entity();
+        let list_header = if state.war_room {
+            h_flex()
+                .flex_shrink_0()
+                .h(px(36.))
+                .px_3()
+                .gap_1p5()
+                .items_center()
+                .bg(cx.theme().muted.opacity(0.18))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    shell::icon("activity")
+                        .size(px(13.))
+                        .text_color(cx.theme().primary)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("战情监控"),
+                )
+                .child(shell::count_badge(state.config.targets.len(), cx))
+                .child(div().flex_1().min_w_0())
+                .child(
+                    Button::new("cicd-war-back-compose")
                         .xsmall()
                         .ghost()
-                        .label("对齐当前需求树")
+                        .icon(shell::icon("sliders-horizontal").size(px(11.)))
+                        .label("编排")
+                        .tooltip("切回编排态以调整勾选与源码来源")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                o.cicd.war_room = false;
+                                o.cicd.summary_height = None;
+                                cx.notify();
+                            }
+                        })),
+                )
+        } else {
+            h_flex()
+                .flex_shrink_0()
+                .h(px(36.))
+                .px_3()
+                .gap_1p5()
+                .items_center()
+                .bg(cx.theme().muted.opacity(0.18))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!(
+                            "目标矩阵 · {}/{}",
+                            state.selected.len(),
+                            state.config.targets.len()
+                        )),
+                )
+                .child(
+                    Button::new("cicd-sel-all")
+                        .xsmall()
+                        .ghost()
+                        .label("全选")
                         .disabled(busy)
                         .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(o) = &mut v.ops
-                                && let Some(g) = o.groups.get(o.current)
-                            {
-                                for (repo, root) in &g.board.roots {
-                                    let rel = o
-                                        .cicd
-                                        .choices
-                                        .iter()
-                                        .find(|(k, ch)| {
-                                            *k == repo
-                                                || ch.repo_root.file_name().and_then(|n| n.to_str())
-                                                    == Some(repo.as_str())
-                                        })
-                                        .map(|(k, _)| k.clone())
-                                        .unwrap_or_else(|| repo.clone());
-                                    o.cicd.sources.insert(
-                                        rel,
-                                        CicdSource::CurrentCheckout {
-                                            path: root.cwd.clone(),
-                                            label: format!("需求树 · {}", root.binding.branch),
-                                        },
-                                    );
+                            if let Some(o) = &mut v.ops {
+                                o.cicd.selected =
+                                    o.cicd.config.targets.iter().map(|t| t.id.clone()).collect();
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("cicd-sel-none")
+                        .xsmall()
+                        .ghost()
+                        .label("清空")
+                        .disabled(busy)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                o.cicd.selected.clear();
+                                o.cicd.extras.clear();
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(div().flex_1().min_w_0())
+                .child(
+                    div()
+                        .id("cicd-pull-primary-tip")
+                        .flex_shrink_0()
+                        .tooltip(|w, cx| {
+                            Tooltip::new("使用主检出分支构建前自动执行 fetch 与 ff-only 拉取（脏工作区或分叉时安全拦截）")
+                                .build(w, cx)
+                        })
+                        .child(
+                            Checkbox::new("cicd-pull-primary-default")
+                                .label("构建前拉取")
+                                .checked(state.config.pull_before_primary_build)
+                                .disabled(busy)
+                                .on_click(cx.listener(|v, val: &bool, _, cx| {
+                                    let enabled = *val;
+                                    if let Some(o) = &mut v.ops {
+                                        o.cicd.config.pull_before_primary_build = enabled;
+                                    }
+                                    let msg = if enabled {
+                                        "已开启主检出构建前自动拉取远程（ff-only）"
+                                    } else {
+                                        "已关闭主检出构建前自动拉取远程"
+                                    };
+                                    v.persist_cicd_config(msg, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    Button::new("cicd-src-primary")
+                        .xsmall()
+                        .ghost()
+                        .label("全部主检出")
+                        .disabled(busy)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                for t in &o.cicd.config.targets {
+                                    if let Some(ch) = o.cicd.choices.get(&t.repo_rel)
+                                        && let Some(first) = ch.checkouts.first()
+                                    {
+                                        o.cicd.sources.insert(
+                                            t.repo_rel.clone(),
+                                            CicdSource::CurrentCheckout {
+                                                path: first.path.clone(),
+                                                label: first.label.clone(),
+                                            },
+                                        );
+                                    }
                                 }
                                 cx.notify();
                             }
                         })),
                 )
-            })
-            .child(
-                Button::new("cicd-extract-cfg")
-                    .xsmall()
-                    .outline()
-                    .icon(shell::icon("download").size(px(11.)))
-                    .label("提取部署配置")
-                    .tooltip("从 deploy/ 中的 .conf、锁定清单与脚本自动提取非密服务器与分支配置")
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, _, cx| v.extract_deploy_config(cx))),
-            )
-            .child(
-                Button::new("cicd-rescan")
-                    .xsmall()
-                    .outline()
-                    .icon(shell::icon("refresh-cw").size(px(11.)))
-                    .label("重探清单")
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, _, cx| v.rescan_cicd_targets(cx))),
-            );
+                .when(!ops.groups.is_empty(), |b| {
+                    b.child(
+                        Button::new("cicd-src-req")
+                            .xsmall()
+                            .ghost()
+                            .label("对齐需求树")
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(o) = &mut v.ops
+                                    && let Some(g) = o.groups.get(o.current)
+                                {
+                                    for (repo, root) in &g.board.roots {
+                                        let rel = o
+                                            .cicd
+                                            .choices
+                                            .iter()
+                                            .find(|(k, ch)| {
+                                                *k == repo
+                                                    || ch.repo_root.file_name().and_then(|n| n.to_str())
+                                                        == Some(repo.as_str())
+                                            })
+                                            .map(|(k, _)| k.clone())
+                                            .unwrap_or_else(|| repo.clone());
+                                        o.cicd.sources.insert(
+                                            rel,
+                                            CicdSource::CurrentCheckout {
+                                                path: root.cwd.clone(),
+                                                label: format!("需求树 · {}", root.binding.branch),
+                                            },
+                                        );
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("cicd-list-more")
+                        .xsmall()
+                        .outline()
+                        .icon(shell::icon("settings-2").size(px(11.)))
+                        .label("配置")
+                        .tooltip("提取部署配置或重新探测仓库清单")
+                        .disabled(busy)
+                        .dropdown_menu(move |menu, _, _| {
+                            let (o1, o2) = (list_cfg_owner.clone(), list_cfg_owner.clone());
+                            menu.item(
+                                PopupMenuItem::new("提取部署配置（deploy/）")
+                                    .icon(shell::menu_icon("download"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o1.update(cx, |v, cx| v.extract_deploy_config(cx));
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("重探清单")
+                                    .icon(shell::menu_icon("refresh-cw"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o2.update(cx, |v, cx| v.rescan_cicd_targets(cx));
+                                    }),
+                            )
+                        }),
+                )
+        };
 
         let mut target_list = v_flex()
             .id("cicd-targets-scroll")
@@ -2743,15 +4294,28 @@ impl WorkspacePreview {
             ));
         }
 
+        let war_room = state.war_room;
+        let total_targets = state.config.targets.len();
         for (idx, t) in state.config.targets.iter().enumerate() {
             let checked = state.selected.contains(&t.id);
             let extra_checked = state.extras.contains(&t.id);
             let live = state.live_targets.iter().find(|r| r.id == t.id);
-            let source_label = state
+            let source_label_full = state
                 .sources
                 .get(&t.repo_rel)
                 .map(CicdSource::label)
                 .unwrap_or_else(|| "未选择来源".into());
+            let source_label_short = truncate_chars(&source_label_full, 28);
+            let is_primary_selected = match state.sources.get(&t.repo_rel) {
+                Some(CicdSource::CurrentCheckout { path, .. }) => state
+                    .choices
+                    .get(&t.repo_rel)
+                    .and_then(|c| c.checkouts.iter().find(|co| co.is_primary))
+                    .is_some_and(|co| path == &co.path),
+                _ => false,
+            };
+            let show_pull_badge = is_primary_selected
+                && t.should_pull_primary(state.config.pull_before_primary_build);
             let is_branch_src = matches!(
                 state.sources.get(&t.repo_rel),
                 Some(
@@ -2771,15 +4335,16 @@ impl WorkspacePreview {
                 .xsmall()
                 .outline()
                 .disabled(busy)
+                .tooltip(source_label_full.clone())
                 .icon(
                     shell::icon(if is_branch_src {
                         "git-branch"
                     } else {
                         "folder-git-2"
                     })
-                    .size(px(12.)),
+                    .size(px(11.)),
                 )
-                .label(source_label)
+                .label(source_label_short)
                 .dropdown_menu(move |mut menu, _, _| {
                     let o_rel = owner.clone();
                     menu = menu
@@ -2859,15 +4424,24 @@ impl WorkspacePreview {
                 t.artifact_path.clone()
             };
 
-            let mut row = h_flex()
+            let cmd_line_full = format!("{cmd_preview} → {art_preview}");
+            let cmd_line_tip = cmd_line_full.clone();
+            let is_failed = live.is_some_and(|r| r.stage == TargetStage::Failed);
+            let fail_jump = if is_failed {
+                live.and_then(|r| {
+                    r.error
+                        .as_ref()
+                        .map(|err| (err.clone(), failed_log_tab_for(r)))
+                })
+            } else {
+                None
+            };
+
+            let row_top = h_flex()
                 .w_full()
-                .px_3()
-                .py_2p5()
-                .gap_3()
+                .min_w_0()
+                .gap_2()
                 .items_center()
-                .border_b_1()
-                .border_color(cx.theme().border.opacity(0.6))
-                .when(checked, |r| r.bg(cx.theme().primary.opacity(0.04)))
                 .child(
                     Checkbox::new(("cicd-chk", idx))
                         .checked(checked)
@@ -2885,174 +4459,521 @@ impl WorkspacePreview {
                         })),
                 )
                 .child(
-                    v_flex()
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t.label.clone()),
+                )
+                .when_some(live, |h, rec| {
+                    h.child(div().flex_shrink_0().child(shell::badge(
+                        rec.stage.label(),
+                        stage_tone(rec.stage),
+                        cx,
+                    )))
+                })
+                .when_some(live.filter(|r| r.dirty), |h, _| {
+                    h.child(div().flex_shrink_0().child(shell::badge(
+                        "含未提交改动",
+                        shell::Tone::Warning,
+                        cx,
+                    )))
+                })
+                .when_some(live.filter(|r| r.cache_hit), |h, _| {
+                    h.child(div().flex_shrink_0().child(shell::badge(
+                        "缓存命中",
+                        shell::Tone::Success,
+                        cx,
+                    )))
+                })
+                .when_some(live.and_then(|r| r.cd_exit_code), |h, code| {
+                    h.child(div().flex_shrink_0().child(shell::badge(
+                        format!("CD: {code}"),
+                        if code == 0 {
+                            shell::Tone::Success
+                        } else {
+                            shell::Tone::Danger
+                        },
+                        cx,
+                    )))
+                })
+                .child(div().flex_1().min_w_0())
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .when_some(live.and_then(|r| r.artifact_bytes), |h, sz| {
+                            h.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format_bytes(sz)),
+                            )
+                        })
+                        .when_some(t.extra_label.as_ref(), |h, elabel| {
+                            let elabel = elabel.clone();
+                            h.child(
+                                Checkbox::new(("cicd-ext", idx))
+                                    .label(elabel)
+                                    .checked(extra_checked)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |v, val: &bool, _, cx| {
+                                        if let Some(o) = &mut v.ops {
+                                            if *val {
+                                                o.cicd.extras.insert(tid_ext.clone());
+                                                if req_pri {
+                                                    o.cicd.selected.insert(tid_ext.clone());
+                                                }
+                                            } else {
+                                                o.cicd.extras.remove(&tid_ext);
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(("cicd-cfg", idx))
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("wrench").size(px(12.)))
+                                .tooltip("编辑此仓库的构建命令、产物路径与发布目标")
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(move |v, _, w, cx| v.edit_cicd_target(idx, w, cx)),
+                                ),
+                        ),
+                );
+
+            let is_running_row = live.is_some_and(|r| {
+                matches!(
+                    r.stage,
+                    TargetStage::Preflight
+                        | TargetStage::Building
+                        | TargetStage::Verifying
+                        | TargetStage::Uploading
+                        | TargetStage::Deploying
+                )
+            });
+            let is_passed_row = live.is_some_and(|r| r.stage == TargetStage::Passed);
+            let is_skipped_row = live.is_some_and(|r| r.stage == TargetStage::Skipped);
+            let strip_color = if is_failed {
+                cx.theme().danger
+            } else if is_running_row {
+                cx.theme().primary
+            } else if is_passed_row {
+                cx.theme().success
+            } else if is_skipped_row {
+                cx.theme().warning
+            } else {
+                transparent_black()
+            };
+            let fail_pres = shell::presence(
+                SharedString::from(format!("cicd-fail-pres-{idx}")),
+                is_failed && !war_room,
+                160,
+                window,
+                cx,
+            );
+            let cmd_hover_full = cmd_line_full.clone();
+            let cmd_hover_src = source_label_full.clone();
+            let cmd_hover_pull = show_pull_badge;
+
+            let row_sub_el = HoverCard::new(("cicd-cmd-hc", idx))
+                .anchor(Anchor::BottomLeft)
+                .open_delay(Duration::from_millis(280))
+                .close_delay(Duration::from_millis(120))
+                .trigger(
+                    div()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(3.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .child(cmd_line_full),
+                )
+                .content(move |_, _, cx| {
+                    let th = cx.theme();
+                    v_flex()
+                        .w(px(380.))
+                        .p_2p5()
+                        .gap_1p5()
                         .child(
                             h_flex()
-                                .gap_2()
+                                .gap_1p5()
                                 .items_center()
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(t.label.clone()),
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("构建与产物预览"),
                                 )
-                                .when_some(live, |h, rec| {
-                                    h.child(shell::badge(
-                                        rec.stage.label(),
-                                        stage_tone(rec.stage),
-                                        cx,
-                                    ))
-                                })
-                                .when_some(live.filter(|r| r.dirty), |h, _| {
-                                    h.child(shell::badge("含未提交改动", shell::Tone::Warning, cx))
-                                })
-                                .when_some(live.filter(|r| r.cache_hit), |h, _| {
-                                    h.child(shell::badge("缓存命中", shell::Tone::Success, cx))
-                                })
-                                .when_some(live.and_then(|r| r.cd_exit_code), |h, code| {
-                                    h.child(shell::badge(
-                                        format!("CD: {code}"),
-                                        if code == 0 {
-                                            shell::Tone::Success
-                                        } else {
-                                            shell::Tone::Danger
-                                        },
-                                        cx,
-                                    ))
+                                .when(cmd_hover_pull, |r| {
+                                    r.child(shell::badge("构建前拉取", shell::Tone::Primary, cx))
                                 }),
                         )
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
+                            div()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .child(div().truncate().child(cmd_preview))
-                                .child("→")
-                                .child(div().truncate().child(art_preview)),
-                        ),
+                                .text_color(th.muted_foreground)
+                                .child(format!("来源：{}", cmd_hover_src)),
+                        )
+                        .child(
+                            div()
+                                .p_2()
+                                .rounded(px(6.))
+                                .bg(th.muted.opacity(0.32))
+                                .font_family(th.mono_font_family.clone())
+                                .text_xs()
+                                .line_height(px(16.))
+                                .whitespace_normal()
+                                .child(cmd_hover_full.clone()),
+                        )
+                });
+
+            let target_log_active = matches!(
+                &state.log_tab,
+                LogViewTab::TargetBuild(id)
+                    | LogViewTab::TargetUpload(id)
+                    | LogViewTab::TargetCd(id)
+                    if id == &t.id
+            );
+            let war_jump = if war_room {
+                live.and_then(preferred_log_tab_for)
+            } else {
+                None
+            };
+            let mut row = v_flex()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .pl(px(14.))
+                .pr_3()
+                .py(if war_room { px(6.) } else { px(8.) })
+                .gap_1p5()
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.6))
+                .when(war_room && target_log_active, |r| {
+                    r.bg(cx.theme().primary.opacity(0.09))
+                })
+                .when(is_failed && !(war_room && target_log_active), |r| {
+                    r.bg(cx.theme().danger.opacity(0.05))
+                })
+                .when(!war_room && !is_failed && checked, |r| {
+                    r.bg(cx.theme().primary.opacity(0.025))
+                })
+                .hover(|s| s.bg(cx.theme().list_hover.opacity(0.55)))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(if war_room && target_log_active {
+                            cx.theme().primary
+                        } else {
+                            strip_color
+                        }),
                 )
-                .when_some(t.extra_label.as_ref(), |r, elabel| {
-                    let elabel = elabel.clone();
-                    r.child(
-                        Checkbox::new(("cicd-ext", idx))
-                            .label(elabel)
-                            .checked(extra_checked)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |v, val: &bool, _, cx| {
-                                if let Some(o) = &mut v.ops {
-                                    if *val {
-                                        o.cicd.extras.insert(tid_ext.clone());
-                                        if req_pri {
-                                            o.cicd.selected.insert(tid_ext.clone());
-                                        }
+                .child(if war_room {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .items_center()
+                        .when(is_running_row, |h| {
+                            h.child(shell::pulse_dot(("cicd-war-dot", idx), cx.theme().primary))
+                        })
+                        .when(!is_running_row, |h| {
+                            h.child(
+                                div()
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(if is_failed {
+                                        cx.theme().danger
+                                    } else if is_passed_row {
+                                        cx.theme().success
+                                    } else if is_skipped_row {
+                                        cx.theme().warning
                                     } else {
-                                        o.cicd.extras.remove(&tid_ext);
-                                    }
+                                        cx.theme().muted_foreground.opacity(0.35)
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(t.label.clone()),
+                        )
+                        .when_some(live, |h, rec| {
+                            h.child(shell::badge(
+                                rec.stage.label(),
+                                stage_tone(rec.stage),
+                                cx,
+                            ))
+                        })
+                        .when_some(live.and_then(|r| r.artifact_bytes), |h, sz| {
+                            h.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.5))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format_bytes(sz)),
+                            )
+                        })
+                } else {
+                    row_top.when(is_running_row, |h| {
+                        h.child(shell::pulse_dot(("cicd-run-dot", idx), cx.theme().primary))
+                    })
+                });
+
+            if !war_room {
+                let row_sub = h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(24.))
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .max_w(px(240.))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(src_btn),
+                    )
+                    .when(show_pull_badge, |h| {
+                        h.child(div().flex_shrink_0().child(shell::badge(
+                            "构建前拉取",
+                            shell::Tone::Primary,
+                            cx,
+                        )))
+                    })
+                    .child(row_sub_el);
+                let _ = cmd_line_tip;
+                row = row.child(row_sub);
+            } else {
+                let _ = cmd_line_tip;
+                let _ = src_btn;
+                let _ = row_top;
+            }
+
+            if fail_pres.should_render()
+                && let Some((err_text, tab_opt)) = fail_jump
+            {
+                let err_tip = err_text.clone();
+                let fail_el = h_flex()
+                    .id(("cicd-row-err", idx))
+                    .w_full()
+                    .min_w_0()
+                    .pl(px(24.))
+                    .gap_1p5()
+                    .items_center()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .when(tab_opt.is_some(), |el| {
+                        let tab_opt = tab_opt.clone();
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if let (Some(o), Some((tab, path))) = (&mut v.ops, &tab_opt) {
+                                    o.cicd.log_tab = tab.clone();
+                                    o.cicd.tab_log_lines =
+                                        read_log_tail_lines(Path::new(path), 1500)
+                                            .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
                                     cx.notify();
                                 }
-                            })),
-                    )
-                })
-                .child(src_btn)
-                .child(
-                    Button::new(("cicd-cfg", idx))
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("wrench").size(px(12.)))
-                        .tooltip("编辑此仓库的构建命令、产物路径与发布目标")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |v, _, w, cx| v.edit_cicd_target(idx, w, cx))),
-                );
-            if let Some(rec) = live
-                && let Some(sz) = rec.artifact_bytes
-            {
-                row = row.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format_bytes(sz)),
-                );
+                            }))
+                    })
+                    .tooltip(move |w, cx| Tooltip::new(err_tip.clone()).build(w, cx))
+                    .child(shell::icon("circle-alert").size(px(12.)).flex_shrink_0())
+                    .child(div().flex_1().min_w_0().truncate().child(err_text))
+                    .when(tab_opt.is_some(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("查看日志 →"),
+                        )
+                    })
+                    .into_any_element();
+                row = row.child(shell::motion_reveal(
+                    ("cicd-fail-rev", idx),
+                    fail_pres.progress,
+                    fail_el,
+                ));
             }
-            target_list = target_list.child(row);
-        }
-
-        let left_pane = shell::pane(cx).child(list_header).child(target_list);
-
-        // 右区：5 阶段进度条 + 实时日志 + 可折叠历史
-        let stage_summary = |s: TargetStage| state.live_targets.iter().any(|t| t.stage == s);
-        let progress_bar = h_flex()
-            .flex_shrink_0()
-            .px_3()
-            .py_2()
-            .gap_1p5()
-            .items_center()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(shell::badge(
-                "1 预检",
-                if stage_summary(TargetStage::Preflight) {
-                    shell::Tone::Primary
-                } else {
-                    shell::Tone::Neutral
-                },
-                cx,
-            ))
-            .child(shell::badge(
-                "2 构建",
-                if stage_summary(TargetStage::Building) {
-                    shell::Tone::Primary
-                } else {
-                    shell::Tone::Neutral
-                },
-                cx,
-            ))
-            .child(shell::badge(
-                "3 校验",
-                if stage_summary(TargetStage::Verifying) {
-                    shell::Tone::Primary
-                } else {
-                    shell::Tone::Neutral
-                },
-                cx,
-            ))
-            .child(shell::badge(
-                "4 上传",
-                if stage_summary(TargetStage::Uploading) {
-                    shell::Tone::Primary
-                } else {
-                    shell::Tone::Neutral
-                },
-                cx,
-            ))
-            .child(shell::badge(
-                "5 发布",
-                if stage_summary(TargetStage::Deploying) {
-                    shell::Tone::Primary
-                } else {
-                    shell::Tone::Neutral
-                },
-                cx,
-            ))
-            .child(div().flex_1())
-            .child(
-                Button::new("cicd-toggle-hist")
-                    .xsmall()
-                    .ghost()
-                    .label(format!("历史 ({})", state.runs.len()))
-                    .on_click(cx.listener(|v, _, _, cx| {
+            let row_el: AnyElement = if war_room {
+                div()
+                    .id(("cicd-war-row", idx))
+                    .w_full()
+                    .cursor_pointer()
+                    .tooltip(|w, cx| Tooltip::new("点击切换右侧日志到该目标").build(w, cx))
+                    .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(o) = &mut v.ops {
-                            o.cicd.show_history = !o.cicd.show_history;
+                            if let Some((tab, path)) = &war_jump {
+                                o.cicd.log_tab = tab.clone();
+                                o.cicd.tab_log_lines =
+                                    read_log_tail_lines(Path::new(path), 1500)
+                                        .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
+                            } else {
+                                o.cicd.log_tab = LogViewTab::Summary;
+                                o.cicd.tab_log_lines.clear();
+                            }
                             cx.notify();
                         }
-                    })),
-            );
+                    }))
+                    .child(row)
+                    .into_any_element()
+            } else {
+                row.into_any_element()
+            };
+            target_list = target_list.child(shell::stagger_enter(
+                SharedString::from(format!("cicd-row-stagger-{}-{idx}", state.active_env)),
+                idx,
+                total_targets,
+                div().w_full().child(row_el),
+            ));
+        }
+
+        // 左侧目标矩阵不带 `.flex_1()`，避免 `flex_basis: 0%` 吞掉显式宽度动画。
+        let left_pane = v_flex()
+            .h_full()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .child(list_header)
+            .child(target_list);
+
+        // 右区：5 阶段流光连接步进轨 + 实时日志 + 右侧滑出历史抽屉
+        let stage_rank = |s: TargetStage| -> u8 {
+            match s {
+                TargetStage::Pending | TargetStage::Skipped | TargetStage::Cancelled => 0,
+                TargetStage::Preflight => 1,
+                TargetStage::Building => 2,
+                TargetStage::Verifying => 3,
+                TargetStage::Uploading => 4,
+                TargetStage::Deploying => 5,
+                TargetStage::Passed => 6,
+                TargetStage::Failed => 9,
+            }
+        };
+        let max_rank = state
+            .live_targets
+            .iter()
+            .map(|t| stage_rank(t.stage))
+            .filter(|&r| r != 9)
+            .max()
+            .unwrap_or(0);
+        let any_failed = state
+            .live_targets
+            .iter()
+            .any(|t| t.stage == TargetStage::Failed);
+        let all_passed = !state.live_targets.is_empty()
+            && state
+                .live_targets
+                .iter()
+                .all(|t| matches!(t.stage, TargetStage::Passed | TargetStage::Skipped));
+        let steps: &[(usize, TargetStage, &'static str)] = &[
+            (1, TargetStage::Preflight, "1 预检"),
+            (2, TargetStage::Building, "2 构建"),
+            (3, TargetStage::Verifying, "3 校验"),
+            (4, TargetStage::Uploading, "4 上传"),
+            (5, TargetStage::Deploying, "5 发布"),
+        ];
+        let mut progress_bar = h_flex()
+            .flex_shrink_0()
+            .h(px(36.))
+            .px_3()
+            .gap_1()
+            .items_center()
+            .bg(cx.theme().muted.opacity(0.18))
+            .border_b_1()
+            .border_color(cx.theme().border);
+        let t_prog = cx.theme();
+        for (si, (rank, stage_enum, label)) in steps.iter().enumerate() {
+            let is_active = state.live_targets.iter().any(|t| t.stage == *stage_enum);
+            let is_fail_here = any_failed && !is_active && (*rank as u8 == max_rank.max(1));
+            let is_done = all_passed || (!is_active && !is_fail_here && (*rank as u8) < max_rank);
+            if si > 0 {
+                progress_bar = progress_bar.child(
+                    div()
+                        .w(px(12.))
+                        .h(px(1.5))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(if is_done || is_active {
+                            t_prog.success.opacity(0.75)
+                        } else if is_fail_here {
+                            t_prog.danger.opacity(0.7)
+                        } else {
+                            t_prog.border
+                        }),
+                );
+            }
+            let pill = h_flex()
+                .flex_shrink_0()
+                .h(px(21.))
+                .px_2()
+                .gap_1()
+                .items_center()
+                .rounded_full()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .when(is_active, |p| {
+                    p.bg(t_prog.primary.opacity(0.14))
+                        .text_color(t_prog.primary)
+                        .child(
+                            ProgressCircle::new(("cicd-stage-prog", *rank))
+                                .small()
+                                .color(t_prog.primary)
+                                .loading(true),
+                        )
+                        .child(ShimmerText::new(*label))
+                })
+                .when(is_done, |p| {
+                    p.bg(t_prog.success.opacity(0.12))
+                        .text_color(t_prog.success)
+                        .child(shell::icon("circle-check").size(px(11.)))
+                        .child(*label)
+                })
+                .when(is_fail_here, |p| {
+                    p.bg(t_prog.danger.opacity(0.13))
+                        .text_color(t_prog.danger)
+                        .child(shell::pulse_dot(("cicd-stage-fail", *rank), t_prog.danger))
+                        .child(*label)
+                })
+                .when(!is_active && !is_done && !is_fail_here, |p| {
+                    p.bg(t_prog.muted.opacity(0.75))
+                        .text_color(t_prog.muted_foreground)
+                        .child(*label)
+                });
+            progress_bar = progress_bar.child(pill);
+        }
+        let progress_bar = progress_bar.child(div().flex_1()).child(
+            Button::new("cicd-toggle-hist")
+                .xsmall()
+                .ghost()
+                .icon(shell::icon("clock").size(px(12.)))
+                .label(format!("历史 ({})", state.runs.len()))
+                .tooltip("展开右侧运行历史抽屉")
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.emit(WorkspaceEvent::OpenRightDrawer(
+                        spatial::DrawerKind::CicdHistory,
+                    ));
+                })),
+        );
 
         let shown_logs = if state.log_tab == LogViewTab::Summary {
             &state.live_logs
@@ -3060,11 +4981,14 @@ impl WorkspacePreview {
             &state.tab_log_lines
         };
         let copy_logs = shown_logs.join("\n");
+        let default_sum_h = if state.war_room { 128.0 } else { 196.0 };
+        let summary_h = state.summary_height.unwrap_or(default_sum_h).clamp(64.0, 520.0);
+        let has_summary_split = !state.live_targets.is_empty() && !state.log_maximized;
         let log_bar = h_flex()
             .flex_shrink_0()
             .px_3()
             .py_1p5()
-            .gap_2()
+            .gap_1p5()
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border.opacity(0.6))
@@ -3091,6 +5015,68 @@ impl WorkspacePreview {
                 ),
             )
             .child(div().flex_1())
+            .when(has_summary_split, |bar| {
+                bar.child(
+                    Button::new("cicd-log-taller")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("chevron-up").size(px(12.)))
+                        .tooltip("增高日志窗口")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                let cur = o
+                                    .cicd
+                                    .summary_height
+                                    .unwrap_or(default_sum_h)
+                                    .clamp(64.0, 520.0);
+                                o.cicd.summary_height = Some((cur - 64.0).max(64.0));
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("cicd-log-shorter")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("chevron-down").size(px(12.)))
+                        .tooltip("降低日志窗口")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                let cur = o
+                                    .cicd
+                                    .summary_height
+                                    .unwrap_or(default_sum_h)
+                                    .clamp(64.0, 520.0);
+                                o.cicd.summary_height = Some((cur + 64.0).min(520.0));
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+            .child(
+                Button::new("cicd-max-log")
+                    .xsmall()
+                    .ghost()
+                    .icon(
+                        shell::icon(if state.log_maximized {
+                            "minimize-2"
+                        } else {
+                            "maximize-2"
+                        })
+                        .size(px(12.)),
+                    )
+                    .tooltip(if state.log_maximized {
+                        "还原摘要与日志分栏"
+                    } else {
+                        "最大化日志窗口"
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(o) = &mut v.ops {
+                            o.cicd.log_maximized = !o.cicd.log_maximized;
+                            cx.notify();
+                        }
+                    })),
+            )
             .child(
                 Button::new("cicd-copy-log")
                     .xsmall()
@@ -3108,122 +5094,343 @@ impl WorkspacePreview {
                     .label("清空")
                     .on_click(cx.listener(|v, _, _, cx| {
                         if let Some(o) = &mut v.ops {
-                            o.cicd.live_logs.clear();
+                            if o.cicd.log_tab == LogViewTab::Summary {
+                                o.cicd.live_logs.clear();
+                            } else {
+                                o.cicd.tab_log_lines.clear();
+                            }
                             cx.notify();
                         }
                     })),
             );
 
-        let mut right_pane = shell::pane(cx).child(progress_bar);
+        let right_pane = shell::pane(cx).child(progress_bar);
 
-        if state.show_history {
-            let mut hist = v_flex()
-                .id("cicd-hist-list")
-                .max_h(px(180.))
-                .overflow_y_scroll()
-                .border_b_1()
-                .border_color(cx.theme().border);
-            for (hidx, rec) in state.runs.iter().enumerate() {
-                let rec_clone = rec.clone();
-                hist = hist.child(
-                    h_flex()
-                        .id(("cicd-hist-row", hidx))
-                        .w_full()
-                        .px_3()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .child(shell::badge(
-                            if rec.passed {
-                                "通过"
-                            } else if rec.cancelled {
-                                "中止"
-                            } else {
-                                "失败"
-                            },
-                            if rec.passed {
-                                shell::Tone::Success
-                            } else if rec.cancelled {
-                                shell::Tone::Warning
-                            } else {
-                                shell::Tone::Danger
-                            },
-                            cx,
-                        ))
-                        .child(div().text_xs().child(format!(
-                            "{} · {} · {} ({} 仓)",
-                            rec.started_at,
-                            rec.env_name,
-                            rec.mode.label(),
-                            rec.targets.len()
-                        )))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(o) = &mut v.ops {
-                                o.cicd.active_run = Some(rec_clone.clone());
-                                o.cicd.live_targets = rec_clone.targets.clone();
-                                o.cicd.live_logs = rec_clone.log_tail.clone();
-                                o.cicd.log_tab = LogViewTab::Summary;
-                                o.cicd.tab_log_lines.clear();
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-            right_pane = right_pane.child(hist);
-        }
-
-        // 逐目标精简结果摘要（含提交短号/错误信息）
-        if !state.live_targets.is_empty() {
-            let mut sum = v_flex()
-                .flex_shrink_0()
-                .px_3()
-                .py_1p5()
-                .gap_1()
-                .border_b_1()
-                .border_color(cx.theme().border.opacity(0.6));
-            for rec in &state.live_targets {
-                let short_oid = if rec.commit_oid.len() >= 8 {
-                    &rec.commit_oid[..8]
-                } else {
-                    &rec.commit_oid
-                };
-                sum = sum.child(
-                    v_flex()
-                        .gap(px(2.))
+        // 编排态显示逐目标详情列表；战情态显示 KPI 指标条与多列实时态势卡片网格。
+        let summary_panel: Option<AnyElement> = if !state.live_targets.is_empty() {
+            if state.war_room {
+                let total_cnt = state.live_targets.len();
+                let passed_cnt = state
+                    .live_targets
+                    .iter()
+                    .filter(|r| r.stage == TargetStage::Passed)
+                    .count();
+                let running_cnt = state
+                    .live_targets
+                    .iter()
+                    .filter(|r| {
+                        matches!(
+                            r.stage,
+                            TargetStage::Preflight
+                                | TargetStage::Building
+                                | TargetStage::Verifying
+                                | TargetStage::Uploading
+                                | TargetStage::Deploying
+                        )
+                    })
+                    .count();
+                let failed_cnt = state
+                    .live_targets
+                    .iter()
+                    .filter(|r| r.stage == TargetStage::Failed)
+                    .count();
+                let skipped_cnt = state
+                    .live_targets
+                    .iter()
+                    .filter(|r| r.stage == TargetStage::Skipped)
+                    .count();
+                let first_fail_jump = state
+                    .live_targets
+                    .iter()
+                    .find(|r| r.stage == TargetStage::Failed)
+                    .and_then(failed_log_tab_for);
+                let kpi_bar = h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(shell::badge(
+                        format!("总目标 {total_cnt}"),
+                        shell::Tone::Neutral,
+                        cx,
+                    ))
+                    .child(shell::badge(
+                        format!("通过 {passed_cnt}"),
+                        shell::Tone::Success,
+                        cx,
+                    ))
+                    .child(shell::badge(
+                        format!("执行中 {running_cnt}"),
+                        shell::Tone::Primary,
+                        cx,
+                    ))
+                    .child(if let Some((tab, path)) = first_fail_jump {
+                        div()
+                            .id("cicd-war-kpi-fail")
+                            .cursor_pointer()
+                            .tooltip(|w, cx| {
+                                Tooltip::new("点击定位首个失败目标日志").build(w, cx)
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if let Some(o) = &mut v.ops {
+                                    o.cicd.log_tab = tab.clone();
+                                    o.cicd.tab_log_lines =
+                                        read_log_tail_lines(Path::new(&path), 1500)
+                                            .unwrap_or_else(|e| {
+                                                vec![format!("读取日志失败 · {e}")]
+                                            });
+                                    cx.notify();
+                                }
+                            }))
+                            .child(shell::badge(
+                                format!("失败 {failed_cnt} →"),
+                                shell::Tone::Danger,
+                                cx,
+                            ))
+                            .into_any_element()
+                    } else {
+                        shell::badge(format!("失败 {failed_cnt}"), shell::Tone::Danger, cx)
+                            .into_any_element()
+                    })
+                    .child(shell::badge(
+                        format!("已跳过 {skipped_cnt}"),
+                        shell::Tone::Warning,
+                        cx,
+                    ));
+                let mut cards = h_flex().w_full().flex_wrap().gap_2().items_stretch();
+                for (sidx, rec) in state.live_targets.iter().enumerate() {
+                    let short_oid = if rec.commit_oid.len() >= 8 {
+                        &rec.commit_oid[..8]
+                    } else {
+                        &rec.commit_oid
+                    };
+                    let is_fail = rec.stage == TargetStage::Failed;
+                    let is_skip = rec.stage == TargetStage::Skipped;
+                    let jump_opt = preferred_log_tab_for(rec);
+                    let card_active = matches!(
+                        &state.log_tab,
+                        LogViewTab::TargetBuild(id)
+                            | LogViewTab::TargetUpload(id)
+                            | LogViewTab::TargetCd(id)
+                            if id == &rec.id
+                    );
+                    let card = v_flex()
+                        .id(("cicd-war-card", sidx))
+                        .flex_grow_1()
+                        .min_w(px(188.))
+                        .max_w(px(280.))
+                        .p_2()
+                        .gap_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if card_active {
+                            cx.theme().primary.opacity(0.65)
+                        } else if is_fail {
+                            cx.theme().danger.opacity(0.42)
+                        } else {
+                            cx.theme().border.opacity(0.75)
+                        })
+                        .bg(if card_active {
+                            cx.theme().primary.opacity(0.06)
+                        } else if is_fail {
+                            cx.theme().danger.opacity(0.06)
+                        } else {
+                            cx.theme().muted.opacity(0.18)
+                        })
+                        .when(jump_opt.is_some(), |c| {
+                            let jump_opt = jump_opt.clone();
+                            c.cursor_pointer()
+                                .hover(|s| s.border_color(cx.theme().primary.opacity(0.55)))
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if let (Some(o), Some((tab, path))) = (&mut v.ops, &jump_opt) {
+                                        o.cicd.log_tab = tab.clone();
+                                        o.cicd.tab_log_lines =
+                                            read_log_tail_lines(Path::new(path), 1500)
+                                                .unwrap_or_else(|e| {
+                                                    vec![format!("读取日志失败 · {e}")]
+                                                });
+                                        cx.notify();
+                                    }
+                                }))
+                        })
                         .child(
                             h_flex()
-                                .gap_2()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1p5()
                                 .items_center()
-                                .text_xs()
-                                .child(shell::badge(rec.stage.label(), stage_tone(rec.stage), cx))
+                                .child(shell::badge(
+                                    rec.stage.label(),
+                                    stage_tone(rec.stage),
+                                    cx,
+                                ))
                                 .child(
                                     div()
-                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .child(rec.label.clone()),
-                                )
-                                .when(!rec.branch.is_empty(), |r| {
-                                    r.child(
-                                        div()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .child(format!("{} {short_oid}", rec.branch)),
-                                    )
-                                }),
+                                ),
                         )
+                        .when(!rec.branch.is_empty(), |c| {
+                            c.child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(format!("{} {short_oid}", rec.branch)),
+                            )
+                        })
+                        .when_some(rec.error.as_ref(), |c, err| {
+                            c.child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(if is_fail {
+                                        cx.theme().danger
+                                    } else if is_skip {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().warning
+                                    })
+                                    .child(err.clone()),
+                            )
+                        })
+                        .when(jump_opt.is_some(), |c| {
+                            c.child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_end()
+                                    .text_size(px(10.5))
+                                    .text_color(cx.theme().primary)
+                                    .child("看日志 →"),
+                            )
+                        });
+                    cards = cards.child(card);
+                }
+                Some(
+                    v_flex()
+                        .id("cicd-war-telemetry")
+                        .w_full()
+                        .h(px(summary_h))
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .child(kpi_bar)
+                        .child(cards)
+                        .into_any_element(),
+                )
+            } else {
+                let mut sum = v_flex()
+                    .id("cicd-target-summary")
+                    .w_full()
+                    .h(px(summary_h))
+                    .flex_shrink_0()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_1p5()
+                    .gap_1p5();
+                for (sidx, rec) in state.live_targets.iter().enumerate() {
+                    let short_oid = if rec.commit_oid.len() >= 8 {
+                        &rec.commit_oid[..8]
+                    } else {
+                        &rec.commit_oid
+                    };
+                    let is_fail = rec.stage == TargetStage::Failed;
+                    let is_skip = rec.stage == TargetStage::Skipped;
+                    let fail_tab = is_fail.then(|| failed_log_tab_for(rec)).flatten();
+                    let header = h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .text_xs()
+                        .child(div().flex_shrink_0().child(shell::badge(
+                            rec.stage.label(),
+                            stage_tone(rec.stage),
+                            cx,
+                        )))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(rec.label.clone()),
+                        )
+                        .when(!rec.branch.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(format!("{} {short_oid}", rec.branch)),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .when_some(fail_tab, |r, (tab, path)| {
+                            r.child(
+                                Button::new(("cicd-sum-log", sidx))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("查看日志")
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if let Some(o) = &mut v.ops {
+                                            o.cicd.log_tab = tab.clone();
+                                            o.cicd.tab_log_lines =
+                                                read_log_tail_lines(Path::new(&path), 1500)
+                                                    .unwrap_or_else(|e| {
+                                                        vec![format!("读取日志失败 · {e}")]
+                                                    });
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        });
+                    let card = v_flex()
+                        .w_full()
+                        .gap(px(3.))
+                        .when(is_fail, |c| {
+                            c.rounded_md()
+                                .border_1()
+                                .border_color(cx.theme().danger.opacity(0.35))
+                                .bg(cx.theme().danger.opacity(0.06))
+                                .px_2p5()
+                                .py_1p5()
+                        })
+                        .child(header)
                         .when_some(rec.error.as_ref(), |v, err| {
                             v.child(
                                 div()
+                                    .w_full()
                                     .text_xs()
-                                    .text_color(cx.theme().danger)
+                                    .line_height(px(17.))
+                                    .whitespace_normal()
+                                    .text_color(if is_fail {
+                                        cx.theme().danger
+                                    } else if is_skip {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().warning
+                                    })
                                     .child(err.clone()),
                             )
-                        }),
-                );
+                        });
+                    sum = sum.child(card);
+                }
+                Some(sum.into_any_element())
             }
-            right_pane = right_pane.child(sum);
-        }
+        } else {
+            None
+        };
 
         let mut log_tabs = h_flex()
             .id("cicd-log-tabs")
@@ -3250,16 +5457,26 @@ impl WorkspacePreview {
                     })),
             );
         for (tidx, rec) in state.live_targets.iter().enumerate() {
+            let failed_tab_key = (rec.stage == TargetStage::Failed)
+                .then(|| failed_log_tab_for(rec).map(|(k, _)| k))
+                .flatten();
             if let Some(path) = rec.build_log_path.clone() {
                 let tab_key = LogViewTab::TargetBuild(rec.id.clone());
                 let active = state.log_tab == tab_key;
+                let tab_failed = failed_tab_key.as_ref() == Some(&tab_key);
                 let tlabel = rec.label.clone();
                 log_tabs = log_tabs.child(
                     Button::new(("cicd-log-tab-b", tidx))
                         .xsmall()
-                        .when(active, |b| b.primary())
+                        .when(active && tab_failed, |b| b.danger())
+                        .when(active && !tab_failed, |b| b.primary())
                         .when(!active, |b| b.ghost())
-                        .label(format!("{tlabel}·构建"))
+                        .when(tab_failed && !active, |b| b.outline())
+                        .label(if tab_failed {
+                            format!("● {tlabel}·构建")
+                        } else {
+                            format!("{tlabel}·构建")
+                        })
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(o) = &mut v.ops {
                                 o.cicd.log_tab = tab_key.clone();
@@ -3273,13 +5490,20 @@ impl WorkspacePreview {
             if let Some(path) = rec.upload_log_path.clone() {
                 let tab_key = LogViewTab::TargetUpload(rec.id.clone());
                 let active = state.log_tab == tab_key;
+                let tab_failed = failed_tab_key.as_ref() == Some(&tab_key);
                 let tlabel = rec.label.clone();
                 log_tabs = log_tabs.child(
                     Button::new(("cicd-log-tab-u", tidx))
                         .xsmall()
-                        .when(active, |b| b.primary())
+                        .when(active && tab_failed, |b| b.danger())
+                        .when(active && !tab_failed, |b| b.primary())
                         .when(!active, |b| b.ghost())
-                        .label(format!("{tlabel}·上传"))
+                        .when(tab_failed && !active, |b| b.outline())
+                        .label(if tab_failed {
+                            format!("● {tlabel}·上传")
+                        } else {
+                            format!("{tlabel}·上传")
+                        })
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(o) = &mut v.ops {
                                 o.cicd.log_tab = tab_key.clone();
@@ -3293,13 +5517,20 @@ impl WorkspacePreview {
             if let Some(path) = rec.cd_log_path.clone() {
                 let tab_key = LogViewTab::TargetCd(rec.id.clone());
                 let active = state.log_tab == tab_key;
+                let tab_failed = failed_tab_key.as_ref() == Some(&tab_key);
                 let tlabel = rec.label.clone();
                 log_tabs = log_tabs.child(
                     Button::new(("cicd-log-tab-c", tidx))
                         .xsmall()
-                        .when(active, |b| b.primary())
+                        .when(active && tab_failed, |b| b.danger())
+                        .when(active && !tab_failed, |b| b.primary())
                         .when(!active, |b| b.ghost())
-                        .label(format!("{tlabel}·CD"))
+                        .when(tab_failed && !active, |b| b.outline())
+                        .label(if tab_failed {
+                            format!("● {tlabel}·CD")
+                        } else {
+                            format!("{tlabel}·CD")
+                        })
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(o) = &mut v.ops {
                                 o.cicd.log_tab = tab_key.clone();
@@ -3338,44 +5569,140 @@ impl WorkspacePreview {
                 log_el = log_el.child(div().whitespace_normal().child(line.clone()));
             }
         }
-        right_pane = right_pane.child(log_bar).child(log_tabs).child(log_el);
+        let log_tab_hash = {
+            let mut h = DefaultHasher::new();
+            match &state.log_tab {
+                LogViewTab::Summary => 0u8.hash(&mut h),
+                LogViewTab::TargetBuild(id) => {
+                    1u8.hash(&mut h);
+                    id.hash(&mut h);
+                }
+                LogViewTab::TargetUpload(id) => {
+                    2u8.hash(&mut h);
+                    id.hash(&mut h);
+                }
+                LogViewTab::TargetCd(id) => {
+                    3u8.hash(&mut h);
+                    id.hash(&mut h);
+                }
+            }
+            h.finish()
+        };
+        let log_section = v_flex()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .child(log_bar)
+            .child(log_tabs)
+            .child(shell::enter_fade(
+                ("cicd-log-stage", log_tab_hash),
+                v_flex().flex_1().min_h_0().w_full().child(log_el),
+            ));
+        let dragging_vsplit = state.dragging_log_split.is_some();
+        let right_pane = if let Some(sum_el) = summary_panel
+            && !state.log_maximized
+        {
+            let resize_handle = div()
+                .id("cicd-log-vresize")
+                .w_full()
+                .h(px(9.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_row_resize()
+                .border_t_1()
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .bg(cx.theme().muted.opacity(0.22))
+                .hover(|s| s.bg(cx.theme().primary.opacity(0.10)))
+                .tooltip(|w, cx| {
+                    Tooltip::new("上下拖拽调节日志窗口高度 · 双击还原默认高度").build(w, cx)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(o) = &mut v.ops {
+                            o.cicd.dragging_log_split = Some((ev.position.y.as_f32(), summary_h));
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_click(cx.listener(|v, ev: &ClickEvent, _, cx| {
+                    if ev.click_count() >= 2
+                        && let Some(o) = &mut v.ops
+                    {
+                        o.cicd.summary_height = None;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(40.))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(if dragging_vsplit {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        }),
+                );
+            right_pane
+                .child(sum_el)
+                .child(resize_handle)
+                .child(log_section)
+        } else {
+            right_pane.child(log_section)
+        };
 
-        let group = h_resizable("ops-cicd-columns")
-            .with_state(&state.panes)
+        let target_left_w = if state.war_room { 232.0 } else { 580.0 };
+        let left_w = shell::spring_f32("cicd-left-w", target_left_w, 260, 0.90, 0.5, window, cx);
+        let group = h_flex()
+            .w_full()
+            .h_full()
+            .min_h_0()
             .child(
-                resizable_panel()
-                    .size_range(px(420.)..Pixels::MAX)
-                    .child(left_pane),
-            )
-            .child(
-                resizable_panel()
-                    .size(px(420.))
+                left_pane
+                    .w(px(left_w))
                     .flex_grow_0()
-                    .size_range(px(280.)..px(700.))
-                    .child(right_pane),
-            );
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(cx.theme().border),
+            )
+            .child(right_pane.flex_1().min_w_0());
 
-        // 当前环境部署目标信息条（一眼看清部署到哪台服务器、用户、目录与执行脚本）
+        // 当前环境部署目标信息条（紧凑元数据条，点击打开右侧详情抽屉）
         let server_banner = {
             let mut bar = h_flex()
                 .flex_shrink_0()
                 .w_full()
+                .h(px(28.))
                 .px_3()
-                .py_1p5()
                 .gap_2()
-                .flex_wrap()
+                .overflow_hidden()
                 .items_center()
                 .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().muted.opacity(0.28));
+                .border_color(cx.theme().border.opacity(0.65))
+                .bg(cx.theme().muted.opacity(0.14));
             if let Some(pv) = state.current_env_preview() {
                 let s = &pv.server;
                 let use_local = pv.from_conf_fallback
                     && env
                         .and_then(|e| e.deploy_script.as_deref())
                         .is_some_and(|x| !x.trim().is_empty());
+                let mut paths_parts = vec![format!("上传 {}", s.remote_upload_dir)];
+                if !s.remote_app_dir.trim().is_empty() {
+                    paths_parts.push(format!("目录 {}", s.remote_app_dir.trim()));
+                }
+                if !s.remote_script.trim().is_empty() {
+                    paths_parts.push(format!("脚本 {}", s.remote_script.trim()));
+                }
+                let paths_summary = paths_parts.join("  ·  ");
+                let paths_tip = paths_parts.join("\n");
                 bar = bar
-                    .child(shell::badge(
+                    .child(div().flex_shrink_0().child(shell::badge(
                         if pv.from_conf_fallback {
                             "已从 .conf 识别"
                         } else {
@@ -3387,18 +5714,23 @@ impl WorkspacePreview {
                             shell::Tone::Primary
                         },
                         cx,
-                    ))
+                    )))
                     .when(use_local, |b| {
-                        b.child(shell::badge("当前走本地脚本", shell::Tone::Neutral, cx))
+                        b.child(div().flex_shrink_0().child(shell::badge(
+                            "当前走本地脚本",
+                            shell::Tone::Neutral,
+                            cx,
+                        )))
                     })
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_family(cx.theme().mono_font_family.clone())
                             .child(format!("{}@{}:{}", s.user.trim(), s.host.trim(), s.port)),
                     )
-                    .child(shell::badge(
+                    .child(div().flex_shrink_0().child(shell::badge(
                         format!(
                             "{}{}",
                             s.auth_mode.label(),
@@ -3406,111 +5738,140 @@ impl WorkspacePreview {
                         ),
                         shell::Tone::Neutral,
                         cx,
-                    ))
+                    )))
                     .child(
                         div()
+                            .id("cicd-banner-paths")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .font_family(cx.theme().mono_font_family.clone())
-                            .child(format!("上传: {}", s.remote_upload_dir)),
-                    )
-                    .when(!s.remote_app_dir.trim().is_empty(), |b| {
-                        b.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .child(format!("目录: {}", s.remote_app_dir)),
-                        )
-                    })
-                    .when(!s.remote_script.trim().is_empty(), |b| {
-                        b.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .child(format!("远端脚本: {}", s.remote_script)),
-                        )
-                    })
-                    .when(pv.conf_exists, |b| {
-                        b.child(shell::badge(
-                            if pv.conf_is_0600 { "0600" } else { "非 0600" },
-                            if pv.conf_is_0600 {
-                                shell::Tone::Success
-                            } else {
-                                shell::Tone::Danger
-                            },
-                            cx,
-                        ))
-                    })
-                    .when(pv.has_ssh_password, |b| {
-                        b.child(shell::badge("SSH 密码已配", shell::Tone::Success, cx))
-                    })
-                    .child(div().flex_1())
-                    .when_some(
-                        env.and_then(|e| e.deploy_script.clone())
-                            .filter(|s| !s.trim().is_empty()),
-                        |b, ls| {
-                            b.child(
-                                Button::new("cicd-banner-view-local")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("查看本地脚本")
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.open_bash_script_editor(PathBuf::from(&ls), w, cx);
-                                    })),
-                            )
-                        },
+                            .tooltip(move |w, cx| Tooltip::new(paths_tip.clone()).build(w, cx))
+                            .child(paths_summary),
                     )
                     .child(
-                        Button::new("cicd-banner-edit-srv")
-                            .xsmall()
-                            .outline()
-                            .label("编辑服务器")
-                            .disabled(busy)
-                            .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .items_center()
+                            .when(pv.conf_exists, |b| {
+                                b.child(shell::badge(
+                                    if pv.conf_is_0600 { "0600" } else { "非 0600" },
+                                    if pv.conf_is_0600 {
+                                        shell::Tone::Success
+                                    } else {
+                                        shell::Tone::Danger
+                                    },
+                                    cx,
+                                ))
+                            })
+                            .when(pv.has_ssh_password, |b| {
+                                b.child(shell::badge("SSH 密码已配", shell::Tone::Success, cx))
+                            })
+                            .when_some(
+                                env.and_then(|e| e.deploy_script.clone())
+                                    .filter(|s| !s.trim().is_empty()),
+                                |b, ls| {
+                                    b.child(
+                                        Button::new("cicd-banner-view-local")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("本地脚本")
+                                            .tooltip("查看本地发布脚本")
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                v.open_bash_script_editor(
+                                                    PathBuf::from(&ls),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                },
+                            )
+                            .child(
+                                Button::new("cicd-banner-detail")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("详情")
+                                    .tooltip("打开右侧服务器详情抽屉")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(WorkspaceEvent::OpenRightDrawer(
+                                            spatial::DrawerKind::CicdServer,
+                                        ));
+                                    })),
+                            )
+                            .child(
+                                Button::new("cicd-banner-edit-srv")
+                                    .xsmall()
+                                    .outline()
+                                    .label("编辑服务器")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
+                            ),
                     );
             } else if let Some(ls) = env
                 .and_then(|e| e.deploy_script.clone())
                 .filter(|s| !s.trim().is_empty())
             {
+                let ls_tip = ls.clone();
                 bar = bar
-                    .child(shell::badge("本地发布脚本", shell::Tone::Neutral, cx))
+                    .child(div().flex_shrink_0().child(shell::badge(
+                        "本地发布脚本",
+                        shell::Tone::Neutral,
+                        cx,
+                    )))
                     .child(
                         div()
+                            .id("cicd-banner-local-path")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .truncate()
+                            .tooltip(move |w, cx| Tooltip::new(ls_tip.clone()).build(w, cx))
                             .child(ls.clone()),
                     )
-                    .child(div().flex_1())
                     .child(
-                        Button::new("cicd-banner-view-ls2")
-                            .xsmall()
-                            .ghost()
-                            .label("查看脚本")
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.open_bash_script_editor(PathBuf::from(&ls), w, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("cicd-banner-cfg-srv")
-                            .xsmall()
-                            .outline()
-                            .label("配置服务器")
-                            .disabled(busy)
-                            .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("cicd-banner-view-ls2")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("查看脚本")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_bash_script_editor(PathBuf::from(&ls), w, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("cicd-banner-cfg-srv")
+                                    .xsmall()
+                                    .outline()
+                                    .label("配置服务器")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
+                            ),
                     );
             } else {
                 bar = bar
-                    .child(shell::badge("未配置部署目标", shell::Tone::Warning, cx))
+                    .child(div().flex_shrink_0().child(shell::badge(
+                        "未配置部署目标",
+                        shell::Tone::Warning,
+                        cx,
+                    )))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child("当前环境尚未配置服务器 SSH、上传目录或发布脚本"),
                     )
-                    .child(div().flex_1())
                     .child(
                         Button::new("cicd-banner-setup-srv")
                             .xsmall()
@@ -3523,13 +5884,17 @@ impl WorkspacePreview {
             bar
         };
 
+        let stage_key = ((state.tab as u64) << 16) | state.active_env as u64;
         shell::panel(cx)
             .flex_1()
             .w_full()
             .child(top_bar)
             .child(action_bar)
             .child(server_banner)
-            .child(div().flex_1().min_h_0().w_full().child(group))
+            .child(shell::enter_fade(
+                ("cicd-stage", stage_key),
+                div().flex_1().min_h_0().w_full().child(group),
+            ))
             .into_any_element()
     }
 }
@@ -3537,4 +5902,58 @@ impl WorkspacePreview {
 /// 辅助读取 `Cell<bool>`，保持弹窗闭包简明。
 fn req_s_val(cell: &std::rc::Rc<std::cell::Cell<bool>>) -> bool {
     cell.get()
+}
+
+/// 按目标失败阶段选择对应的日志标签与日志文件路径。
+fn failed_log_tab_for(rec: &TargetRunRecord) -> Option<(LogViewTab, String)> {
+    if rec.cd_exit_code.is_some_and(|c| c != 0)
+        && let Some(path) = rec.cd_log_path.clone()
+    {
+        return Some((LogViewTab::TargetCd(rec.id.clone()), path));
+    }
+    if let Some(path) = rec.upload_log_path.clone()
+        && rec.cd_log_path.is_none()
+    {
+        return Some((LogViewTab::TargetUpload(rec.id.clone()), path));
+    }
+    if let Some(path) = rec.cd_log_path.clone()
+        && rec
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("CD") || e.contains("部署") || e.contains("健康检查"))
+    {
+        return Some((LogViewTab::TargetCd(rec.id.clone()), path));
+    }
+    rec.build_log_path
+        .clone()
+        .map(|path| (LogViewTab::TargetBuild(rec.id.clone()), path))
+}
+
+/// 为战情态目标跳转选取最相关的日志标签与路径（失败优先失败阶段，否则 CD → 上传 → 构建）。
+fn preferred_log_tab_for(rec: &TargetRunRecord) -> Option<(LogViewTab, String)> {
+    if rec.stage == TargetStage::Failed
+        && let Some(tab) = failed_log_tab_for(rec)
+    {
+        return Some(tab);
+    }
+    if let Some(path) = rec.cd_log_path.clone() {
+        return Some((LogViewTab::TargetCd(rec.id.clone()), path));
+    }
+    if let Some(path) = rec.upload_log_path.clone() {
+        return Some((LogViewTab::TargetUpload(rec.id.clone()), path));
+    }
+    rec.build_log_path
+        .clone()
+        .map(|path| (LogViewTab::TargetBuild(rec.id.clone()), path))
+}
+
+/// 按 Unicode 字符数温和截断长按钮标签，避免撑爆目标矩阵行宽。
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }

@@ -556,6 +556,9 @@ pub struct Intent {
     pub commit: Option<Oid>,
 }
 
+/// 存在未提交修改时阻断切分支、拉取或变基等操作的原因文案（供应用层与桌面端精确识别）。
+pub const DIRTY_WORKTREE_REASON: &str = "暂存区或工作区有修改，请先核对并保护";
+
 /// 限定已知引用与已核对快照。未合并索引和占用不能被人工批准放宽。
 pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
     use GitAction::*;
@@ -589,7 +592,7 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
                 | PopStash
         )
     {
-        block("暂存区或工作区有修改，请先核对并保护");
+        block(DIRTY_WORKTREE_REASON);
     }
     if matches!(
         action,

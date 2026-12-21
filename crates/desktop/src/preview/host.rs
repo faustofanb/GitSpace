@@ -9,8 +9,8 @@ use std::sync::{
 };
 use gpui_kit::component::{
     TitleBar,
-    animation::ease_out_cubic,
     command::{Command, CommandItem, CommandState},
+    hover_card::HoverCard,
     menu::{ContextMenuExt, PopupMenuItem},
     spinner::Spinner,
     tooltip::Tooltip,
@@ -85,6 +85,12 @@ pub(crate) struct AppShell {
     pending_window_saves: BTreeSet<WorkspaceKey>,
     tabs_seq: Arc<AtomicU64>,
     tabs_lock: Arc<Mutex<()>>,
+    command_center: Option<spatial::CommandCenter>,
+    command_center_open: bool,
+    right_drawer: Option<spatial::DrawerKind>,
+    right_drawer_open: bool,
+    prev_tab_idx: Option<usize>,
+    ws_slide_dir: i8,
     ticket: u64,
 }
 
@@ -92,6 +98,10 @@ impl AppShell {
     /// 启动窗口时仅读取全局登记索引和标签顺序，仅对最后活动标签执行按需核验与恢复。
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         WorkspacePreview::reapply_persisted_appearance(Some(window), cx);
+        // `gpui_kit::open_window` 在本闭包返回后才挂载 `base::Root`，延迟一帧再次同步透明根背景。
+        window.defer(cx, |w, cx| {
+            WorkspacePreview::reapply_persisted_appearance(Some(w), cx);
+        });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut shell = Self {
@@ -110,6 +120,12 @@ impl AppShell {
             pending_window_saves: BTreeSet::new(),
             tabs_seq: Arc::new(AtomicU64::new(0)),
             tabs_lock: Arc::new(Mutex::new(())),
+            command_center: None,
+            command_center_open: false,
+            right_drawer: None,
+            right_drawer_open: false,
+            prev_tab_idx: None,
+            ws_slide_dir: 0,
             ticket: 0,
         };
         let owner = cx.weak_entity();
@@ -289,7 +305,7 @@ impl AppShell {
                     this.close_onboarding(window, cx);
                 }
                 WorkspaceEvent::UiStateChanged(key, state) => {
-                    this.save_workspace_ui_state(*key, state.clone(), cx);
+                    this.save_workspace_ui_state(*key, (**state).clone(), cx);
                 }
                 WorkspaceEvent::DraftSavedForClose {
                     workspace,
@@ -298,6 +314,15 @@ impl AppShell {
                     this.handle_draft_saved(*workspace, *close_window, window, cx);
                 }
                 WorkspaceEvent::ChromeChanged => {
+                    cx.notify();
+                }
+                WorkspaceEvent::OpenRightDrawer(kind) => {
+                    if this.right_drawer_open && this.right_drawer == Some(*kind) {
+                        this.right_drawer_open = false;
+                    } else {
+                        this.right_drawer = Some(*kind);
+                        this.right_drawer_open = true;
+                    }
                     cx.notify();
                 }
             },
@@ -360,6 +385,19 @@ impl AppShell {
         } else if let Some(tab) = self.tabs.iter_mut().find(|t| t.entry.key == key) {
             tab.entry = profile.workspace.clone();
         }
+        let next_pos = self.tabs.iter().position(|t| t.entry.key == key);
+        if let (Some(prev), Some(next)) = (self.prev_tab_idx, next_pos) {
+            self.ws_slide_dir = if next > prev {
+                1
+            } else if next < prev {
+                -1
+            } else {
+                0
+            };
+        } else {
+            self.ws_slide_dir = 0;
+        }
+        self.prev_tab_idx = next_pos;
         self.active = Some(ActiveTab::Workspace(key));
         self.sync_window_title(window);
         self.persist_tabs(cx);
@@ -409,6 +447,19 @@ impl AppShell {
         if let Some((entity, _, _)) = &self.onboarding {
             entity.update(cx, |v, cx| v.set_tab_active(false, window, cx));
         }
+        let next_pos = self.tabs.iter().position(|t| t.entry.key == key);
+        if let (Some(prev), Some(next)) = (self.prev_tab_idx, next_pos) {
+            self.ws_slide_dir = if next > prev {
+                1
+            } else if next < prev {
+                -1
+            } else {
+                0
+            };
+        } else {
+            self.ws_slide_dir = 0;
+        }
+        self.prev_tab_idx = next_pos;
         self.active = Some(ActiveTab::Workspace(key));
         self.sync_window_title(window);
         if let Some(pos) = self.tabs.iter().position(|t| t.entry.key == key)
@@ -921,8 +972,362 @@ impl AppShell {
         }
     }
 
+    /// `Cmd+K` / `Cmd+T` 打开 Raycast 风格全局悬浮命令中心。
+    pub(super) fn open_command_center(
+        &mut self,
+        workspace_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let center = spatial::CommandCenter::new(workspace_first, window, cx);
+        center.focus(window, cx);
+        self.command_center = Some(center);
+        self.command_center_open = true;
+        cx.notify();
+    }
+
+    /// 关闭全局悬浮命令中心（保留实例至 `Presence` 退场动画结束）。
+    pub(super) fn close_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.command_center_open = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// 输入过滤词变更时将命令中心选中项重置至首项。
+    pub(super) fn reset_command_center_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.command_center {
+            c.selected = 0;
+            cx.notify();
+        }
+    }
+
+    /// 鼠标悬停同步命令中心高亮行。
+    pub(super) fn hover_command_center_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.command_center
+            && c.selected != idx
+        {
+            c.selected = idx;
+            cx.notify();
+        }
+    }
+
+    /// 键盘上下键移动命令中心高亮行。
+    pub(super) fn step_command_center(
+        &mut self,
+        delta: isize,
+        total: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if total == 0 {
+            return;
+        }
+        if let Some(c) = &mut self.command_center {
+            let next = (c.selected as isize + delta).rem_euclid(total as isize) as usize;
+            c.selected = next;
+            cx.notify();
+        }
+    }
+
+    /// 汇总全局与当前工作区可用命令条目（支持 `⌘T` 工作区优先排序）。
+    fn collect_command_entries(&self, workspace_first: bool, cx: &App) -> Vec<spatial::CommandEntry> {
+        let mut ws_items = Vec::new();
+        for ws in &self.catalog.workspaces {
+            let opened = self.tabs.iter().any(|t| t.entry.key == ws.key);
+            let name = short_name(&ws.root.path);
+            let path = ws.root.path.display().to_string();
+            ws_items.push(spatial::CommandEntry {
+                group: "工作区切换",
+                label: if opened {
+                    format!("{name} · 已打开")
+                } else {
+                    name.clone()
+                },
+                subtitle: path.clone(),
+                icon: if opened { "layers" } else { "folder-git-2" },
+                shortcut: "",
+                keywords: format!("workspace switch {name} {path}"),
+                action: spatial::CommandAction::SwitchWorkspace(ws.key),
+            });
+        }
+        ws_items.push(spatial::CommandEntry {
+            group: "工作区切换",
+            label: "打开或登记目录…".into(),
+            subtitle: "扫描客户目录并登记仓库".into(),
+            icon: "folder-plus",
+            shortcut: "⌘O",
+            keywords: "open register new workspace add".into(),
+            action: spatial::CommandAction::ChooseWorkspaceDir,
+        });
+        ws_items.push(spatial::CommandEntry {
+            group: "工作区切换",
+            label: "重新加载工作区列表".into(),
+            subtitle: "刷新本地工作区索引".into(),
+            icon: "refresh-cw",
+            shortcut: "",
+            keywords: "reload refresh catalog".into(),
+            action: spatial::CommandAction::ReloadCatalog,
+        });
+
+        let mut space_items = Vec::new();
+        if let Some(entity) = self.active_entity() {
+            for (label, subtitle, icon, shortcut, kw, action) in [
+                (
+                    "多仓空间总览",
+                    "Bento 卡片墙聚合全部仓库状态",
+                    "layout-grid",
+                    "⌘0",
+                    "overview bento space dashboard",
+                    spatial::CommandAction::OpenView(PrimaryView::Overview),
+                ),
+                (
+                    "需求工作流",
+                    "跨仓需求立项、分工与验收",
+                    "list-checks",
+                    "",
+                    "work requirement board",
+                    spatial::CommandAction::OpenView(PrimaryView::Work),
+                ),
+                (
+                    "Git 客户端",
+                    "提交历史、工作区变更与差异审阅",
+                    "git-branch",
+                    "",
+                    "git history diff changes",
+                    spatial::CommandAction::OpenView(PrimaryView::Git),
+                ),
+                (
+                    "运维工作台",
+                    "仓库命令、需求任务与服务终端",
+                    "server",
+                    "",
+                    "ops services terminal command",
+                    spatial::CommandAction::OpenView(PrimaryView::Ops),
+                ),
+                (
+                    "CI/CD 流水线",
+                    "本地构建、制品校验与发布部署",
+                    "rocket",
+                    "",
+                    "cicd deploy build pipeline",
+                    spatial::CommandAction::OpenCicd(None),
+                ),
+                (
+                    "文档库",
+                    "知识与规范文档编辑检索",
+                    "book-open",
+                    "",
+                    "docs documents markdown knowledge",
+                    spatial::CommandAction::OpenView(PrimaryView::Documents),
+                ),
+                (
+                    "MCP 授权",
+                    "外部 AI 连接授权与审计审批",
+                    "plug",
+                    "",
+                    "mcp approval ai audit",
+                    spatial::CommandAction::OpenView(PrimaryView::Mcp),
+                ),
+                (
+                    "设置",
+                    "外观、毛玻璃、字体、策略与快捷键",
+                    "settings",
+                    "⌘,",
+                    "settings preferences theme font vibrancy",
+                    spatial::CommandAction::OpenView(PrimaryView::Settings),
+                ),
+            ] {
+                space_items.push(spatial::CommandEntry {
+                    group: "空间与一级视图",
+                    label: label.into(),
+                    subtitle: subtitle.into(),
+                    icon,
+                    shortcut,
+                    keywords: kw.into(),
+                    action,
+                });
+            }
+            entity.read(cx).append_workspace_commands(&mut space_items);
+        }
+
+        let quick_items = vec![
+            spatial::CommandEntry {
+                group: "快捷操作",
+                label: "打开空间活动中心".into(),
+                subtitle: "查看 CI/CD 进度、后台会话、待审批与最近提示".into(),
+                icon: "activity",
+                shortcut: "",
+                keywords: "activity island sheet notifications".into(),
+                action: spatial::CommandAction::OpenActivitySheet,
+            },
+            spatial::CommandEntry {
+                group: "快捷操作",
+                label: "切换浅色 / 深色主题".into(),
+                subtitle: "立即应用至所有工作区".into(),
+                icon: if cx.theme().is_dark() { "sun" } else { "moon" },
+                shortcut: "⌘⇧L",
+                keywords: "theme light dark appearance".into(),
+                action: spatial::CommandAction::ToggleTheme,
+            },
+            spatial::CommandEntry {
+                group: "快捷操作",
+                label: if shell::window_vibrancy() {
+                    "关闭窗口毛玻璃材质".into()
+                } else {
+                    "开启窗口毛玻璃材质".into()
+                },
+                subtitle: "即时切换半透明壳层景深效果".into(),
+                icon: "sparkles",
+                shortcut: "",
+                keywords: "vibrancy blur glass translucent material".into(),
+                action: spatial::CommandAction::ToggleVibrancy,
+            },
+            spatial::CommandEntry {
+                group: "快捷操作",
+                label: "收起或展开侧边栏".into(),
+                subtitle: "Git 引用树 / CI/CD 编排态与战情态".into(),
+                icon: "panel-left",
+                shortcut: "⌘B",
+                keywords: "sidebar refs collapse war room".into(),
+                action: spatial::CommandAction::ToggleSidebar,
+            },
+            spatial::CommandEntry {
+                group: "快捷操作",
+                label: "Git 命令面板".into(),
+                subtitle: "检索当前仓库全部 Git 操作".into(),
+                icon: "command",
+                shortcut: "⌘⇧K",
+                keywords: "git palette commands".into(),
+                action: spatial::CommandAction::OpenGitPalette(false),
+            },
+            spatial::CommandEntry {
+                group: "快捷操作",
+                label: "Git 文件定位".into(),
+                subtitle: "快速跳转当前变更或仓内文件".into(),
+                icon: "search",
+                shortcut: "⌘P",
+                keywords: "git files find".into(),
+                action: spatial::CommandAction::OpenGitPalette(true),
+            },
+            spatial::CommandEntry {
+                group: "快捷操作",
+                label: "Git 获取 (Fetch)".into(),
+                subtitle: "同步当前仓库远端引用状态".into(),
+                icon: "refresh-cw",
+                shortcut: "",
+                keywords: "git fetch remote".into(),
+                action: spatial::CommandAction::TriggerGitAction(false),
+            },
+            spatial::CommandEntry {
+                group: "快捷操作",
+                label: "Git 拉取 (Pull)".into(),
+                subtitle: "拉取当前仓库上游更新".into(),
+                icon: "arrow-down-to-line",
+                shortcut: "",
+                keywords: "git pull update".into(),
+                action: spatial::CommandAction::TriggerGitAction(true),
+            },
+        ];
+
+        let mut all = Vec::new();
+        if workspace_first {
+            all.extend(ws_items);
+            all.extend(space_items);
+            all.extend(quick_items);
+        } else {
+            all.extend(space_items);
+            all.extend(quick_items);
+            all.extend(ws_items);
+        }
+        all
+    }
+
+    /// 执行悬浮命令中心选中的动作并自动收起浮层。
+    pub(super) fn execute_command_action(
+        &mut self,
+        action: spatial::CommandAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_command_center(window, cx);
+        match action {
+            spatial::CommandAction::SwitchWorkspace(key) => {
+                self.activate_workspace(key, window, cx);
+            }
+            spatial::CommandAction::ChooseWorkspaceDir => self.choose_root(window, cx),
+            spatial::CommandAction::ReloadCatalog => self.reload_catalog(window, cx),
+            spatial::CommandAction::OpenView(view) => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.navigate_view(view.index(), window, cx));
+                }
+            }
+            spatial::CommandAction::OpenCicd(env_idx) => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.open_cicd_env(env_idx, window, cx));
+                }
+            }
+            spatial::CommandAction::OpenRepoGit(co) => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| {
+                        let q = v.query_for_checkout(co);
+                        v.open_git(q, window, cx);
+                    });
+                }
+            }
+            spatial::CommandAction::OpenRepoOps { rel, cwd } => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.open_ops_for_checkout(rel, cwd, window, cx));
+                }
+            }
+            spatial::CommandAction::TriggerGitAction(is_pull) => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| {
+                        let act = if is_pull {
+                            gitspace_domain::history::GitAction::Pull
+                        } else {
+                            gitspace_domain::history::GitAction::Fetch
+                        };
+                        v.choose_action(act, None, None, window, cx);
+                    });
+                }
+            }
+            spatial::CommandAction::OpenGitPalette(files) => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.trigger_git_palette(files, window, cx));
+                }
+            }
+            spatial::CommandAction::ToggleTheme => WorkspacePreview::theme(window, cx),
+            spatial::CommandAction::ToggleVibrancy => {
+                if let Ok(db) = &self.registry {
+                    let mut cfg = db.load_appearance().unwrap_or_default();
+                    cfg.window_vibrancy = !cfg.window_vibrancy;
+                    let _ = db.save_appearance(&cfg);
+                    WorkspacePreview::apply_appearance(&cfg, Some(window), cx);
+                }
+            }
+            spatial::CommandAction::ToggleSidebar => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.toggle_sidebar(window, cx));
+                }
+            }
+            spatial::CommandAction::OpenActivitySheet => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.open_activity_sheet(window, cx));
+                }
+            }
+        }
+    }
+
     /// `Cmd+T` 打开快速切换/新建工作区标签面板。
     fn open_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_command_center(true, window, cx);
+    }
+
+    /// 备用旧版弹窗切换器保留用于兼容编译检查（不再由快捷键默认触发）。
+    #[allow(dead_code)]
+    fn open_legacy_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
@@ -995,8 +1400,8 @@ impl AppShell {
         });
     }
 
-    /// 渲染统一顶栏：窗口控制区预留 + 工作区标签页 + 新建 `+` 菜单 + 拖拽空白 + 右侧工具按钮。
-    fn header(&self, window: &Window, cx: &Context<Self>) -> TitleBar {
+    /// 渲染统一顶栏：窗口控制区预留 + 工作区标签页 + 新建 `+` 菜单 + 灵动状态胶囊 + 右侧工具按钮。
+    fn header(&self, window: &mut Window, cx: &mut Context<Self>) -> TitleBar {
         let dark = cx.theme().is_dark();
         let owner = cx.weak_entity();
         let active_entity = self.active_entity();
@@ -1005,10 +1410,14 @@ impl AppShell {
         let has_details = active_entity.is_some_and(|e| e.read(cx).has_details_panel());
         let docked = active_entity.is_some_and(|e| e.read(cx).docked(window));
         let approvals = active_entity.map_or(0, |e| e.read(cx).pending_approvals_count());
+        let island_snap = active_entity
+            .map(|e| e.read(cx).island_snapshot(cx))
+            .unwrap_or_default();
 
         let mut tab_row = h_flex()
-            .id("workspace-tabs")
+            .id("ws-tabs-scroll")
             .min_w_0()
+            .flex_shrink_1()
             .h_full()
             .items_end()
             .gap(px(2.))
@@ -1089,7 +1498,7 @@ impl AppShell {
                                 .with_animation(
                                     ("ws-tab-top", i),
                                     Animation::new(Duration::from_millis(140))
-                                        .with_easing(ease_out_cubic),
+                                        .with_easing(gpui_kit::component::animation::ease_out_cubic),
                                     |el, t| el.opacity(t),
                                 ),
                         )
@@ -1141,7 +1550,7 @@ impl AppShell {
                     menu = menu
                         .item(
                             PopupMenuItem::new("切换至此工作区")
-                                .icon(shell::icon("layers"))
+                                .icon(shell::menu_icon("layers"))
                                 .on_click(move |_, w, cx| {
                                     let _ = o1.update(cx, |this, cx| {
                                         this.activate_workspace(key, w, cx);
@@ -1150,7 +1559,7 @@ impl AppShell {
                         )
                         .item(
                             PopupMenuItem::new("重新核对目录与登记")
-                                .icon(shell::icon("refresh-cw"))
+                                .icon(shell::menu_icon("refresh-cw"))
                                 .on_click(move |_, w, cx| {
                                     let _ = o2.update(cx, |this, cx| {
                                         this.ensure_tab_loaded(key, w, cx);
@@ -1160,7 +1569,7 @@ impl AppShell {
                         .item(
                             PopupMenuItem::new("向左移动")
                                 .disabled(i == 0)
-                                .icon(shell::icon("arrow-left"))
+                                .icon(shell::menu_icon("arrow-left"))
                                 .on_click(move |_, _, cx| {
                                     let _ = o3.update(cx, |this, cx| {
                                         this.move_tab(i, -1, cx);
@@ -1170,7 +1579,7 @@ impl AppShell {
                         .item(
                             PopupMenuItem::new("向右移动")
                                 .disabled(i + 1 >= total)
-                                .icon(shell::icon("arrow-right"))
+                                .icon(shell::menu_icon("arrow-right"))
                                 .on_click(move |_, _, cx| {
                                     let _ = o4.update(cx, |this, cx| {
                                         this.move_tab(i, 1, cx);
@@ -1179,7 +1588,7 @@ impl AppShell {
                         )
                         .item(
                             PopupMenuItem::new("复制目录路径")
-                                .icon(shell::icon("copy"))
+                                .icon(shell::menu_icon("copy"))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
                                 }),
@@ -1187,7 +1596,7 @@ impl AppShell {
                         .separator()
                         .item(
                             PopupMenuItem::new("关闭此标签")
-                                .icon(shell::icon("x"))
+                                .icon(shell::menu_icon("x"))
                                 .on_click(move |_, w, cx| {
                                     let _ = o5.update(cx, |this, cx| {
                                         this.request_close_tab(key, w, cx);
@@ -1235,7 +1644,7 @@ impl AppShell {
                 );
             }
 
-            item = item.child(div().flex_1().min_w_0().truncate().child(name));
+            item = item.child(div().flex_1().min_w_0().truncate().child(name.clone()));
 
             if badge.pending_approvals > 0 {
                 item = item.child(shell::pulse_dot(("ws-tab-pulse", i), cx.theme().danger));
@@ -1279,7 +1688,68 @@ impl AppShell {
                     );
                 }
             }
-            tab_row = tab_row.child(item);
+            let tip_card_name = name.clone();
+            let tip_card_path = full_path.clone();
+            let tip_card_hint = status_hint.clone();
+            let tip_card_dirty = badge.dirty;
+            let tip_card_approvals = badge.pending_approvals;
+            let tab_el = HoverCard::new(("ws-tab-hc", i))
+                .anchor(Anchor::TopLeft)
+                .open_delay(Duration::from_millis(280))
+                .close_delay(Duration::from_millis(120))
+                .trigger(item)
+                .content(move |_, _, cx| {
+                    let t = cx.theme();
+                    v_flex()
+                        .w(px(280.))
+                        .p_2p5()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(shell::icon("layers").size(px(13.)).text_color(t.primary))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(tip_card_name.clone()),
+                                )
+                                .when(tip_card_dirty, |r| {
+                                    r.child(shell::badge("有草稿", shell::Tone::Warning, cx))
+                                })
+                                .when(tip_card_approvals > 0, |r| {
+                                    r.child(shell::badge(
+                                        format!("待审批 {tip_card_approvals}"),
+                                        shell::Tone::Danger,
+                                        cx,
+                                    ))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .line_height(px(16.))
+                                .font_family(t.mono_font_family.clone())
+                                .text_color(t.muted_foreground)
+                                .whitespace_normal()
+                                .child(tip_card_path.clone()),
+                        )
+                        .when(!tip_card_hint.is_empty(), |v| {
+                            v.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(tip_card_hint.clone()),
+                            )
+                        })
+                });
+            let _ = tip;
+            tab_row = tab_row.child(tab_el);
         }
 
         if let Some((_, _, label)) = &self.onboarding {
@@ -1289,6 +1759,7 @@ impl AppShell {
             tab_row = tab_row.child(
                 h_flex()
                     .id("ws-tab-onboarding")
+                    .relative()
                     .h(px(29.))
                     .max_w(px(208.))
                     .px_2()
@@ -1306,6 +1777,22 @@ impl AppShell {
                             .border_color(cx.theme().border)
                             .text_color(cx.theme().foreground)
                             .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(8.))
+                                    .right(px(8.))
+                                    .h(px(2.))
+                                    .rounded_b(px(2.))
+                                    .bg(cx.theme().primary)
+                                    .with_animation(
+                                        "ws-tab-onboarding-top",
+                                        Animation::new(Duration::from_millis(140))
+                                            .with_easing(gpui_kit::component::animation::ease_out_cubic),
+                                        |el, t| el.opacity(t),
+                                    ),
+                            )
                     })
                     .when(!is_active, |e| {
                         e.border_color(transparent_black())
@@ -1340,9 +1827,11 @@ impl AppShell {
         }
 
         let owner_add = owner.clone();
-        let add_btn = div()
+        let add_btn = h_flex()
             .flex_shrink_0()
-            .pb(px(1.))
+            .h(px(29.))
+            .items_center()
+            .pl_0p5()
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -1351,7 +1840,7 @@ impl AppShell {
                 Button::new("add-workspace-tab")
                     .xsmall()
                     .ghost()
-                    .icon(shell::icon("plus").size(px(14.)))
+                    .icon(shell::icon("plus").size(px(13.)))
                     .tooltip("新建或切换工作区   ⌘T / ⌘O")
                     .on_click(move |_, w, cx| {
                         cx.stop_propagation();
@@ -1364,97 +1853,139 @@ impl AppShell {
         let owner_dock = owner.clone();
         let owner_search = owner.clone();
 
-        TitleBar::new().h(px(38.)).bg(cx.theme().sidebar).child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .pr_2()
-                .gap_1()
-                .items_center()
-                .child(tab_row)
-                .child(add_btn)
-                .child(div().flex_1().min_w(px(24.)).h_full())
-                .when(can_cancel, |bar| {
-                    bar.child(
-                        Button::new("header-cancel")
-                            .xsmall()
-                            .ghost()
-                            .label(if is_scanning { "取消扫描" } else { "取消预览" })
-                            .on_click(move |_, window, cx| {
-                                let _ = owner_cancel.update(cx, |this, cx| {
-                                    if let Some(entity) = this.active_entity().cloned() {
-                                        entity.update(cx, |v, cx| v.cancel(window, cx));
-                                    }
-                                });
-                            }),
+        let owner_island = owner.clone();
+        let island_el = spatial::render_dynamic_island(&island_snap, window, cx, move |w, cx| {
+            let _ = owner_island.update(cx, |this, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.open_activity_sheet(w, cx));
+                }
+            });
+        });
+        TitleBar::new()
+            .h(px(38.))
+            .border_b_0()
+            .bg(transparent_black())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pr_2()
+                    .gap_2()
+                    .items_center()
+                    // 左区：所有工作区标签在单一横向可滚动容器内连续排布，`+` 与标签垂直居中对齐。
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .gap_1()
+                            .items_end()
+                            .overflow_hidden()
+                            .child(tab_row)
+                            .child(add_btn),
                     )
-                })
-                .when(approvals > 0, |bar| {
-                    bar.child(
-                        Button::new("header-approvals")
-                            .xsmall()
-                            .outline()
-                            .icon(
-                                shell::icon("circle-alert")
-                                    .size(px(13.))
-                                    .text_color(cx.theme().danger),
+                    // 右区：右侧固定灵动状态胶囊 + 取消/审批 + 窗口级工具按钮，永不被标签挤压或覆盖。
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .h_full()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_end()
+                            .when(active_entity.is_some(), |r| r.child(island_el))
+                            .when(can_cancel, |bar| {
+                                bar.child(
+                                    Button::new("header-cancel")
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if is_scanning { "取消扫描" } else { "取消预览" })
+                                        .on_click(move |_, window, cx| {
+                                            let _ = owner_cancel.update(cx, |this, cx| {
+                                                if let Some(entity) = this.active_entity().cloned()
+                                                {
+                                                    entity.update(cx, |v, cx| v.cancel(window, cx));
+                                                }
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(approvals > 0, |bar| {
+                                bar.child(
+                                    Button::new("header-approvals")
+                                        .xsmall()
+                                        .outline()
+                                        .icon(
+                                            shell::icon("circle-alert")
+                                                .size(px(13.))
+                                                .text_color(cx.theme().danger),
+                                        )
+                                        .label(format!("待审批 {approvals}"))
+                                        .tooltip("前往当前工作区 MCP 审批")
+                                        .on_click(move |_, window, cx| {
+                                            let _ = owner_mcp.update(cx, |this, cx| {
+                                                if let Some(entity) = this.active_entity().cloned()
+                                                {
+                                                    entity.update(cx, |v, cx| {
+                                                        v.open_mcp_view(window, cx)
+                                                    });
+                                                }
+                                            });
+                                        }),
+                                )
+                            })
+                            .when(active_entity.is_some(), |r| r.child(shell::divider_v(cx)))
+                            .child(
+                                shell::tool(
+                                    "header-launcher",
+                                    "search",
+                                    "命令中心   ⌘K / 工作区   ⌘T",
+                                )
+                                .xsmall()
+                                .on_click(move |_, window, cx| {
+                                    let _ = owner_search.update(cx, |this, cx| {
+                                        this.open_command_center(false, window, cx);
+                                    });
+                                }),
                             )
-                            .label(format!("待审批 {approvals}"))
-                            .tooltip("前往当前工作区 MCP 审批")
-                            .on_click(move |_, window, cx| {
-                                let _ = owner_mcp.update(cx, |this, cx| {
-                                    if let Some(entity) = this.active_entity().cloned() {
-                                        entity.update(cx, |v, cx| v.open_mcp_view(window, cx));
-                                    }
-                                });
-                            }),
-                    )
-                })
-                .child(
-                    shell::tool("header-launcher", "search", "切换或打开工作区   ⌘T")
-                        .xsmall()
-                        .on_click(move |_, window, cx| {
-                            let _ = owner_search.update(cx, |this, cx| {
-                                this.open_launcher(window, cx);
-                            });
-                        }),
-                )
-                .when(has_details, |bar| {
-                    bar.child(
-                        shell::tool(
-                            "dock",
-                            "panel-right",
-                            if docked {
-                                "收起详情   ⌘⇧D"
-                            } else {
-                                "停靠详情   ⌘⇧D"
-                            },
-                        )
-                        .xsmall()
-                        .on_click(move |_, window, cx| {
-                            let _ = owner_dock.update(cx, |this, cx| {
-                                if let Some(entity) = this.active_entity().cloned() {
-                                    entity.update(cx, |v, cx| v.toggle_panel(window, cx));
-                                }
-                            });
-                        }),
-                    )
-                })
-                .child(
-                    shell::tool(
-                        "theme",
-                        if dark { "sun" } else { "moon" },
-                        if dark {
-                            "切换浅色   ⌘⇧L"
-                        } else {
-                            "切换深色   ⌘⇧L"
-                        },
-                    )
-                    .xsmall()
-                    .on_click(|_, window, cx| WorkspacePreview::theme(window, cx)),
-                ),
-        )
+                            .when(has_details, |bar| {
+                                bar.child(
+                                    shell::tool(
+                                        "dock",
+                                        "panel-right",
+                                        if docked {
+                                            "收起详情   ⌘⇧D"
+                                        } else {
+                                            "停靠详情   ⌘⇧D"
+                                        },
+                                    )
+                                    .xsmall()
+                                    .on_click(move |_, window, cx| {
+                                        let _ = owner_dock.update(cx, |this, cx| {
+                                            if let Some(entity) = this.active_entity().cloned() {
+                                                entity.update(cx, |v, cx| {
+                                                    v.toggle_panel(window, cx)
+                                                });
+                                            }
+                                        });
+                                    }),
+                                )
+                            })
+                            .child(
+                                shell::tool(
+                                    "theme",
+                                    if dark { "sun" } else { "moon" },
+                                    if dark {
+                                        "切换浅色   ⌘⇧L"
+                                    } else {
+                                        "切换深色   ⌘⇧L"
+                                    },
+                                )
+                                .xsmall()
+                                .on_click(|_, window, cx| WorkspacePreview::theme(window, cx)),
+                            ),
+                    ),
+            )
     }
 
     /// 渲染当前活动工作区的内容区域（包括休眠、加载中、离线/身份异常与空态）。
@@ -1701,16 +2232,98 @@ impl AppShell {
 impl Render for AppShell {
     /// 统一承载顶栏、工作区标签快捷键上下文与当前激活工作区视图。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cmd_presence =
+            shell::presence("cmd-center-presence", self.command_center_open, 160, window, cx);
+        let cmd_overlay = if cmd_presence.should_render() {
+            self.command_center.as_ref().map(|center| {
+                let entries = self.collect_command_entries(center.workspace_first, cx);
+                spatial::render_command_center_overlay(
+                    center,
+                    entries,
+                    cmd_presence.progress,
+                    window,
+                    cx,
+                )
+            })
+        } else {
+            None
+        };
+        if !cmd_presence.should_render() && !self.command_center_open && self.command_center.is_some()
+        {
+            self.command_center = None;
+        }
+        let drawer_pres =
+            shell::presence("right-drawer-pres", self.right_drawer_open, 170, window, cx);
+        let drawer_el = if drawer_pres.should_render() {
+            if let (Some(kind), Some(entity)) = (self.right_drawer, self.active_entity().cloned()) {
+                let (title, width, body) = match kind {
+                    spatial::DrawerKind::Activity => entity
+                        .read(cx)
+                        .build_activity_drawer_body(entity.downgrade(), cx),
+                    spatial::DrawerKind::CicdHistory => {
+                        entity.read(cx).build_cicd_history_drawer_body(entity.downgrade(), cx)
+                    }
+                    spatial::DrawerKind::CicdServer => {
+                        entity.read(cx).build_cicd_server_drawer_body(entity.downgrade(), cx)
+                    }
+                    spatial::DrawerKind::RemoteOps => {
+                        entity.read(cx).build_remote_ops_drawer_body(entity.downgrade(), cx)
+                    }
+                };
+                let close_owner = cx.weak_entity();
+                Some(shell::right_drawer(
+                    title,
+                    width,
+                    drawer_pres.progress,
+                    body,
+                    move |_, cx| {
+                        let _ = close_owner.update(cx, |this, cx| {
+                            this.right_drawer_open = false;
+                            cx.notify();
+                        });
+                    },
+                    cx,
+                ))
+            } else {
+                None
+            }
+        } else {
+            if !self.right_drawer_open && self.right_drawer.is_some() {
+                self.right_drawer = None;
+            }
+            None
+        };
         v_flex()
+            .relative()
             .size_full()
             .key_context("GitSpace")
             .track_focus(&self.focus)
-            .bg(cx.theme().sidebar)
+            .bg(shell::chrome_bg(cx))
             .text_color(cx.theme().foreground)
             .font_family(cx.theme().font_family.clone())
             .text_size(cx.theme().font_size)
             .font_weight(WorkspacePreview::current_ui_font_weight())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.right_drawer_open {
+                    this.right_drawer_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &ChooseRoot, w, cx| this.choose_root(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenCommandCenter, w, cx| {
+                this.open_command_center(false, w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleOverview, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.toggle_overview(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.toggle_sidebar(w, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewWorkspaceTab, w, cx| this.open_launcher(w, cx)))
             .on_action(cx.listener(|this, _: &CloseWorkspaceTab, w, cx| match this.active {
                 Some(ActiveTab::Workspace(key)) => this.request_close_tab(key, w, cx),
@@ -1757,7 +2370,9 @@ impl Render for AppShell {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
                 if let Some(entity) = this.active_entity().cloned() {
-                    entity.update(cx, |v, cx| v.navigate_view(5, w, cx));
+                    entity.update(cx, |v, cx| {
+                        v.navigate_view(PrimaryView::Settings.index(), w, cx)
+                    });
                 }
             }))
             .on_action(|_: &ChangeTheme, window, cx| WorkspacePreview::theme(window, cx))
@@ -1768,10 +2383,13 @@ impl Render for AppShell {
                     Some(ActiveTab::Onboarding) => u64::MAX - 1,
                     None => u64::MAX,
                 };
-                shell::enter_fade(
+                shell::enter_directional(
                     ("ws-stage", stage_id),
+                    self.ws_slide_dir,
                     h_flex().flex_1().min_h_0().w_full().child(self.body(cx)),
                 )
             })
+            .when_some(drawer_el, |root, dr| root.child(dr))
+            .when_some(cmd_overlay, |root, ov| root.child(ov))
     }
 }

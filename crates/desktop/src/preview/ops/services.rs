@@ -394,13 +394,15 @@ impl WorkspacePreview {
                 .to_owned()
         };
 
-        // 整理后台快捷命令与终端会话（运行中置顶，同组按新到旧）。
+        // 整理后台快捷命令与终端会话（活跃命令置顶，其次就绪终端，同组按新到旧）。
         struct BgRunItem {
             id: u64,
             title: String,
             short_repo: String,
             cmd_txt: String,
             cwd_full: String,
+            is_shell: bool,
+            is_active_cmd: bool,
             is_run: bool,
             is_cancel: bool,
             exit_code: Option<i32>,
@@ -419,13 +421,20 @@ impl WorkspacePreview {
                     r.display_cmd.clone()
                 },
                 cwd_full: r.cwd.display().to_string(),
+                is_shell: r.is_shell,
+                is_active_cmd: r.is_active_command(),
                 is_run: r.is_running(),
                 is_cancel: r.is_cancelled(cx),
                 exit_code: r.exit_code(cx),
                 ms: r.elapsed_ms(cx),
             })
             .collect();
-        bg_items.sort_by(|a, b| b.is_run.cmp(&a.is_run).then_with(|| b.id.cmp(&a.id)));
+        bg_items.sort_by(|a, b| {
+            b.is_active_cmd
+                .cmp(&a.is_active_cmd)
+                .then_with(|| b.is_run.cmp(&a.is_run))
+                .then_with(|| b.id.cmp(&a.id))
+        });
         let has_finished_bg = bg_items.iter().any(|it| !it.is_run);
 
         // 判断右侧优先展示哪个 bg_run（未选中受管实例时自动选中首条运行中或最新会话）。
@@ -470,6 +479,8 @@ impl WorkspacePreview {
                 short_repo,
                 cmd_txt,
                 cwd_full,
+                is_shell,
+                is_active_cmd,
                 is_run,
                 is_cancel,
                 exit_code,
@@ -478,8 +489,15 @@ impl WorkspacePreview {
             {
                 let rid = *id;
                 let selected = active_bg_id == Some(rid);
-                let dot: AnyElement = if *is_run {
+                let dot: AnyElement = if *is_active_cmd {
                     shell::pulse_dot(("svc-bg-dot", rid as usize), cx.theme().success)
+                        .into_any_element()
+                } else if *is_shell && *is_run {
+                    div()
+                        .size(px(7.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(cx.theme().success.opacity(0.65))
                         .into_any_element()
                 } else if *is_cancel {
                     div()
@@ -500,11 +518,13 @@ impl WorkspacePreview {
                         })
                         .into_any_element()
                 };
-                let status_txt = if *is_run {
+                let status_txt = if *is_active_cmd {
                     format!(
                         "运行中 {}",
                         crate::preview::bg_jobs::format_bg_elapsed(*ms)
                     )
+                } else if *is_shell && *is_run {
+                    "终端就绪".into()
                 } else if *is_cancel {
                     "已中止".into()
                 } else {
@@ -517,8 +537,10 @@ impl WorkspacePreview {
                         None => "已结束".into(),
                     }
                 };
-                let status_tone = if *is_run {
+                let status_tone = if *is_active_cmd {
                     shell::Tone::Primary
+                } else if *is_shell && *is_run {
+                    shell::Tone::Neutral
                 } else if *is_cancel {
                     shell::Tone::Warning
                 } else if *exit_code == Some(0) {
@@ -529,7 +551,7 @@ impl WorkspacePreview {
                     shell::Tone::Neutral
                 };
                 let tip_cwd = cwd_full.clone();
-                let is_running_card = *is_run;
+                let is_running_card = *is_active_cmd;
                 bg_list = bg_list.child(
                     v_flex()
                         .id(("svc-bg-card", rid as usize))
@@ -1017,20 +1039,7 @@ impl WorkspacePreview {
                         "暂无活跃服务或终端会话",
                         "这里统一托管两类进程：① 从 Git 快捷命令或内置终端启动的后台会话；② 受管研发需求任务树下的常驻服务（service.*）与交互 PTY（terminal.*）。",
                         cx,
-                    ))
-                    .child(
-                        Button::new("svc-goto-repos-empty")
-                            .small()
-                            .outline()
-                            .icon(shell::icon("terminal").size(px(13.)))
-                            .label("前往仓库命令")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                if let Some(o) = &mut v.ops {
-                                    o.mode = Mode::Repos;
-                                    cx.notify();
-                                }
-                            })),
-                    ),
+                    )),
             )
         };
 

@@ -1,6 +1,10 @@
 //! 五个视图共用的窗口部件。只在这里定义面板、行状态、动效、骨架屏与主题语义。
 
 use gpui_kit::{
+    base::motion::{
+        MotionReveal, Presence, PresenceSample, Spring, Stagger, StaggerOrigin, Transition,
+        TransitionId, spring,
+    },
     component::{
         ActiveTheme, Icon, Sizable,
         animation::{EffectTransition, ease_out_cubic},
@@ -15,7 +19,60 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::Duration;
+
+static ACTIVE_WINDOW_VIBRANCY: AtomicBool = AtomicBool::new(cfg!(target_os = "macos"));
+static ACTIVE_ISLAND_WIDTH_PX: AtomicU16 = AtomicU16::new(270);
+
+/// 设置进程级窗口毛玻璃材质开关，立即作用于壳层底托、标题栏与底栏背景函数。
+pub fn set_window_vibrancy(enabled: bool) {
+    ACTIVE_WINDOW_VIBRANCY.store(enabled, Ordering::Relaxed);
+}
+
+/// 读取当前是否启用了窗口毛玻璃半透明外框材质。
+pub fn window_vibrancy() -> bool {
+    ACTIVE_WINDOW_VIBRANCY.load(Ordering::Relaxed)
+}
+
+/// 设置顶部灵动状态胶囊目标宽度档位（`compact` | `standard` | `wide`）。
+pub fn set_island_width(preset: &str) {
+    let w = match preset.trim() {
+        "compact" => 210,
+        "wide" => 350,
+        _ => 270,
+    };
+    ACTIVE_ISLAND_WIDTH_PX.store(w, Ordering::Relaxed);
+}
+
+/// 返回顶部灵动状态胶囊当前配置的基准宽度（px）。
+pub fn island_width_px() -> f32 {
+    f32::from(ACTIVE_ISLAND_WIDTH_PX.load(Ordering::Relaxed))
+}
+
+/// 返回窗口壳层（顶栏、左导轨、底部状态栏）背景色；开启毛玻璃时使用半透明材质。
+pub fn chrome_bg(cx: &App) -> Hsla {
+    if window_vibrancy() {
+        cx.theme()
+            .sidebar
+            .opacity(if cx.theme().is_dark() { 0.46 } else { 0.54 })
+    } else {
+        cx.theme().sidebar
+    }
+}
+
+/// 返回浮层面板（灵动状态胶囊、悬浮命令中心）使用的磨砂表面底色。
+pub fn glass_surface(cx: &App) -> Hsla {
+    if window_vibrancy() {
+        cx.theme()
+            .background
+            .opacity(if cx.theme().is_dark() { 0.78 } else { 0.84 })
+    } else {
+        cx.theme()
+            .background
+            .opacity(if cx.theme().is_dark() { 0.92 } else { 0.96 })
+    }
+}
 
 /// 徽章与状态指示共用的语义色调。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,12 +214,39 @@ pub fn pulse_dot(id: impl Into<ElementId>, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// 切换工作区或视图时的轻淡入过渡（130ms，ease-out-cubic）。
+/// 切换工作区或视图时的轻淡入上浮过渡（160ms，ease-out-cubic）。
 pub fn enter_fade(id: impl Into<ElementId>, element: Div) -> AnyElement {
-    EffectTransition::new(Duration::from_millis(130))
+    EffectTransition::new(Duration::from_millis(160))
         .ease(ease_out_cubic)
-        .fade(0.86, 1.0)
-        .apply(element, id)
+        .slide_y(px(4.), px(0.))
+        .fade(0.68, 1.0)
+        .apply(element.relative(), id)
+        .into_any_element()
+}
+
+/// 带方向记忆的空间切换过渡（170ms，ease-out-cubic）。`dir == 0` 时退化为轻量淡入上浮。
+pub fn enter_directional(id: impl Into<ElementId>, dir: i8, element: Div) -> AnyElement {
+    if dir == 0 {
+        return enter_fade(id, element);
+    }
+    EffectTransition::new(Duration::from_millis(170))
+        .ease(ease_out_cubic)
+        .slide_x(px(14. * f32::from(dir.signum())), px(0.))
+        .fade(0.65, 1.0)
+        .apply(element.relative(), id)
+        .into_any_element()
+}
+
+/// 纵向导航切换过渡（160ms，ease-out-cubic）。`dir == 0` 时退化为轻量淡入上浮。
+pub fn enter_vertical(id: impl Into<ElementId>, dir: i8, element: Div) -> AnyElement {
+    if dir == 0 {
+        return enter_fade(id, element);
+    }
+    EffectTransition::new(Duration::from_millis(160))
+        .ease(ease_out_cubic)
+        .slide_y(px(8. * f32::from(dir.signum())), px(0.))
+        .fade(0.68, 1.0)
+        .apply(element.relative(), id)
         .into_any_element()
 }
 
@@ -172,7 +256,72 @@ pub fn enter_slide(id: impl Into<ElementId>, element: Div) -> AnyElement {
         .ease(ease_out_cubic)
         .slide_y(px(-6.), px(0.))
         .fade(0.0, 1.0)
-        .apply(element, id)
+        .apply(element.relative(), id)
+        .into_any_element()
+}
+
+/// 连续物理弹簧插值（自动遵循系统减弱动态效果设置，快速连点可保持速度折返）。
+pub fn spring_f32(
+    id: impl Into<TransitionId>,
+    target: f32,
+    response_ms: u64,
+    damping: f32,
+    epsilon: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    spring(
+        id,
+        target,
+        Spring::new(Duration::from_millis(response_ms))
+            .with_damping(damping)
+            .with_epsilon(epsilon),
+        window,
+        cx,
+    )
+}
+
+/// 对条件元素的进场与离场进行双向平滑采样（自动遵循减弱动态效果）。
+pub fn presence(
+    id: impl Into<TransitionId>,
+    present: bool,
+    duration_ms: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> PresenceSample {
+    Presence::new(id, present)
+        .transition(Transition::new(Duration::from_millis(duration_ms)))
+        .sample(window, cx)
+}
+
+/// 按归一化进度 `0.0..=1.0` 对子元素做实测高度裁剪展开/收起。
+pub fn motion_reveal(id: impl Into<ElementId>, progress: f32, child: AnyElement) -> AnyElement {
+    MotionReveal::new(id, progress, child).into_any_element()
+}
+
+/// 列表/卡片墙首屏轻量错峰入场（仅前 10 项生效，避免长列表开销与高频刷新抖动）。
+pub fn stagger_enter(
+    id: impl Into<ElementId>,
+    index: usize,
+    count: usize,
+    element: Div,
+) -> AnyElement {
+    if index >= 10 {
+        return element.into_any_element();
+    }
+    let delay = Stagger::new(Duration::from_millis(20), StaggerOrigin::First)
+        .delay(index, count.min(10));
+    let base_ms = 180.0_f32;
+    let delay_ms = delay.as_secs_f32() * 1000.0;
+    let total_ms = base_ms + delay_ms;
+    let anim = Animation::new(Duration::from_secs_f32(total_ms / 1000.0));
+    element
+        .relative()
+        .with_animation(id, anim, move |el, t| {
+            let linear = ((t * total_ms - delay_ms) / base_ms).clamp(0.0, 1.0);
+            let p = ease_out_cubic(linear);
+            el.opacity(p).top(px(6. * (1.0 - p)))
+        })
         .into_any_element()
 }
 
@@ -244,17 +393,125 @@ pub fn icon(name: &'static str) -> Icon {
         .size(px(18.))
 }
 
-/// 已实现的视图共用导航和草稿保护，其余位置仅保留静态标识。
+/// 右键与下拉菜单专用的紧凑图标（14 px），避免默认 18 px 图标造成菜单拥挤。
+pub fn menu_icon(name: &'static str) -> Icon {
+    Icon::default()
+        .path(format!("icons/{name}.svg"))
+        .size(px(14.))
+}
+
+/// 自研右侧悬浮抽屉（避开 `gpui-component::Sheet` 顶距遮挡与左侧滚动裁切问题）。
+#[allow(clippy::too_many_arguments)]
+pub fn right_drawer(
+    title: impl Into<SharedString>,
+    width: f32,
+    progress: f32,
+    body: AnyElement,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let t = cx.theme();
+    let dark = t.is_dark();
+    let close_bg = std::rc::Rc::new(on_close);
+    let close_btn = close_bg.clone();
+    let p = progress.clamp(0.0, 1.0);
+    let right_offset = -width * (1.0 - p);
+
+    div()
+        .id("gitspace-right-drawer-backdrop")
+        .absolute()
+        .top(px(38.))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .bg(black().opacity(0.18 * p))
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            close_bg(w, cx);
+        })
+        .child(
+            v_flex()
+                .id("gitspace-right-drawer-panel")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right(px(right_offset))
+                .w(px(width))
+                .max_w(relative(0.92))
+                .overflow_hidden()
+                .rounded_tl(px(12.))
+                .border_t_1()
+                .border_l_1()
+                .border_color(if dark {
+                    rgba(0xffffff22).into()
+                } else {
+                    t.border.opacity(0.95)
+                })
+                .bg(glass_surface(cx))
+                .shadow_xl()
+                .opacity(p)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(44.))
+                        .flex_shrink_0()
+                        .px_4()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(t.border.opacity(0.72))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.foreground)
+                                .child(title.into()),
+                        )
+                        .child(
+                            Button::new("right-drawer-close")
+                                .xsmall()
+                                .ghost()
+                                .icon(icon("x").size(px(14.)))
+                                .tooltip("关闭抽屉   Esc")
+                                .on_click(move |_, w, cx| close_btn(w, cx)),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id("right-drawer-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .px_4()
+                        .py_3()
+                        .gap_3()
+                        .child(body),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 已实现的视图共用导航和草稿保护；顶部 6 项共享一条物理弹簧滑动指示条。
 pub fn rail(
     current: usize,
     available: bool,
     approvals: usize,
     switch: impl Fn(usize, &mut Window, &mut App) + 'static,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Div {
     let switch = std::rc::Rc::new(switch);
     let mut rail = v_flex().w(px(56.)).flex_shrink_0().items_center().gap_1();
+    let mut top_group = v_flex().relative().w_full().items_center().gap_1();
     for (i, (name, glyph)) in [
+        ("总览", "layout-grid"),
         ("需求", "list-checks"),
         ("Git", "git-branch"),
         ("运维", "server"),
@@ -267,16 +524,16 @@ pub fn rail(
         let selected = i == current;
         let enabled = !selected && available;
         let switch = switch.clone();
-        let show_pulse = i == 4 && approvals > 0;
-        rail = rail.child(
+        let show_pulse = i == 5 && approvals > 0;
+        top_group = top_group.child(
             v_flex()
                 .id(("view", i))
                 .relative()
                 .items_center()
                 .justify_center()
                 .w(px(46.))
-                .h(px(48.))
-                .gap(px(3.))
+                .h(px(46.))
+                .gap(px(2.))
                 .rounded(px(8.))
                 .text_size(px(11.))
                 .text_color(cx.theme().muted_foreground)
@@ -293,27 +550,15 @@ pub fn rail(
                 .when(!selected && !enabled, |e| e.opacity(0.65))
                 .tooltip(move |window, cx| {
                     Tooltip::new(if selected || enabled {
-                        name.to_owned()
+                        if i == 0 {
+                            "多仓空间总览   ⌘0".to_owned()
+                        } else {
+                            name.to_owned()
+                        }
                     } else {
                         "请先完成登记或当前操作".to_owned()
                     })
                     .build(window, cx)
-                })
-                .when(selected, |e| {
-                    e.child(
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .w(px(3.))
-                            .rounded_r(px(2.))
-                            .bg(cx.theme().primary)
-                            .with_animation(
-                                ("rail-pill", current),
-                                Animation::new(Duration::from_millis(150))
-                                    .with_easing(ease_out_cubic),
-                                |bar, t| bar.h(px(6. + 14. * t)).opacity(0.4 + 0.6 * t),
-                            ),
-                    )
                 })
                 .when(show_pulse, |e| {
                     e.child(
@@ -328,72 +573,96 @@ pub fn rail(
                 .child(name),
         );
     }
-    let settings_selected = current == 5;
+    if current <= 5 {
+        let target_y = current as f32 * 50.0 + 13.0;
+        let y = spring_f32("rail-glide-y", target_y, 260, 0.86, 0.4, window, cx);
+        top_group = top_group.child(
+            div()
+                .absolute()
+                .left(px(5.))
+                .top(px(y))
+                .w(px(3.))
+                .h(px(20.))
+                .rounded_r(px(2.))
+                .bg(cx.theme().primary),
+        );
+    }
+    let settings_selected = current == 6;
     let settings_enabled = !settings_selected && available;
-    rail = rail.child(div().flex_1().min_h_0()).child(
-        v_flex()
-            .id(("view", 5usize))
-            .relative()
-            .mb_1()
-            .items_center()
-            .justify_center()
-            .w(px(46.))
-            .h(px(46.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .text_size(px(11.))
-            .text_color(cx.theme().muted_foreground)
-            .when(settings_selected, |e| {
-                e.bg(cx.theme().sidebar_accent)
-                    .text_color(cx.theme().sidebar_accent_foreground)
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(settings_enabled, |e| {
-                e.cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(move |_, window, cx| switch(5, window, cx))
-            })
-            .when(!settings_selected && !settings_enabled, |e| e.opacity(0.65))
-            .tooltip(move |window, cx| {
-                Tooltip::new(if settings_selected || settings_enabled {
-                    "设置   ⌘,".to_owned()
-                } else {
-                    "请先完成登记或当前操作".to_owned()
+    rail = rail
+        .child(top_group)
+        .child(div().flex_1().min_h_0())
+        .child(
+            v_flex()
+                .id(("view", 6usize))
+                .relative()
+                .mb_1p5()
+                .items_center()
+                .justify_center()
+                .w(px(46.))
+                .h(px(46.))
+                .gap(px(2.))
+                .rounded(px(8.))
+                .text_size(px(11.))
+                .text_color(cx.theme().muted_foreground)
+                .when(settings_selected, |e| {
+                    e.bg(cx.theme().sidebar_accent)
+                        .text_color(cx.theme().sidebar_accent_foreground)
+                        .font_weight(FontWeight::MEDIUM)
                 })
-                .build(window, cx)
-            })
-            .when(settings_selected, |e| {
-                e.child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .w(px(3.))
-                        .rounded_r(px(2.))
-                        .bg(cx.theme().primary)
-                        .with_animation(
-                            ("rail-pill", 5usize),
-                            Animation::new(Duration::from_millis(150)).with_easing(ease_out_cubic),
-                            |bar, t| bar.h(px(6. + 14. * t)).opacity(0.4 + 0.6 * t),
-                        ),
-                )
-            })
-            .child(icon("settings").size(px(17.)))
-            .child("设置"),
-    );
+                .when(settings_enabled, |e| {
+                    e.cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_click(move |_, window, cx| switch(6, window, cx))
+                })
+                .when(!settings_selected && !settings_enabled, |e| e.opacity(0.65))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(if settings_selected || settings_enabled {
+                        "设置   ⌘,".to_owned()
+                    } else {
+                        "请先完成登记或当前操作".to_owned()
+                    })
+                    .build(window, cx)
+                })
+                .when(settings_selected, |e| {
+                    e.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .w(px(3.))
+                            .rounded_r(px(2.))
+                            .bg(cx.theme().primary)
+                            .with_animation(
+                                ("rail-pill", 6usize),
+                                Animation::new(Duration::from_millis(150))
+                                    .with_easing(ease_out_cubic),
+                                |bar, t| bar.h(px(6. + 14. * t)).opacity(0.4 + 0.6 * t),
+                            ),
+                    )
+                })
+                .child(icon("settings").size(px(17.)))
+                .child("设置"),
+        );
     rail
 }
 
-/// 内嵌面板采用细边和统一背景，子内容自行决定宽度。
+/// 悬浮主画布面板：四边圆角、柔和阴影与自适应深浅描边，形成清晰景深层次。
 pub fn panel(cx: &App) -> Div {
+    let dark = cx.theme().is_dark();
     v_flex()
         .h_full()
         .min_h_0()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(9.))
+        .rounded(px(12.))
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(if dark {
+            rgba(0xffffff1a).into()
+        } else {
+            cx.theme().border.opacity(0.92)
+        })
         .bg(cx.theme().background)
+        .shadow_sm()
 }
 
 /// 内部齐平无边框分栏容器，避免与 `h_resizable` / `v_resizable` 拖拽手柄叠加成双线。
@@ -573,10 +842,12 @@ pub fn selection_accent(cx: &App) -> Hsla {
     }
 }
 
-/// 具有高辨识度选中态（原生蓝左侧 3px 高亮条 + 柔和底色与描边）的树/列表行容器。
+/// 具有高辨识度选中态（原生蓝左侧 3px 动态高亮条 + 柔和底色与描边）的树/列表行容器。
 pub fn selectable_row(id: impl Into<ElementId>, selected: bool, cx: &App) -> Stateful<Div> {
     let dark = cx.theme().is_dark();
     let accent = selection_accent(cx);
+    let id = id.into();
+    let bar_id = ElementId::NamedChild(id.clone().into(), "bar".into());
     h_flex()
         .id(id)
         .relative()
@@ -594,11 +865,14 @@ pub fn selectable_row(id: impl Into<ElementId>, selected: bool, cx: &App) -> Sta
                     div()
                         .absolute()
                         .left_0()
-                        .top(px(3.))
-                        .bottom(px(3.))
                         .w(px(3.))
                         .rounded_r(px(2.))
-                        .bg(accent),
+                        .bg(accent)
+                        .with_animation(
+                            bar_id,
+                            Animation::new(Duration::from_millis(140)).with_easing(ease_out_cubic),
+                            |bar, t| bar.h(px(6. + 16. * t)).opacity(0.45 + 0.55 * t),
+                        ),
                 )
         })
         .when(!selected, |e| {
@@ -620,7 +894,7 @@ pub fn segmented_wrap(cx: &App) -> Div {
         .border_color(cx.theme().border.opacity(0.55))
 }
 
-/// 紧凑分段控件单项。选中项使用主题背景托起，未选中项仅在悬停时轻高亮。
+/// 紧凑分段控件单项。选中项使用主题背景托起并附带轻阴影，未选中项仅在悬停时轻高亮。
 pub fn segmented_item(id: impl Into<ElementId>, active: bool, cx: &App) -> Stateful<Div> {
     h_flex()
         .id(id)
@@ -634,9 +908,10 @@ pub fn segmented_item(id: impl Into<ElementId>, active: bool, cx: &App) -> State
         .when(active, |e| {
             e.bg(cx.theme().background)
                 .border_1()
-                .border_color(cx.theme().border.opacity(0.75))
+                .border_color(cx.theme().border.opacity(0.85))
                 .text_color(cx.theme().foreground)
                 .font_weight(FontWeight::MEDIUM)
+                .shadow_xs()
         })
         .when(!active, |e| {
             e.cursor_pointer()
@@ -831,9 +1106,7 @@ pub fn status_bar(
         .px_3()
         .gap_2()
         .items_center()
-        .border_t_1()
-        .border_color(t.border.opacity(0.75))
-        .bg(t.sidebar.opacity(0.7))
+        .bg(transparent_black())
         .text_size(px(11.))
         .text_color(t.muted_foreground)
         .child(
@@ -1066,7 +1339,7 @@ pub fn dialog_fingerprint_toggle(
         for (i, k, v) in fields {
             body = body.child(field(i, k, v, cx));
         }
-        card = card.child(body);
+        card = card.child(enter_slide(SharedString::from(format!("{id}-body")), body));
     }
     card
 }

@@ -49,7 +49,7 @@ pub(super) fn append_open_and_locate_items(
             .unwrap_or_else(|| "用默认编辑器打开".to_owned());
         menu = menu.item(
             PopupMenuItem::new(ed_label)
-                .icon(shell::icon("code"))
+                .icon(shell::menu_icon("code"))
                 .on_click(move |_, _, cx| {
                     let _ = o_ed.update(cx, |v, cx| {
                         v.open_file_in_external(abs_ed.clone(), &rel_ed, None, false, cx);
@@ -68,7 +68,7 @@ pub(super) fn append_open_and_locate_items(
         let abs_sub = abs.clone();
         let rel_sub = repo_rel.clone();
         menu = menu.submenu_with_icon(
-            Some(shell::icon("external-link")),
+            Some(shell::menu_icon("external-link")),
             "用其他软件打开",
             w,
             cx,
@@ -84,7 +84,7 @@ pub(super) fn append_open_and_locate_items(
                     };
                     sub = sub.item(
                         PopupMenuItem::new(app.name.clone())
-                            .icon(shell::icon(icon_name))
+                            .icon(shell::menu_icon(icon_name))
                             .on_click(move |_, _, cx| {
                                 let _ = o.update(cx, |v, cx| {
                                     v.open_file_in_external(
@@ -106,7 +106,7 @@ pub(super) fn append_open_and_locate_items(
                 let rel_sys = rel_sub.clone();
                 sub.item(
                     PopupMenuItem::new("系统默认应用")
-                        .icon(shell::icon("external-link"))
+                        .icon(shell::menu_icon("external-link"))
                         .on_click(move |_, _, cx| {
                             let _ = o_sys.update(cx, |v, cx| {
                                 v.open_file_in_external(abs_sys.clone(), &rel_sys, None, true, cx);
@@ -125,7 +125,7 @@ pub(super) fn append_open_and_locate_items(
     };
     menu = menu.item(
         PopupMenuItem::new(reveal_label)
-            .icon(shell::icon("folder-open"))
+            .icon(shell::menu_icon("folder-open"))
             .on_click(move |_, _, cx| {
                 let _ = o_reveal.update(cx, |v, cx| {
                     v.reveal_path_in_finder(abs_reveal.clone(), cx);
@@ -143,7 +143,7 @@ pub(super) fn append_open_and_locate_items(
     };
     menu = menu.item(
         PopupMenuItem::new(term_label)
-            .icon(shell::icon("square-terminal"))
+            .icon(shell::menu_icon("square-terminal"))
             .on_click(move |_, _, cx| {
                 let _ = o_term.update(cx, |v, cx| {
                     v.open_parent_in_terminal(
@@ -161,7 +161,7 @@ pub(super) fn append_open_and_locate_items(
         let rf_path = rel_path;
         menu = menu.item(
             PopupMenuItem::new("在仓库文件中查看")
-                .icon(shell::icon("file-code"))
+                .icon(shell::menu_icon("file-code"))
                 .on_click(move |_, w, cx| {
                     let _ = o_rf.update(cx, |v, cx| {
                         v.open_in_repo_files(rf_path.clone(), w, cx);
@@ -190,7 +190,7 @@ pub(super) fn append_copy_path_items(
         } else {
             "复制相对路径"
         })
-        .icon(shell::icon("copy"))
+        .icon(shell::menu_icon("copy"))
         .on_click(move |_, _, cx| {
             let _ = o_rel.update(cx, |v, cx| {
                 v.copy_with_receipt(
@@ -209,7 +209,7 @@ pub(super) fn append_copy_path_items(
         } else {
             "复制绝对路径"
         })
-        .icon(shell::icon("copy"))
+        .icon(shell::menu_icon("copy"))
         .on_click(move |_, _, cx| {
             let _ = o_abs.update(cx, |v, cx| {
                 if let Some(abs) = v.resolve_checkout_path(&rel_for_abs) {
@@ -232,7 +232,7 @@ pub(super) fn append_copy_path_items(
             let o_name = owner.clone();
             menu = menu.item(
                 PopupMenuItem::new("复制文件名")
-                    .icon(shell::icon("file-text"))
+                    .icon(shell::menu_icon("file-text"))
                     .on_click(move |_, _, cx| {
                         let _ = o_name.update(cx, |v, cx| {
                             v.copy_with_receipt(
@@ -249,7 +249,7 @@ pub(super) fn append_copy_path_items(
             let rel_content = rel_path;
             menu = menu.item(
                 PopupMenuItem::new("复制文件全文")
-                    .icon(shell::icon("clipboard-copy"))
+                    .icon(shell::menu_icon("clipboard-copy"))
                     .on_click(move |_, w, cx| {
                         let _ = o_content.update(cx, |v, cx| {
                             v.copy_checkout_file_content(rel_content.clone(), w, cx);
@@ -262,7 +262,7 @@ pub(super) fn append_copy_path_items(
         let o_diff = owner.clone();
         menu = menu.item(
             PopupMenuItem::new("复制此文件差异")
-                .icon(shell::icon("file-diff"))
+                .icon(shell::menu_icon("file-diff"))
                 .on_click(move |_, w, cx| {
                     let _ = o_diff.update(cx, |v, cx| {
                         v.copy_file_diff(row, w, cx);

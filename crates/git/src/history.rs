@@ -65,9 +65,16 @@ pub(crate) fn capture_cancellable(
     if let Some(token) = cancel {
         token.check()?;
     }
-    cmd.stderr(Stdio::null()).stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take().ok_or_else(malformed)?;
+    let stderr_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(8 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
     let holder = Arc::new(Mutex::new(Some(child)));
     if let Some(token) = cancel {
         token.register(&holder);
@@ -82,19 +89,30 @@ pub(crate) fn capture_cancellable(
     if cancel.is_some_and(CancelToken::is_cancelled) {
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
         return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
     }
     if result.is_err() || out.len() as u64 > MAX_OUTPUT {
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
         result?;
         return Err(io::Error::other("单次 Git 输出超过 16 MiB，请缩小查询范围"));
     }
     let status = child.wait()?;
+    let err_buf = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     if !(status.success() || no_index && status.code() == Some(1)) {
-        return Err(io::Error::other(format!(
-            "Git {} 查询失败，请核对本地对象和权限",
-            name
+        return Err(io::Error::other(super::format_git_failure(
+            &format!("Git {name} 查询"),
+            status,
+            &err_buf,
+            &[],
         )));
     }
     Ok(out)
@@ -326,6 +344,58 @@ fn references(data: &[u8]) -> io::Result<Vec<Reference>> {
     Ok(refs)
 }
 
+/// 读取仓库当前全部引用与储藏选择器到最新提交 OID 的轻量映射（供显隐状态重解析使用）。
+pub fn current_ref_oids(
+    root: &Path,
+    _git_dir: &Path,
+) -> io::Result<std::collections::BTreeMap<String, Oid>> {
+    let mut map = std::collections::BTreeMap::new();
+    let refs = references(&run_cancellable(
+        root,
+        &[
+            "for-each-ref",
+            "--sort=refname",
+            "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)%00%(upstream)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+            "refs/stash",
+        ],
+        &[],
+        false,
+        None,
+    )?)?;
+    for r in &refs {
+        if let Some(commit) = &r.commit {
+            map.insert(r.name.clone(), commit.clone());
+        }
+    }
+    if refs.iter().any(|r| r.name == "refs/stash")
+        && let Ok(raw) = run_cancellable(
+            root,
+            &[
+                "log",
+                "-g",
+                "--max-count=500",
+                "--no-notes",
+                "-z",
+                "--pretty=tformat:%H%x00%gd%x00%cI%x00%gs",
+                "refs/stash",
+                "--",
+            ],
+            &[],
+            false,
+            None,
+        )
+        && let Ok(entries) = log_entries(&raw)
+    {
+        for e in entries {
+            map.insert(e.selector, e.oid);
+        }
+    }
+    Ok(map)
+}
+
 /// 主题和作者允许显示旧编码的替代字符，命令寻址仅使用完整 OID。
 fn commits(data: &[u8]) -> io::Result<Vec<Commit>> {
     let rows = records(data)?;
@@ -554,9 +624,7 @@ pub fn read_page_cancellable(
     let has_more = list.len() > limit;
     list.truncate(limit);
     let after = inspect_checkout(root, checkout.git_dir == checkout.repo.common.path)?;
-    if before.oid != after.oid
-        || before.head != after.head
-        || before.common_dir != after.common_dir
+    if before.oid != after.oid || before.head != after.head || before.common_dir != after.common_dir
     {
         return Err(io::Error::other("读取期间仓引用变化，请刷新"));
     }
@@ -794,7 +862,13 @@ pub fn origins_working_cancellable(
     check_filters(root)?;
     let data = run_cancellable(
         root,
-        &["blame", "--no-textconv", "--line-porcelain", "--no-progress", "--"],
+        &[
+            "blame",
+            "--no-textconv",
+            "--line-porcelain",
+            "--no-progress",
+            "--",
+        ],
         &[path],
         false,
         cancel,
@@ -903,13 +977,12 @@ fn parse_origins(data: &[u8]) -> io::Result<Vec<LineOrigin>> {
     while let Some(header) = lines.next() {
         let mut fields = header.split(|c| *c == b' ');
         let raw_id = text(fields.next().ok_or_else(malformed)?)?;
-        let (id, uncommitted) = if matches!(raw_id.len(), 40 | 64)
-            && raw_id.bytes().all(|b| b == b'0')
-        {
-            (Oid::uncommitted(), true)
-        } else {
-            (Oid::parse(raw_id).ok_or_else(malformed)?, false)
-        };
+        let (id, uncommitted) =
+            if matches!(raw_id.len(), 40 | 64) && raw_id.bytes().all(|b| b == b'0') {
+                (Oid::uncommitted(), true)
+            } else {
+                (Oid::parse(raw_id).ok_or_else(malformed)?, false)
+            };
         let position = text(fields.nth(1).ok_or_else(malformed)?)?
             .parse::<usize>()
             .map_err(|_| malformed())?;
@@ -1139,7 +1212,13 @@ pub fn list_files_cancellable(
         )?,
         None => run_cancellable(
             root,
-            &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
             &[],
             false,
             cancel,

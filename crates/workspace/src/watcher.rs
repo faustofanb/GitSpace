@@ -1,0 +1,312 @@
+//! 高信号非递归文件锚点监听器（防抖合并事件，回调内零磁盘 I/O）。
+//! 仅监听各仓库 `.git` 关键锚点（`HEAD`/`index`/`FETCH_HEAD`/`packed-refs`/`refs/heads`/`refs/remotes`）、
+//! 工作区文档库根与 `.gitspace` 配置目录，绝不递归扫描 `node_modules` 或 `target`。
+
+use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+/// 连续写入时的最大等待时长，避免防抖饿死。
+const MAX_DEBOUNCE_WAIT: Duration = Duration::from_millis(1500);
+
+/// 防抖合并后的工作区脏信号集合。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirtySignals {
+    /// 发生变化且需轻量复核的仓库相对路径集合。
+    pub git_repos: BTreeSet<String>,
+    /// 文档库目录是否发生变化。
+    pub docs_changed: bool,
+    /// 工作区级配置目录是否发生变化。
+    pub config_changed: bool,
+}
+
+impl DirtySignals {
+    /// 是否不包含任何脏标记。
+    pub fn is_empty(&self) -> bool {
+        self.git_repos.is_empty() && !self.docs_changed && !self.config_changed
+    }
+}
+
+/// 监听回调写入的轻量待刷新队列（绝不执行任何文件读写）。
+#[derive(Default)]
+struct PendingState {
+    signals: DirtySignals,
+    first_event_at: Option<Instant>,
+    last_event_at: Option<Instant>,
+}
+
+impl PendingState {
+    fn mark_git(&mut self, repo_rel: &str, now: Instant) {
+        self.signals.git_repos.insert(repo_rel.to_owned());
+        self.touch(now);
+    }
+
+    fn mark_docs(&mut self, now: Instant) {
+        self.signals.docs_changed = true;
+        self.touch(now);
+    }
+
+    fn mark_config(&mut self, now: Instant) {
+        self.signals.config_changed = true;
+        self.touch(now);
+    }
+
+    fn touch(&mut self, now: Instant) {
+        if self.first_event_at.is_none() {
+            self.first_event_at = Some(now);
+        }
+        self.last_event_at = Some(now);
+    }
+
+    fn take_if_ready(&mut self, now: Instant, debounce: Duration) -> Option<DirtySignals> {
+        if self.signals.is_empty() {
+            return None;
+        }
+        let last_ok = self
+            .last_event_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= debounce);
+        let max_ok = self
+            .first_event_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= MAX_DEBOUNCE_WAIT);
+        if !last_ok && !max_ok {
+            return None;
+        }
+        self.first_event_at = None;
+        self.last_event_at = None;
+        Some(std::mem::take(&mut self.signals))
+    }
+}
+
+/// 单个监听锚点前缀及其归属分类。
+#[derive(Clone, Debug)]
+enum AnchorTarget {
+    GitRepo { repo_rel: String, git_dir: PathBuf },
+    DocsRoot(PathBuf),
+    ConfigDir(PathBuf),
+}
+
+/// 绑定到单个活动工作区标签页的轻量文件锚点监听器（随标签失活即释放）。
+pub struct WorkspaceAnchorWatcher {
+    _watcher: RecommendedWatcher,
+    pending: Arc<Mutex<PendingState>>,
+}
+
+impl WorkspaceAnchorWatcher {
+    /// 为指定工作区的仓库集合、可选文档根目录与可选配置目录建立非递归监听。
+    pub fn start(
+        repos: &[(String, PathBuf)],
+        docs_root: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> io::Result<Self> {
+        let mut anchors: Vec<AnchorTarget> = Vec::new();
+        let mut watch_dirs: Vec<PathBuf> = Vec::new();
+
+        for (rel, root) in repos {
+            if let Some(git_dir) = resolve_git_dir(root) {
+                watch_dirs.push(git_dir.clone());
+                for sub in ["refs/heads", "refs/remotes"] {
+                    let sub_dir = git_dir.join(sub);
+                    if sub_dir.is_dir() {
+                        watch_dirs.push(sub_dir);
+                    }
+                }
+                anchors.push(AnchorTarget::GitRepo {
+                    repo_rel: rel.clone(),
+                    git_dir,
+                });
+            }
+        }
+        if let Some(dir) = docs_root.filter(|p| p.is_dir()) {
+            let p = dir.to_path_buf();
+            watch_dirs.push(p.clone());
+            anchors.push(AnchorTarget::DocsRoot(p));
+        }
+        if let Some(dir) = config_dir.filter(|p| p.is_dir()) {
+            let p = dir.to_path_buf();
+            watch_dirs.push(p.clone());
+            anchors.push(AnchorTarget::ConfigDir(p));
+        }
+
+        let pending = Arc::new(Mutex::new(PendingState::default()));
+        let cb_pending = Arc::clone(&pending);
+        let cb_anchors = anchors;
+
+        let mut watcher = RecommendedWatcher::new(
+            move |res: notify::Result<Event>| {
+                let Ok(event) = res else {
+                    return;
+                };
+                if event.kind.is_access() || event.paths.is_empty() {
+                    return;
+                }
+                let Ok(mut state) = cb_pending.lock() else {
+                    return;
+                };
+                let now = Instant::now();
+                for path in &event.paths {
+                    classify_event_path(path, &cb_anchors, &mut state, now);
+                }
+            },
+            Config::default(),
+        )
+        .map_err(|e| io::Error::other(format!("创建工作区文件监听失败 · {e}")))?;
+
+        for dir in watch_dirs {
+            let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+        }
+
+        Ok(Self {
+            _watcher: watcher,
+            pending,
+        })
+    }
+
+    /// 取出已满足防抖窗口（或超出最大等待时间）的脏信号快照。
+    pub fn take_debounced(&self, debounce: Duration) -> Option<DirtySignals> {
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take_if_ready(Instant::now(), debounce))
+    }
+}
+
+/// 解析仓库真实 `.git` 目录（兼容普通仓目录与工作树 `gitdir:` 指针文件）。
+fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        return dot_git.canonicalize().ok().or(Some(dot_git));
+    }
+    if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git).ok()?;
+        let line = raw.lines().next()?.trim();
+        let target = line.strip_prefix("gitdir:")?.trim();
+        let candidate = Path::new(target);
+        let abs = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            repo_root.join(candidate)
+        };
+        if abs.is_dir() {
+            return abs.canonicalize().ok().or(Some(abs));
+        }
+    }
+    None
+}
+
+/// 将单条文件系统事件路径分类为 Git 锚点、文档根或配置目录脏信号（零磁盘 I/O）。
+fn classify_event_path(
+    path: &Path,
+    anchors: &[AnchorTarget],
+    state: &mut PendingState,
+    now: Instant,
+) {
+    for anchor in anchors {
+        match anchor {
+            AnchorTarget::GitRepo { repo_rel, git_dir } => {
+                if let Ok(rel) = path.strip_prefix(git_dir)
+                    && is_high_signal_git_path(rel)
+                {
+                    state.mark_git(repo_rel, now);
+                }
+            }
+            AnchorTarget::DocsRoot(dir) => {
+                if path.starts_with(dir)
+                    && path
+                        .file_name()
+                        .is_some_and(|n| !n.as_encoded_bytes().starts_with(b"."))
+                {
+                    state.mark_docs(now);
+                }
+            }
+            AnchorTarget::ConfigDir(dir) => {
+                if path.starts_with(dir) {
+                    state.mark_config(now);
+                }
+            }
+        }
+    }
+}
+
+/// 仅响应高信号 Git 状态文件，过滤临时锁与无关对象写入。
+fn is_high_signal_git_path(rel: &Path) -> bool {
+    let s = rel.to_string_lossy();
+    if s.ends_with(".lock") {
+        return false;
+    }
+    matches!(
+        s.as_ref(),
+        "HEAD" | "index" | "FETCH_HEAD" | "packed-refs" | "MERGE_HEAD" | "CHERRY_PICK_HEAD"
+    ) || s.starts_with("refs/heads")
+        || s.starts_with("refs/remotes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debounce_waits_and_forces_flush_deterministically() {
+        let mut pending = PendingState::default();
+        let t0 = Instant::now();
+        pending.mark_git("backend", t0);
+        assert!(
+            pending
+                .take_if_ready(t0 + Duration::from_millis(120), Duration::from_millis(250))
+                .is_none()
+        );
+
+        // 连续写入刷新 `last_event_at`，但到达 `MAX_DEBOUNCE_WAIT` 后仍应强制冲刷。
+        pending.mark_docs(t0 + Duration::from_millis(200));
+        assert!(
+            pending
+                .take_if_ready(t0 + Duration::from_millis(350), Duration::from_millis(250))
+                .is_none()
+        );
+
+        let flushed =
+            pending.take_if_ready(t0 + Duration::from_millis(1501), Duration::from_millis(250));
+        assert!(flushed.is_some());
+        if let Some(sig) = flushed {
+            assert!(sig.git_repos.contains("backend"));
+            assert!(sig.docs_changed);
+        }
+        assert!(
+            pending
+                .take_if_ready(t0 + Duration::from_millis(2000), Duration::from_millis(250))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn watcher_detects_git_head_change_non_recursively() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("demo");
+        let git_dir = repo.join(".git");
+        fs::create_dir_all(git_dir.join("refs/heads"))?;
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+
+        let watcher = WorkspaceAnchorWatcher::start(&[("demo".into(), repo.clone())], None, None)?;
+        std::thread::sleep(Duration::from_millis(80));
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature\n")?;
+
+        let mut seen = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(sig) = watcher.take_debounced(Duration::from_millis(150)) {
+                seen = sig.git_repos.contains("demo");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            seen,
+            "expected watcher to emit dirty signal for demo/.git/HEAD"
+        );
+        Ok(())
+    }
+}

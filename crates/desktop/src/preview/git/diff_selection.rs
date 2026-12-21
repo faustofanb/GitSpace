@@ -222,7 +222,11 @@ impl PlainSelectionState {
                 start.line_idx < end.line_idx && (line_idx < end.line_idx || end.byte_offset > 0);
             return (None, empty_in_multi);
         }
-        if s < e { (Some(s..e), false) } else { (None, false) }
+        if s < e {
+            (Some(s..e), false)
+        } else {
+            (None, false)
+        }
     }
 
     /// 按原始行列表提取选区文本（含 Tab 保真映射）。
@@ -341,22 +345,31 @@ mod tests {
     /// 纯文本选区支持反向拖选、全选与 Tab 保真提取。
     #[::core::prelude::v1::test]
     fn plain_selection_handles_reverse_drag_and_tabs() {
-        let lines = vec!["\tline1".to_owned(), "line2中文".to_owned(), "end".to_owned()];
-        let mut st = PlainSelectionState::default();
-        st.selection = Some((
-            DiffPoint {
-                line_idx: 1,
-                byte_offset: 5,
-            },
-            DiffPoint {
-                line_idx: 0,
-                byte_offset: 0,
-            },
-        ));
+        let lines = vec![
+            "\tline1".to_owned(),
+            "line2中文".to_owned(),
+            "end".to_owned(),
+        ];
+        let mut st = PlainSelectionState {
+            selection: Some((
+                DiffPoint {
+                    line_idx: 1,
+                    byte_offset: 5,
+                },
+                DiffPoint {
+                    line_idx: 0,
+                    byte_offset: 0,
+                },
+            )),
+            ..Default::default()
+        };
         assert_eq!(st.selected_line_count(lines.len()), 2);
         assert_eq!(st.selected_text(&lines).as_deref(), Some("\tline1\nline2"));
         assert!(st.select_all(&lines));
-        assert_eq!(st.selected_text(&lines).as_deref(), Some("\tline1\nline2中文\nend"));
+        assert_eq!(
+            st.selected_text(&lines).as_deref(),
+            Some("\tline1\nline2中文\nend")
+        );
         assert!(st.clear());
         assert!(!st.has_selection());
     }

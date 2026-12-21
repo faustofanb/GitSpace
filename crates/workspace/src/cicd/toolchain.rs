@@ -700,7 +700,7 @@ pub fn install_tool_with_mise(
     cancel: &Arc<AtomicBool>,
     on_line: &(dyn Fn(String) + Send + Sync),
 ) -> io::Result<i32> {
-    let (effective_path, env_map) = build_effective_toolchain_env(cfg, &[]);
+    let (effective_path, env_map) = build_effective_toolchain_env_for_dir(cfg, &[], Some(cwd));
     let mise_bin = resolve_executable_in_path("mise", &effective_path);
     if !mise_bin.contains('/') || !Path::new(&mise_bin).is_file() {
         return Err(io::Error::new(
@@ -728,7 +728,7 @@ pub fn install_tool_with_mise(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| io::Error::other(format!("无法启动 mise · {e}")))?;
+        .map_err(|e| io::Error::other(format!("无法启动 mise（{mise_bin}）· {e}")))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let buf = Arc::new(Mutex::new(Vec::<String>::new()));

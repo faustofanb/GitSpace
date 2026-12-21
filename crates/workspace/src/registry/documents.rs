@@ -1177,7 +1177,10 @@ impl LocalVault {
                     continue;
                 };
                 if ty.is_symlink() {
-                    return Err(io::Error::other("文档库内检测到符号链接，已停止索引"));
+                    return Err(io::Error::other(format!(
+                        "文档库内检测到符号链接（{}），请移出或改用真实文件后重试",
+                        path.display()
+                    )));
                 }
                 if ty.is_dir() {
                     let name = entry.file_name();
@@ -1507,5 +1510,551 @@ impl LocalVault {
             return Err(io::Error::other("保存后原文发生变化，请核对磁盘与恢复前像").into());
         }
         Ok(())
+    }
+}
+
+/// 滚动 `handoff.md` 的单行上限（防止交接文档随轮次无限膨胀）。
+pub const MAX_HANDOFF_LINES: usize = 120;
+/// 原始需求附件单张图片上限（16 MiB）。
+const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+/// 允许附着到 `assets/` 的图片扩展名白名单（小写）。
+const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+
+/// 需求会话滚动交接摘要（覆盖式写入 `<req_dir>/handoff.md`，固定五段结构，硬上限 120 行）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffDigest {
+    /// 所属需求 ID。
+    pub req_id: String,
+    /// 更新时间戳（ISO 或本地可读时间，留空时自动填入当前时间）。
+    #[serde(default)]
+    pub updated_at: String,
+    /// 当前目标与范围（单段或简短要点）。
+    pub goal: String,
+    /// 已完成的关键变更或里程碑。
+    #[serde(default)]
+    pub completed: Vec<String>,
+    /// 已敲定的关键设计/业务决策。
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    /// 当前阻塞项、未决风险或外部依赖。
+    #[serde(default)]
+    pub blockers_or_risks: Vec<String>,
+    /// 下一轮立即可执行的动作。
+    #[serde(default)]
+    pub next_actions: Vec<String>,
+    /// 关联证据引用（文件、提交、测试或日志路径）。
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+}
+
+/// 需求目录三层产物快照（原始需求 / 滚动 Handoff / 图片资产 / 其他子文档）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequirementArtifacts {
+    /// 所属需求 ID。
+    pub req_id: String,
+    /// 需求目录绝对路径。
+    pub req_dir: PathBuf,
+    /// 是否存在 `原始需求.md`。
+    pub has_original: bool,
+    /// 是否存在 `handoff.md`。
+    pub has_handoff: bool,
+    /// `handoff.md` 当前行数（不存在时为 `0`）。
+    pub handoff_lines: usize,
+    /// `assets/` 目录下的合法图片文件名清单（已排序）。
+    pub assets: Vec<String>,
+    /// 需求目录下除主档、`原始需求.md`、`handoff.md` 外的普通文档文件名清单（已排序）。
+    pub extra_docs: Vec<String>,
+}
+
+/// 在已定位的需求目录内轻量检查三层产物（跳过符号链接与隐藏文件）。
+pub fn inspect_requirement_dir_artifacts(req_id: &str, req_dir: &Path) -> RequirementArtifacts {
+    let mut info = RequirementArtifacts {
+        req_id: req_id.to_owned(),
+        req_dir: req_dir.to_path_buf(),
+        ..RequirementArtifacts::default()
+    };
+    let original_path = req_dir.join("原始需求.md");
+    if original_path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+    {
+        info.has_original = true;
+    }
+    let handoff_path = req_dir.join("handoff.md");
+    if handoff_path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+    {
+        info.has_handoff = true;
+        if let Ok(raw) = read_regular(&handoff_path, 128 * 1024) {
+            info.handoff_lines = String::from_utf8_lossy(&raw).lines().count();
+        }
+    }
+    let assets_dir = req_dir.join("assets");
+    if assets_dir
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_dir())
+        && let Ok(rd) = fs::read_dir(&assets_dir)
+    {
+        for entry in rd.flatten() {
+            let Ok(ty) = entry.file_type() else {
+                continue;
+            };
+            if !ty.is_file() || ty.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if Path::new(&name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_allowed_image_ext)
+            {
+                info.assets.push(name);
+            }
+        }
+        info.assets.sort();
+    }
+    if let Ok(rd) = fs::read_dir(req_dir) {
+        for entry in rd.flatten() {
+            let Ok(ty) = entry.file_type() else {
+                continue;
+            };
+            if !ty.is_file() || ty.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.')
+                || name == "需求.md"
+                || name == "原始需求.md"
+                || name == "handoff.md"
+            {
+                continue;
+            }
+            info.extra_docs.push(name);
+        }
+        info.extra_docs.sort();
+    }
+    info
+}
+
+/// 将 `HandoffDigest` 渲染为固定五段结构的 Markdown，硬性裁剪至 `<= 120` 行防止膨胀。
+pub fn format_handoff_markdown(digest: &HandoffDigest) -> String {
+    let ts = if digest.updated_at.trim().is_empty() {
+        jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %z").to_string()
+    } else {
+        digest.updated_at.trim().to_owned()
+    };
+    let clean_inline = |s: &str| s.replace('\r', "").replace('\n', " ").trim().to_owned();
+    let push_section = |lines: &mut Vec<String>, title: &str, items: &[String], max_items: usize| {
+        lines.push(format!("## {title}"));
+        let kept: Vec<String> = items
+            .iter()
+            .map(|s| clean_inline(s))
+            .filter(|s| !s.is_empty())
+            .take(max_items)
+            .collect();
+        if kept.is_empty() {
+            lines.push("- （暂无）".into());
+        } else {
+            for item in kept {
+                lines.push(format!("- {item}"));
+            }
+            let omitted = items.iter().filter(|s| !s.trim().is_empty()).count().saturating_sub(max_items);
+            if omitted > 0 {
+                lines.push(format!("- …（已压缩省略 {omitted} 条旧条目）"));
+            }
+        }
+        lines.push(String::new());
+    };
+
+    let mut lines: Vec<String> = Vec::with_capacity(64);
+    lines.push(format!("# {} · Handoff 交接摘要", clean_inline(&digest.req_id)));
+    lines.push(String::new());
+    lines.push(format!("> 更新时间：{ts}  |  覆盖式滚动摘要（上限 {MAX_HANDOFF_LINES} 行）"));
+    lines.push(String::new());
+    lines.push("## 1. 目标".into());
+    let goal = clean_inline(&digest.goal);
+    lines.push(if goal.is_empty() {
+        "（待补充）".into()
+    } else {
+        goal
+    });
+    lines.push(String::new());
+    push_section(&mut lines, "2. 已完成", &digest.completed, 18);
+    push_section(&mut lines, "3. 关键决策", &digest.decisions, 16);
+    push_section(&mut lines, "4. 阻塞与风险", &digest.blockers_or_risks, 14);
+    push_section(&mut lines, "5. 下一步", &digest.next_actions, 14);
+    if digest.evidence_refs.iter().any(|s| !s.trim().is_empty()) {
+        push_section(&mut lines, "证据引用", &digest.evidence_refs, 14);
+    }
+    if lines.len() > MAX_HANDOFF_LINES {
+        lines.truncate(MAX_HANDOFF_LINES - 1);
+        lines.push("- …（已按 120 行上限自动压缩）".into());
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn is_allowed_image_ext(ext: &str) -> bool {
+    let lower = ext.trim().to_ascii_lowercase();
+    ALLOWED_IMAGE_EXTS.iter().any(|e| *e == lower)
+}
+
+fn sanitize_asset_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == '_' || c == '-');
+    if trimmed.is_empty() {
+        "attachment.png".into()
+    } else if trimmed.len() > 80 {
+        trimmed[trimmed.len() - 80..].to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn atomic_write_regular(path: &Path, content: &[u8]) -> io::Result<()> {
+    if let Ok(meta) = path.symlink_metadata()
+        && !meta.is_file()
+    {
+        return Err(io::Error::other(format!(
+            "目标不是普通文件或为符号链接，拒绝写入：{}",
+            path.display()
+        )));
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("目标文件缺少父目录"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(content)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn validate_req_id_token(req_id: &str) -> io::Result<&str> {
+    let id = req_id.trim();
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.len() > 128
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("需求 ID 非法：{id}"),
+        ));
+    }
+    Ok(id)
+}
+
+impl LocalVault {
+    /// 安全定位指定需求 ID 对应的目录（拒绝符号链接与目录越界）。
+    pub fn resolve_requirement_dir(&self, req_id: &str) -> io::Result<PathBuf> {
+        self.check()?;
+        let id = validate_req_id_token(req_id)?;
+        let req_root = self.root().join(&self.binding.layout.requirements);
+        if require_directory(&req_root).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("文档库中未找到需求目录：{}", req_root.display()),
+            ));
+        }
+        let vault_canon = self.root().canonicalize()?;
+        let prefix = format!("{id}__");
+        let mut stack = vec![(req_root, 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > 4 {
+                continue;
+            }
+            if dir.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let Ok(ty) = entry.file_type() else {
+                    continue;
+                };
+                if ty.is_symlink() || !ty.is_dir() {
+                    continue;
+                }
+                let os_name = entry.file_name();
+                let Some(name) = os_name.to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let full = entry.path();
+                if name == id || name.starts_with(&prefix) {
+                    let canon = full.canonicalize()?;
+                    if !canon.starts_with(&vault_canon) {
+                        return Err(io::Error::other(format!(
+                            "需求目录越出文档库边界：{}",
+                            full.display()
+                        )));
+                    }
+                    return Ok(canon);
+                }
+                stack.push((full, depth + 1));
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("未找到需求 {id} 的目录，请确认需求已建档"),
+        ))
+    }
+
+    /// 检查指定需求的三层产物存在状态与附件清单。
+    pub fn inspect_requirement_artifacts(&self, req_id: &str) -> io::Result<RequirementArtifacts> {
+        let dir = self.resolve_requirement_dir(req_id)?;
+        Ok(inspect_requirement_dir_artifacts(req_id.trim(), &dir))
+    }
+
+    /// 读取指定需求的 `handoff.md` 内容（不存在时返回 `Ok(None)`）。
+    pub fn read_requirement_handoff(&self, req_id: &str) -> io::Result<Option<String>> {
+        let dir = self.resolve_requirement_dir(req_id)?;
+        let path = dir.join("handoff.md");
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+            Ok(meta) if !meta.is_file() => Err(io::Error::other(format!(
+                "handoff.md 不是普通文件或为符号链接：{}",
+                path.display()
+            ))),
+            Ok(_) => {
+                let bytes = read_regular(&path, 128 * 1024)?;
+                String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            }
+        }
+    }
+
+    /// 将 `HandoffDigest` 覆盖压缩写入 `<req_dir>/handoff.md`（固定五段结构，硬上限 120 行）。
+    pub fn compact_requirement_handoff(
+        &self,
+        req_id: &str,
+        digest: &HandoffDigest,
+    ) -> io::Result<PathBuf> {
+        let id = validate_req_id_token(req_id)?;
+        let dir = self.resolve_requirement_dir(id)?;
+        let mut normalized = digest.clone();
+        normalized.req_id = id.to_owned();
+        let content = format_handoff_markdown(&normalized);
+        let dest = dir.join("handoff.md");
+        atomic_write_regular(&dest, content.as_bytes())?;
+        Ok(dest)
+    }
+
+    /// 追加用户提交的原始需求文本与图片附件至 `<req_dir>/原始需求.md` 与 `<req_dir>/assets/`。
+    pub fn append_original_requirement(
+        &self,
+        req_id: &str,
+        text: Option<&str>,
+        image_sources: &[PathBuf],
+    ) -> io::Result<(PathBuf, Vec<String>)> {
+        let id = validate_req_id_token(req_id)?;
+        let trimmed_text = text.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_text.is_none() && image_sources.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "请至少填写原始需求文本或附带一张图片",
+            ));
+        }
+        let dir = self.resolve_requirement_dir(id)?;
+        let vault_canon = self.root().canonicalize()?;
+        let ts_slug = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
+        let ts_human = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %z").to_string();
+
+        // 先完整校验所有图片，避免半写入。
+        let mut validated: Vec<(PathBuf, String)> = Vec::with_capacity(image_sources.len());
+        for src in image_sources {
+            let meta = src.symlink_metadata().map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("无法访问附件文件（{}）：{e}", src.display()),
+                )
+            })?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("附件必须为普通文件且禁止符号链接：{}", src.display()),
+                ));
+            }
+            if meta.len() > MAX_ASSET_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("附件图片超过 16 MiB 上限：{}", src.display()),
+                ));
+            }
+            let ext_ok = src
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_allowed_image_ext);
+            if !ext_ok {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "不支持的图片扩展名（仅支持 png/jpg/jpeg/webp/gif）：{}",
+                        src.display()
+                    ),
+                ));
+            }
+            let base = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("image.png");
+            validated.push((src.clone(), sanitize_asset_filename(base)));
+        }
+
+        let mut saved_names: Vec<String> = Vec::with_capacity(validated.len());
+        if !validated.is_empty() {
+            let assets_dir = dir.join("assets");
+            match assets_dir.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&assets_dir)?;
+                }
+                Err(e) => return Err(e),
+                Ok(m) if !m.is_dir() => {
+                    return Err(io::Error::other(format!(
+                        "assets 目录异常或为符号链接：{}",
+                        assets_dir.display()
+                    )));
+                }
+                Ok(_) => {}
+            }
+            let assets_canon = assets_dir.canonicalize()?;
+            if !assets_canon.starts_with(&vault_canon) {
+                return Err(io::Error::other("assets 目录越出文档库边界"));
+            }
+            for (idx, (src, clean_name)) in validated.into_iter().enumerate() {
+                let mut candidate = format!("{ts_slug}-{clean_name}");
+                let mut dest = assets_canon.join(&candidate);
+                if dest.exists() {
+                    candidate = format!("{ts_slug}-{idx}-{clean_name}");
+                    dest = assets_canon.join(&candidate);
+                }
+                let mut bytes = Vec::new();
+                File::open(&src)?.read_to_end(&mut bytes)?;
+                atomic_write_regular(&dest, &bytes)?;
+                saved_names.push(candidate);
+            }
+        }
+
+        let original_path = dir.join("原始需求.md");
+        let existing = match original_path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                format!("# {id} · 原始需求存档\n\n> 只追加保留用户提交的原始文本与截图附件。\n")
+            }
+            Err(e) => return Err(e),
+            Ok(m) if !m.is_file() => {
+                return Err(io::Error::other(format!(
+                    "原始需求.md 不是普通文件或为符号链接：{}",
+                    original_path.display()
+                )));
+            }
+            Ok(_) => {
+                let bytes = read_regular(&original_path, LIMIT)?;
+                String::from_utf8(bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            }
+        };
+
+        let mut next = existing;
+        if !next.ends_with('\n') {
+            next.push('\n');
+        }
+        next.push_str(&format!("\n## 追加记录 · {ts_human}\n\n"));
+        if let Some(txt) = trimmed_text {
+            next.push_str(txt);
+            next.push('\n');
+            if !saved_names.is_empty() {
+                next.push('\n');
+            }
+        }
+        for name in &saved_names {
+            next.push_str(&format!("![{name}](assets/{name})\n"));
+        }
+        atomic_write_regular(&original_path, next.as_bytes())?;
+        Ok((original_path, saved_names))
+    }
+
+    /// 将需求中沉淀出的长期结论晋升为 `knowledge/知识/` 下的正式知识文档（保留 Obsidian 双链）。
+    pub fn promote_requirement_knowledge(
+        &self,
+        req_id: &str,
+        title: &str,
+        slug: &str,
+        body: &str,
+    ) -> io::Result<PathBuf> {
+        let id = validate_req_id_token(req_id)?;
+        let title_clean = title.trim();
+        if title_clean.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "知识文档标题不能为空",
+            ));
+        }
+        let body_clean = body.trim();
+        if body_clean.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "知识文档正文不能为空",
+            ));
+        }
+        let know_id = format!(
+            "KNOW-{}-{}",
+            jiff::Zoned::now().strftime("%Y%m%d"),
+            Uuid::new_v4().simple().to_string()[..6].to_ascii_uppercase()
+        );
+        let stripped_body = body_clean
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("# "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full_body = format!(
+            "# {title_clean}\n\n> 来源需求：[[{id}]]\n\n{}\n",
+            stripped_body.trim()
+        );
+        let draft = gitspace_domain::documents::Draft {
+            id: know_id,
+            kind: Kind::Knowledge,
+            title: title_clean.to_owned(),
+            slug: (!slug.trim().is_empty()).then(|| slug.trim().to_owned()),
+            body: full_body,
+        };
+        let page = gitspace_application::documents::create_document(self, &draft).map_err(|e| {
+            match e {
+                SaveError::Conflict(_) => io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "创建知识文档失败 · 目标文件已存在或发生并发冲突",
+                ),
+                SaveError::Refused(err) => {
+                    io::Error::new(err.kind(), format!("创建知识文档失败 · {err}"))
+                }
+            }
+        })?;
+        Ok(self.root().join(&page.path))
     }
 }

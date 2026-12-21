@@ -1973,8 +1973,512 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "ops_command_upsert" => self.tool_ops_command_upsert(client, args),
             "ops_command_set_state" => self.tool_ops_command_set_state(client, args),
             "ops_command_run" => self.tool_ops_command_run(client, args),
+            "requirement_handoff_get" => self.tool_requirement_handoff_get(args),
+            "requirement_handoff_compact" => self.tool_requirement_handoff_compact(client, args),
+            "requirement_asset_attach" => self.tool_requirement_asset_attach(client, args),
+            "git_sync_status" => self.tool_git_sync_status(args),
+            "git_diff_summary" => self.tool_git_diff_summary(args),
+            "git_log_recent" => self.tool_git_log_recent(args),
+            "cicd_status" => self.tool_cicd_status(args),
+            "cicd_run_logs" => self.tool_cicd_run_logs(args),
             _ => Err(format!("未知工具：{name}")),
         }
+    }
+}
+
+impl WorkspaceMcpHandler<'_> {
+    fn tool_requirement_handoff_get(&self, args: &Value) -> Result<Value, String> {
+        let req_id = req_str(args, "req_id")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let (vault, _) = self.open_vault_and_library(&entry)?;
+        let artifacts = vault
+            .inspect_requirement_artifacts(req_id)
+            .map_err(|e| format!("检查需求产物失败 · {e}"))?;
+        let content = vault
+            .read_requirement_handoff(req_id)
+            .map_err(|e| format!("读取 handoff.md 失败 · {e}"))?;
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "req_id": req_id,
+            "exists": content.is_some(),
+            "handoff_lines": artifacts.handoff_lines,
+            "content": content,
+            "artifacts": {
+                "has_original": artifacts.has_original,
+                "has_handoff": artifacts.has_handoff,
+                "assets": artifacts.assets,
+                "extra_docs": artifacts.extra_docs,
+            },
+        }))
+    }
+
+    fn tool_requirement_handoff_compact(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let goal = req_str(args, "goal")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, _) = self.open_vault_and_library(&entry)?;
+            let digest = crate::HandoffDigest {
+                req_id: req_id.to_owned(),
+                updated_at: String::new(),
+                goal: goal.to_owned(),
+                completed: opt_str_vec(args, "completed"),
+                decisions: opt_str_vec(args, "decisions"),
+                blockers_or_risks: opt_str_vec(args, "blockers_or_risks"),
+                next_actions: opt_str_vec(args, "next_actions"),
+                evidence_refs: opt_str_vec(args, "evidence_refs"),
+            };
+            let path = vault
+                .compact_requirement_handoff(req_id, &digest)
+                .map_err(|e| format!("写入 handoff.md 失败 · {e}"))?;
+            let line_count = fs::read_to_string(&path)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "req_id": req_id,
+                "path": path.display().to_string(),
+                "handoff_lines": line_count,
+                "max_lines": crate::registry::documents::MAX_HANDOFF_LINES,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_handoff_compact",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    fn tool_requirement_asset_attach(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let text = opt_str(args, "text");
+        let image_paths: Vec<PathBuf> = opt_str_vec(args, "image_paths")
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, _) = self.open_vault_and_library(&entry)?;
+            let (orig_path, saved_assets) = vault
+                .append_original_requirement(req_id, text, &image_paths)
+                .map_err(|e| format!("附加原始需求或图片失败 · {e}"))?;
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "req_id": req_id,
+                "original_path": orig_path.display().to_string(),
+                "saved_assets": saved_assets,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_asset_attach",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    fn tool_git_sync_status(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let profile = self.read_profile(&entry)?;
+        let ws_root = entry
+            .root
+            .path
+            .canonicalize()
+            .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
+        let scoped = self.db.scoped(entry.clone());
+        let catalog = scoped
+            .load()
+            .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let port = LocalWorkspace::new(scoped, catalog);
+        let filter_repo = opt_str(args, "repo")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut repos_out = Vec::new();
+        for co in &profile.repositories {
+            let rel = co.relative_path.display().to_string();
+            if let Some(q) = filter_repo
+                && rel != q
+            {
+                continue;
+            }
+            let target_dir = ws_root.join(&co.relative_path);
+            let wt_count = port
+                .repo_checkout_options(co)
+                .map(|v| v.len())
+                .unwrap_or(1);
+            match (
+                gitspace_git::inspect(&target_dir),
+                gitspace_git::inspect_linked(&target_dir),
+            ) {
+                (Ok(snap), Ok((_, git_dir))) => {
+                    let status = gitspace_git::history::read_status(&target_dir, &git_dir).ok();
+                    let branch = match &snap.head {
+                        Head::Branch(name) => Some(name.clone()),
+                        Head::Detached(_) => None,
+                    };
+                    let (ahead, behind) = status
+                        .as_ref()
+                        .and_then(|s| s.ahead_behind)
+                        .unwrap_or((0, 0));
+                    let dirty_count = status.as_ref().map(|s| s.changes.len()).unwrap_or(0);
+                    repos_out.push(json!({
+                        "repo": rel,
+                        "branch": branch,
+                        "dirty_count": dirty_count,
+                        "ahead": ahead,
+                        "behind": behind,
+                        "worktree_count": wt_count,
+                    }));
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    repos_out.push(json!({
+                        "repo": rel,
+                        "error": format!("读取仓库状态失败 · {e}"),
+                        "worktree_count": wt_count,
+                    }));
+                }
+            }
+        }
+        if filter_repo.is_some() && repos_out.is_empty() {
+            return Err(format!("未找到已登记仓库：{}", filter_repo.unwrap_or_default()));
+        }
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "repos": repos_out,
+            "total": repos_out.len(),
+        }))
+    }
+
+    fn tool_git_diff_summary(&self, args: &Value) -> Result<Value, String> {
+        let repo_arg = req_str(args, "repo")?;
+        let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(1, 200) as usize;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let profile = self.read_profile(&entry)?;
+        let ws_root = entry
+            .root
+            .path
+            .canonicalize()
+            .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
+        let repo = pick_repo(&profile.repositories, Some(repo_arg))?;
+        let rel = repo.relative_path.display().to_string();
+        let target_dir = ws_root.join(&repo.relative_path);
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(&target_dir).args(["diff", "--numstat"]);
+        if staged {
+            cmd.arg("--cached");
+        }
+        cmd.arg("--");
+        let output = cmd
+            .output()
+            .map_err(|e| format!("执行 git diff --numstat 失败 · {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "读取差异统计失败 · {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut files = Vec::new();
+        let mut total_files = 0usize;
+        for line in stdout.lines() {
+            let mut cols = line.splitn(3, '\t');
+            let (Some(add_s), Some(del_s), Some(path)) =
+                (cols.next(), cols.next(), cols.next())
+            else {
+                continue;
+            };
+            total_files += 1;
+            if files.len() < limit {
+                files.push(json!({
+                    "path": path,
+                    "added": add_s.parse::<u64>().ok(),
+                    "deleted": del_s.parse::<u64>().ok(),
+                    "binary": add_s == "-",
+                }));
+            }
+        }
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "repo": rel,
+            "staged": staged,
+            "total_files": total_files,
+            "truncated": total_files > files.len(),
+            "files": files,
+        }))
+    }
+
+    fn tool_git_log_recent(&self, args: &Value) -> Result<Value, String> {
+        let repo_arg = req_str(args, "repo")?;
+        let branch = opt_str(args, "branch")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("HEAD");
+        if branch.starts_with('-') {
+            return Err("分支或修订参数不能以 '-' 开头".into());
+        }
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(1, 50) as usize;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let profile = self.read_profile(&entry)?;
+        let ws_root = entry
+            .root
+            .path
+            .canonicalize()
+            .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
+        let repo = pick_repo(&profile.repositories, Some(repo_arg))?;
+        let rel = repo.relative_path.display().to_string();
+        let target_dir = ws_root.join(&repo.relative_path);
+        let commits = gitspace_git::cicd::list_recent_commits(&target_dir, branch, limit)
+            .map_err(|e| format!("读取最近提交失败 · {e}"))?;
+        let items: Vec<Value> = commits
+            .into_iter()
+            .map(|c| {
+                let short_oid = if c.oid.len() >= 8 {
+                    c.oid[..8].to_owned()
+                } else {
+                    c.oid.clone()
+                };
+                json!({
+                    "oid": c.oid,
+                    "short_oid": short_oid,
+                    "author": c.author,
+                    "date": c.date_iso,
+                    "subject": c.subject,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "repo": rel,
+            "branch": branch,
+            "commits": items,
+            "total": items.len(),
+        }))
+    }
+
+    fn tool_cicd_status(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let cfg = self.db.load_cicd_config(entry.key).unwrap_or_default();
+        let runs = self.db.load_cicd_runs(entry.key).unwrap_or_default();
+        // 严格剥离任何凭据/密码字段，仅返回非敏感配置摘要。
+        let envs: Vec<Value> = cfg
+            .environments
+            .iter()
+            .map(|e| {
+                let pv = crate::cicd::resolve_env_server_preview(e);
+                let server = pv.as_ref().map(|p| {
+                    json!({
+                        "host": p.server.host,
+                        "port": p.server.port,
+                        "user": p.server.user,
+                        "auth_mode": p.server.auth_mode.label(),
+                        "use_sudo": p.server.use_sudo,
+                        "remote_upload_dir": p.server.remote_upload_dir,
+                        "remote_app_dir": p.server.remote_app_dir,
+                        "remote_script": p.server.remote_script,
+                        "conf_exists": p.conf_exists,
+                        "conf_is_0600": p.conf_is_0600,
+                        "has_ssh_password": p.has_ssh_password,
+                        "has_sudo_password": p.has_sudo_password,
+                        "from_conf_fallback": p.from_conf_fallback,
+                    })
+                });
+                json!({
+                    "id": e.id,
+                    "name": e.name,
+                    "production": e.production,
+                    "require_0600": e.require_0600,
+                    "has_local_script": e.deploy_script.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                    "server": server,
+                })
+            })
+            .collect();
+        let targets: Vec<Value> = cfg
+            .targets
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "label": t.label,
+                    "repo_rel": t.repo_rel,
+                    "enabled": t.enabled,
+                    "artifact_path": t.artifact_path,
+                    "pull_before_primary_build": t.pull_before_primary_build,
+                })
+            })
+            .collect();
+        let recent_runs: Vec<Value> = runs
+            .iter()
+            .take(10)
+            .map(|r| {
+                json!({
+                    "run_id": r.run_id,
+                    "env_name": r.env_name,
+                    "mode": r.mode.label(),
+                    "started_at": r.started_at,
+                    "passed": r.passed,
+                    "cancelled": r.cancelled,
+                    "targets": r.targets.iter().map(|t| json!({
+                        "id": t.id,
+                        "label": t.label,
+                        "stage": t.stage.label(),
+                        "branch": t.branch,
+                        "error": t.error,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "pull_before_primary_build": cfg.pull_before_primary_build,
+            "resources": {
+                "build_jobs": cfg.resources.build_jobs,
+                "upload_jobs": cfg.resources.upload_jobs,
+                "node_heap_mb": cfg.resources.node_heap_mb,
+                "jvm_heap_mb": cfg.resources.jvm_heap_mb,
+            },
+            "environments": envs,
+            "targets": targets,
+            "recent_runs": recent_runs,
+        }))
+    }
+
+    fn tool_cicd_run_logs(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let cfg = self.db.load_cicd_config(entry.key).unwrap_or_default();
+        let runs = self.db.load_cicd_runs(entry.key).unwrap_or_default();
+        if runs.is_empty() {
+            return Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "found": false,
+                "lines": [],
+            }));
+        }
+        let run_id_arg = opt_str(args, "run_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target_id_arg = opt_str(args, "target_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let kind = opt_str(args, "kind")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("summary");
+        let tail = args
+            .get("tail")
+            .and_then(Value::as_u64)
+            .unwrap_or(200)
+            .clamp(1, 1000) as usize;
+        let run = if let Some(rid) = run_id_arg {
+            runs.iter()
+                .find(|r| r.run_id == rid)
+                .ok_or_else(|| format!("未找到运行记录：{rid}"))?
+        } else {
+            &runs[0]
+        };
+
+        // 收集当前工作区全部可读取的环境凭据用于日志脱敏。
+        let mut secrets = Vec::new();
+        for env in &cfg.environments {
+            if let Some(conf_path) = env.config_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                let prefix = env
+                    .server
+                    .as_ref()
+                    .map(|s| crate::cicd::normalize_conf_prefix(&s.conf_prefix, &env.id))
+                    .unwrap_or_else(|| crate::cicd::normalize_conf_prefix("", &env.id));
+                if let Ok((_, creds)) =
+                    crate::cicd::load_env_from_conf(Path::new(conf_path), &prefix, false)
+                {
+                    if let Some(pw) = creds.ssh_password {
+                        secrets.push(pw);
+                    }
+                    if let Some(pw) = creds.sudo_password {
+                        secrets.push(pw);
+                    }
+                }
+            }
+        }
+        let scrubber = crate::cicd::SecretScrubber::new(secrets);
+
+        // 严格限定日志路径必须位于工作区数据目录或显式配置的 `log_dir` 下。
+        let mut allowed_roots = Vec::new();
+        if let Ok(canon) = self.db.cicd_log_root(entry.key).canonicalize() {
+            allowed_roots.push(canon);
+        }
+        if let Some(custom_dir) = cfg.log_dir.as_deref().filter(|s| !s.trim().is_empty())
+            && let Ok(canon) = Path::new(custom_dir).canonicalize()
+        {
+            allowed_roots.push(canon);
+        }
+
+        let log_path_opt: Option<&str> = match (kind, target_id_arg) {
+            ("build", Some(tid)) => run
+                .targets
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.build_log_path.as_deref()),
+            ("upload", Some(tid)) => run
+                .targets
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.upload_log_path.as_deref()),
+            ("cd", Some(tid)) => run
+                .targets
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.cd_log_path.as_deref()),
+            ("summary", _) => run.run_log_path.as_deref(),
+            (other, _) => return Err(format!("不支持的日志类型或缺少 target_id：{other}")),
+        };
+
+        let raw_lines: Vec<String> = if let Some(lp) = log_path_opt {
+            let p = Path::new(lp);
+            let canon = p
+                .canonicalize()
+                .map_err(|e| format!("日志文件不可访问 · {e}"))?;
+            if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                return Err("日志文件路径超出工作区 CI/CD 日志根目录，已拒绝读取".into());
+            }
+            crate::cicd::read_log_tail_lines(&canon, tail)
+                .map_err(|e| format!("读取日志文件失败 · {e}"))?
+        } else {
+            let start = run.log_tail.len().saturating_sub(tail);
+            run.log_tail[start..].to_vec()
+        };
+
+        let lines: Vec<String> = raw_lines
+            .into_iter()
+            .map(|l| scrubber.scrub(&gitspace_domain::strip_ansi_and_control(&l)))
+            .collect();
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "found": true,
+            "run_id": run.run_id,
+            "env_name": run.env_name,
+            "passed": run.passed,
+            "cancelled": run.cancelled,
+            "kind": kind,
+            "target_id": target_id_arg,
+            "lines": lines,
+            "line_count": lines.len(),
+        }))
     }
 }
 
@@ -1996,6 +2500,18 @@ fn repo_command_json(cmd: &RepoCommand) -> Value {
 
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
+}
+
+fn opt_str_vec(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -2466,7 +2982,7 @@ mod tests {
         assert_eq!(replies.len(), 18);
         assert_eq!(
             replies[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(20)
+            Some(28)
         );
 
         let ws_list = call_payload(&replies[2]).map_err(io::Error::other)?;
@@ -3068,6 +3584,131 @@ mod tests {
         let page = &shelf.library.pages[&req_id];
         assert!(page.document.project.is_none());
         assert!(!gitspace_application::work::WorkStore::approved(&vault, page)?);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_handoff_assets_git_and_cicd_tools() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ws = temp.path().join("ws");
+        fs::create_dir_all(&ws)?;
+        let ws = ws.canonicalize()?;
+        let repo = ws.join("app");
+        fs::create_dir_all(&repo)?;
+        run_git(&repo, &["init", "-b", "main"])?;
+        run_git(&repo, &["config", "user.email", "t@example.com"])?;
+        run_git(&repo, &["config", "user.name", "Tester"])?;
+        fs::write(repo.join("README.md"), "# Demo\n")?;
+        run_git(&repo, &["add", "."])?;
+        run_git(&repo, &["commit", "-m", "feat: initial"])?;
+        fs::write(repo.join("README.md"), "# Demo\nupdated\n")?;
+
+        let db = LocalRegistry::at(temp.path().join("data"));
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: crate::identity(&ws)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = gitspace_application::Registration {
+            workspace: entry.clone(),
+            repositories: vec![CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: ws_key,
+                    common: crate::identity(&repo.join(".git"))?,
+                },
+                git_dir: repo.join(".git"),
+                relative_path: "app".into(),
+            }],
+        };
+        let catalog = gitspace_application::Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        db.publish(&gitspace_application::Catalog::default(), &catalog, Some(&profile))?;
+        let plan = match db.inspect_vault(&entry)? {
+            VaultStatus::Proposed(p) => p,
+            VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
+        };
+        let _vault = db.enable_vault(plan)?;
+
+        // 构造含敏感密码的 `.conf` 与 ANSI 日志，验证 `cicd_status` 不泄露密码且 `cicd_run_logs` 脱敏去 ANSI。
+        let secret_pw = "SUPER_SECRET_PW_987";
+        let conf_path = temp.path().join("deploy.conf");
+        fs::write(
+            &conf_path,
+            format!(
+                "TEST_SERVER_HOST=127.0.0.1\nTEST_SERVER_USER=deploy\nTEST_SERVER_PASSWORD={secret_pw}\n"
+            ),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600))?;
+        }
+        let log_dir = db.cicd_log_root(ws_key);
+        fs::create_dir_all(&log_dir)?;
+        let log_file = log_dir.join("run-1.log");
+        fs::write(&log_file, format!("\x1b[32mOK\x1b[0m pw={secret_pw}\n"))?;
+        let mut cfg = crate::cicd::CicdWorkspaceConfig::default();
+        cfg.environments[0].config_path = Some(conf_path.display().to_string());
+        db.save_cicd_config(ws_key, &cfg)?;
+        let rec = crate::cicd::CicdRunRecord {
+            run_id: "run-1".into(),
+            env_id: "test".into(),
+            env_name: "测试环境".into(),
+            mode: crate::cicd::CicdRunMode::BuildOnly,
+            started_at: "2026-12-21 21:00:00".into(),
+            passed: false,
+            cancelled: false,
+            targets: vec![],
+            log_tail: vec![],
+            run_log_path: Some(log_file.display().to_string()),
+            log_dir: Some(log_dir.display().to_string()),
+            artifact_dir: None,
+        };
+        db.append_cicd_run(ws_key, rec)?;
+
+        let img = temp.path().join("shot.png");
+        fs::write(&img, b"\x89PNG\r\n\x1a\nimg")?;
+
+        let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"新工具测试","slug":"新工具","state":"active","body":"测试"}}});
+        let r_init = send(&db, &[init_msg.clone(), create_req])?;
+        let created = call_payload(&r_init[1]).map_err(io::Error::other)?;
+        let req_id = created["id"].as_str().unwrap_or("").to_owned();
+
+        let calls = vec![
+            init_msg,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_handoff_compact","arguments":{"req_id":req_id,"goal":"完成 8 个 MCP 工具","completed":["handoff"],"decisions":[],"next_actions":["验证"]}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_handoff_get","arguments":{"req_id":req_id}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_asset_attach","arguments":{"req_id":req_id,"text":"原始说明","image_paths":[img.display().to_string()]}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"git_sync_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"git_diff_summary","arguments":{"repo":"app","staged":false}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"git_log_recent","arguments":{"repo":"app","limit":5}}}),
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"cicd_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"cicd_run_logs","arguments":{"run_id":"run-1","kind":"summary","tail":50}}}),
+        ];
+        let replies = send(&db, &calls)?;
+        let h_compact = call_payload(&replies[1]).map_err(io::Error::other)?;
+        assert!(h_compact["handoff_lines"].as_u64().unwrap_or(999) <= 120);
+        let h_get = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(h_get["exists"], true);
+        let attached = call_payload(&replies[3]).map_err(io::Error::other)?;
+        assert_eq!(attached["saved_assets"].as_array().map(Vec::len), Some(1));
+        let sync = call_payload(&replies[4]).map_err(io::Error::other)?;
+        assert_eq!(sync["repos"][0]["dirty_count"], 1);
+        let diff = call_payload(&replies[5]).map_err(io::Error::other)?;
+        assert_eq!(diff["total_files"], 1);
+        let log = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(log["commits"].as_array().map(Vec::len), Some(1));
+        let cicd_st = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert!(!cicd_st.to_string().contains(secret_pw));
+        let cicd_logs = call_payload(&replies[8]).map_err(io::Error::other)?;
+        let log_str = cicd_logs["lines"].to_string();
+        assert!(!log_str.contains(secret_pw), "secret leaked: {log_str}");
+        assert!(!log_str.contains("\\u001b"), "ANSI leaked: {log_str}");
+        assert!(log_str.contains("OK"));
         Ok(())
     }
 }

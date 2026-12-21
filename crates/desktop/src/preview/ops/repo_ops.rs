@@ -78,7 +78,7 @@ fn repo_cmd_kind_tone(cmd: &RepoCommand) -> shell::Tone {
 #[derive(Clone, Debug)]
 pub(in crate::preview) struct RepoOpsEntry {
     /// 相对路径（策略覆写键）。
-    pub(super) rel: String,
+    pub(in crate::preview) rel: String,
     /// 主检出身份（供「在 Git 中查看」联动）。
     pub(super) checkout: gitspace_domain::CheckoutIdentity,
     /// 可执行目录列表：`[(标签, 绝对路径)]`（主检出 + 全部有效工作树）。
@@ -86,7 +86,7 @@ pub(in crate::preview) struct RepoOpsEntry {
     /// 当前选中的检出索引。
     pub(super) active_co: usize,
     /// 装配后的命令集合（已合并自动装配 + 工作区层 + 单仓层）。
-    pub(super) commands: Vec<RepoCommand>,
+    pub(in crate::preview) commands: Vec<RepoCommand>,
     /// 探测到的技术特征文件（用于空态提示）。
     pub(super) detected: Vec<String>,
 }
@@ -105,8 +105,8 @@ pub(super) struct RunSnapshot {
 }
 
 /// 运维「仓库命令」模式的 UI 状态。
-pub(super) struct RepoOpsState {
-    pub(super) repos: Vec<RepoOpsEntry>,
+pub(in crate::preview) struct RepoOpsState {
+    pub(in crate::preview) repos: Vec<RepoOpsEntry>,
     pub(super) active_repo: usize,
     pub(super) selected_key: Option<String>,
     pub(super) origin_filter: Option<CommandOrigin>,
@@ -1359,22 +1359,21 @@ impl WorkspacePreview {
                                     let res = task.await;
                                     let _ = cx.update(|w, cx| {
                                         let _ = owner.update(cx, |v, cx| match res {
-                                            Ok(co) => v.open_git(
-                                                crate::preview::git::Query::new(co),
-                                                w,
-                                                cx,
-                                            ),
-                                            Err(_) => v.open_git(
-                                                crate::preview::git::Query::new(fallback),
-                                                w,
-                                                cx,
-                                            ),
+                                            Ok(co) => {
+                                                let q = v.query_for_checkout(co);
+                                                v.open_git(q, w, cx);
+                                            }
+                                            Err(_) => {
+                                                let q = v.query_for_checkout(fallback);
+                                                v.open_git(q, w, cx);
+                                            }
                                         });
                                     });
                                 })
                                 .detach();
                             } else {
-                                v.open_git(crate::preview::git::Query::new(git_co.clone()), w, cx);
+                                let q = v.query_for_checkout(git_co.clone());
+                                v.open_git(q, w, cx);
                             }
                         })),
                 )

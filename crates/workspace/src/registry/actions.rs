@@ -549,7 +549,8 @@ impl LocalWorkspace {
                     .push("目标提交不在当前分支历史上，无法删除".into());
             } else if delivery::known_shared(&root, target_oid)? {
                 preview.reasons.push(
-                    "该提交已推送或被远端/标签引用，禁止直接删除；如需撤销请使用「还原提交」".into(),
+                    "该提交已推送或被远端/标签引用，禁止直接删除；如需撤销请使用「还原提交」"
+                        .into(),
                 );
             } else {
                 let collisions = delivery::commit_collides_with_ignored(&root, target_oid)?;
@@ -672,13 +673,26 @@ impl LocalWorkspace {
             old.intent.clone(),
             plan.index.as_ref().map(|i| i.request.clone()),
         )?;
-        if plan.issued.elapsed() >= Duration::from_secs(300)
-            || !old.reasons.is_empty()
-            || !fresh.preview.reasons.is_empty()
-            || fresh.preview.digest != old.digest
-        {
+        if plan.issued.elapsed() >= Duration::from_secs(300) {
             return Err(io::Error::other(
-                "批准过期、工作区变化或预检未通过，请重新核对",
+                "批准已超过 5 分钟有效期，请重新核对影响后再执行",
+            ));
+        }
+        if !old.reasons.is_empty() {
+            return Err(io::Error::other(format!(
+                "操作存在阻断项，无法执行：{}",
+                old.reasons.join("；")
+            )));
+        }
+        if !fresh.preview.reasons.is_empty() {
+            return Err(io::Error::other(format!(
+                "执行前复核发现新阻断项：{}",
+                fresh.preview.reasons.join("；")
+            )));
+        }
+        if fresh.preview.digest != old.digest {
+            return Err(io::Error::other(
+                "仓库状态、分支或配置在预览后发生变化，请刷新并重新核对后再执行",
             ));
         }
         let root = self.checkout_root(co)?;
@@ -766,6 +780,18 @@ impl LocalWorkspace {
                 || after.index != plan.stamp.index)
             && !after.conflict
             && verify_after(&root, &plan.shown, &h, old)?;
+        let verify_reason = if after.conflict {
+            "存在未解决的代码冲突"
+        } else if after.dirty > 0
+            && matches!(
+                old.intent.action,
+                Switch | Pull | Merge | Pick | Revert | Rebase | DropCommit | ResetHard
+            )
+        {
+            "工作区仍有未提交变更"
+        } else {
+            "分支或目标提交未按预期更新"
+        };
         let result = format!(
             "{} · {} → {} · 变更 {} · 收据 {}",
             old.intent.action.label(),
@@ -784,7 +810,7 @@ impl LocalWorkspace {
         outcome?;
         if !verified {
             return Err(io::Error::other(format!(
-                "后态待核，禁止自动重试 · {result}"
+                "后态待核（{verify_reason}），请先核对现场且勿自动重试 · {result}"
             )));
         }
         Ok(result)
@@ -1100,6 +1126,133 @@ impl LocalWorkspace {
         let _repo = self.repo_lock(co)?;
         actions::resolve_conflict(&root, rel_path, side)
     }
+
+    /// 先安全丢弃全部未提交变更（保留 `.gitignore` 忽略目录），再复用完整审计链路执行拉取。
+    pub fn discard_all_and_pull(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        remote: &str,
+        tips: &[Oid],
+        limit: usize,
+    ) -> io::Result<String> {
+        if Some(co.repo.workspace) != self.catalog.active {
+            return Err(io::Error::other("当前工作区与目标仓库不符"));
+        }
+        let root = self.checkout_root(co)?;
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other(
+                "当前工作区处于人工验收保护期，已阻止丢弃变更并拉取",
+            ));
+        }
+        let entry = self.catalog.find(co.repo.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let primary_co = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == co.repo)
+            .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+        let primary_name = primary_co
+            .relative_path
+            .to_str()
+            .ok_or_else(|| io::Error::other("仓库路径无法表示为 UTF-8"))?;
+        let active_policy = self
+            .registry
+            .inputs(co.repo.workspace, Source::Active)?
+            .active;
+        active_policy
+            .allows_git_action(primary_name, DiscardFile)
+            .map_err(|e| io::Error::other(format!("策略不允许丢弃变更：{e}")))?;
+        active_policy
+            .allows_git_action(primary_name, Pull)
+            .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
+        let journal = self.journal(&primary_co)?;
+        if journal
+            .steps
+            .iter()
+            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+        {
+            return Err(io::Error::other(
+                "当前仓库存在进行中的任务步骤，请先核对后再丢弃变更并拉取",
+            ));
+        }
+        // 在丢弃任何本地文件之前，先校验除「未提交变更」之外的所有拉取前置条件（游离 HEAD、远程不存在、策略限制、冲突等）。
+        let pre_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
+        let pre_plan = self.prepare_action_tips(
+            pre_history,
+            tips.to_vec(),
+            limit,
+            Intent {
+                action: Pull,
+                parameter: remote.to_owned(),
+                commit: None,
+            },
+        )?;
+        let other_reasons: Vec<String> = pre_plan
+            .preview()
+            .reasons
+            .iter()
+            .filter(|r| r.as_str() != gitspace_domain::history::DIRTY_WORKTREE_REASON)
+            .cloned()
+            .collect();
+        if !other_reasons.is_empty() {
+            return Err(io::Error::other(other_reasons.join("；")));
+        }
+        if !gitspace_git::inspect(&root)?
+            .remotes
+            .iter()
+            .any(|r| r == remote)
+        {
+            return Err(io::Error::other(format!(
+                "远端「{remote}」未登记或不存在，已取消丢弃与拉取"
+            )));
+        }
+        let discarded_count = {
+            let _lock = self.registry.lock_registry()?;
+            let _repo = self.repo_lock(co)?;
+            let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
+            if let Some(op) = &status_before.operation {
+                return Err(io::Error::other(format!(
+                    "仓库正处于 {op} 中，拒绝自动丢弃变更，请先处理当前操作"
+                )));
+            }
+            if status_before
+                .changes
+                .iter()
+                .any(|c| c.side == Side::Conflict)
+            {
+                return Err(io::Error::other(
+                    "仓库存在未解决冲突，拒绝自动丢弃变更，请前往「工作区变更」解决冲突",
+                ));
+            }
+            let count = status_before.changes.len();
+            let inspected =
+                gitspace_git::inspect_checkout(&root, co.git_dir == co.repo.common.path)?;
+            let after =
+                actions::discard_all_uncommitted(&root, &co.git_dir, inspected.oid.is_some())?;
+            if !after.changes.is_empty() {
+                return Err(io::Error::other(format!(
+                    "丢弃后仍有 {} 项未提交变更，已取消拉取，请前往「工作区变更」核对",
+                    after.changes.len()
+                )));
+            }
+            count
+        };
+        let fresh_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
+        let plan = self.prepare_action_tips(
+            fresh_history,
+            tips.to_vec(),
+            limit,
+            Intent {
+                action: Pull,
+                parameter: remote.to_owned(),
+                commit: None,
+            },
+        )?;
+        let pull_msg = self.execute_action(&plan)?;
+        Ok(format!(
+            "已丢弃 {discarded_count} 项未提交变更并完成拉取 · {pull_msg}"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1137,5 +1290,152 @@ mod tests {
         assert!(record.display().pending);
         record.after = Some(stamp);
         assert!(!record.display().pending);
+    }
+
+    /// 丢弃全部变更并拉取须清理工作区与未跟踪文件、保留忽略项并快进到远端；策略禁丢弃时必须拦截。
+    #[test]
+    fn discard_all_and_pull_clears_dirty_keeps_ignored_and_pulls() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bare = temp.path().join("origin.git");
+        let run_git = |cwd: &Path, args: &[&str]| -> io::Result<()> {
+            let status = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!("git {args:?} failed: {status}")));
+            }
+            Ok(())
+        };
+        std::fs::create_dir_all(&bare)?;
+        run_git(&bare, &["init", "--bare", "-b", "main"])?;
+
+        let ws_root = temp.path().join("ws");
+        let repo = ws_root.join("backend");
+        std::fs::create_dir_all(&repo)?;
+        run_git(
+            temp.path(),
+            &[
+                "clone",
+                &bare.display().to_string(),
+                &repo.display().to_string(),
+            ],
+        )?;
+        run_git(&repo, &["checkout", "-B", "main"])?;
+        std::fs::write(repo.join(".gitignore"), "ignored.log\n")?;
+        std::fs::write(repo.join("app.txt"), "v1\n")?;
+        run_git(&repo, &["add", ".gitignore", "app.txt"])?;
+        run_git(&repo, &["commit", "-m", "v1"])?;
+        run_git(&repo, &["push", "-u", "origin", "main"])?;
+
+        // 从另一克隆推送新提交到 origin/main
+        let other = temp.path().join("other");
+        run_git(
+            temp.path(),
+            &[
+                "clone",
+                &bare.display().to_string(),
+                &other.display().to_string(),
+            ],
+        )?;
+        std::fs::write(other.join("app.txt"), "v2\n")?;
+        run_git(&other, &["add", "app.txt"])?;
+        run_git(&other, &["commit", "-m", "v2"])?;
+        run_git(&other, &["push", "origin", "main"])?;
+
+        // 在本地仓登记真实 Workspace + CheckoutIdentity
+        use crate::LocalRegistry;
+        use gitspace_application::{
+            Catalog, Registration, WorkspaceRef,
+            policy::{confirm_policy, preview_policy},
+        };
+        use gitspace_domain::{CheckoutIdentity, RepoKey};
+        use std::path::PathBuf;
+
+        let db = LocalRegistry::at(temp.path().join("native"));
+        db.initialize()?;
+        let ws_id = crate::identity(&ws_root)?;
+        let common_id = crate::identity(&repo.join(".git"))?;
+        let git_dir = common_id.path.clone();
+        let ws_key = gitspace_domain::WorkspaceKey(Uuid::new_v4());
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common_id,
+            },
+            relative_path: PathBuf::from("backend"),
+            git_dir,
+        };
+        let profile = Registration {
+            workspace: WorkspaceRef {
+                key: ws_key,
+                root: ws_id,
+                version: Uuid::new_v4(),
+            },
+            repositories: vec![co.clone()],
+        };
+        let catalog = Catalog {
+            active: Some(ws_key),
+            workspaces: vec![profile.workspace.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+
+        // 制造脏工作区：已修改 + 已暂存 + 未跟踪 + 忽略文件
+        std::fs::write(repo.join("app.txt"), "dirty\n")?;
+        std::fs::write(repo.join("staged.txt"), "staged\n")?;
+        run_git(&repo, &["add", "staged.txt"])?;
+        std::fs::write(repo.join("untracked.txt"), "tmp\n")?;
+        std::fs::write(repo.join("ignored.log"), "keep-me\n")?;
+
+        // 策略拒绝 DiscardFile 时必须阻止丢弃与拉取
+        let denied_policy_raw =
+            r#"{"schema_version":1,"workspace":{"git.actions":{"set":["fetch","pull"]}}}"#;
+        std::fs::write(db.policy_path(ws_key), denied_policy_raw)?;
+        let lw_denied = LocalWorkspace::new(db.clone(), catalog.clone());
+        let preview = preview_policy(&db, &lw_denied, &catalog, Source::Draft)?;
+        assert!(preview.can_apply());
+        confirm_policy(&db, &lw_denied, preview)?;
+        let Err(err) = lw_denied.discard_all_and_pull(&co, "origin", &[], 50) else {
+            return Err(io::Error::other("策略禁止丢弃时必须拒绝执行"));
+        };
+        assert!(err.to_string().contains("策略不允许丢弃变更"));
+        assert_eq!(std::fs::read_to_string(repo.join("app.txt"))?, "dirty\n");
+
+        // 使用默认放行策略的独立登记库校验：未知远端须在丢弃前被拦截；
+        // 本地裸路径远端须先完成安全丢弃（保留忽略文件），再进入 Pull 的严格远端地址校验。
+        let db2 = LocalRegistry::at(temp.path().join("native-allow"));
+        db2.initialize()?;
+        db2.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        let lw = LocalWorkspace::new(db2, catalog);
+        let Err(missing_err) = lw.discard_all_and_pull(&co, "missing-remote", &[], 50) else {
+            return Err(io::Error::other("未知远端应在丢弃前被拦截"));
+        };
+        assert!(
+            missing_err.to_string().contains("已登记"),
+            "unexpected missing_err: {missing_err}"
+        );
+        assert_eq!(std::fs::read_to_string(repo.join("app.txt"))?, "dirty\n");
+
+        let Err(url_err) = lw.discard_all_and_pull(&co, "origin", &[], 50) else {
+            return Err(io::Error::other("本地裸路径远端应由 Pull 地址校验拦截"));
+        };
+        assert!(
+            url_err
+                .to_string()
+                .contains("不支持或存在风险的远端地址格式"),
+            "unexpected url_err: {url_err}"
+        );
+        assert_eq!(std::fs::read_to_string(repo.join("app.txt"))?, "v1\n");
+        assert!(!repo.join("staged.txt").exists());
+        assert!(!repo.join("untracked.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(repo.join("ignored.log"))?,
+            "keep-me\n"
+        );
+        Ok(())
     }
 }

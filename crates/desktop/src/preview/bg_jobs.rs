@@ -40,6 +40,11 @@ impl BackgroundRun {
         self.running.load(Ordering::Acquire)
     }
 
+    /// 判断当前会话是否为仍在运行中的非交互式命令/服务任务（空闲交互 Shell 不计入忙碌）。
+    pub(super) fn is_active_command(&self) -> bool {
+        !self.is_shell && self.is_running()
+    }
+
     /// 是否被用户手动中止。
     pub(super) fn is_cancelled(&self, cx: &App) -> bool {
         self.terminal.read(cx).is_cancelled()
@@ -128,7 +133,8 @@ impl WorkspacePreview {
             terminal,
         });
         self.prune_finished_bg_runs();
-        self.spawn_bg_status_watcher(watch, w, cx);
+        self.publish_bg_projection();
+        self.spawn_bg_status_watcher(watch, true, w, cx);
         w.focus(&focus, cx);
         cx.notify();
         id
@@ -194,7 +200,8 @@ impl WorkspacePreview {
             terminal,
         });
         self.prune_finished_bg_runs();
-        self.spawn_bg_status_watcher(watch, w, cx);
+        self.publish_bg_projection();
+        self.spawn_bg_status_watcher(watch, false, w, cx);
         w.focus(&focus, cx);
         cx.notify();
         id
@@ -241,20 +248,36 @@ impl WorkspacePreview {
         cx.notify();
     }
 
-    /// 定期轻刷工作区视图以更新终端耗时、标签呼吸灯与底部状态胶囊；会话结束后补刷一次即退出。
+    /// 定期轻刷工作区视图以更新活跃命令耗时、标签呼吸灯与状态胶囊；
+    /// 空闲交互 Shell 不在存活期间高频 `cx.notify()`，仅在进程退出后刷新一次。
     fn spawn_bg_status_watcher(
         &self,
         running: Arc<AtomicBool>,
+        is_shell: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         cx.spawn_in(w, async move |owner, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(500))
+                    .timer(std::time::Duration::from_millis(if is_shell {
+                        1000
+                    } else {
+                        500
+                    }))
                     .await;
                 let still_running = running.load(Ordering::Acquire);
-                let ok = cx.update(|_, cx| owner.update(cx, |_, cx| cx.notify()));
+                if is_shell && still_running {
+                    continue;
+                }
+                let ok = cx.update(|_, cx| {
+                    owner.update(cx, |v, cx| {
+                        if !still_running {
+                            v.publish_bg_projection();
+                        }
+                        cx.notify();
+                    })
+                });
                 if !still_running || !matches!(ok, Ok(Ok(()))) {
                     break;
                 }
@@ -322,6 +345,7 @@ impl WorkspacePreview {
                 .find(|r| Self::same_checkout(&r.checkout, &co))
                 .map(|r| r.id);
         }
+        self.publish_bg_projection();
         cx.notify();
     }
 
@@ -334,6 +358,7 @@ impl WorkspacePreview {
         {
             p.active_bg_run = None;
         }
+        self.publish_bg_projection();
         cx.notify();
     }
 
@@ -344,9 +369,17 @@ impl WorkspacePreview {
         }
     }
 
-    /// 统计仍在运行的后台快捷命令/终端数量。
+    /// 统计仍在运行的后台快捷命令/服务数量（不含空闲交互终端 Shell）。
     pub(super) fn running_bg_count(&self) -> usize {
-        self.bg_runs.iter().filter(|r| r.is_running()).count()
+        self.bg_runs.iter().filter(|r| r.is_active_command()).count()
+    }
+
+    /// 统计当前打开且仍存活的交互式 Shell 终端数量。
+    pub(super) fn open_shell_count(&self) -> usize {
+        self.bg_runs
+            .iter()
+            .filter(|r| r.is_shell && r.is_running())
+            .count()
     }
 
     /// 按编号查询后台会话。
@@ -354,12 +387,12 @@ impl WorkspacePreview {
         self.bg_runs.iter().find(|r| r.id == id)
     }
 
-    /// 查找指定检出当前正在运行的最新后台会话。
+    /// 查找指定检出当前正在运行的最新后台命令/服务会话。
     pub(super) fn running_bg_for_checkout(&self, co: &CheckoutIdentity) -> Option<&BackgroundRun> {
         self.bg_runs
             .iter()
             .rev()
-            .find(|r| r.is_running() && Self::same_checkout(&r.checkout, co))
+            .find(|r| r.is_active_command() && Self::same_checkout(&r.checkout, co))
     }
 
     /// 查找指定检出对应的优先会话（优先运行中，其次最新已结束）。
@@ -396,7 +429,8 @@ impl WorkspacePreview {
         }
         self.pending_bg_run = Some(id);
         self.set_active_view(PrimaryView::Git, cx);
-        self.open_or_switch_git(git::Query::new(checkout), w, cx);
+        let q = self.query_for_checkout(checkout);
+        self.open_or_switch_git(q, w, cx);
     }
 
     /// 渲染窗口底部状态栏中的后台命令状态胶囊（点击展开全部运行中/最近任务并支持一键跳转或停止）。
@@ -408,6 +442,8 @@ impl WorkspacePreview {
         let total = self.bg_runs.len();
         struct StatusEntry {
             id: u64,
+            is_shell: bool,
+            active_cmd: bool,
             running: bool,
             co_label: String,
             title: String,
@@ -420,6 +456,8 @@ impl WorkspacePreview {
             .iter()
             .map(|r| StatusEntry {
                 id: r.id,
+                is_shell: r.is_shell,
+                active_cmd: r.is_active_command(),
                 running: r.is_running(),
                 co_label: r.checkout_label.clone(),
                 title: r.title.clone(),
@@ -428,8 +466,13 @@ impl WorkspacePreview {
                 elapsed_ms: r.elapsed_ms(cx),
             })
             .collect();
-        // 运行中任务置顶，同组按新到旧排序。
-        items.sort_by(|a, b| b.running.cmp(&a.running).then_with(|| b.id.cmp(&a.id)));
+        // 活跃命令置顶，其次已就绪终端，最后历史会话。
+        items.sort_by(|a, b| {
+            b.active_cmd
+                .cmp(&a.active_cmd)
+                .then_with(|| b.running.cmp(&a.running))
+                .then_with(|| b.id.cmp(&a.id))
+        });
         let has_finished = items.iter().any(|it| !it.running);
         let owner = cx.weak_entity();
         let pill_label = if running_count > 0 {
@@ -451,8 +494,10 @@ impl WorkspacePreview {
         }
         let menu_el = btn.dropdown_menu(move |mut menu, _, _| {
             for item in &items {
-                let status = if item.running {
+                let status = if item.active_cmd {
                     format!("运行中 {}", format_bg_elapsed(item.elapsed_ms))
+                } else if item.is_shell && item.running {
+                    "终端就绪".into()
                 } else if item.cancelled {
                     "已中止".into()
                 } else {
@@ -466,14 +511,14 @@ impl WorkspacePreview {
                 let focus_id = item.id;
                 menu = menu.item(
                     PopupMenuItem::new(format!("[{status}] {} · {}", item.co_label, item.title))
-                        .icon(shell::icon("terminal"))
+                        .icon(shell::menu_icon("terminal"))
                         .on_click(move |_, w, cx| {
                             let _ = o_focus.update(cx, |v, cx| {
                                 v.focus_bg_run(focus_id, w, cx);
                             });
                         }),
                 );
-                if item.running {
+                if item.active_cmd {
                     let o_stop = owner.clone();
                     let stop_id = item.id;
                     menu = menu.item(
@@ -481,7 +526,7 @@ impl WorkspacePreview {
                             "    停止 · {} / {}",
                             item.co_label, item.title
                         ))
-                        .icon(shell::icon("x"))
+                        .icon(shell::menu_icon("x"))
                         .on_click(move |_, _, cx| {
                             let _ = o_stop.update(cx, |v, cx| {
                                 v.stop_background_run(stop_id, cx);
@@ -494,7 +539,7 @@ impl WorkspacePreview {
                 let o_clr = owner.clone();
                 menu = menu.separator().item(
                     PopupMenuItem::new("清理已结束记录")
-                        .icon(shell::icon("trash"))
+                        .icon(shell::menu_icon("trash"))
                         .on_click(move |_, _, cx| {
                             let _ = o_clr.update(cx, |v, cx| {
                                 v.clear_finished_bg_runs(cx);

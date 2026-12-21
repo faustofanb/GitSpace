@@ -1,5 +1,5 @@
 //! 运维视图按本区已确认研发需求分组。预览、执行和日志定位都保留原任务树身份。
-mod cicd;
+pub(super) mod cicd;
 mod cicd_extra;
 mod remote;
 pub(super) mod repo_ops;
@@ -73,7 +73,7 @@ pub(super) enum Mode {
 /// 本区任务和当前选择。展开日志不影响左侧筛选。
 pub(super) struct Ops {
     live: Vec<gitspace_application::services::View>,
-    mode: Mode,
+    pub(super) mode: Mode,
     key: WorkspaceKey,
     groups: Vec<Group>,
     light_groups: Vec<LightReqGroup>,
@@ -87,8 +87,8 @@ pub(super) struct Ops {
     pub(super) svc_panes: Entity<gpui_kit::component::resizable::ResizableState>,
     pub(super) _svc_sizing: Subscription,
     pub(super) running: Option<LocalWorkspace>,
-    repo_ops: repo_ops::RepoOpsState,
-    cicd: cicd::CicdState,
+    pub(super) repo_ops: repo_ops::RepoOpsState,
+    pub(super) cicd: cicd::CicdState,
 }
 
 /// 定位返回只读文本，关闭浮层即可回到原筛选与滚动位置。
@@ -112,6 +112,7 @@ pub(super) enum Reply {
         cicd_choices: std::collections::BTreeMap<String, cicd::RepoSourceChoices>,
         cicd_runs: Vec<gitspace_workspace::CicdRunRecord>,
         cicd_scripts: Vec<gitspace_workspace::ParsedBashScript>,
+        switch_view: bool,
     },
     Finished(usize, Report),
     Reload,
@@ -136,6 +137,7 @@ impl Ops {
         preferred_repo: Option<String>,
         preferred_checkout: Option<PathBuf>,
         preferred_mode: Option<Mode>,
+        switch_view: bool,
     ) -> io::Result<Outcome> {
         let manual = db.manual(key)?;
         let (repos, active_repo) = repo_ops::RepoOpsState::scan(
@@ -296,6 +298,7 @@ impl Ops {
             cicd_choices,
             cicd_runs,
             cicd_scripts,
+            switch_view,
         }
         .outcome())
     }
@@ -326,7 +329,7 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_ops_with_mode_opt(Some(target), None, None, w, cx);
+        self.open_ops_with_mode_opt(Some(target), None, None, true, w, cx);
     }
 
     /// 从需求页或 Git 页定向打开运维「仓库命令」，精准定位到指定仓库与工作树目录。
@@ -355,6 +358,7 @@ impl WorkspacePreview {
             Some(Mode::Repos),
             Some(repo_rel),
             Some(checkout_path),
+            true,
             w,
             cx,
         );
@@ -362,7 +366,14 @@ impl WorkspacePreview {
 
     /// 导航和刷新共用同一读取。没有任务时不自动建库、建树或补命令。
     pub(super) fn open_ops(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.open_ops_with_mode_opt(None, None, None, w, cx);
+        self.open_ops_with_mode_opt(None, None, None, true, w, cx);
+    }
+
+    /// 静默预加载运维与 CI/CD 状态（供设置页直连编辑），不切换当前一级视图。
+    pub(super) fn ensure_ops_loaded(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.ops.is_none() {
+            self.open_ops_with_mode_opt(None, None, None, false, w, cx);
+        }
     }
 
     /// 内部统一读取入口。
@@ -371,6 +382,7 @@ impl WorkspacePreview {
         target_mode: Option<Mode>,
         explicit_repo: Option<String>,
         explicit_checkout: Option<PathBuf>,
+        switch_view: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -440,6 +452,7 @@ impl WorkspacePreview {
                     preferred_repo,
                     preferred_checkout,
                     target_mode,
+                    switch_view,
                 )
             },
         );
@@ -468,6 +481,7 @@ impl WorkspacePreview {
                 cicd_choices,
                 cicd_runs,
                 cicd_scripts,
+                switch_view,
             } => {
                 let (
                     mode,
@@ -611,8 +625,10 @@ impl WorkspacePreview {
                 };
                 self.console.bind(&ops, w, cx);
                 self.ops = Some(ops);
-                self.set_active_view(PrimaryView::Ops, cx);
-                self.focus_if_active(w, cx);
+                if switch_view {
+                    self.set_active_view(PrimaryView::Ops, cx);
+                    self.focus_if_active(w, cx);
+                }
             }
             Reply::Finished(i, result) => {
                 if let Some(ops) = &mut self.ops {
@@ -939,7 +955,12 @@ impl WorkspacePreview {
 
 impl WorkspacePreview {
     /// 同一列表切换单需求与工作区范围，执行按钮始终标明具体需求。
-    pub(super) fn ops_body(&self, ops: &Ops, w: &Window, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn ops_body(
+        &self,
+        ops: &Ops,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let busy = self.busy();
         let t = cx.theme();
         let mut list = v_flex()
@@ -958,24 +979,22 @@ impl WorkspacePreview {
             .items_center()
             .gap_1p5()
             .px_3()
-            .py_2()
+            .py_1p5()
+            .bg(t.muted.opacity(0.18))
             .border_b_1()
             .border_color(t.border.opacity(0.65))
             .child(
-                Button::new("all-ops")
-                    .xsmall()
-                    .rounded(px(12.))
-                    .label(format!("本区 ({})", ops.groups.len() + ops.light_groups.len()))
-                    .disabled(busy)
-                    .when(all_active, |b| b.primary())
-                    .when(!all_active, |b| b.outline())
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(p) = &mut v.ops {
-                            p.all = true;
-                            p.filter_req_id = None;
-                            cx.notify()
-                        }
-                    })),
+                shell::segmented_item("all-ops", all_active, cx)
+                    .child(format!("本区 ({})", ops.groups.len() + ops.light_groups.len()))
+                    .when(!busy, |el| {
+                        el.on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(p) = &mut v.ops {
+                                p.all = true;
+                                p.filter_req_id = None;
+                                cx.notify()
+                            }
+                        }))
+                    }),
             );
         for (i, g) in ops.groups.iter().enumerate() {
             let doc = &g.board.page.document;
@@ -983,23 +1002,21 @@ impl WorkspacePreview {
             let selected_pill = active_filter == Some(doc.key.id.as_str())
                 || (active_filter.is_none() && !ops.all && ops.current == i);
             filter = filter.child(
-                Button::new(("filter", i))
-                    .xsmall()
-                    .rounded(px(12.))
-                    .label(format!("{} ({})", doc.key.id, g.board.graph.len()))
-                    .disabled(busy)
-                    .when(selected_pill, |b| b.primary())
-                    .when(!selected_pill, |b| b.outline())
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(p) = &mut v.ops {
-                            p.current = i;
-                            p.all = false;
-                            p.filter_req_id = Some(fid_btn.clone());
-                            p.selected = None;
-                            p.selected_light = None;
-                            cx.notify()
-                        }
-                    })),
+                shell::segmented_item(("filter", i), selected_pill, cx)
+                    .child(format!("{} ({})", doc.key.id, g.board.graph.len()))
+                    .when(busy, |el| el.opacity(0.6))
+                    .when(!busy, |el| {
+                        el.on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(p) = &mut v.ops {
+                                p.current = i;
+                                p.all = false;
+                                p.filter_req_id = Some(fid_btn.clone());
+                                p.selected = None;
+                                p.selected_light = None;
+                                cx.notify()
+                            }
+                        }))
+                    }),
             );
             if let Some(fid) = active_filter {
                 if fid != doc.key.id {
@@ -1197,22 +1214,20 @@ impl WorkspacePreview {
             let fid_btn = lg.id.clone();
             let selected_pill = active_filter == Some(lg.id.as_str());
             filter = filter.child(
-                Button::new(("filter-light", li))
-                    .xsmall()
-                    .rounded(px(12.))
-                    .label(format!("{} ({})", lg.id, lg.repos.len()))
-                    .disabled(busy)
-                    .when(selected_pill, |b| b.primary())
-                    .when(!selected_pill, |b| b.outline())
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(p) = &mut v.ops {
-                            p.all = false;
-                            p.filter_req_id = Some(fid_btn.clone());
-                            p.selected = None;
-                            p.selected_light = None;
-                            cx.notify()
-                        }
-                    })),
+                shell::segmented_item(("filter-light", li), selected_pill, cx)
+                    .child(format!("{} ({})", lg.id, lg.repos.len()))
+                    .when(busy, |el| el.opacity(0.6))
+                    .when(!busy, |el| {
+                        el.on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(p) = &mut v.ops {
+                                p.all = false;
+                                p.filter_req_id = Some(fid_btn.clone());
+                                p.selected = None;
+                                p.selected_light = None;
+                                cx.notify()
+                            }
+                        }))
+                    }),
             );
             if let Some(fid) = active_filter
                 && fid != lg.id
@@ -1450,7 +1465,8 @@ impl WorkspacePreview {
                             .label("Git")
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 cx.stop_propagation();
-                                v.open_git(crate::preview::git::Query::new(co_git.clone()), w, cx);
+                                let q = v.query_for_checkout(co_git.clone());
+                                v.open_git(q, w, cx);
                             })),
                     )
                     .child(
@@ -1467,27 +1483,26 @@ impl WorkspacePreview {
             }
             list = list.child(card);
         }
-        let total_managed_jobs: usize = ops.groups.iter().map(|g| g.board.graph.len()).sum();
-        let total_jobs = total_managed_jobs + ops.light_groups.len();
         let running_bg = self.running_bg_count();
         let live_managed = ops.live.iter().filter(|v| !v.instance.ended).count();
         let total_bg = self.bg_runs.len();
         let svc_live = running_bg + live_managed;
         let svc_total = total_bg + live_managed;
+        let effective_mode = if ops.mode == Mode::Jobs {
+            Mode::Repos
+        } else {
+            ops.mode
+        };
         let mode_bar = shell::segmented_wrap(cx).children(
             [
                 ("repos-mode", "仓库命令", Mode::Repos),
-                ("jobs-mode", "需求任务", Mode::Jobs),
                 ("services-mode", "服务与终端", Mode::Services),
                 ("remote-mode", "CI/CD", Mode::Pipelines),
             ]
             .into_iter()
             .map(|(id, label, mode)| {
-                shell::segmented_item(id, ops.mode == mode, cx)
+                shell::segmented_item(id, effective_mode == mode, cx)
                     .child(label)
-                    .when(mode == Mode::Jobs && total_jobs > 0, |el| {
-                        el.child(shell::count_badge(total_jobs, cx))
-                    })
                     .when(mode == Mode::Services && svc_live > 0, |el| {
                         el.child(shell::pulse_dot("ops-svc-tab-dot", cx.theme().success))
                             .child(shell::count_badge(svc_live, cx))
@@ -1496,7 +1511,10 @@ impl WorkspacePreview {
                         mode == Mode::Services && svc_live == 0 && svc_total > 0,
                         |el| el.child(shell::count_badge(svc_total, cx)),
                     )
-                    .when(!busy && ops.mode != mode, |el| {
+                    .when(mode == Mode::Pipelines && ops.cicd.running, |el| {
+                        el.child(shell::pulse_dot("ops-cicd-tab-dot", cx.theme().primary))
+                    })
+                    .when(!busy && effective_mode != mode, |el| {
                         el.on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(p) = &mut v.ops {
                                 p.mode = mode;
@@ -1523,35 +1541,56 @@ impl WorkspacePreview {
                 )
             })
             .child(
-                Button::new("manual")
-                    .small()
-                    .outline()
-                    .disabled(busy)
-                    .label(if ops.manual {
-                        "结束验收保护"
-                    } else {
-                        "开始验收保护"
+                h_flex()
+                    .id("manual")
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(ops.manual, |el| {
+                        el.border_color(t.warning.opacity(0.55))
+                            .bg(t.warning.opacity(0.14))
+                            .text_color(t.warning)
+                            .child(shell::pulse_dot("manual-guard-dot", t.warning))
+                            .child(shell::icon("shield-check").size(px(13.)))
+                            .child("验收保护中 · 点击解除")
                     })
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        if let Some(o) = &v.ops {
-                            let (key, manual) = (o.key, o.manual);
-                            v.run("切换本区人工验收保护", None, w, cx, move |db| {
-                                db.protect_acceptance(key, manual)?;
-                                Ok(Reply::Reload.outcome())
-                            });
-                        }
-                    })),
+                    .when(!ops.manual, |el| {
+                        el.border_color(t.border)
+                            .bg(t.muted.opacity(0.45))
+                            .text_color(t.foreground)
+                            .hover(|s| s.border_color(t.primary.opacity(0.45)).bg(t.list_hover))
+                            .child(shell::icon("shield").size(px(13.)).text_color(t.muted_foreground))
+                            .child("开启验收保护")
+                    })
+                    .when(!busy, |el| {
+                        el.on_click(cx.listener(|v, _, w, cx| {
+                            if let Some(o) = &v.ops {
+                                let (key, manual) = (o.key, o.manual);
+                                v.run("切换本区人工验收保护", None, w, cx, move |db| {
+                                    db.protect_acceptance(key, manual)?;
+                                    Ok(Reply::Reload.outcome())
+                                });
+                            }
+                        }))
+                    }),
             )
             .child(
                 shell::tool("reload-ops", "refresh-cw", "复核仓库命令、输入和收据")
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.open_ops(w, cx))),
             );
-        if ops.mode == Mode::Repos {
+        if effective_mode == Mode::Repos {
             return self.repo_ops_body(ops, top_bar, cx);
         }
         if ops.mode == Mode::Pipelines {
-            return self.cicd_body(ops, top_bar, filter, cx);
+            return self.cicd_body(ops, top_bar, filter, w, cx);
         }
         if ops.mode == Mode::Services {
             return self.service_body(ops, top_bar, cx);
@@ -1758,11 +1797,8 @@ impl WorkspacePreview {
                                     .icon(shell::icon("git-branch").size(px(12.)))
                                     .label("在 Git 工作树中查看")
                                     .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.open_git(
-                                            crate::preview::git::Query::new(co_git.clone()),
-                                            w,
-                                            cx,
-                                        );
+                                        let q = v.query_for_checkout(co_git.clone());
+                                        v.open_git(q, w, cx);
                                     })),
                             )
                             .when(has_doc, |bar| {

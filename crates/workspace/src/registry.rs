@@ -134,6 +134,12 @@ pub struct AppearanceConfig {
     /// 页面基准字重（`normal` | `medium`，默认 `normal`；外接低分屏可选 `medium` 抗发虚）。
     #[serde(default = "default_ui_font_weight")]
     pub ui_font_weight: String,
+    /// 是否启用窗口毛玻璃半透明外框材质（macOS 默认开启，修改后即时生效）。
+    #[serde(default = "default_window_vibrancy")]
+    pub window_vibrancy: bool,
+    /// 顶部灵动状态胶囊宽度档位（`compact` | `standard` | `wide`，默认 `standard`）。
+    #[serde(default = "default_island_width")]
+    pub island_width: String,
 }
 
 fn default_appearance_schema() -> u32 {
@@ -156,8 +162,16 @@ fn default_ui_font_weight() -> String {
     "normal".to_owned()
 }
 
+fn default_window_vibrancy() -> bool {
+    cfg!(target_os = "macos")
+}
+
+fn default_island_width() -> String {
+    "standard".to_owned()
+}
+
 impl Default for AppearanceConfig {
-    /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px，清晰锐利对比度，标准字重）。
+    /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px，清晰锐利对比度，标准字重，macOS 默认开启毛玻璃外框）。
     fn default() -> Self {
         Self {
             schema_version: 1,
@@ -167,6 +181,8 @@ impl Default for AppearanceConfig {
             code_font_size: default_code_font_size(),
             text_clarity: default_text_clarity(),
             ui_font_weight: default_ui_font_weight(),
+            window_vibrancy: default_window_vibrancy(),
+            island_width: default_island_width(),
         }
     }
 }
@@ -185,6 +201,12 @@ impl AppearanceConfig {
             _ => "normal",
         }
         .to_owned();
+        let island_width = match self.island_width.trim() {
+            "compact" => "compact",
+            "wide" => "wide",
+            _ => "standard",
+        }
+        .to_owned();
         Self {
             schema_version: 1,
             ui_font_family: self.ui_font_family.trim().to_owned(),
@@ -193,6 +215,8 @@ impl AppearanceConfig {
             code_font_size: self.code_font_size.clamp(10, 20),
             text_clarity,
             ui_font_weight,
+            window_vibrancy: self.window_vibrancy,
+            island_width,
         }
     }
 }
@@ -230,9 +254,15 @@ pub struct WorkspaceUiState {
     /// Git 左侧引用分栏隐藏的分组键。
     #[serde(default)]
     pub git_ref_hidden: Vec<String>,
-    /// Git 左侧引用分组排序方式：current_first | name | name_desc。
+    /// 各仓库左侧引用分组排序方式：current_first | name | name_desc。
     #[serde(default)]
     pub git_ref_sort: String,
+    /// 各仓库左侧分支显隐筛选持久化（仓库相对路径 → 选中的引用全名列表，空表示全部引用）。
+    #[serde(default)]
+    pub git_ref_anchors: std::collections::BTreeMap<String, Vec<String>>,
+    /// 各仓库左侧分支隐藏黑名单持久化（仓库相对路径 → 被隐藏的引用全名列表，与白名单互斥）。
+    #[serde(default)]
+    pub git_ref_hidden_refs: std::collections::BTreeMap<String, Vec<String>>,
     /// Git 左侧工作树名称是否允许自动换行显示。
     #[serde(default = "default_true")]
     pub git_worktree_wrap: bool,
@@ -278,6 +308,27 @@ pub struct WorkspaceUiState {
     /// 各仓库命令自定义显示顺序（仓库相对路径 → 按先后排列的命令策略键，如 `job.build`、`service.dev`）。
     #[serde(default)]
     pub repo_command_order: std::collections::BTreeMap<String, Vec<String>>,
+    /// Git 提交历史作者列宽（px）。
+    #[serde(default = "default_git_col_author")]
+    pub git_col_author_w: u16,
+    /// Git 提交历史日期列宽（px）。
+    #[serde(default = "default_git_col_date")]
+    pub git_col_date_w: u16,
+    /// Git 提交历史提交号列宽（px）。
+    #[serde(default = "default_git_col_sha")]
+    pub git_col_sha_w: u16,
+}
+
+fn default_git_col_author() -> u16 {
+    96
+}
+
+fn default_git_col_date() -> u16 {
+    82
+}
+
+fn default_git_col_sha() -> u16 {
+    64
 }
 
 /// 供 `WorkspaceUiState` 默认启用的布尔开关复用。
@@ -327,6 +378,8 @@ impl Default for WorkspaceUiState {
             git_ref_order: vec![],
             git_ref_hidden: vec![],
             git_ref_sort: String::new(),
+            git_ref_anchors: std::collections::BTreeMap::new(),
+            git_ref_hidden_refs: std::collections::BTreeMap::new(),
             git_worktree_wrap: true,
             git_reuse_tab: true,
             git_show_author: true,
@@ -342,6 +395,9 @@ impl Default for WorkspaceUiState {
             read_concurrency: default_concurrency(),
             custom_shortcuts: std::collections::BTreeMap::new(),
             repo_command_order: std::collections::BTreeMap::new(),
+            git_col_author_w: default_git_col_author(),
+            git_col_date_w: default_git_col_date(),
+            git_col_sha_w: default_git_col_sha(),
         }
     }
 }
@@ -1466,6 +1522,14 @@ mod tests {
             git_file_tree: true,
             git_tabs: vec!["backend".into()],
             git_active: Some("backend".into()),
+            git_ref_anchors: std::collections::BTreeMap::from([(
+                "backend".into(),
+                vec!["refs/heads/main".into(), "refs/heads/develop".into()],
+            )]),
+            git_ref_hidden_refs: std::collections::BTreeMap::from([(
+                "web".into(),
+                vec!["refs/heads/archive".into()],
+            )]),
             repo_command_order: std::collections::BTreeMap::from([(
                 "backend".into(),
                 vec!["job.test".into(), "job.compile".into()],
@@ -1516,7 +1580,10 @@ mod tests {
             created_at: "2026-12-21 10:55".into(),
         };
         db.save_git_annotations(a.workspace.key, std::slice::from_ref(&note))?;
-        assert_eq!(db.load_git_annotations(a.workspace.key)?, vec![note.clone()]);
+        assert_eq!(
+            db.load_git_annotations(a.workspace.key)?,
+            vec![note.clone()]
+        );
         assert!(db.load_git_annotations(b.workspace.key)?.is_empty());
         assert!(
             db.scoped(a.workspace.clone())
@@ -1665,6 +1732,8 @@ mod tests {
             code_font_size: 4,
             text_clarity: "high".into(),
             ui_font_weight: "medium".into(),
+            window_vibrancy: false,
+            island_width: "wide".into(),
         };
         db.save_appearance(&raw)?;
         let loaded = db.load_appearance()?;
@@ -1674,16 +1743,20 @@ mod tests {
         assert_eq!(loaded.code_font_size, 10);
         assert_eq!(loaded.text_clarity, "high");
         assert_eq!(loaded.ui_font_weight, "medium");
+        assert!(!loaded.window_vibrancy);
+        assert_eq!(loaded.island_width, "wide");
 
-        // 非法清晰度/字重回退到默认值。
+        // 非法清晰度/字重/胶囊宽度回退到默认值。
         let invalid = AppearanceConfig {
             text_clarity: "ultra-sharp".into(),
             ui_font_weight: "heavy".into(),
+            island_width: "giant".into(),
             ..raw
         }
         .normalized();
         assert_eq!(invalid.text_clarity, "crisp");
         assert_eq!(invalid.ui_font_weight, "normal");
+        assert_eq!(invalid.island_width, "standard");
 
         // 旧版 JSON（缺少新增字段）向后兼容反序列化。
         let legacy_json = r#"{"schema_version":1,"ui_font_family":"PingFang SC","ui_font_size":14,"code_font_family":"Menlo","code_font_size":13}"#;
@@ -1691,6 +1764,8 @@ mod tests {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         assert_eq!(legacy.text_clarity, "crisp");
         assert_eq!(legacy.ui_font_weight, "normal");
+        assert_eq!(legacy.window_vibrancy, cfg!(target_os = "macos"));
+        assert_eq!(legacy.island_width, "standard");
         Ok(())
     }
 }

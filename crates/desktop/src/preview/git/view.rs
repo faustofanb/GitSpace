@@ -4,6 +4,7 @@ use super::file_menu::{OpenMenuOpts, append_copy_path_items, append_open_and_loc
 use super::*;
 use gpui_kit::component::{
     animation::ease_out_cubic,
+    hover_card::HoverCard,
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     tooltip::Tooltip,
 };
@@ -126,7 +127,7 @@ pub(in crate::preview) struct Layout {
     changes_split: Entity<ResizableState>,
     _sizing: [Subscription; 4],
     pub(in crate::preview) refs: Option<bool>,
-    pub(super) focus_diff: bool,
+    pub(in crate::preview) focus_diff: bool,
     pub(in crate::preview) split: Option<bool>,
     pub(in crate::preview) full: bool,
     pub(in crate::preview) wrap: bool,
@@ -165,7 +166,7 @@ impl Layout {
     }
 
     /// 窄屏手动打开详情时让出引用树，三栏总最小宽度小于可用宽度。
-    pub(super) fn show_refs(&self, w: &Window, docked: bool) -> bool {
+    pub(in crate::preview) fn show_refs(&self, w: &Window, docked: bool) -> bool {
         !self.focus_diff
             && self.refs.unwrap_or(true)
             && (!docked || w.viewport_size().width >= px(1120.))
@@ -196,7 +197,7 @@ impl Layout {
             self.panes
                 .read(cx)
                 .sizes()
-                .get(2)
+                .get(1)
                 .copied()
                 .filter(|v| *v >= px(320.))
                 .unwrap_or((w.viewport_size().width * 0.435).max(px(350.)))
@@ -548,6 +549,9 @@ impl WorkspacePreview {
                         let show_author = v.ui_state.git_show_author && room >= px(455.);
                         let show_date = v.ui_state.git_show_date && room >= px(560.);
                         let show_sha = v.ui_state.git_show_sha;
+                        let author_w = px(v.ui_state.git_col_author_w as f32);
+                        let date_w = px(v.ui_state.git_col_date_w as f32);
+                        let sha_w = px(v.ui_state.git_col_sha_w as f32);
                         if show_author {
                             let name = c.author.clone();
                             let initial = name
@@ -566,7 +570,7 @@ impl WorkspacePreview {
                             line = line.child(
                                 h_flex()
                                     .flex_shrink_0()
-                                    .w(px(91.))
+                                    .w(author_w)
                                     .gap_1()
                                     .child(
                                         div()
@@ -591,7 +595,8 @@ impl WorkspacePreview {
                             };
                             line = line.child(
                                 div()
-                                    .w(px(78.))
+                                    .flex_shrink_0()
+                                    .w(date_w)
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(date_str),
@@ -605,7 +610,7 @@ impl WorkspacePreview {
                                 e.child(
                                     div()
                                         .text_size(px(11.))
-                                        .w(px(58.))
+                                        .w(sha_w)
                                         .flex_shrink_0()
                                         .text_right()
                                         .font_family(cx.theme().mono_font_family.clone())
@@ -844,7 +849,7 @@ impl WorkspacePreview {
                                         if !is_untracked {
                                             menu = menu.separator().item(
                                                 PopupMenuItem::new("查看此文件历史")
-                                                    .icon(shell::icon("file-clock"))
+                                                    .icon(shell::menu_icon("file-clock"))
                                                     .on_click(move |_, w, cx| {
                                                         let _ = o_hist.update(cx, |v, cx| {
                                                             v.search_file_history(&hp, w, cx);
@@ -1192,7 +1197,7 @@ impl WorkspacePreview {
                             let paths = batch_stage.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(format!("批量暂存所选 ({n})"))
-                                    .icon(shell::icon("plus"))
+                                    .icon(shell::menu_icon("plus"))
                                     .on_click(move |_, w, cx| {
                                         let _ = o.update(cx, |v, cx| {
                                             v.run_batch_index_op(
@@ -1214,7 +1219,7 @@ impl WorkspacePreview {
                             let paths = batch_unstage.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(format!("批量取消暂存 ({n})"))
-                                    .icon(shell::icon("minus"))
+                                    .icon(shell::menu_icon("minus"))
                                     .on_click(move |_, w, cx| {
                                         let _ = o.update(cx, |v, cx| {
                                             v.run_batch_index_op(
@@ -1345,12 +1350,7 @@ impl WorkspacePreview {
                                     .icon(shell::icon("git-merge"))
                                     .on_click(move |_, w, cx| {
                                         let _ = o_ours.update(cx, |v, cx| {
-                                            v.resolve_conflict_side(
-                                                p_ours.clone(),
-                                                "ours",
-                                                w,
-                                                cx,
-                                            );
+                                            v.resolve_conflict_side(p_ours.clone(), "ours", w, cx);
                                         });
                                     }),
                             )
@@ -2350,10 +2350,7 @@ impl WorkspacePreview {
     }
 
     /// 清空「仓库文件」预览面板中的文本选区。
-    pub(in crate::preview) fn clear_repo_file_selection(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(in crate::preview) fn clear_repo_file_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(p) = &mut self.git else {
             return false;
         };
@@ -2415,7 +2412,9 @@ impl WorkspacePreview {
             .repo_file_preview
             .as_ref()
             .and_then(|prev| prev.text.as_deref())
-            .map_or(0, |t| p.repo_file_sel.selected_line_count(t.lines().count()));
+            .map_or(0, |t| {
+                p.repo_file_sel.selected_line_count(t.lines().count())
+            });
         let header = shell::toolbar(cx)
             .px_2()
             .gap_1()
@@ -2466,7 +2465,9 @@ impl WorkspacePreview {
                             let chars = text.chars().count();
                             v.copy_with_receipt(
                                 text.clone(),
-                                format!("已复制全部内容 · {copy_all_name}（{lines} 行，{chars} 字符）"),
+                                format!(
+                                    "已复制全部内容 · {copy_all_name}（{lines} 行，{chars} 字符）"
+                                ),
                                 cx,
                             );
                         })),
@@ -2529,11 +2530,7 @@ impl WorkspacePreview {
                     .icon(shell::icon("copy").size(px(13.)))
                     .tooltip("复制相对路径")
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.copy_with_receipt(
-                            full.clone(),
-                            format!("已复制相对路径 · {full}"),
-                            cx,
-                        );
+                        v.copy_with_receipt(full.clone(), format!("已复制相对路径 · {full}"), cx);
                     })),
             )
             .child(
@@ -3030,16 +3027,56 @@ impl WorkspacePreview {
         } else if let Some(i) = p.detail.commit {
             let c = &p.snapshot.commits[i];
             let id = c.oid.clone();
+            let hc_sha = id.as_str().to_owned();
+            let hc_author = c.author.clone();
+            let hc_time = c.time.clone();
+            let hc_subject = c.subject.clone();
             header = header
                 .child(
-                    Button::new("copy-sha")
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("git-commit-horizontal"))
-                        .label(id.short().to_owned())
-                        .tooltip("复制完整提交号")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(id.as_str().to_owned()))
+                    HoverCard::new("commit-sha-hc")
+                        .anchor(gpui_kit::Anchor::TopLeft)
+                        .open_delay(Duration::from_millis(260))
+                        .close_delay(Duration::from_millis(120))
+                        .trigger(
+                            Button::new("copy-sha")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("git-commit-horizontal"))
+                                .label(id.short().to_owned())
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        id.as_str().to_owned(),
+                                    ))
+                                }),
+                        )
+                        .content(move |_, _, cx| {
+                            let t = cx.theme();
+                            v_flex()
+                                .w(px(360.))
+                                .p_2p5()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .whitespace_normal()
+                                        .child(hc_subject.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .child(format!("{} · {}（点击复制 SHA）", hc_author, hc_time)),
+                                )
+                                .child(
+                                    div()
+                                        .p_1p5()
+                                        .rounded(px(5.))
+                                        .bg(t.muted.opacity(0.35))
+                                        .font_family(t.mono_font_family.clone())
+                                        .text_xs()
+                                        .child(hc_sha.clone()),
+                                )
                         }),
                 )
                 .child(shell::text(
@@ -3212,6 +3249,22 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
         let plan = action.preview().clone();
         let Some(p) = &self.git else { return };
+        let has_conflict = p
+            .snapshot
+            .status
+            .changes
+            .iter()
+            .any(|c| c.side == Side::Conflict);
+        let is_dirty_only_pull = plan.intent.action == GitAction::Pull
+            && !p.snapshot.status.changes.is_empty()
+            && p.snapshot.status.operation.is_none()
+            && !has_conflict
+            && plan.reasons.len() == 1
+            && plan.reasons[0] == gitspace_domain::history::DIRTY_WORKTREE_REASON;
+        if is_dirty_only_pull {
+            self.open_dirty_pull_dialog(action, w, cx);
+            return;
+        }
         let full_repo_title = p.title_with_root(self.workspace_root_path());
         let repo_name_only = match self.workspace_root_path() {
             Some(root) => super::format_repo_display(root, &p.snapshot.checkout.relative_path),
@@ -3855,6 +3908,24 @@ impl WorkspacePreview {
                                 .label("取消")
                                 .on_click(|_, w, cx| w.close_dialog(cx)),
                         )
+                        .when(
+                            plan.intent.action == GitAction::Pull && !plan.reasons.is_empty(),
+                            |f| {
+                                let owner_go = owner.clone();
+                                f.child(
+                                    Button::new("git-pull-goto-changes")
+                                        .small()
+                                        .outline()
+                                        .label("前往工作区变更")
+                                        .on_click(move |_, w, cx| {
+                                            w.close_dialog(cx);
+                                            let _ = owner_go.update(cx, |v, cx| {
+                                                v.switch_git_mode(GitMode::Changes, w, cx);
+                                            });
+                                        }),
+                                )
+                            },
+                        )
                         .when(plan.reasons.is_empty(), |f| {
                             let btn = Button::new("git-approved").small();
                             let btn = if is_dirty_wt_remove {
@@ -3872,6 +3943,243 @@ impl WorkspacePreview {
                                 });
                             }))
                         }),
+                )
+        });
+    }
+
+    /// 仅因本地存在未提交变更阻断拉取时，直接提供「前往未提交窗口核对」与「丢弃全部变更并拉取」选项。
+    fn open_dirty_pull_dialog(&self, action: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
+        use gitspace_application::policy::{PolicyStore, Source};
+        let Some(p) = &self.git else { return };
+        let plan = action.preview();
+        let remote = plan.intent.parameter.clone();
+        let changes = p.snapshot.status.changes.clone();
+        let full_repo_title = p.title_with_root(self.workspace_root_path());
+        let repo_name_only = match self.workspace_root_path() {
+            Some(root) => super::format_repo_display(root, &p.snapshot.checkout.relative_path),
+            None => p.snapshot.checkout.relative_path.display().to_string(),
+        };
+        let branch_label = head(&p.snapshot.head);
+        let staged_n = changes.iter().filter(|c| c.side == Side::Index).count();
+        let unstaged_n = changes.iter().filter(|c| c.side == Side::Working).count();
+        let untracked_n = changes.iter().filter(|c| c.side == Side::New).count();
+
+        let discard_block_reason: Option<String> = (|| {
+            let db = self.workspace_db().ok()?;
+            let ws_key = p.query.checkout.repo.workspace;
+            if db.manual(ws_key).unwrap_or(false) {
+                return Some("当前工作区处于人工验收保护期，已禁止自动丢弃变更".into());
+            }
+            let profile = self.session.profile.as_ref()?;
+            let primary_name = profile
+                .repositories
+                .iter()
+                .find(|r| r.repo == p.query.checkout.repo)
+                .and_then(|r| r.relative_path.to_str())?;
+            let inputs = db.inputs(ws_key, Source::Active).ok()?;
+            inputs
+                .active
+                .allows_git_action(primary_name, GitAction::DiscardFile)
+                .err()
+                .map(|e| format!("策略不允许丢弃变更：{e}"))
+        })();
+
+        let owner = cx.weak_entity();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let t = cx.theme();
+            let owner_go = owner.clone();
+            let owner_discard = owner.clone();
+            let remote_for_pull = remote.clone();
+            let tip_full_title = full_repo_title.clone();
+            let block_tip = discard_block_reason.clone();
+            let summary = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(t.border)
+                .bg(t.muted.opacity(0.22))
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .id("dirty-pull-repo")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tooltip(move |w, cx| Tooltip::new(tip_full_title.clone()).build(w, cx))
+                        .child(repo_name_only.clone()),
+                )
+                .child(shell::badge(branch_label.clone(), shell::Tone::Primary, cx))
+                .child(shell::badge(
+                    format!("远程 {remote}"),
+                    shell::Tone::Neutral,
+                    cx,
+                ));
+
+            let mut list = v_flex().w_full();
+            for (i, file) in changes.iter().enumerate() {
+                let (badge_color, name_color, _) = git_change_style(file.code, cx);
+                let side_label = match file.side {
+                    Side::Index => "已暂存",
+                    Side::Working => "未暂存",
+                    Side::New => "未跟踪",
+                    Side::Conflict => "冲突",
+                    Side::Commit { .. } => "已提交",
+                };
+                let fname = file
+                    .path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.path.display().to_string());
+                let dir_label = file
+                    .path
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_default();
+                let has_dir = !dir_label.is_empty();
+                list = list.child(
+                    h_flex()
+                        .id(("dirty-pull-f", i))
+                        .w_full()
+                        .h(px(28.))
+                        .px_2p5()
+                        .gap_2()
+                        .items_center()
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(t.border.opacity(0.45))
+                        })
+                        .hover(|s| s.bg(t.list_hover))
+                        .child(
+                            shell::icon(shell::file_icon(&file.path))
+                                .size(px(14.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(240.))
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(name_color)
+                                .child(fname),
+                        )
+                        .when(has_dir, |r| {
+                            r.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(dir_label),
+                            )
+                        })
+                        .when(!has_dir, |r| r.child(div().flex_1()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(side_label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .rounded(px(4.))
+                                .bg(badge_color.opacity(0.14))
+                                .text_color(badge_color)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(file.code.to_string()),
+                        ),
+                );
+            }
+
+            let mut discard_btn = Button::new("dirty-pull-discard")
+                .small()
+                .danger()
+                .label("丢弃全部变更并拉取")
+                .disabled(discard_block_reason.is_some());
+            if let Some(reason) = block_tip {
+                discard_btn = discard_btn.tooltip(reason);
+            } else {
+                discard_btn = discard_btn.on_click(move |_, w, cx| {
+                    w.close_dialog(cx);
+                    let remote = remote_for_pull.clone();
+                    let _ = owner_discard.update(cx, |v, cx| {
+                        v.discard_all_and_pull(remote, w, cx);
+                    });
+                });
+            }
+
+            dialog
+                .title("工作区存在未提交变更，请选择处理方式")
+                .width(px(620.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .child(summary)
+                        .child(shell::dialog_notice(
+                            "triangle-alert",
+                            format!(
+                                "当前有 {} 项未提交变更（已暂存 {staged_n} · 未暂存 {unstaged_n} · 未跟踪 {untracked_n}）。选择「丢弃全部变更并拉取」会永久清空这些变更并严格保留 .gitignore 忽略目录与文件。",
+                                changes.len()
+                            ),
+                            shell::Tone::Warning,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("dirty-pull-list")
+                                .w_full()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.background)
+                                .child(list),
+                        )
+                        .when_some(discard_block_reason.clone(), |v, reason| {
+                            v.child(shell::dialog_notice(
+                                "shield-alert",
+                                reason,
+                                shell::Tone::Danger,
+                                cx,
+                            ))
+                        }),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("dirty-pull-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("dirty-pull-goto-changes")
+                                .small()
+                                .outline()
+                                .label("前往未提交窗口核对")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = owner_go.update(cx, |v, cx| {
+                                        v.switch_git_mode(GitMode::Changes, w, cx);
+                                    });
+                                }),
+                        )
+                        .child(discard_btn),
                 )
         });
     }
@@ -3930,13 +4238,19 @@ impl WorkspacePreview {
         } else {
             format!("提交历史 · {}", p.visible.len())
         }));
-        if !p.query.anchors.is_empty() {
+        if !p.query.anchors.is_empty() || !p.query.excluded_ref_names.is_empty() {
             let mut reset_q = p.query.clone();
             reset_q.anchors.clear();
+            reset_q.pending_anchor_names.clear();
+            reset_q.excluded_ref_names.clear();
             reset_q.limit = 200;
-            let scope = match p.query.anchors.as_slice() {
-                [a] => a.name.splitn(3, '/').nth(2).unwrap_or(&a.name).to_owned(),
-                list => format!("已选 {} 个引用", list.len()),
+            let scope = if !p.query.excluded_ref_names.is_empty() {
+                format!("已隐藏 {} 个引用", p.query.excluded_ref_names.len())
+            } else {
+                match p.query.anchors.as_slice() {
+                    [a] => a.name.splitn(3, '/').nth(2).unwrap_or(&a.name).to_owned(),
+                    list => format!("已选 {} 个引用", list.len()),
+                }
             };
             bar = bar.child(
                 Button::new("clear-ref-filter")
@@ -3947,7 +4261,10 @@ impl WorkspacePreview {
                     .icon(shell::icon("x").size(px(11.)))
                     .tooltip("清除引用筛选，查看全部历史")
                     .disabled(busy)
-                    .on_click(cx.listener(move |v, _, w, cx| v.open_git(reset_q.clone(), w, cx))),
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.save_git_ref_filter(&reset_q.checkout, Vec::new(), BTreeSet::new(), cx);
+                        v.open_git(reset_q.clone(), w, cx);
+                    })),
             );
         }
         bar = bar.child(div().flex_1());
@@ -4223,7 +4540,30 @@ impl WorkspacePreview {
         let col_author = self.ui_state.git_show_author;
         let col_date = self.ui_state.git_show_date;
         let col_sha = self.ui_state.git_show_sha;
+        let author_w_u = self.ui_state.git_col_author_w;
+        let date_w_u = self.ui_state.git_col_date_w;
+        let sha_w_u = self.ui_state.git_col_sha_w;
         let owner_cols = cx.weak_entity();
+        let make_col_grip = |id: &'static str, col: u8, start_w: u16, cx: &Context<Self>| {
+            div()
+                .id(id)
+                .w(px(7.))
+                .h(px(16.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_col_resize()
+                .hover(|s| s.bg(cx.theme().primary.opacity(0.18)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        v.dragging_commit_col = Some((col, ev.position.x.as_f32(), start_w));
+                    }),
+                )
+                .child(div().w(px(1.)).h(px(11.)).bg(cx.theme().border))
+        };
         center = center.child(
             h_flex()
                 .h(px(24.))
@@ -4231,21 +4571,29 @@ impl WorkspacePreview {
                 .gap_1()
                 .flex_shrink_0()
                 .items_center()
-                .border_y_1()
+                .border_b_1()
                 .border_color(cx.theme().border.opacity(0.7))
-                .bg(cx.theme().muted.opacity(0.28))
+                .bg(cx.theme().muted.opacity(0.24))
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().muted_foreground)
                 .child(div().flex_1().min_w_0().child("提交"))
                 .when(col_author && room >= px(455.), |bar| {
-                    bar.child(div().w(px(91.)).child("作者"))
+                    bar.child(make_col_grip("col-grip-author", 0, author_w_u, cx))
+                        .child(div().w(px(author_w_u as f32)).flex_shrink_0().child("作者"))
                 })
                 .when(col_date && room >= px(560.), |bar| {
-                    bar.child(div().w(px(78.)).child("日期"))
+                    bar.child(make_col_grip("col-grip-date", 1, date_w_u, cx))
+                        .child(div().w(px(date_w_u as f32)).flex_shrink_0().child("日期"))
                 })
                 .when(col_sha, |bar| {
-                    bar.child(div().w(px(58.)).text_right().child("提交号"))
+                    bar.child(make_col_grip("col-grip-sha", 2, sha_w_u, cx)).child(
+                        div()
+                            .w(px(sha_w_u as f32))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child("提交号"),
+                    )
                 })
                 .child(
                     Button::new("commit-columns")
@@ -4657,8 +5005,11 @@ impl WorkspacePreview {
                         .bg(cx.theme().border.opacity(0.75)),
                 );
                 if active_req_state.as_deref() == Some("done") {
-                    req_group = req_group
-                        .child(div().px_1().child(shell::badge("已完成", shell::Tone::Success, cx)));
+                    req_group = req_group.child(div().px_1().child(shell::badge(
+                        "已完成",
+                        shell::Tone::Success,
+                        cx,
+                    )));
                 } else {
                     let id_done = req_id.clone();
                     let tip = if active_req_managed {
@@ -4810,9 +5161,9 @@ impl WorkspacePreview {
                             kind_label: drag.kind_label,
                         })
                     })
-                    .drag_over::<super::super::ops::repo_ops::DragRepoCommand>(
-                        |style, _, _, cx| style.border_l_2().border_color(cx.theme().primary),
-                    )
+                    .drag_over::<super::super::ops::repo_ops::DragRepoCommand>(|style, _, _, cx| {
+                        style.border_l_2().border_color(cx.theme().primary)
+                    })
                     .on_drop(cx.listener(
                         move |v, drag: &super::super::ops::repo_ops::DragRepoCommand, w, cx| {
                             if drag.repo_rel == drop_repo {
@@ -4967,8 +5318,8 @@ impl WorkspacePreview {
     pub(in crate::preview) fn git_body(
         &self,
         p: &GitPage,
-        w: &Window,
-        cx: &Context<Self>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let docked = self.docked(w);
         let refs = p.layout.show_refs(w, docked);
@@ -4977,21 +5328,23 @@ impl WorkspacePreview {
         let width = w.viewport_size().width - px(64.);
         let right = (width * 0.435).max(px(360.));
         let left = (width * 0.185).clamp(px(218.), px(304.));
+        let refs_target_w = if refs && !focus { left.as_f32() } else { 0.0 };
+        let refs_cur_w = shell::spring_f32("git-refs-w", refs_target_w, 240, 0.90, 0.5, w, cx);
         let room = if p.layout.bottom {
-            width - if refs { left } else { px(0.) }
+            width - px(refs_cur_w)
         } else {
             p.layout
                 .panes
                 .read(cx)
                 .sizes()
-                .get(1)
+                .first()
                 .copied()
                 .filter(|v| *v >= px(300.))
                 .unwrap_or(
-                    width - if refs { left } else { px(0.) } - if docked { right } else { px(0.) },
+                    width - px(refs_cur_w) - if docked { right } else { px(0.) },
                 )
         };
-        let group = if p.mode == GitMode::Changes {
+        let inner_group = if p.mode == GitMode::Changes {
             let right_pane = pane(cx).child(self.diff_panel(p, cx));
             h_resizable("git-changes-split")
                 .with_state(&p.layout.changes_split)
@@ -5008,6 +5361,7 @@ impl WorkspacePreview {
                         .size_range(px(360.)..Pixels::MAX)
                         .child(right_pane),
                 )
+                .into_any_element()
         } else if p.layout.bottom {
             let vertical = v_resizable("git-bottom-split")
                 .with_state(&p.layout.dock_split)
@@ -5024,32 +5378,27 @@ impl WorkspacePreview {
                         .size_range(px(170.)..Pixels::MAX)
                         .child(self.git_details(p, cx)),
                 );
-            h_resizable("git-columns")
-                .with_state(&p.layout.panes)
-                .child(
-                    resizable_panel()
-                        .visible(refs && !focus)
-                        .size(left)
-                        .flex_grow_0()
-                        .size_range(px(202.)..Pixels::MAX)
-                        .child(self.reference_bar(p, cx)),
-                )
-                .child(
-                    resizable_panel()
-                        .size_range(px(340.)..Pixels::MAX)
-                        .child(div().size_full().min_h_0().child(vertical)),
-                )
+            h_flex()
+                .size_full()
+                .min_h_0()
+                .when(refs_cur_w > 1.0, |row| {
+                    row.child(
+                        div()
+                            .w(px(refs_cur_w))
+                            .h_full()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .border_r_1()
+                            .border_color(cx.theme().border)
+                            .opacity((refs_cur_w / left.as_f32()).clamp(0.0, 1.0))
+                            .child(div().w(left).h_full().child(self.reference_bar(p, w, cx))),
+                    )
+                })
+                .child(div().flex_1().min_w_0().h_full().min_h_0().child(vertical))
+                .into_any_element()
         } else {
-            h_resizable("git-columns")
+            let main_split = h_resizable("git-columns")
                 .with_state(&p.layout.panes)
-                .child(
-                    resizable_panel()
-                        .visible(refs && !focus)
-                        .size(left)
-                        .flex_grow_0()
-                        .size_range(px(202.)..Pixels::MAX)
-                        .child(self.reference_bar(p, cx)),
-                )
                 .child(
                     resizable_panel()
                         .visible(!focus)
@@ -5062,8 +5411,37 @@ impl WorkspacePreview {
                         .size(right)
                         .size_range(px(346.)..Pixels::MAX)
                         .child(self.git_details(p, cx)),
+                );
+            h_flex()
+                .size_full()
+                .min_h_0()
+                .when(refs_cur_w > 1.0, |row| {
+                    row.child(
+                        div()
+                            .w(px(refs_cur_w))
+                            .h_full()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .border_r_1()
+                            .border_color(cx.theme().border)
+                            .opacity((refs_cur_w / left.as_f32()).clamp(0.0, 1.0))
+                            .child(div().w(left).h_full().child(self.reference_bar(p, w, cx))),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .min_h_0()
+                        .child(main_split),
                 )
+                .into_any_element()
         };
+        let group = shell::enter_fade(
+            ("git-mode-stage", p.mode as usize),
+            div().size_full().min_h_0().min_w_0().child(inner_group),
+        );
         let main_panel = if p.term_open {
             let active_run = p
                 .active_bg_run
@@ -5071,7 +5449,9 @@ impl WorkspacePreview {
                 .or_else(|| self.latest_bg_for_checkout(&p.snapshot.checkout));
             let active_run_id = active_run.map(|r| r.id);
             let active_term = active_run.map(|r| r.terminal.clone());
-            let term_running = active_run.is_some_and(|r| r.is_running());
+            let term_alive = active_run.is_some_and(|r| r.is_running());
+            let term_is_shell = active_run.is_some_and(|r| r.is_shell);
+            let term_running = active_run.is_some_and(|r| r.is_active_command());
             let term_cancelled = active_run.is_some_and(|r| r.is_cancelled(cx));
             let term_exit_code = active_run.and_then(|r| r.exit_code(cx));
             let term_elapsed_ms = active_run.map(|r| r.elapsed_ms(cx));
@@ -5100,6 +5480,8 @@ impl WorkspacePreview {
                     |ms| format!("运行中 · {}", super::super::bg_jobs::format_bg_elapsed(ms)),
                 );
                 Some(shell::badge(txt, shell::Tone::Primary, cx))
+            } else if term_is_shell && term_alive {
+                Some(shell::badge("终端就绪", shell::Tone::Neutral, cx))
             } else if term_cancelled {
                 Some(shell::badge("已中止", shell::Tone::Warning, cx))
             } else {
@@ -5136,14 +5518,14 @@ impl WorkspacePreview {
                         r.id,
                         r.title.clone(),
                         r.is_shell,
-                        r.is_running(),
+                        r.is_active_command(),
                         r.is_cancelled(cx),
                         r.exit_code(cx),
                     ));
                 } else {
                     other_sessions.push((
                         r.id,
-                        r.is_running(),
+                        r.is_active_command(),
                         r.checkout_label.clone(),
                         r.title.clone(),
                         r.elapsed_ms(cx),
@@ -5303,8 +5685,7 @@ impl WorkspacePreview {
                                     .rounded(px(4.))
                                     .text_color(cx.theme().muted_foreground)
                                     .hover(|s| {
-                                        s.bg(cx.theme().muted)
-                                            .text_color(cx.theme().foreground)
+                                        s.bg(cx.theme().muted).text_color(cx.theme().foreground)
                                     })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
@@ -5371,17 +5752,18 @@ impl WorkspacePreview {
                                 if *running {
                                     let o_st = owner_sess.clone();
                                     let st_id = *id;
-                                    menu = menu.item(
-                                        PopupMenuItem::new(format!(
-                                            "    停止 · {co_label} / {title}"
-                                        ))
-                                        .icon(shell::icon("x"))
-                                        .on_click(move |_, _, cx| {
-                                            let _ = o_st.update(cx, |v, cx| {
-                                                v.stop_background_run(st_id, cx);
-                                            });
-                                        }),
-                                    );
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "    停止 · {co_label} / {title}"
+                                            ))
+                                            .icon(shell::icon("x"))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = o_st.update(cx, |v, cx| {
+                                                    v.stop_background_run(st_id, cx);
+                                                });
+                                            }),
+                                        );
                                 }
                             }
                             menu
@@ -5416,9 +5798,7 @@ impl WorkspacePreview {
                                     .icon(shell::icon("x").size(px(11.)))
                                     .label("中止")
                                     .tooltip("向当前进程组发送中止信号")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.stop_repo_terminal(cx)
-                                    })),
+                                    .on_click(cx.listener(|v, _, _, cx| v.stop_repo_terminal(cx))),
                             )
                         })
                         .when_some(active_run_id, |b, rid| {
@@ -5429,9 +5809,11 @@ impl WorkspacePreview {
                                     "中止当前会话并按原目录与命令重新启动",
                                 )
                                 .xsmall()
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.restart_background_run(rid, w, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |v, _, w, cx| {
+                                        v.restart_background_run(rid, w, cx);
+                                    },
+                                )),
                             )
                         })
                         .child(
@@ -5441,11 +5823,7 @@ impl WorkspacePreview {
                                     if let Some(t) = &copy_term {
                                         let text = t.read(cx).copy_selection_or_screen();
                                         if !text.is_empty() {
-                                            v.copy_with_receipt(
-                                                text,
-                                                "已复制终端内容",
-                                                cx,
-                                            );
+                                            v.copy_with_receipt(text, "已复制终端内容", cx);
                                         }
                                     }
                                 })),
@@ -5460,18 +5838,18 @@ impl WorkspacePreview {
                                 })),
                         )
                         .child(
-                            shell::tool(
-                                "tm-ext",
-                                "external-link",
-                                "在外部终端打开当前目录",
-                            )
-                            .xsmall()
-                            .on_click(cx.listener(|v, _, _, cx| v.open_external_terminal(cx))),
+                            shell::tool("tm-ext", "external-link", "在外部终端打开当前目录")
+                                .xsmall()
+                                .on_click(cx.listener(|v, _, _, cx| v.open_external_terminal(cx))),
                         )
                         .child(
                             shell::tool(
                                 "tm-expand",
-                                if expanded { "chevron-down" } else { "chevron-up" },
+                                if expanded {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-up"
+                                },
                                 if expanded {
                                     "还原终端面板高度"
                                 } else {
@@ -5531,11 +5909,7 @@ impl WorkspacePreview {
                                     .build(w, cx)
                             })
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                v.copy_with_receipt(
-                                    cwd_copy_val.clone(),
-                                    "已复制终端工作目录",
-                                    cx,
-                                );
+                                v.copy_with_receipt(cwd_copy_val.clone(), "已复制终端工作目录", cx);
                             }))
                             .child(shell::icon("folder-open").size(px(11.)).flex_shrink_0())
                             .child(
@@ -5571,7 +5945,7 @@ impl WorkspacePreview {
                 .child(top_bar)
                 .when_some(meta_bar, |pane, bar| pane.child(bar))
                 .child(term_body);
-            shell::panel(cx)
+            div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -5593,19 +5967,16 @@ impl WorkspacePreview {
                         ),
                 )
         } else {
-            shell::panel(cx)
+            div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
                 .child(group)
         };
-        v_flex()
+        shell::panel(cx)
             .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .overflow_hidden()
+            .w_full()
             .child(self.git_tabs(p, cx))
             .child(self.git_toolbar(p, w, cx))
             .when(p.action_open, |e| {

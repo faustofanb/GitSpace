@@ -1,5 +1,5 @@
 //! 工作区级常驻 MCP 协议层（纯逻辑、零 I/O）。
-//! 提供工作区发现、需求建档/状态流转/立项草案/会话目录子文档管理、文档配置与检索/读写、隔离工作树管理、仓库只读状态查询及运维命令管理/受控执行共 20 项工具。
+//! 提供工作区发现、需求建档/状态流转/立项草案/会话目录子文档与滚动 Handoff/附件管理、文档配置与检索/读写、隔离工作树管理、仓库只读同步/差异/日志查询、运维命令管理/受控执行及 CI/CD 状态/脱敏日志共 28 项工具。
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -18,6 +18,7 @@ const MAX_BODY_LEN: usize = 256 * 1024;
 enum ParamKind {
     Str,
     StrArray,
+    OptStrArray,
     Body,
     Bool,
     IntRange(i64, i64),
@@ -56,6 +57,15 @@ const fn p_str_array(name: &'static str, description: &'static str, required: bo
         description,
         kind: ParamKind::StrArray,
         required,
+    }
+}
+
+const fn p_opt_str_array(name: &'static str, description: &'static str) -> ParamSpec {
+    ParamSpec {
+        name,
+        description,
+        kind: ParamKind::OptStrArray,
+        required: false,
     }
 }
 
@@ -495,6 +505,122 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             ),
         ],
     },
+    WsTool {
+        name: "requirement_handoff_get",
+        description: "读取指定需求目录下的滚动 handoff.md 摘要及三层产物状态（原始需求/图片附件/子文档清单）。",
+        write: false,
+        params: &[
+            p_str("req_id", "需求 ID", true),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "requirement_handoff_compact",
+        description: "将本轮会话结论按固定五段结构覆盖压缩写入 <req_dir>/handoff.md（硬上限 120 行，避免文档膨胀）。",
+        write: true,
+        params: &[
+            p_str("req_id", "需求 ID", true),
+            p_str("goal", "当前目标与范围", true),
+            p_opt_str_array("completed", "已完成要点清单（可选）"),
+            p_opt_str_array("decisions", "已敲定关键决策清单（可选）"),
+            p_opt_str_array("blockers_or_risks", "阻塞项或未决风险清单（可选）"),
+            p_opt_str_array("next_actions", "下一步可执行动作清单（可选）"),
+            p_opt_str_array("evidence_refs", "相关文件/提交/测试证据引用（可选）"),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "requirement_asset_attach",
+        description: "向指定需求目录只追加保存用户原始需求文本（原始需求.md）及图片附件（assets/，校验格式与非符号链接）。",
+        write: true,
+        params: &[
+            p_str("req_id", "需求 ID", true),
+            p_body("text", "用户原始需求文本（可选，与 image_paths 至少填一项）", false),
+            p_opt_str_array("image_paths", "待归档本地图片绝对路径列表（png/jpg/jpeg/webp/gif，可选）"),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "git_sync_status",
+        description: "只读查询工作区单个或全部已登记仓库的当前分支、脏文件数、领先/落后提交数及工作树数量。",
+        write: false,
+        params: &[
+            p_str("repo", "可选仓库相对路径键（留空则返回本区全部已登记仓库）", false),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "git_diff_summary",
+        description: "只读汇总指定仓库工作区或暂存区的文件级增删行统计（numstat）。",
+        write: false,
+        params: &[
+            p_str("repo", "仓库相对路径键", true),
+            p_bool("staged", "是否查询暂存区差异（默认 false 查询工作区）"),
+            p_int_range("limit", "最多返回文件条数（1..=200，默认 100）", 1, 200),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "git_log_recent",
+        description: "只读查询指定仓库及可选分支的最近提交历史摘要（作者、时间、短提交号与标题）。",
+        write: false,
+        params: &[
+            p_str("repo", "仓库相对路径键", true),
+            p_str("branch", "可选分支或修订引用（默认 HEAD）", false),
+            p_limit("limit", "最多返回提交条数（1..=50，默认 20）"),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "cicd_status",
+        description: "只读查看工作区 CI/CD 目标、环境部署配置摘要（已剥离全部密码凭据）及最近运行记录。",
+        write: false,
+        params: &[p_str(
+            "workspace",
+            "工作区 UUID、根路径或唯一目录名（可省略）",
+            false,
+        )],
+    },
+    WsTool {
+        name: "cicd_run_logs",
+        description: "只读读取指定或最近一次 CI/CD 运行的日志尾部（自动去除 ANSI 控制符并按凭据规则脱敏）。",
+        write: false,
+        params: &[
+            p_str("run_id", "可选运行 ID（留空则读取最近一次）", false),
+            p_str("target_id", "可选目标 ID（读取分目标构建/上传/CD 日志时使用）", false),
+            p_str("kind", "日志类型：summary / build / upload / cd（默认 summary）", false),
+            p_int_range("tail", "最多返回末尾行数（1..=1000，默认 200）", 1, 1000),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
 ];
 
 impl WsTool {
@@ -516,6 +642,16 @@ impl WsTool {
                     "items": {
                         "type": "string",
                         "minLength": 1,
+                        "maxLength": MAX_STR_LEN,
+                    },
+                }),
+                ParamKind::OptStrArray => json!({
+                    "type": "array",
+                    "description": p.description,
+                    "minItems": 0,
+                    "maxItems": MAX_STR_ARRAY_LEN,
+                    "items": {
+                        "type": "string",
                         "maxLength": MAX_STR_LEN,
                     },
                 }),
@@ -606,6 +742,28 @@ impl WsTool {
                         {
                             return Err(format!(
                                 "参数 {} 包含空串、超长项或非法控制字符",
+                                spec.name
+                            ));
+                        }
+                    }
+                }
+                ParamKind::OptStrArray => {
+                    let Some(arr) = val.as_array() else {
+                        return Err(format!("参数 {} 必须是字符串数组", spec.name));
+                    };
+                    if arr.len() > MAX_STR_ARRAY_LEN {
+                        return Err(format!(
+                            "参数 {} 长度不能超过 {MAX_STR_ARRAY_LEN}",
+                            spec.name
+                        ));
+                    }
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(format!("参数 {} 的元素必须全是字符串", spec.name));
+                        };
+                        if s.len() > MAX_STR_LEN || s.chars().any(char::is_control) {
+                            return Err(format!(
+                                "参数 {} 包含超长项或非法控制字符",
                                 spec.name
                             ));
                         }
@@ -851,7 +1009,7 @@ mod tests {
                 .is_none()
         );
 
-        // tools/list 完整导出 20 项工具
+        // tools/list 完整导出 28 项工具
         let listed = session.handle(
             &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
             &handler,
@@ -860,8 +1018,34 @@ mod tests {
             .as_ref()
             .and_then(|v| v["result"]["tools"].as_array())
             .map(Vec::len);
-        assert_eq!(count, Some(20));
-        assert_eq!(tool_names().len(), 20);
+        assert_eq!(count, Some(28));
+        assert_eq!(tool_names().len(), 28);
+        assert!(WorkspaceSession::is_write_tool("requirement_handoff_compact"));
+        assert!(WorkspaceSession::is_write_tool("requirement_asset_attach"));
+        for ro in [
+            "requirement_handoff_get",
+            "git_sync_status",
+            "git_diff_summary",
+            "git_log_recent",
+            "cicd_status",
+            "cicd_run_logs",
+        ] {
+            assert!(!WorkspaceSession::is_write_tool(ro), "{ro} should be read-only");
+        }
+        // OptStrArray 允许空数组
+        let empty_opt = session.handle(
+            &json!({
+                "jsonrpc":"2.0","id":99,"method":"tools/call",
+                "params":{"name":"requirement_handoff_compact","arguments":{"req_id":"REQ-1","goal":"g","completed":[]}}
+            }),
+            &handler,
+        );
+        assert_eq!(
+            empty_opt
+                .as_ref()
+                .and_then(|v| v["result"]["isError"].as_bool()),
+            Some(false)
+        );
 
         // 校验 Bool 与 IntRange 参数约束
         let bad_bool = session.handle(

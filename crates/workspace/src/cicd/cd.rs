@@ -237,8 +237,64 @@ fn build_scp_args(
     args
 }
 
+/// 将远端 SSH / SCP / CD 失败退出码及末尾脱敏输出转换为可读中文诊断。
+pub fn describe_remote_failure(stage: &str, code: i32, tail: &[String]) -> String {
+    let code_hint = match code {
+        11 => {
+            "SSH 密码认证失败（密码错误、未配置或连续 3 次被拒绝，请检查外部 0600 .conf 中的 SERVER_PASSWORD）"
+        }
+        12 => {
+            "远端 sudo 密码认证失败（密码错误、未配置或该账号无 sudo 权限，请检查 SUDO_PASSWORD）"
+        }
+        21 => "服务器上传暂存目录不存在或无写权限",
+        22 => "服务器应用目录不存在",
+        23 => "服务器远端部署脚本不存在",
+        24 => "服务器远端部署脚本缺少可执行权限（chmod +x）",
+        255 => "SSH 连接中断或认证被拒绝（请检查主机、端口、网络与 SSH 凭据）",
+        _ => "",
+    };
+    let mut key_lines: Vec<String> = Vec::new();
+    for raw in tail.iter().rev() {
+        let clean = gitspace_domain::strip_ansi_and_control(raw).trim().to_owned();
+        if clean.is_empty() || clean == SUDO_PROMPT_MARKER {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        if lower.contains("permanently added") && lower.contains("known hosts") {
+            continue;
+        }
+        key_lines.push(clean);
+        if key_lines.len() >= 2 {
+            break;
+        }
+    }
+    key_lines.reverse();
+    let detail = if !key_lines.is_empty() {
+        let joined = key_lines.join(" | ");
+        let max_bytes = 280;
+        if joined.len() <= max_bytes {
+            joined
+        } else {
+            let mut end = max_bytes;
+            while end > 0 && !joined.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…", &joined[..end])
+        }
+    } else {
+        code_hint.to_owned()
+    };
+    if detail.is_empty() {
+        format!("{stage}失败（退出码 {code}，无附加输出）")
+    } else if !code_hint.is_empty() && !detail.contains(code_hint) && !key_lines.is_empty() {
+        format!("{stage}失败（退出码 {code}）：{detail}（{code_hint}）")
+    } else {
+        format!("{stage}失败（退出码 {code}）：{detail}")
+    }
+}
+
 /// 执行单个 SSH/SCP 传输命令；需要密码或 `sudo` 交互时自动通过临时 `0700` Expect 脚本注入环境变量。
-/// 全部 stdout/stderr 输出经 `scrubber` 脱敏后再写入日志与回调。
+/// 全部 stdout/stderr 输出经 `scrubber` 脱敏后再写入日志与回调。返回 `(退出码, 末尾最多 40 行脱敏输出)`。
 #[allow(clippy::too_many_arguments)]
 fn run_remote_transport_cmd(
     bin: &Path,
@@ -252,7 +308,7 @@ fn run_remote_transport_cmd(
     need_sudo_expect: bool,
     cancel: &Arc<AtomicBool>,
     on_line: &dyn Fn(String),
-) -> io::Result<i32> {
+) -> io::Result<(i32, Vec<String>)> {
     let need_ssh_expect = server.auth_mode == SshAuthMode::Password;
     let use_expect = need_ssh_expect
         || (need_sudo_expect
@@ -351,6 +407,7 @@ fn run_remote_transport_cmd(
     }
 
     let mut drained = 0usize;
+    let mut tail: VecDeque<String> = VecDeque::with_capacity(40);
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -362,9 +419,15 @@ fn run_remote_transport_cmd(
         }
         if let Ok(guard) = buf.lock() {
             while drained < guard.len() {
-                let safe = scrubber.scrub(&guard[drained]);
+                let safe = gitspace_domain::strip_ansi_and_control(&scrubber.scrub(&guard[drained]));
                 if let Some(ref mut f) = log_file {
                     let _ = writeln!(f, "{safe}");
+                }
+                if !safe.trim().is_empty() {
+                    if tail.len() >= 40 {
+                        tail.pop_front();
+                    }
+                    tail.push_back(safe.clone());
                 }
                 on_line(safe);
                 drained += 1;
@@ -380,9 +443,15 @@ fn run_remote_transport_cmd(
     }
     if let Ok(guard) = buf.lock() {
         while drained < guard.len() {
-            let safe = scrubber.scrub(&guard[drained]);
+            let safe = gitspace_domain::strip_ansi_and_control(&scrubber.scrub(&guard[drained]));
             if let Some(ref mut f) = log_file {
                 let _ = writeln!(f, "{safe}");
+            }
+            if !safe.trim().is_empty() {
+                if tail.len() >= 40 {
+                    tail.pop_front();
+                }
+                tail.push_back(safe.clone());
             }
             on_line(safe);
             drained += 1;
@@ -391,7 +460,7 @@ fn run_remote_transport_cmd(
     if let Some(ref mut f) = log_file {
         let _ = f.flush();
     }
-    Ok(status.code().unwrap_or(-1))
+    Ok((status.code().unwrap_or(-1), tail.into_iter().collect()))
 }
 
 /// 构造可选 `sudo` 前缀（密码模式或配置 `sudo_password` 时携带专用提示符）。
@@ -444,24 +513,35 @@ pub fn preflight_remote_server(
     } else {
         let mut checks = vec!["set -e".to_owned()];
         let upload_q = shell_quote(server.remote_upload_dir.trim());
-        checks.push(format!("test -d {upload_q} && test -w {upload_q}"));
+        checks.push(format!(
+            "test -d {upload_q} && test -w {upload_q} || {{ echo '上传目录不存在或不可写' >&2; exit 21; }}"
+        ));
         if !server.remote_app_dir.trim().is_empty() {
             let app_q = shell_quote(server.remote_app_dir.trim());
-            checks.push(format!("test -d {app_q}"));
+            checks.push(format!(
+                "test -d {app_q} || {{ echo '服务器应用目录不存在' >&2; exit 22; }}"
+            ));
         }
         if !server.remote_script.trim().is_empty() {
             let script_q = shell_quote(server.remote_script.trim());
-            checks.push(format!("test -x {script_q}"));
+            checks.push(format!(
+                "test -f {script_q} || {{ echo '远端部署脚本不存在' >&2; exit 23; }}"
+            ));
+            checks.push(format!(
+                "test -x {script_q} || {{ echo '远端部署脚本缺少可执行权限' >&2; exit 24; }}"
+            ));
         }
         if server.use_sudo {
             let sp = sudo_prefix(server, creds);
-            checks.push(format!("{sp}true"));
+            checks.push(format!(
+                "{sp}true || {{ echo 'sudo 权限校验失败' >&2; exit 12; }}"
+            ));
         }
         checks.join("; ")
     };
 
     let ssh_args = build_ssh_args(server, creds, &remote_cmd);
-    let code = run_remote_transport_cmd(
+    let (code, tail) = run_remote_transport_cmd(
         &tools.ssh(),
         &ssh_args,
         server,
@@ -475,8 +555,10 @@ pub fn preflight_remote_server(
         on_line,
     )?;
     if code != 0 {
-        return Err(io::Error::other(format!(
-            "远端服务器预检失败（退出码 {code}）"
+        return Err(io::Error::other(describe_remote_failure(
+            "远端服务器预检",
+            code,
+            &tail,
         )));
     }
     Ok(())
@@ -668,17 +750,17 @@ pub fn upload_artifacts_parallel(
                     );
                     let elapsed = started.elapsed().as_millis() as u64;
                     match res {
-                        Ok(0) => {
+                        Ok((0, _)) => {
                             if let Ok(mut map) = uploaded.lock() {
                                 map.insert(item.idx, item.remote_staged_path.clone());
                             }
                             on_done(item.idx, Ok(item.remote_staged_path.clone()), elapsed);
                         }
-                        Ok(code) => {
+                        Ok((code, tail)) => {
                             any_failed.store(true, Ordering::Relaxed);
                             on_done(
                                 item.idx,
-                                Err(format!("上传产物失败（退出码 {code}）")),
+                                Err(describe_remote_failure("上传产物", code, &tail)),
                                 elapsed,
                             );
                         }
@@ -755,6 +837,45 @@ pub fn deploy_remote_target(
     cancel: &Arc<AtomicBool>,
     on_line: &dyn Fn(String),
 ) -> io::Result<i32> {
+    deploy_remote_target_with_tail(
+        server,
+        creds,
+        tools,
+        scrubber,
+        env_id,
+        target_key,
+        staged_path,
+        remote_dest_path,
+        remote_script_override,
+        remote_args_override,
+        branch,
+        commit,
+        cd_log_path,
+        cancel,
+        on_line,
+    )
+    .map(|(code, _)| code)
+}
+
+/// 在远端串行执行单个目标的原子落盘与部署脚本调用，返回 `(退出码, 末尾脱敏输出行)`。
+#[allow(clippy::too_many_arguments)]
+pub fn deploy_remote_target_with_tail(
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    tools: &CdToolOverrides,
+    scrubber: &SecretScrubber,
+    env_id: &str,
+    target_key: &str,
+    staged_path: &str,
+    remote_dest_path: Option<&str>,
+    remote_script_override: Option<&str>,
+    remote_args_override: &[String],
+    branch: &str,
+    commit: &str,
+    cd_log_path: Option<&Path>,
+    cancel: &Arc<AtomicBool>,
+    on_line: &dyn Fn(String),
+) -> io::Result<(i32, Vec<String>)> {
     validate_server_ssh_config(server)?;
     let dest = remote_dest_path.map(str::trim).filter(|s| !s.is_empty());
     if let Some(d) = dest {
@@ -865,6 +986,7 @@ pub fn wait_for_http_health(
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let curl = tools.curl();
     let mut attempt = 0u32;
+    let mut last_status: String;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
@@ -883,29 +1005,38 @@ pub fn wait_for_http_health(
             ])
             .stdin(Stdio::null())
             .output();
-        if let Ok(o) = out {
-            let code_str = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-            if o.status.success()
-                && let Ok(code) = code_str.parse::<u16>()
-                && (200..300).contains(&code)
-            {
-                on_line(format!("健康检查通过 · HTTP {code}（第 {attempt} 次探测）"));
-                return Ok(());
-            }
-            on_line(format!(
-                "健康检查等待中（第 {attempt} 次）· HTTP {}",
-                if code_str.is_empty() {
-                    "连接中".into()
-                } else {
-                    code_str
+        match out {
+            Ok(o) => {
+                let code_str = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                if o.status.success()
+                    && let Ok(code) = code_str.parse::<u16>()
+                    && (200..300).contains(&code)
+                {
+                    on_line(format!("健康检查通过 · HTTP {code}（第 {attempt} 次探测）"));
+                    return Ok(());
                 }
-            ));
-        } else {
-            on_line(format!("健康检查等待中（第 {attempt} 次）· 请求失败"));
+                let err_line = gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&o.stderr))
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_owned())
+                    .unwrap_or_default();
+                last_status = if !code_str.is_empty() && code_str != "000" {
+                    format!("HTTP {code_str}")
+                } else if !err_line.is_empty() {
+                    err_line
+                } else {
+                    "连接失败".into()
+                };
+                on_line(format!("健康检查等待中（第 {attempt} 次）· {last_status}"));
+            }
+            Err(e) => {
+                last_status = format!("无法执行 curl · {e}");
+                on_line(format!("健康检查等待中（第 {attempt} 次）· {last_status}"));
+            }
         }
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
-                "健康检查超时（{timeout_secs}s）· {trimmed}"
+                "健康检查超时（{timeout_secs}s，最后状态：{last_status}）· {trimmed}"
             )));
         }
         // 分段可取消睡眠，最长等待 3 秒。
@@ -933,6 +1064,35 @@ pub enum RemoteOpKind {
     },
     /// 查看近期远端服务日志。
     ServiceLogs,
+    /// 按模块与动作调用远端部署脚本（如 `jar status`、`frontend list-backups`、`service restart`）。
+    ModuleCommand {
+        /// 模块名（仅允许 `[A-Za-z0-9._-]` 且不以 `-` 开头）。
+        module: String,
+        /// 动作名（仅允许 `[A-Za-z0-9._-]` 且不以 `-` 开头）。
+        action: String,
+        /// 可选附加目标参数（如项目名或版本号）。
+        target: Option<String>,
+        /// 可选第二附加参数（如前端回滚时的版本号）。
+        extra: Option<String>,
+    },
+}
+
+/// 校验远端脚本子命令词元（防 Shell 注入：仅允许 `[A-Za-z0-9._-]` 且禁止 `-` 开头）。
+pub fn validate_remote_token(token: &str, label: &str) -> io::Result<()> {
+    let t = token.trim();
+    if t.is_empty()
+        || t.starts_with('-')
+        || t.len() > 96
+        || !t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label}包含非法字符或为空：{t}"),
+        ));
+    }
+    Ok(())
 }
 
 /// 校验回滚版本号白名单，杜绝参数注入。
@@ -1049,12 +1209,41 @@ pub fn execute_remote_op(
                 ));
             }
         }
+        RemoteOpKind::ModuleCommand {
+            module,
+            action,
+            target,
+            extra,
+        } => {
+            if default_script.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "未配置远端部署脚本路径，请先在环境配置中填写服务器部署脚本",
+                ));
+            }
+            validate_remote_token(&module, "模块名")?;
+            validate_remote_token(&action, "动作名")?;
+            let mut parts = vec![
+                shell_quote(default_script),
+                shell_quote(module.trim()),
+                shell_quote(action.trim()),
+            ];
+            if let Some(t) = target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                validate_remote_token(t, "目标参数")?;
+                parts.push(shell_quote(t));
+            }
+            if let Some(x) = extra.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                validate_remote_token(x, "附加参数")?;
+                parts.push(shell_quote(x));
+            }
+            format!("{sp}{}", parts.join(" "))
+        }
     };
 
     let ssh_args = build_ssh_args(server, creds, &remote_cmd);
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
     let lines_cb = Arc::clone(&lines);
-    let code = run_remote_transport_cmd(
+    let (code, _) = run_remote_transport_cmd(
         &tools.ssh(),
         &ssh_args,
         server,
@@ -1066,8 +1255,9 @@ pub fn execute_remote_op(
         server.use_sudo,
         cancel,
         &move |l| {
+            let cleaned = gitspace_domain::strip_ansi_and_control(&l);
             if let Ok(mut g) = lines_cb.lock() {
-                g.push(l);
+                g.push(cleaned);
             }
         },
     )?;

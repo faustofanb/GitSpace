@@ -9,7 +9,9 @@ mod mcp;
 mod openers;
 mod ops;
 mod policy;
+mod runtime;
 mod settings;
+mod spatial;
 mod tasks;
 mod terminal;
 mod work;
@@ -26,10 +28,10 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants},
-        clipboard::Clipboard,
         dialog::DialogFooter,
         h_flex,
         menu::{DropdownMenu, PopupMenuItem},
+        notification::Notification,
         resizable::ResizableState,
         spinner::Spinner,
         tooltip::Tooltip,
@@ -64,6 +66,12 @@ gpui_kit::actions!(
         FindRepository,
         /// 在 Git 页定位可用操作。
         GitCommands,
+        /// 打开全局悬浮命令中心。
+        OpenCommandCenter,
+        /// 切换多仓空间总览卡片墙。
+        ToggleOverview,
+        /// 收起或展开当前侧边栏。
+        ToggleSidebar,
         /// 在当前文件清单定位路径。
         GitFiles,
         /// 切换明暗主题。
@@ -105,7 +113,10 @@ pub(super) fn register_actions(cx: &mut App) {
         KeyBinding::new("cmd-o", ChooseRoot, Some("GitSpace")),
         KeyBinding::new("cmd-r", RefreshWorkspace, Some("GitSpace")),
         KeyBinding::new("cmd-shift-d", ToggleDetails, Some("GitSpace")),
-        KeyBinding::new("cmd-k", GitCommands, Some("GitSpace")),
+        KeyBinding::new("cmd-k", OpenCommandCenter, Some("GitSpace")),
+        KeyBinding::new("cmd-shift-k", GitCommands, Some("GitSpace")),
+        KeyBinding::new("cmd-0", ToggleOverview, Some("GitSpace")),
+        KeyBinding::new("cmd-b", ToggleSidebar, Some("GitSpace")),
         KeyBinding::new("cmd-p", GitFiles, Some("GitSpace")),
         KeyBinding::new("cmd-f", FindRepository, Some("GitSpace")),
         KeyBinding::new("cmd-shift-l", ChangeTheme, Some("GitSpace")),
@@ -131,6 +142,8 @@ pub(super) fn register_actions(cx: &mut App) {
 /// 一级视图标识。每个工作区独立保留最后访问的视图而不互相销毁。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum PrimaryView {
+    /// 多仓空间总览卡片墙。
+    Overview,
     /// 需求工作流（默认首页）。
     #[default]
     Work,
@@ -150,6 +163,7 @@ impl PrimaryView {
     /// 映射到持久化字段名。
     pub(super) fn as_str(self) -> &'static str {
         match self {
+            Self::Overview => "overview",
             Self::Work => "work",
             Self::Git => "git",
             Self::Ops => "ops",
@@ -162,6 +176,7 @@ impl PrimaryView {
     /// 从持久化字段恢复视图；未知取值安全回退至需求首页。
     pub(super) fn from_str(raw: &str) -> Self {
         match raw {
+            "overview" => Self::Overview,
             "git" => Self::Git,
             "ops" => Self::Ops,
             "documents" => Self::Documents,
@@ -174,12 +189,13 @@ impl PrimaryView {
     /// 映射到左侧导轨下标。
     pub(super) fn index(self) -> usize {
         match self {
-            Self::Work => 0,
-            Self::Git => 1,
-            Self::Ops => 2,
-            Self::Documents => 3,
-            Self::Mcp => 4,
-            Self::Settings => 5,
+            Self::Overview => 0,
+            Self::Work => 1,
+            Self::Git => 2,
+            Self::Ops => 3,
+            Self::Documents => 4,
+            Self::Mcp => 5,
+            Self::Settings => 6,
         }
     }
 }
@@ -191,7 +207,7 @@ pub(super) enum WorkspaceEvent {
     /// 用户取消了新建登记引导页签。
     CancelOnboarding,
     /// 工作区的可持久化界面布局状态发生变更。
-    UiStateChanged(WorkspaceKey, WorkspaceUiState),
+    UiStateChanged(WorkspaceKey, Box<WorkspaceUiState>),
     /// 暂存草稿已完成，通知壳层继续关闭对应标签或整个窗口。
     DraftSavedForClose {
         /// 发起暂存的工作区键。
@@ -201,6 +217,8 @@ pub(super) enum WorkspaceEvent {
     },
     /// 标题栏徽标或状态发生变化，需要刷新窗口顶栏。
     ChromeChanged,
+    /// 打开或切换壳层原生右侧抽屉（活动中心、CI/CD 历史、服务器详情、远端运维工作台）。
+    OpenRightDrawer(spatial::DrawerKind),
 }
 
 /// 顶栏标签页显示用的轻量状态摘要。
@@ -329,6 +347,14 @@ pub(super) struct WorkspacePreview {
     pub(super) focus: FocusHandle,
     pub(super) pinned: Option<bool>,
     error: Option<String>,
+    last_toasted_error: Option<String>,
+    last_toasted_receipt: Option<String>,
+    view_slide_dir: i8,
+    pub(super) dragging_commit_col: Option<(u8, f32, u16)>,
+    pub(super) runtime: runtime::WorkspaceEventBus,
+    pub(super) gen_guard: runtime::GenerationGuard,
+    watcher: Option<gitspace_workspace::WorkspaceAnchorWatcher>,
+    _watch_task: Option<Task<()>>,
     ticket: u64,
     loaded: bool,
 }
@@ -481,12 +507,22 @@ impl WorkspacePreview {
             selection: None,
             focus,
             error: None,
+            last_toasted_error: None,
+            last_toasted_receipt: None,
+            view_slide_dir: 0,
+            dragging_commit_col: None,
+            runtime: runtime::WorkspaceEventBus::default(),
+            gen_guard: runtime::GenerationGuard::default(),
+            watcher: None,
+            _watch_task: None,
             ticket: 0,
             loaded: true,
         };
         view.focus_if_active(window, cx);
+        view.ensure_anchor_watcher(window, cx);
         // 仅按需恢复当前激活的一级视图，绝不在启动或切区时全量预读所有模块。
         match active_view {
+            PrimaryView::Overview => {}
             PrimaryView::Work => view.read_work(false, window, cx),
             PrimaryView::Git => view.restore_or_pick_git(window, cx),
             PrimaryView::Ops => view.open_ops(window, cx),
@@ -550,6 +586,14 @@ impl WorkspacePreview {
             focus,
             pinned: None,
             error: None,
+            last_toasted_error: None,
+            last_toasted_receipt: None,
+            view_slide_dir: 0,
+            dragging_commit_col: None,
+            runtime: runtime::WorkspaceEventBus::default(),
+            gen_guard: runtime::GenerationGuard::default(),
+            watcher: None,
+            _watch_task: None,
             ticket: 0,
             loaded: true,
         };
@@ -607,6 +651,7 @@ impl WorkspacePreview {
         self.tab_active = active;
         if active {
             window.focus(&self.focus, cx);
+            self.ensure_anchor_watcher(window, cx);
             if self.active_view == PrimaryView::Git
                 && let Some(page) = &mut self.git
             {
@@ -615,8 +660,162 @@ impl WorkspacePreview {
                         .show_sign();
                 page.reflow(show_sign, window, cx);
             }
+        } else {
+            // 休眠标签页释放文件监听与轮询任务，避免后台空转占用 FSEvents 句柄。
+            self.watcher = None;
+            self._watch_task = None;
         }
         cx.notify();
+    }
+
+    /// 为当前可见工作区启动高信号非递归锚点监听与 500ms 防抖轮询。
+    fn ensure_anchor_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tab_active || self.onboarding {
+            return;
+        }
+        let Some(profile) = &self.session.profile else {
+            return;
+        };
+        if self.watcher.is_some() && self._watch_task.is_some() {
+            return;
+        }
+        let ws_root = &profile.workspace.root.path;
+        let repos: Vec<(String, PathBuf)> = profile
+            .repositories
+            .iter()
+            .map(|co| {
+                (
+                    co.relative_path.display().to_string(),
+                    ws_root.join(&co.relative_path),
+                )
+            })
+            .collect();
+        let docs_root = self
+            .desk
+            .as_ref()
+            .map(documents::Desk::vault_root)
+            .or_else(|| {
+                let k = ws_root.join("knowledge");
+                k.is_dir().then_some(k)
+            });
+        let cfg_dir = ws_root.join(".gitspace");
+        let cfg_opt = cfg_dir.is_dir().then_some(cfg_dir.as_path());
+        let Ok(w) = gitspace_workspace::WorkspaceAnchorWatcher::start(
+            &repos,
+            docs_root.as_deref(),
+            cfg_opt,
+        ) else {
+            return;
+        };
+        self.watcher = Some(w);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let cont = cx
+                    .update(|window, cx| {
+                        this.update(cx, |v, cx| {
+                            if !v.tab_active {
+                                v.watcher = None;
+                                return false;
+                            }
+                            let Some(signals) = v.watcher.as_ref().and_then(|wt| {
+                                wt.take_debounced(std::time::Duration::from_millis(250))
+                            }) else {
+                                return true;
+                            };
+                            if v.busy() || v.editing() || window.has_active_dialog(cx) {
+                                return true;
+                            }
+                            if !signals.git_repos.is_empty() {
+                                for rel in &signals.git_repos {
+                                    v.runtime.publish(runtime::DomainEvent::GitHeadChanged {
+                                        repo_rel: rel.clone(),
+                                    });
+                                }
+                                if v.active_view == PrimaryView::Git
+                                    && let Some(page) = &v.git
+                                {
+                                    let cur_rel = page
+                                        .snapshot
+                                        .checkout
+                                        .relative_path
+                                        .display()
+                                        .to_string();
+                                    if signals.git_repos.contains(&cur_rel) {
+                                        let git_gen = v.gen_guard.next("git");
+                                        if v.gen_guard.is_current("git", git_gen) {
+                                            let q = page.query.for_refresh();
+                                            v.git_cache.clear_checkout(&q.checkout);
+                                            v.open_git(q, window, cx);
+                                        }
+                                    }
+                                }
+                            }
+                            if signals.docs_changed && v.desk.is_some() {
+                                let doc_gen = v.gen_guard.next("docs");
+                                if v.gen_guard.is_current("docs", doc_gen) {
+                                    v.refresh_documents(false, false, window, cx);
+                                }
+                            }
+                            if signals.config_changed {
+                                v.runtime.publish(runtime::DomainEvent::ConfigUpdated);
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !cont {
+                    break;
+                }
+            }
+        });
+        self._watch_task = Some(task);
+    }
+
+    /// 将最新 Git 快照同步至事件总线与读投影。
+    pub(super) fn publish_git_projection(&mut self, snapshot: &gitspace_domain::history::History) {
+        let repo_rel = snapshot.checkout.relative_path.display().to_string();
+        let branch = crate::repositories::head(&snapshot.head);
+        let dirty_count = snapshot.status.changes.len();
+        let (last_short, last_subject) = snapshot
+            .commits
+            .first()
+            .map(|c| (Some(c.oid.short().to_owned()), Some(c.subject.clone())))
+            .unwrap_or((None, None));
+        let wt_count = self
+            .ops
+            .as_ref()
+            .and_then(|o| o.cicd.choices.get(&repo_rel).map(|c| c.checkouts.len()))
+            .unwrap_or(1);
+        self.runtime.sync_repo_snapshot(
+            repo_rel.clone(),
+            branch,
+            dirty_count,
+            0,
+            0,
+            last_short,
+            last_subject,
+            wt_count,
+        );
+        self.runtime
+            .publish(runtime::DomainEvent::GitWorkingTreeChanged {
+                repo_rel,
+                dirty_count,
+            });
+    }
+
+    /// 将最新后台命令/终端数量同步至事件总线。
+    pub(super) fn publish_bg_projection(&mut self) {
+        let running_count = self.running_bg_count();
+        let open_shells = self.open_shell_count();
+        self.runtime.publish(runtime::DomainEvent::BgJobChanged {
+            running_count,
+            open_shells,
+        });
     }
 
     /// 仅在当前工作区标签可见且处于指定一级视图时才允许后台轮询继续拉取。
@@ -636,9 +835,9 @@ impl WorkspacePreview {
         self.is_scanning() || ((self.selection.is_some() || self.policy.is_some()) && !self.busy())
     }
 
-    /// 是否存在详情面板停靠开关。
+    /// 是否存在详情面板停靠开关（非分栏视图切换右侧活动抽屉）。
     pub(super) fn has_details_panel(&self) -> bool {
-        self.selection.is_some() || self.session.profile.is_some()
+        true
     }
 
     /// 统计当前工作区待人工审批的 MCP 请求数量。
@@ -726,6 +925,11 @@ impl WorkspacePreview {
     /// 更新当前一级视图并持久化至本区 `ui-state.json`。
     pub(super) fn set_active_view(&mut self, view: PrimaryView, cx: &mut Context<Self>) {
         if self.active_view != view {
+            self.view_slide_dir = if view.index() > self.active_view.index() {
+                1
+            } else {
+                -1
+            };
             self.active_view = view;
             self.persist_ui_state(cx);
         }
@@ -742,7 +946,10 @@ impl WorkspacePreview {
         if let Some(page) = &self.git {
             page.save_ui_prefs(&mut self.ui_state);
         }
-        cx.emit(WorkspaceEvent::UiStateChanged(key, self.ui_state.clone()));
+        cx.emit(WorkspaceEvent::UiStateChanged(
+            key,
+            Box::new(self.ui_state.clone()),
+        ));
     }
 
     /// 跳转到当前工作区 MCP 视图，供顶栏待审批角标复用。
@@ -1030,11 +1237,16 @@ impl WorkspacePreview {
             return;
         }
         match self.active_view {
+            PrimaryView::Overview => {
+                if let Some(profile) = &self.session.profile {
+                    self.scan(profile.workspace.root.path.clone(), window, cx);
+                }
+            }
             PrimaryView::Mcp => self.open_mcp(window, cx),
             PrimaryView::Ops => self.open_ops(window, cx),
             PrimaryView::Git => {
                 if let Some(page) = &self.git {
-                    let query = page.query.clone();
+                    let query = page.query.for_refresh();
                     self.git_cache.clear_checkout(&query.checkout);
                     self.open_git(query, window, cx);
                 } else {
@@ -1291,8 +1503,21 @@ impl WorkspacePreview {
             .unwrap_or_else(|| window.viewport_size().width >= px(1100.))
     }
 
-    /// 按钮和键盘统一切换详情，不改变筛选与滚动位置。
+    /// 按钮和键盘统一切换详情；非分栏视图呼出右侧活动中心抽屉，绝不出现空点无效。
     pub(super) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection.is_none()
+            && self.policy.is_none()
+            && matches!(
+                self.active_view,
+                PrimaryView::Overview
+                    | PrimaryView::Ops
+                    | PrimaryView::Mcp
+                    | PrimaryView::Settings
+            )
+        {
+            cx.emit(WorkspaceEvent::OpenRightDrawer(spatial::DrawerKind::Activity));
+            return;
+        }
         if let Some(p) = &mut self.git {
             p.restore_columns();
         }
@@ -1359,24 +1584,43 @@ impl WorkspacePreview {
             clean.ui_font_weight == "medium",
             std::sync::atomic::Ordering::Relaxed,
         );
+        shell::set_window_vibrancy(clean.window_vibrancy);
+        shell::set_island_width(&clean.island_width);
         Theme::sync_base(cx);
         if let Some(w) = window {
             let rem = px(16.0 * (clean.ui_font_size as f32 / 13.0));
             w.set_rem_size(rem);
+            w.set_background_appearance(if clean.window_vibrancy {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            });
+            // `WindowStateHost::style` 默认给 `base::Root` 绘制不透明 `background`，
+            // 开启毛玻璃时需将 `Root` 背景设为透明，否则会完全遮挡 macOS `NSVisualEffectView`。
+            if let Some(root) = w.root::<gpui_kit::base::Root>().flatten() {
+                root.update(cx, |root, cx| {
+                    root.style().background = if clean.window_vibrancy {
+                        Some(transparent_black().into())
+                    } else {
+                        None
+                    };
+                    cx.notify();
+                });
+            }
         }
         cx.refresh_windows();
     }
 
-/// 读取已持久化的全局字体配置并重新应用（用于启动与主题模式切换后防止被默认值覆盖）。
-pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut App) {
-    let cfg = LocalRegistry::for_user()
-        .ok()
-        .and_then(|db| db.load_appearance().ok())
-        .unwrap_or_default();
-    Self::apply_appearance(&cfg, window, cx);
-}
+    /// 读取已持久化的全局字体配置并重新应用（用于启动与主题模式切换后防止被默认值覆盖）。
+    pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut App) {
+        let cfg = LocalRegistry::for_user()
+            .ok()
+            .and_then(|db| db.load_appearance().ok())
+            .unwrap_or_default();
+        Self::apply_appearance(&cfg, window, cx);
+    }
 
-/// 所有控件读取 Kit 主题，切换不重建工作区。
+    /// 所有控件读取 Kit 主题，切换不重建工作区。
     pub(super) fn theme(window: &mut Window, cx: &mut App) {
         let next = if cx.theme().is_dark() {
             ThemeMode::Light
@@ -1423,7 +1667,7 @@ pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut
                     desk.focus_search(window, cx);
                 }
             }
-            PrimaryView::Settings => {}
+            PrimaryView::Overview | PrimaryView::Settings => {}
             PrimaryView::Work => {
                 if let Some(board) = &self.board
                     && self.policy.is_none()
@@ -1444,6 +1688,169 @@ pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut
     ) {
         if self.active_view == PrimaryView::Git {
             self.git_palette(files, window, cx);
+        }
+    }
+
+    /// 切换多仓空间总览卡片墙（`⌘0`），再次触发返回需求视图。
+    pub(super) fn toggle_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if self.active_view == PrimaryView::Overview {
+            PrimaryView::Work.index()
+        } else {
+            PrimaryView::Overview.index()
+        };
+        self.navigate_view(next, window, cx);
+    }
+
+    /// 收起或展开当前视图的主侧栏（`⌘B`）：Git 切引用栏，CI/CD 切编排态/战情态。
+    pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_view {
+            PrimaryView::Git => {
+                let docked = self.docked(window);
+                if let Some(p) = &mut self.git {
+                    let showing = p.layout.show_refs(window, docked);
+                    p.layout.focus_diff = false;
+                    p.layout.refs = Some(!showing);
+                    self.persist_ui_state(cx);
+                    cx.notify();
+                }
+            }
+            PrimaryView::Ops => {
+                if let Some(o) = &mut self.ops
+                    && o.mode == ops::Mode::Pipelines
+                {
+                    o.cicd.war_room = !o.cicd.war_room;
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 统一弹出长文本详情对话框（供底部状态栏与 Toast 通知复用）。
+    pub(super) fn open_text_detail_dialog(
+        title: &'static str,
+        text: String,
+        is_error: bool,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let copy_val = text.clone();
+            let t = cx.theme();
+            dialog
+                .title(title)
+                .width(px(620.))
+                .child(
+                    div()
+                        .id("status-text-detail-scroll")
+                        .w_full()
+                        .max_h(px(360.))
+                        .overflow_y_scroll()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if is_error {
+                            t.danger.opacity(0.35)
+                        } else {
+                            t.border
+                        })
+                        .bg(if is_error {
+                            t.danger.opacity(0.06)
+                        } else {
+                            t.muted.opacity(0.25)
+                        })
+                        .p_3()
+                        .text_xs()
+                        .line_height(px(19.))
+                        .when(is_error, |el| el.font_family(t.mono_font_family.clone()))
+                        .text_color(t.foreground)
+                        .whitespace_normal()
+                        .child(text.clone()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("status-detail-copy")
+                                .small()
+                                .outline()
+                                .icon(shell::icon("copy").size(px(12.)))
+                                .label("复制详情")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_val.clone(),
+                                    ));
+                                }),
+                        )
+                        .child(
+                            Button::new("status-detail-close")
+                                .small()
+                                .primary()
+                                .label("关闭")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        ),
+                )
+        });
+    }
+
+    /// 将状态栏变更的错误/成功回执桥接到原生右上角悬浮 Toast 通知栈（去重防重复弹窗）。
+    fn sync_feedback_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.error != self.last_toasted_error {
+            self.last_toasted_error = self.error.clone();
+            if let Some(err) = self.error.clone() {
+                let full_err = err.clone();
+                let short_err = if err.chars().count() > 96 {
+                    format!("{}…", err.chars().take(95).collect::<String>())
+                } else {
+                    err
+                };
+                window.defer(cx, move |w, cx| {
+                    let full_err = full_err.clone();
+                    w.push_notification(
+                        Notification::error(short_err)
+                            .title("操作失败")
+                            .autohide(false)
+                            .on_click(move |_, w, cx| {
+                                Self::open_text_detail_dialog(
+                                    "错误详情",
+                                    full_err.clone(),
+                                    true,
+                                    w,
+                                    cx,
+                                );
+                            }),
+                        cx,
+                    );
+                });
+            }
+        }
+        if self.receipt != self.last_toasted_receipt {
+            self.last_toasted_receipt = self.receipt.clone();
+            if let Some(msg) = self.receipt.clone() {
+                let full_msg = msg.clone();
+                let is_long = msg.chars().count() > 80;
+                let short_msg = if is_long {
+                    format!("{}…", msg.chars().take(79).collect::<String>())
+                } else {
+                    msg
+                };
+                window.defer(cx, move |w, cx| {
+                    let mut note = Notification::success(short_msg)
+                        .title("操作完成")
+                        .autohide(true);
+                    if is_long {
+                        let full = full_msg.clone();
+                        note = note.on_click(move |_, w, cx| {
+                            Self::open_text_detail_dialog(
+                                "操作提示详情",
+                                full.clone(),
+                                false,
+                                w,
+                                cx,
+                            );
+                        });
+                    }
+                    w.push_notification(note, cx);
+                });
+            }
         }
     }
 
@@ -1667,7 +2074,11 @@ pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut
                     ))
                 })
                 .when_some(op, |row, op_name| {
-                    row.child(shell::badge(format!("{op_name}中"), shell::Tone::Warning, cx))
+                    row.child(shell::badge(
+                        format!("{op_name}中"),
+                        shell::Tone::Warning,
+                        cx,
+                    ))
                 })
                 .child(
                     div()
@@ -1685,6 +2096,14 @@ pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut
             ("settings", page.status())
         } else {
             match self.active_view {
+                PrimaryView::Overview => (
+                    "layout-grid",
+                    self.session
+                        .profile
+                        .as_ref()
+                        .map(|p| format!("空间总览 · 已登记 {} 仓", p.repositories.len()))
+                        .unwrap_or_else(|| "空间总览".into()),
+                ),
                 PrimaryView::Mcp => (
                     "plug",
                     "仅本区 · 本机连接 · 配置含短期凭据，请勿转发".into(),
@@ -1742,130 +2161,6 @@ pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut
             .into_any_element()
     }
 
-    /// 渲染底部状态栏可关闭反馈胶囊（加载中、错误或操作回执），不覆盖左侧常驻上下文。
-    fn feedback_status_el(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let t = cx.theme();
-        let active_label = self.tasks.write_label().or_else(|| {
-            self.tasks.loading_label_for(&[
-                Lane::GitRepo,
-                Lane::GitPageMore,
-                Lane::GitCommit,
-                Lane::GitDiff,
-                Lane::GitBlame,
-                Lane::GitSearch,
-                Lane::GitTree,
-                Lane::GitFile,
-                Lane::Work,
-                Lane::Documents,
-                Lane::Ops,
-                Lane::Mcp,
-                Lane::Policy,
-                Lane::Scan,
-            ])
-        });
-        if let Some(label) = active_label {
-            return Some(
-                h_flex()
-                    .flex_shrink_1()
-                    .min_w_0()
-                    .max_w(px(360.))
-                    .h(px(20.))
-                    .px_2()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_full()
-                    .bg(t.primary.opacity(0.10))
-                    .text_color(t.primary)
-                    .child(Spinner::new().xsmall())
-                    .child(div().truncate().child(format!("{label}…")))
-                    .into_any_element(),
-            );
-        }
-        if let Some(error) = &self.error {
-            let err_copy = error.clone();
-            let err_tip = error.clone();
-            return Some(
-                h_flex()
-                    .id("status-feedback-err")
-                    .flex_shrink_1()
-                    .min_w_0()
-                    .max_w(px(440.))
-                    .h(px(20.))
-                    .pl_2()
-                    .pr_1()
-                    .gap_1()
-                    .items_center()
-                    .rounded_full()
-                    .bg(t.danger.opacity(0.12))
-                    .text_color(t.danger)
-                    .tooltip(move |w, cx| Tooltip::new(err_tip.clone()).build(w, cx))
-                    .child(shell::icon("circle-alert").size(px(12.)).flex_shrink_0())
-                    .child(div().min_w_0().truncate().child(error.clone()))
-                    .child(
-                        Clipboard::new("copy-error")
-                            .value(err_copy)
-                            .tooltip("复制错误信息"),
-                    )
-                    .child(
-                        div()
-                            .id("dismiss-status-err")
-                            .size(px(16.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.danger.opacity(0.18)))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.error = None;
-                                cx.notify();
-                            }))
-                            .child(shell::icon("x").size(px(10.))),
-                    )
-                    .into_any_element(),
-            );
-        }
-        if let Some(receipt) = &self.receipt {
-            let ok_tip = receipt.clone();
-            return Some(
-                h_flex()
-                    .id("status-feedback-ok")
-                    .flex_shrink_1()
-                    .min_w_0()
-                    .max_w(px(360.))
-                    .h(px(20.))
-                    .pl_2()
-                    .pr_1()
-                    .gap_1()
-                    .items_center()
-                    .rounded_full()
-                    .bg(t.success.opacity(0.12))
-                    .text_color(t.success)
-                    .tooltip(move |w, cx| Tooltip::new(ok_tip.clone()).build(w, cx))
-                    .child(shell::icon("circle-check").size(px(12.)).flex_shrink_0())
-                    .child(div().min_w_0().truncate().child(receipt.clone()))
-                    .child(
-                        div()
-                            .id("dismiss-status-ok")
-                            .size(px(16.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.success.opacity(0.18)))
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.receipt = None;
-                                cx.notify();
-                            }))
-                            .child(shell::icon("x").size(px(10.))),
-                    )
-                    .into_any_element(),
-            );
-        }
-        None
-    }
-
     /// 读取中、出错和零结果都保持各自独立的状态。
     #[allow(dead_code)]
     fn status(&self) -> String {
@@ -1903,6 +2198,7 @@ pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut
             return page.status();
         }
         match self.active_view {
+            PrimaryView::Overview => "空间总览 · 多仓状态与快捷入口".into(),
             PrimaryView::Mcp => "仅本区 · 本机连接 · 配置含短期凭据，请勿转发".into(),
             PrimaryView::Settings => "设置 · 外观、布局、发现、策略与文档库配置".into(),
             PrimaryView::Git => self
@@ -1951,6 +2247,7 @@ pub(super) fn short_name(path: &Path) -> String {
 impl Render for WorkspacePreview {
     /// 渲染单个工作区的主体（左导轨 + 当前激活一级视图 + 底部状态栏）。顶栏由 `AppShell` 统一渲染。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_feedback_toasts(window, cx);
         let owner = cx.weak_entity();
         if self.active_view == PrimaryView::Git
             && let Some(p) = &mut self.git
@@ -1966,6 +2263,7 @@ impl Render for WorkspacePreview {
             self.policy_body(page, window, cx)
         } else {
             match self.active_view {
+                PrimaryView::Overview => self.bento_overview_body(window, cx),
                 PrimaryView::Mcp => self
                     .mcp
                     .as_ref()
@@ -2057,14 +2355,14 @@ impl Render for WorkspacePreview {
             }
         };
         let rail_index = if self.selection.is_some() || self.policy.is_some() {
-            0
+            PrimaryView::Work.index()
         } else {
             self.active_view.index()
         };
         let hints: &[(&'static str, &'static str)] = if self.active_view == PrimaryView::Git {
-            &[("⌘K", "命令"), ("⌘P", "文件"), ("⌘⇧D", "详情")]
+            &[("⌘K", "命令中心"), ("⌘B", "引用栏"), ("⌘P", "文件")]
         } else {
-            &[("⌘T", "工作区"), ("⌘R", "刷新"), ("⌘⇧D", "详情")]
+            &[("⌘K", "命令中心"), ("⌘0", "总览"), ("⌘R", "刷新")]
         };
         let mut right_extras: Vec<AnyElement> = Vec::new();
         if self.active_view == PrimaryView::Git
@@ -2119,10 +2417,82 @@ impl Render for WorkspacePreview {
             right_extras.push(pill);
         }
         let left_context = self.context_status_el(cx);
-        let feedback = self.feedback_status_el(cx);
         v_flex()
             .size_full()
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
+                if let Some((start_y, start_h)) = view
+                    .ops
+                    .as_ref()
+                    .and_then(|o| o.cicd.dragging_log_split)
+                {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            o.cicd.dragging_log_split = None;
+                            cx.notify();
+                            return;
+                        }
+                        let next_h =
+                            (start_h + (ev.position.y.as_f32() - start_y)).clamp(64.0, 520.0);
+                        o.cicd.summary_height = Some(next_h);
+                        cx.notify();
+                    }
+                    return;
+                }
+                let Some((col, start_x, start_w)) = view.dragging_commit_col else {
+                    return;
+                };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    view.dragging_commit_col = None;
+                    view.persist_ui_state(cx);
+                    cx.notify();
+                    return;
+                }
+                let delta = (ev.position.x.as_f32() - start_x).round() as i32;
+                let next_w = (start_w as i32 - delta).clamp(52, 260) as u16;
+                match col {
+                    0 => view.ui_state.git_col_author_w = next_w.clamp(64, 240),
+                    1 => view.ui_state.git_col_date_w = next_w.clamp(60, 160),
+                    _ => view.ui_state.git_col_sha_w = next_w.clamp(52, 140),
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    let mut changed = false;
+                    if let Some(o) = &mut view.ops
+                        && o.cicd.dragging_log_split.take().is_some()
+                    {
+                        changed = true;
+                    }
+                    if view.dragging_commit_col.take().is_some() {
+                        view.persist_ui_state(cx);
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    let mut changed = false;
+                    if let Some(o) = &mut view.ops
+                        && o.cicd.dragging_log_split.take().is_some()
+                    {
+                        changed = true;
+                    }
+                    if view.dragging_commit_col.take().is_some() {
+                        view.persist_ui_state(cx);
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
                     if view.active_view == PrimaryView::Git
@@ -2163,6 +2533,7 @@ impl Render for WorkspacePreview {
                     .items_start()
                     .pt_1()
                     .pr_2()
+                    .pb_1p5()
                     .child(shell::rail(
                         rail_index,
                         self.may_switch_view(),
@@ -2171,16 +2542,18 @@ impl Render for WorkspacePreview {
                             let _ =
                                 owner.update(cx, |view, cx| view.navigate_view(index, window, cx));
                         },
+                        window,
                         cx,
                     ))
-                    .child(shell::enter_fade(
+                    .child(shell::enter_vertical(
                         ("view-stage", rail_index),
+                        self.view_slide_dir,
                         h_flex().flex_1().min_w_0().min_h_0().h_full().child(body),
                     )),
             )
             .child(shell::status_bar(
                 left_context,
-                feedback,
+                None,
                 right_extras,
                 hints,
                 cx,

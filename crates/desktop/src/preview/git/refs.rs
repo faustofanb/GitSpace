@@ -75,7 +75,9 @@ impl TreeRow {
     /// 引用是否作为历史的显式入口。多个分支共用的祖先仍会保留。
     fn shown(&self, q: &Query) -> bool {
         self.target.as_ref().is_some_and(|a| {
-            if q.anchors.is_empty() {
+            if !q.excluded_ref_names.is_empty() {
+                self.key.starts_with("refs/") && !q.excluded_ref_names.contains(&a.name)
+            } else if q.anchors.is_empty() {
                 self.key.starts_with("refs/")
             } else {
                 q.anchors.contains(a)
@@ -404,55 +406,106 @@ impl Navigator {
 }
 
 impl WorkspacePreview {
-    /// 只改变查询视角，不执行 checkout。全选下关掉一项会保留其余分支。
+    /// 只改变查询视角，不执行 checkout。默认全选下隐藏分支走黑名单模式，后续新分支仍默认可见。
     fn select_ref(&mut self, index: usize, toggle: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.git else { return };
         let Some(r) = p.tree.get(index) else { return };
         let mut query = p.query.clone();
         if !toggle {
             let Some(a) = r.target.clone() else { return };
-            query.anchors = vec![a];
+            query.excluded_ref_names.clear();
+            query.pending_anchor_names.clear();
+            query.anchors = vec![a.clone()];
+            query.limit = 200;
+            self.save_git_ref_filter(&query.checkout, vec![a.name], BTreeSet::new(), cx);
+            self.open_git(query, w, cx);
+            return;
+        }
+        let targets = if r.count.is_some() {
+            p.tree
+                .iter()
+                .filter(|x| x.key.starts_with(&r.key))
+                .filter_map(|x| x.target.clone())
+                .collect::<Vec<_>>()
         } else {
-            if query.anchors.is_empty() {
-                query.anchors = p
-                    .tree
-                    .iter()
-                    .filter(|x| x.shown(&p.query))
-                    .filter_map(|x| x.target.clone())
-                    .collect();
-            }
-            let targets = if r.count.is_some() {
-                p.tree
-                    .iter()
-                    .filter(|x| x.key.starts_with(&r.key))
-                    .filter_map(|x| x.target.clone())
-                    .collect::<Vec<_>>()
-            } else {
-                r.target.clone().into_iter().collect()
-            };
-            if targets.is_empty() {
+            r.target.clone().into_iter().collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let members = targets
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<BTreeSet<_>>();
+        let use_blacklist = !query.excluded_ref_names.is_empty()
+            || (query.anchors.is_empty() && r.key.starts_with("refs/"));
+        if use_blacklist {
+            let ref_members: Vec<String> = members
+                .into_iter()
+                .filter(|name| name.starts_with("refs/"))
+                .map(str::to_owned)
+                .collect();
+            if ref_members.is_empty() {
                 return;
             }
-            let members = targets
+            let all_hidden = ref_members
                 .iter()
-                .map(|a| a.name.as_str())
-                .collect::<BTreeSet<_>>();
-            let mut selected = query
-                .anchors
-                .iter()
-                .map(|a| a.name.clone())
-                .collect::<BTreeSet<_>>();
-            if members.iter().all(|name| selected.contains(*name)) {
-                query.anchors.retain(|a| !members.contains(a.name.as_str()));
+                .all(|name| query.excluded_ref_names.contains(name));
+            if all_hidden {
+                for name in &ref_members {
+                    query.excluded_ref_names.remove(name);
+                }
             } else {
-                query.anchors.extend(
-                    targets
-                        .into_iter()
-                        .filter(|a| selected.insert(a.name.clone())),
-                );
+                for name in &ref_members {
+                    query.excluded_ref_names.insert(name.clone());
+                }
             }
+            let any_visible = p.tree.iter().any(|x| {
+                x.key.starts_with("refs/")
+                    && x.target
+                        .as_ref()
+                        .is_some_and(|a| !query.excluded_ref_names.contains(&a.name))
+            });
+            if !any_visible {
+                self.receipt = Some("至少需保留一个可见引用，已保留当前筛选".into());
+                cx.notify();
+                return;
+            }
+            query.anchors.clear();
+            query.pending_anchor_names.clear();
+            query.limit = 200;
+            let excluded = query.excluded_ref_names.clone();
+            self.save_git_ref_filter(&query.checkout, Vec::new(), excluded, cx);
+            self.open_git(query.for_refresh(), w, cx);
+            return;
         }
+        if query.anchors.is_empty() {
+            query.anchors = p
+                .tree
+                .iter()
+                .filter(|x| x.shown(&p.query))
+                .filter_map(|x| x.target.clone())
+                .collect();
+        }
+        let mut selected = query
+            .anchors
+            .iter()
+            .map(|a| a.name.clone())
+            .collect::<BTreeSet<_>>();
+        if members.iter().all(|name| selected.contains(*name)) {
+            query.anchors.retain(|a| !members.contains(a.name.as_str()));
+        } else {
+            query.anchors.extend(
+                targets
+                    .into_iter()
+                    .filter(|a| selected.insert(a.name.clone())),
+            );
+        }
+        query.pending_anchor_names.clear();
+        query.excluded_ref_names.clear();
         query.limit = 200;
+        let names = query.anchors.iter().map(|a| a.name.clone()).collect();
+        self.save_git_ref_filter(&query.checkout, names, BTreeSet::new(), cx);
         self.open_git(query, w, cx);
     }
 
@@ -480,18 +533,28 @@ impl WorkspacePreview {
     }
 
     /// 占用和操作收据只提供详情，不能作为分支切换或 Git 写操作的输入。
-    pub(super) fn reference_bar(&self, p: &GitPage, cx: &Context<Self>) -> Div {
+    pub(super) fn reference_bar(
+        &self,
+        p: &GitPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let busy = self.busy();
-        let all = p.query.anchors.is_empty();
+        let all = p.query.anchors.is_empty() && p.query.excluded_ref_names.is_empty();
         let mut q = p.query.clone();
         q.anchors.clear();
+        q.pending_anchor_names.clear();
+        q.excluded_ref_names.clear();
         q.limit = 200;
+        let q_reset = q.clone();
         let searching = !p.nav.search.read(cx).value().trim().is_empty();
         let collapse = p
             .tree
             .iter()
             .any(|r| r.count.is_some() && !p.nav.folded.contains(&r.key));
-        let title = if all {
+        let title = if !p.query.excluded_ref_names.is_empty() {
+            format!("已隐藏 {}", p.query.excluded_ref_names.len())
+        } else if all {
             "所有引用".to_owned()
         } else {
             format!("已选 {}", p.query.anchors.len())
@@ -511,7 +574,10 @@ impl WorkspacePreview {
                     .label(title)
                     .tooltip("重置为所有引用 · 名称可单独查看，眼睛可增减分支")
                     .disabled(busy)
-                    .on_click(cx.listener(move |v, _, w, cx| v.open_git(q.clone(), w, cx))),
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.save_git_ref_filter(&q.checkout, Vec::new(), BTreeSet::new(), cx);
+                        v.open_git(q.clone(), w, cx);
+                    })),
             )
             .child(div().flex_1())
             .child(
@@ -578,7 +644,7 @@ impl WorkspacePreview {
                         let o_reset = owner_bar.clone();
                         menu.separator().item(
                             PopupMenuItem::new("恢复默认顺序与显示")
-                                .icon(shell::icon("rotate-ccw"))
+                                .icon(shell::menu_icon("rotate-ccw"))
                                 .on_click(move |_, w, cx| {
                                     let _ = o_reset.update(cx, |v, cx| {
                                         v.ui_state.git_ref_order.clear();
@@ -620,6 +686,14 @@ impl WorkspacePreview {
                     }
                 })),
             );
+        let filter_pres = shell::presence("git-ref-filter-pres", !all, 160, window, cx);
+        let filter_label = if !p.query.excluded_ref_names.is_empty() {
+            format!("已隐藏 {} 个引用", p.query.excluded_ref_names.len())
+        } else if !all {
+            format!("已选 {} 个引用", p.query.anchors.len())
+        } else {
+            "正在恢复全部引用…".to_owned()
+        };
         let panel = v_flex()
             .flex_1()
             .min_w_0()
@@ -635,7 +709,45 @@ impl WorkspacePreview {
                         .prefix(shell::icon("search"))
                         .cleanable(true),
                 ),
-            );
+            )
+            .when(filter_pres.should_render(), |v| {
+                let t = cx.theme();
+                let banner = h_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_1()
+                    .gap_1p5()
+                    .items_center()
+                    .bg(t.primary.opacity(0.08))
+                    .border_y_1()
+                    .border_color(t.primary.opacity(0.22))
+                    .text_size(px(11.))
+                    .text_color(t.primary)
+                    .child(shell::icon("eye-off").size(px(11.)).flex_shrink_0())
+                    .child(div().flex_1().min_w_0().truncate().child(filter_label))
+                    .child(
+                        Button::new("clear-ref-filter")
+                            .xsmall()
+                            .ghost()
+                            .label("恢复全部")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.save_git_ref_filter(
+                                    &q_reset.checkout,
+                                    Vec::new(),
+                                    BTreeSet::new(),
+                                    cx,
+                                );
+                                v.open_git(q_reset.clone(), w, cx);
+                            })),
+                    )
+                    .into_any_element();
+                v.child(shell::motion_reveal(
+                    "git-ref-filter-rev",
+                    filter_pres.progress,
+                    banner,
+                ))
+            });
         if p.nav.visible.is_empty() {
             return panel.child(shell::empty(
                 "search",
@@ -668,10 +780,22 @@ impl WorkspacePreview {
                 .filter_map(|&i| {
                     let r = p.tree.get(i)?;
                     let shown = r.shown(&p.query);
-                    let selected = shown && !p.query.anchors.is_empty();
+                    let in_blacklist = !p.query.excluded_ref_names.is_empty();
+                    let selected = shown && !all;
                     let folded = !searching && p.nav.folded.contains(&r.key);
-                    let group_visible =
-                        all || p.query.anchors.iter().any(|a| a.name.starts_with(&r.key));
+                    let group_visible = if all {
+                        true
+                    } else if in_blacklist {
+                        p.tree.iter().any(|x| {
+                            x.key.starts_with(&r.key)
+                                && x.count.is_none()
+                                && x.target
+                                    .as_ref()
+                                    .is_some_and(|a| !p.query.excluded_ref_names.contains(&a.name))
+                        })
+                    } else {
+                        p.query.anchors.iter().any(|a| a.name.starts_with(&r.key))
+                    };
                     let has_group_targets = r.count.is_some_and(|c| {
                         c > 0
                             && r.key.starts_with("refs/")
@@ -874,7 +998,7 @@ impl WorkspacePreview {
                                 let k_hide = section_key.clone();
                                 menu.item(
                                     PopupMenuItem::new("上移分组")
-                                        .icon(shell::icon("arrow-up"))
+                                        .icon(shell::menu_icon("arrow-up"))
                                         .on_click(move |_, w, cx| {
                                             let _ = o_up.update(cx, |v, cx| {
                                                 v.move_ref_section(&k_up, -1, w, cx);
@@ -883,7 +1007,7 @@ impl WorkspacePreview {
                                 )
                                 .item(
                                     PopupMenuItem::new("下移分组")
-                                        .icon(shell::icon("arrow-down"))
+                                        .icon(shell::menu_icon("arrow-down"))
                                         .on_click(move |_, w, cx| {
                                             let _ = o_down.update(cx, |v, cx| {
                                                 v.move_ref_section(&k_down, 1, w, cx);
@@ -893,7 +1017,7 @@ impl WorkspacePreview {
                                 .separator()
                                 .item(
                                     PopupMenuItem::new("隐藏此分组")
-                                        .icon(shell::icon("eye-off"))
+                                        .icon(shell::menu_icon("eye-off"))
                                         .on_click(move |_, w, cx| {
                                             let _ = o_hide.update(cx, |v, cx| {
                                                 if !v.ui_state.git_ref_hidden.contains(&k_hide) {
@@ -962,7 +1086,7 @@ impl WorkspacePreview {
                             let p_copy = copy_path.clone();
                             menu.item(
                                 PopupMenuItem::new("打开工作树")
-                                    .icon(shell::icon("folder-open"))
+                                    .icon(shell::menu_icon("folder-open"))
                                     .on_click(move |_, w, cx| {
                                         let _ = o.update(cx, |v, cx| {
                                             v.open_worktree(p_open.clone(), w, cx);
@@ -971,7 +1095,7 @@ impl WorkspacePreview {
                             )
                             .item(
                                 PopupMenuItem::new("用默认编辑器打开")
-                                    .icon(shell::icon("code"))
+                                    .icon(shell::menu_icon("code"))
                                     .on_click({
                                         let o = o_menu.clone();
                                         let dir = wt_path.clone();
@@ -992,7 +1116,7 @@ impl WorkspacePreview {
                             )
                             .item(
                                 PopupMenuItem::new("在默认终端打开")
-                                    .icon(shell::icon("square-terminal"))
+                                    .icon(shell::menu_icon("square-terminal"))
                                     .on_click({
                                         let o = o_menu.clone();
                                         let dir = wt_path.clone();
@@ -1013,7 +1137,7 @@ impl WorkspacePreview {
                             )
                             .item(
                                 PopupMenuItem::new("复制路径")
-                                    .icon(shell::icon("copy"))
+                                    .icon(shell::menu_icon("copy"))
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             p_copy.clone(),
@@ -1023,7 +1147,7 @@ impl WorkspacePreview {
                             .separator()
                             .item(
                                 PopupMenuItem::new("移除工作树…")
-                                    .icon(shell::icon("folder-minus"))
+                                    .icon(shell::menu_icon("folder-minus"))
                                     .on_click({
                                         let o = o_menu.clone();
                                         let rm = wt_path.display().to_string();
@@ -1083,21 +1207,31 @@ impl WorkspacePreview {
                         e.child(shell::badge("当前", shell::Tone::Success, cx))
                     })
                     .child(
-                        Button::new(("show-ref", i))
-                            .xsmall()
-                            .ghost()
-                            .disabled(busy)
-                            .icon(shell::icon(if shown { "eye" } else { "eye-off" }).size(px(14.)))
-                            .tooltip(if shown {
-                                "从历史起点移除 · 最后一项恢复全部"
-                            } else {
-                                "加入当前历史范围"
-                            })
-                            .on_click(move |_, w, cx| {
-                                let _ = o_eye.update(cx, |v, cx| {
-                                    v.select_ref(i, true, w, cx);
-                                });
-                            }),
+                        div()
+                            .flex_shrink_0()
+                            .opacity(if shown && all { 0.24 } else { 1.0 })
+                            .hover(|s| s.opacity(1.0))
+                            .child(
+                                Button::new(("show-ref", i))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(busy)
+                                    .icon(
+                                        shell::icon(if shown { "eye" } else { "eye-off" })
+                                            .size(px(14.))
+                                            .when(!shown, |ic| ic.text_color(cx.theme().warning)),
+                                    )
+                                    .tooltip(if shown {
+                                        "从历史起点移除 · 最后一项恢复全部"
+                                    } else {
+                                        "加入当前历史范围"
+                                    })
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_eye.update(cx, |v, cx| {
+                                            v.select_ref(i, true, w, cx);
+                                        });
+                                    }),
+                            ),
                     );
                 let anchor = a.clone();
                 let owner_ctx = owner_list.clone();

@@ -8,10 +8,10 @@ use gitspace_workspace::{
     BashScriptTemplate, BranchCompareReport, CdToolOverrides, CicdSource, CommitDeployStatus,
     DeployedVersionInfo, EnvServerCredentials, ParsedBashScript, ReleaseCheckoutStrategy,
     RemoteOpKind, SecretScrubber, compare_target_with_deployed, create_bash_script_from_template,
-    detect_toolchains, discover_bash_deploy_scripts, execute_external_bash_script,
-    execute_remote_op, install_tool_with_mise, load_env_from_conf, normalize_conf_prefix,
-    read_bash_script_content, resolve_env_server_preview, save_bash_script_content,
-    suggest_config_from_bash_script,
+    describe_remote_failure, detect_toolchains, discover_bash_deploy_scripts,
+    execute_external_bash_script_with_toolchain, execute_remote_op, install_tool_with_mise,
+    load_env_from_conf, normalize_conf_prefix, read_bash_script_content,
+    resolve_env_server_preview, save_bash_script_content, suggest_config_from_bash_script,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
@@ -1096,7 +1096,7 @@ impl WorkspacePreview {
     }
 
     /// 打开外部独立 Bash CI/CD 脚本发现、解析、查看/编辑、新建、重扫与受控运行弹窗。
-    pub(super) fn open_bash_scripts_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn open_bash_scripts_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(ops) = &self.ops else { return };
         let scripts: Vec<ParsedBashScript> = ops.cicd.bash_scripts.clone();
         let registered: Vec<String> = ops.cicd.config.external_bash_scripts.clone();
@@ -1488,7 +1488,7 @@ impl WorkspacePreview {
     }
 
     /// 打开构建工具链状态与 `mise` 安装管理弹窗。
-    pub(super) fn open_toolchain_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn open_toolchain_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
             return;
         };
@@ -1833,14 +1833,33 @@ impl WorkspacePreview {
                                     ops.cicd.cancel = None;
                                     match res {
                                         Ok(code) => {
+                                            let last_err = ops
+                                                .cicd
+                                                .live_logs
+                                                .iter()
+                                                .rev()
+                                                .map(|s| s.trim())
+                                                .find(|s| !s.is_empty() && !s.starts_with("==="))
+                                                .map(str::to_owned);
                                             ops.cicd
                                                 .live_logs
                                                 .push(format!("=== mise 结束 · 退出码 {code} ==="));
-                                            v.receipt = Some(if code == 0 {
-                                                "mise 安装完成".into()
+                                            if code == 0 {
+                                                v.error = None;
+                                                v.receipt = Some("mise 安装完成".into());
                                             } else {
-                                                format!("mise 退出码 {code}")
-                                            });
+                                                v.receipt = None;
+                                                v.error = Some(match last_err {
+                                                    Some(line) => {
+                                                        format!(
+                                                            "mise 安装失败（退出码 {code}）：{line}"
+                                                        )
+                                                    }
+                                                    None => format!(
+                                                        "mise 安装失败（退出码 {code}），请查看右侧执行日志"
+                                                    ),
+                                                });
+                                            }
                                         }
                                         Err(e) => {
                                             ops.cicd.live_logs.push(format!("[错误] {e}"));
@@ -1881,6 +1900,7 @@ impl WorkspacePreview {
         }
         let (log_root, _, _) = db.resolve_cicd_dirs(ops.key, &ops.cicd.config);
         let keep_logs = ops.cicd.config.keep_logs;
+        let toolchain = ops.cicd.config.toolchain.clone();
         let manual_protected = ops.manual;
 
         let mut creds = EnvServerCredentials::default();
@@ -1916,7 +1936,7 @@ impl WorkspacePreview {
         cx.notify();
 
         std::thread::spawn(move || {
-            let res = execute_external_bash_script(
+            let res = execute_external_bash_script_with_toolchain(
                 &script_path,
                 &args,
                 &cwd,
@@ -1924,6 +1944,7 @@ impl WorkspacePreview {
                 keep_logs,
                 manual_protected,
                 &scrubber,
+                &toolchain,
                 &cancel,
                 &move |line| {
                     let _ = tx.send(line);
@@ -1960,17 +1981,38 @@ impl WorkspacePreview {
                                     ops.cicd.cancel = None;
                                     match res {
                                         Ok(r) => {
+                                            let last_err = r
+                                                .log_tail
+                                                .iter()
+                                                .rev()
+                                                .map(|s| s.trim())
+                                                .find(|s| !s.is_empty() && !s.starts_with("==="))
+                                                .map(str::to_owned);
                                             ops.cicd.live_logs.push(format!(
                                                 "=== 外部脚本结束 · 退出码 {} ({}ms) ===",
                                                 r.exit_code, r.elapsed_ms
                                             ));
-                                            v.receipt = Some(if r.passed {
-                                                "外部 Bash 脚本执行通过".into()
+                                            if r.passed {
+                                                v.error = None;
+                                                v.receipt =
+                                                    Some("外部 Bash 脚本执行通过".into());
                                             } else if r.cancelled {
-                                                "外部 Bash 脚本已中止".into()
+                                                v.error = None;
+                                                v.receipt =
+                                                    Some("外部 Bash 脚本已中止".into());
                                             } else {
-                                                format!("外部 Bash 脚本退出码 {}", r.exit_code)
-                                            });
+                                                v.receipt = None;
+                                                v.error = Some(match last_err {
+                                                    Some(line) => format!(
+                                                        "外部 Bash 脚本失败（退出码 {}）：{line}",
+                                                        r.exit_code
+                                                    ),
+                                                    None => format!(
+                                                        "外部 Bash 脚本失败（退出码 {}），请查看右侧执行日志",
+                                                        r.exit_code
+                                                    ),
+                                                });
+                                            }
                                         }
                                         Err(e) => {
                                             ops.cicd.live_logs.push(format!("[错误] {e}"));
@@ -1989,6 +2031,86 @@ impl WorkspacePreview {
             }
         })
         .detach();
+    }
+
+    /// 弹出按模块回滚确认框（调用 `<script> <module> rollback [target] [version]`）。
+    pub(super) fn open_module_rollback_dialog(
+        &mut self,
+        module: String,
+        target: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ops) = &self.ops else { return };
+        if ops.manual {
+            self.error = Some("当前处于人工验收保护期，已拦截服务器模块回滚".into());
+            cx.notify();
+            return;
+        }
+        let Some(env) = ops.cicd.current_env().cloned() else {
+            return;
+        };
+        let ver_in =
+            cx.new(|cx| InputState::new(w, cx).placeholder("留空回滚上一备份版本，如 v2026.12.20"));
+        let target_label = target.as_deref().unwrap_or("默认");
+        let owner = cx.weak_entity();
+        let mod_title = module.clone();
+        let tgt_desc = target_label.to_owned();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let o_go = owner.clone();
+            let vi = ver_in.clone();
+            let m_go = module.clone();
+            let t_go = target.clone();
+            let is_prod = env.production;
+            dialog
+                .title(format!("模块回滚 · {} ({mod_title} / {tgt_desc})", env.name))
+                .description("将通过 SSH 调用远端部署脚本的模块化 rollback 子命令，请核对目标与版本。")
+                .width(px(520.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().text_xs().child("指定备份版本号（可选）"))
+                        .child(Input::new(&ver_in).small()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("mrb-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("mrb-confirm")
+                                .small()
+                                .when(is_prod, |b| b.danger())
+                                .when(!is_prod, |b| b.primary())
+                                .label("执行模块回滚")
+                                .on_click(move |_, w, cx| {
+                                    let raw = vi.read(cx).value().trim().to_owned();
+                                    let ver = (!raw.is_empty()).then_some(raw);
+                                    let (op_target, op_extra) = if t_go.is_some() {
+                                        (t_go.clone(), ver)
+                                    } else {
+                                        (ver, None)
+                                    };
+                                    w.close_dialog(cx);
+                                    let _ = o_go.update(cx, |v, cx| {
+                                        v.run_remote_quick_op(
+                                            RemoteOpKind::ModuleCommand {
+                                                module: m_go.clone(),
+                                                action: "rollback".into(),
+                                                target: op_target,
+                                                extra: op_extra,
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+        });
     }
 
     /// 弹出服务器版本回滚二次确认框（支持可选指定版本号）。
@@ -2092,21 +2214,27 @@ impl WorkspacePreview {
             }
         }
         let op_label = match &op {
-            RemoteOpKind::Status => "查看服务状态",
-            RemoteOpKind::ListBackups => "列出可回滚备份",
-            RemoteOpKind::Rollback { .. } => "执行版本回滚",
-            RemoteOpKind::ServiceLogs => "查看近期服务日志",
+            RemoteOpKind::Status => "查看服务状态".to_owned(),
+            RemoteOpKind::ListBackups => "列出可回滚备份".to_owned(),
+            RemoteOpKind::Rollback { .. } => "执行版本回滚".to_owned(),
+            RemoteOpKind::ServiceLogs => "查看近期服务日志".to_owned(),
+            RemoteOpKind::ModuleCommand { module, action, .. } => {
+                format!("远端运维 {module} {action}")
+            }
         };
+        let header_line = format!("=== 远端运维：{op_label} · {} ===", env.name);
         let scrubber = SecretScrubber::from_credentials(&creds);
         let cancel = Arc::new(AtomicBool::new(false));
         ops.cicd.running = true;
+        ops.cicd.remote_ops_busy = true;
+        ops.cicd.remote_ops_exit = None;
+        ops.cicd.remote_ops_output.clear();
+        ops.cicd.remote_ops_output.push(header_line.clone());
         ops.cicd.cancel = Some(Arc::clone(&cancel));
         ops.cicd.log_tab = LogViewTab::Summary;
         ops.cicd.tab_log_lines.clear();
         ops.cicd.live_logs.clear();
-        ops.cicd
-            .live_logs
-            .push(format!("=== 远端运维：{op_label} · {} ===", env.name));
+        ops.cicd.live_logs.push(header_line);
         cx.notify();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<io::Result<(i32, Vec<String>)>>();
@@ -2133,18 +2261,36 @@ impl WorkspacePreview {
                         let _ = owner.update(cx, |v, cx| {
                             if let Some(ops) = &mut v.ops {
                                 ops.cicd.running = false;
+                                ops.cicd.remote_ops_busy = false;
                                 ops.cicd.cancel = None;
                                 match res {
                                     Ok((code, lines)) => {
-                                        ops.cicd.live_logs.extend(lines);
-                                        ops.cicd
-                                            .live_logs
-                                            .push(format!("=== 远端运维结束 · 退出码 {code} ==="));
-                                        v.receipt =
-                                            Some(format!("{op_label} 完成（退出码 {code}）"));
+                                        let cleaned: Vec<String> = lines
+                                            .into_iter()
+                                            .map(|l| gitspace_domain::strip_ansi_and_control(&l))
+                                            .collect();
+                                        let err_msg = (code != 0).then(|| {
+                                            describe_remote_failure(&op_label, code, &cleaned)
+                                        });
+                                        let end_line = format!("=== 远端运维结束 · 退出码 {code} ===");
+                                        ops.cicd.remote_ops_exit = Some(code);
+                                        ops.cicd.remote_ops_output.extend(cleaned.iter().cloned());
+                                        ops.cicd.remote_ops_output.push(end_line.clone());
+                                        ops.cicd.live_logs.extend(cleaned);
+                                        ops.cicd.live_logs.push(end_line);
+                                        if let Some(msg) = err_msg {
+                                            v.receipt = None;
+                                            v.error = Some(msg);
+                                        } else {
+                                            v.error = None;
+                                            v.receipt = Some(format!("{op_label} 执行完成"));
+                                        }
                                     }
                                     Err(e) => {
-                                        ops.cicd.live_logs.push(format!("[错误] {e}"));
+                                        let err_line = format!("[错误] {e}");
+                                        ops.cicd.remote_ops_exit = Some(-1);
+                                        ops.cicd.remote_ops_output.push(err_line.clone());
+                                        ops.cicd.live_logs.push(err_line);
                                         v.error = Some(format!("{op_label} 失败 · {e}"));
                                     }
                                 }

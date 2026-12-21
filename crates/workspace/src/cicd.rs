@@ -19,13 +19,14 @@ pub use bash_parser::{
     BashScriptConfigSuggestion, BashScriptFlag, BashScriptRole, BashScriptRunResult,
     BashScriptTemplate, ConfigExtractSummary, ParsedBashScript, RepoLockEntry,
     create_bash_script_from_template, discover_bash_deploy_scripts, execute_external_bash_script,
-    extract_cicd_config_from_deploy_dir, parse_bash_deploy_script, parse_repos_lock_file,
-    read_bash_script_content, save_bash_script_content, suggest_config_from_bash_script,
+    execute_external_bash_script_with_toolchain, extract_cicd_config_from_deploy_dir,
+    parse_bash_deploy_script, parse_repos_lock_file, read_bash_script_content,
+    save_bash_script_content, suggest_config_from_bash_script,
 };
 pub use cd::{
     CdToolOverrides, RemoteOpKind, RemoteStagingGuard, UploadItem, deploy_remote_target,
-    execute_remote_op, preflight_remote_server, shell_quote, upload_artifacts_parallel,
-    wait_for_http_health,
+    deploy_remote_target_with_tail, describe_remote_failure, execute_remote_op,
+    preflight_remote_server, shell_quote, upload_artifacts_parallel, wait_for_http_health,
 };
 pub use conf::{
     EnvServerCredentials, EnvServerPreview, RemoteOpsTemplates, SecretScrubber, ServerSshConfig,
@@ -50,7 +51,8 @@ use gitspace_domain::{WorkspaceKey, discovery::Override, policy::Policy};
 use gitspace_git::cicd::{
     ReleaseBranchOutcome, ReleaseCheckoutMode, add_detached_worktree_at_oid,
     assemble_selective_release_branch, delete_local_branch, detach_head, fetch_remote_branch,
-    list_recent_commits, resolve_commit_oid, sync_reusable_deploy_dir,
+    inspect_primary_pull_target, list_recent_commits, pull_primary_checkout, resolve_commit_oid,
+    sync_reusable_deploy_dir,
 };
 use logs::{DeployMetaLine, RunLogWriter, prune_old_entries};
 use serde::{Deserialize, Serialize};
@@ -363,6 +365,16 @@ pub struct CicdTargetConfig {
     /// 可选单仓部署后 HTTP 健康检查 URL（覆写环境默认）。
     #[serde(default)]
     pub post_deploy_health_url: Option<String>,
+    /// 单仓覆写：以主检出分支构建前是否先拉取最新远程代码（`None` 继承工作区默认）。
+    #[serde(default)]
+    pub pull_before_primary_build: Option<bool>,
+}
+
+impl CicdTargetConfig {
+    /// 计算本目标以主检出分支构建前是否应先拉取最新远程代码。
+    pub fn should_pull_primary(&self, workspace_default: bool) -> bool {
+        self.pull_before_primary_build.unwrap_or(workspace_default)
+    }
 }
 
 /// 工作区级本地 CI/CD 配置（`<workspace_uid>/cicd-config.json`）。
@@ -404,6 +416,9 @@ pub struct CicdWorkspaceConfig {
     /// 本机构建工具链环境继承与 `mise` 集成配置。
     #[serde(default)]
     pub toolchain: CicdToolchainConfig,
+    /// 以主检出分支构建前是否默认先拉取最新远程代码（默认 `false`）。
+    #[serde(default)]
+    pub pull_before_primary_build: bool,
 }
 
 impl Default for CicdWorkspaceConfig {
@@ -422,6 +437,7 @@ impl Default for CicdWorkspaceConfig {
             cache_enabled: false,
             external_bash_scripts: Vec::new(),
             toolchain: CicdToolchainConfig::default(),
+            pull_before_primary_build: false,
         }
     }
 }
@@ -694,6 +710,8 @@ pub struct CicdRunContext {
     pub cd_tools: CdToolOverrides,
     /// 本机构建工具链环境继承与 `mise` 配置。
     pub toolchain: CicdToolchainConfig,
+    /// 以主检出分支构建前是否默认先拉取最新远程代码。
+    pub pull_before_primary_build: bool,
 }
 
 impl LocalRegistry {
@@ -968,6 +986,7 @@ fn base_target_config(rel: &str, key: String) -> CicdTargetConfig {
         remote_script_override: None,
         remote_script_args_override: Vec::new(),
         post_deploy_health_url: None,
+        pull_before_primary_build: None,
     }
 }
 
@@ -1129,6 +1148,138 @@ fn expand_deploy_args(
     out
 }
 
+/// 从失败命令的退出状态与末尾输出中提取高信噪比、脱敏、可操作的中文诊断摘要。
+pub(crate) fn summarize_command_failure(
+    prog: &str,
+    status: std::process::ExitStatus,
+    stderr_tail: &[String],
+    combined_tail: &[String],
+) -> String {
+    let mut exit_label = match status.code() {
+        Some(c) => format!("退出码 {c}"),
+        None => "异常终止".to_owned(),
+    };
+    let mut signal_hint = String::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            exit_label = match sig {
+                9 => "被信号 SIGKILL (9) 终止".to_owned(),
+                15 => "被信号 SIGTERM (15) 终止".to_owned(),
+                _ => format!("被信号 {sig} 终止"),
+            };
+            if sig == 9 {
+                signal_hint =
+                    "（提示：进程被系统强制杀死，可能因内存不足 OOM，可降低并发数或调大堆上限）"
+                        .to_owned();
+            }
+        }
+    }
+
+    let is_noise = |s: &str| -> bool {
+        let t = s.trim();
+        let low = t.to_ascii_lowercase();
+        t.is_empty()
+            || t == "undefined"
+            || low.starts_with("exit status ")
+            || low.starts_with("npm err! lifecycle")
+            || low.starts_with("npm err! code elifecycle")
+            || t.starts_with("---")
+            || t.starts_with("===")
+    };
+    let is_high_signal = |s: &str| -> bool {
+        let low = s.to_ascii_lowercase();
+        s.contains("ERR_")
+            || s.contains("[ERROR]")
+            || low.contains("error:")
+            || low.contains("error[")
+            || low.contains("fatal:")
+            || low.contains("exception")
+            || low.contains("not found")
+            || low.contains("no such file")
+            || low.contains("permission denied")
+            || low.contains("enoent")
+            || low.contains("eacces")
+            || low.contains("econnrefused")
+            || low.contains("outofmemory")
+            || low.contains("heap out of memory")
+            || (low.contains("warn") && low.contains("missing"))
+            || low.contains("failed to compile")
+            || low.contains("build failure")
+    };
+
+    let mut picked: Vec<String> = Vec::new();
+    let collect = |src: &[String], dst: &mut Vec<String>, high_only: bool| {
+        for raw in src.iter().rev() {
+            let clean = gitspace_domain::strip_ansi_and_control(raw)
+                .trim()
+                .to_owned();
+            if is_noise(&clean) {
+                continue;
+            }
+            if high_only && !is_high_signal(&clean) {
+                continue;
+            }
+            if dst.iter().any(|x| x == &clean) {
+                continue;
+            }
+            dst.push(clean);
+            if dst.len() >= 2 {
+                return;
+            }
+        }
+    };
+
+    collect(stderr_tail, &mut picked, true);
+    if picked.len() < 2 {
+        collect(combined_tail, &mut picked, true);
+    }
+    if picked.is_empty() {
+        collect(stderr_tail, &mut picked, false);
+    }
+    if picked.is_empty() {
+        collect(combined_tail, &mut picked, false);
+    }
+    picked.reverse();
+
+    let joined_raw = picked.join(" | ");
+    let joined_lower = joined_raw.to_ascii_lowercase();
+    let hint = if !signal_hint.is_empty() {
+        signal_hint
+    } else if joined_lower.contains("node_modules missing")
+        || (joined_lower.contains("command \"") && joined_lower.contains("\" not found"))
+    {
+        "（提示：当前构建目录缺少依赖，请先执行依赖安装或核对所选工作树目录）".to_owned()
+    } else if joined_lower.contains("no such file or directory") || status.code() == Some(127) {
+        "（提示：命令或文件不存在，请检查「工具链 / mise」配置与命令参数）".to_owned()
+    } else if joined_lower.contains("heap out of memory")
+        || joined_lower.contains("outofmemoryerror")
+    {
+        "（提示：内存不足，请降低并发目标数或调大 Node/JVM 堆上限）".to_owned()
+    } else if joined_lower.contains("permission denied") || status.code() == Some(126) {
+        "（提示：权限不足，请检查文件可执行权限或目录归属）".to_owned()
+    } else {
+        String::new()
+    };
+
+    let detail = if joined_raw.len() <= 320 {
+        joined_raw
+    } else {
+        let mut end = 320;
+        while end > 0 && !joined_raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &joined_raw[..end])
+    };
+
+    if detail.is_empty() {
+        format!("「{prog}」执行失败（{exit_label}，无附加输出）{hint}")
+    } else {
+        format!("执行失败（{exit_label}）：{detail}{hint}")
+    }
+}
+
 /// 受控执行单个外部命令并实时逐行回传输出，支持独立日志文件、工具链环境注入与协作式取消。
 #[allow(clippy::too_many_arguments)]
 fn run_streaming_cmd(
@@ -1140,14 +1291,93 @@ fn run_streaming_cmd(
     extra_tool_bins: &[PathBuf],
     target_log: Option<&Path>,
     is_build: bool,
+    scrubber: &SecretScrubber,
     cancel: &Arc<AtomicBool>,
     log: &dyn Fn(String),
 ) -> io::Result<()> {
     let (raw_prog, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "命令为空"))?;
-    let (effective_path, mut tool_env) = build_effective_toolchain_env(toolchain, extra_tool_bins);
-    let prog = resolve_executable_in_path(raw_prog, &effective_path);
+    let (effective_path, mut tool_env) =
+        build_effective_toolchain_env_for_dir(toolchain, extra_tool_bins, Some(cwd));
+
+    let mut target_file: Option<File> =
+        target_log.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
+
+    let prog = if raw_prog.contains('/') {
+        let p = Path::new(raw_prog);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        if !candidate.is_file() {
+            let msg = scrubber.scrub(&format!(
+                "未找到可执行命令或脚本「{raw_prog}」（已按工作目录解析：{}）",
+                candidate.display()
+            ));
+            if let Some(ref mut f) = target_file {
+                let _ = writeln!(f, "[GitSpace] 工作目录: {}", cwd.display());
+                let _ = writeln!(
+                    f,
+                    "[GitSpace] 执行命令: {}",
+                    scrubber.scrub(&argv.join(" "))
+                );
+                let _ = writeln!(f, "[GitSpace] {msg}");
+                let _ = f.flush();
+            }
+            return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&candidate)?.permissions().mode();
+            if mode & 0o111 == 0 {
+                let msg = scrubber.scrub(&format!(
+                    "脚本或命令「{raw_prog}」缺少可执行权限（chmod +x）· {}",
+                    candidate.display()
+                ));
+                if let Some(ref mut f) = target_file {
+                    let _ = writeln!(f, "[GitSpace] 工作目录: {}", cwd.display());
+                    let _ = writeln!(
+                        f,
+                        "[GitSpace] 执行命令: {}",
+                        scrubber.scrub(&argv.join(" "))
+                    );
+                    let _ = writeln!(f, "[GitSpace] {msg}");
+                    let _ = f.flush();
+                }
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+            }
+        }
+        candidate.display().to_string()
+    } else {
+        let candidate = resolve_executable_in_path(raw_prog, &effective_path);
+        if !candidate.contains('/') || !Path::new(&candidate).is_file() {
+            let msg = scrubber.scrub(&format!(
+                "未找到可执行命令「{raw_prog}」（已在登录 Shell / mise / 自定义工具目录的 PATH 中搜索；请点击「工具链 / mise」检查配置或安装）"
+            ));
+            if let Some(ref mut f) = target_file {
+                let _ = writeln!(f, "[GitSpace] 工作目录: {}", cwd.display());
+                let _ = writeln!(
+                    f,
+                    "[GitSpace] 执行命令: {}",
+                    scrubber.scrub(&argv.join(" "))
+                );
+                let _ = writeln!(f, "[GitSpace] {msg}");
+                let _ = f.flush();
+            }
+            return Err(io::Error::new(io::ErrorKind::NotFound, msg));
+        }
+        candidate
+    };
+
+    if let Some(ref mut f) = target_file {
+        let cmd_line = scrubber.scrub(&format!("{prog} {}", args.join(" ")));
+        let _ = writeln!(f, "[GitSpace] 工作目录: {}", cwd.display());
+        let _ = writeln!(f, "[GitSpace] 执行命令: {cmd_line}");
+        let _ = f.flush();
+    }
 
     let use_taskpolicy = is_build
         && cfg!(target_os = "macos")
@@ -1177,11 +1407,6 @@ fn run_streaming_cmd(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    tool_env.insert("PATH".into(), effective_path);
-    for (k, v) in tool_env {
-        cmd.env(k, v);
-    }
-
     if is_build {
         let workers = target_cfg
             .and_then(|t| t.workers_override)
@@ -1192,7 +1417,11 @@ fn run_streaming_cmd(
             .and_then(|t| t.node_heap_override_mb)
             .unwrap_or(resources.node_heap_mb)
             .clamp(512, 16384);
-        let existing_node = std::env::var("NODE_OPTIONS").unwrap_or_default();
+        let existing_node = tool_env
+            .get("NODE_OPTIONS")
+            .cloned()
+            .or_else(|| std::env::var("NODE_OPTIONS").ok())
+            .unwrap_or_default();
         let node_opts = if existing_node.contains("max-old-space-size") {
             existing_node
         } else {
@@ -1200,35 +1429,42 @@ fn run_streaming_cmd(
                 .trim()
                 .to_owned()
         };
-        cmd.env("NODE_OPTIONS", node_opts)
-            .env("UV_THREADPOOL_SIZE", &workers)
-            .env("GOMAXPROCS", &workers)
-            .env("RAYON_NUM_THREADS", &workers);
-        let existing_maven = std::env::var("MAVEN_OPTS").unwrap_or_default();
+        tool_env.insert("NODE_OPTIONS".into(), node_opts);
+        tool_env.insert("UV_THREADPOOL_SIZE".into(), workers.clone());
+        tool_env.insert("GOMAXPROCS".into(), workers.clone());
+        tool_env.insert("RAYON_NUM_THREADS".into(), workers);
+        let existing_maven = tool_env
+            .get("MAVEN_OPTS")
+            .cloned()
+            .or_else(|| std::env::var("MAVEN_OPTS").ok())
+            .unwrap_or_default();
         if !existing_maven.contains("-Xmx") {
             let maven_opts = format!("{existing_maven} -Xmx{}m", resources.jvm_heap_mb)
                 .trim()
                 .to_owned();
-            cmd.env("MAVEN_OPTS", maven_opts);
+            tool_env.insert("MAVEN_OPTS".into(), maven_opts);
         }
     }
 
-    let mut target_file: Option<File> =
-        target_log.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
+    tool_env.insert("PATH".into(), effective_path);
+    for (k, v) in tool_env {
+        cmd.env(k, v);
+    }
 
     let mut child = cmd
         .spawn()
         .map_err(|e| io::Error::other(format!("无法启动命令「{prog}」· {e}")))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let log_buf = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_buf = Arc::new(Mutex::new(Vec::<(bool, String)>::new()));
     let mut handles = Vec::new();
     if let Some(out) = stdout {
         let buf = Arc::clone(&log_buf);
         handles.push(std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let clean = line.trim_end_matches('\r').to_owned();
                 if let Ok(mut b) = buf.lock() {
-                    b.push(line);
+                    b.push((false, clean));
                 }
             }
         }));
@@ -1237,13 +1473,37 @@ fn run_streaming_cmd(
         let buf = Arc::clone(&log_buf);
         handles.push(std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let clean = line.trim_end_matches('\r').to_owned();
                 if let Ok(mut b) = buf.lock() {
-                    b.push(line);
+                    b.push((true, clean));
                 }
             }
         }));
     }
-    let mut drained = 0usize;
+    let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(40);
+    let mut combined_tail: VecDeque<String> = VecDeque::with_capacity(60);
+    let mut record_line = |is_err: bool, raw_line: &str| {
+        let line = scrubber.scrub(raw_line);
+        if let Some(ref mut f) = target_file {
+            let _ = writeln!(f, "{line}");
+        }
+        if combined_tail.len() >= 60 {
+            combined_tail.pop_front();
+        }
+        combined_tail.push_back(line.clone());
+        if is_err {
+            if stderr_tail.len() >= 40 {
+                stderr_tail.pop_front();
+            }
+            stderr_tail.push_back(line.clone());
+        }
+        log(line);
+    };
+    let drain_batch = |buf: &Arc<Mutex<Vec<(bool, String)>>>| -> Vec<(bool, String)> {
+        buf.lock()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default()
+    };
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -1253,15 +1513,8 @@ fn run_streaming_cmd(
             }
             return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
         }
-        if let Ok(b) = log_buf.lock() {
-            while drained < b.len() {
-                let line = b[drained].clone();
-                if let Some(ref mut f) = target_file {
-                    let _ = writeln!(f, "{line}");
-                }
-                log(line);
-                drained += 1;
-            }
+        for (is_err, line) in drain_batch(&log_buf) {
+            record_line(is_err, &line);
         }
         if let Some(st) = child.try_wait()? {
             break st;
@@ -1271,24 +1524,26 @@ fn run_streaming_cmd(
     for h in handles {
         let _ = h.join();
     }
-    if let Ok(b) = log_buf.lock() {
-        while drained < b.len() {
-            let line = b[drained].clone();
-            if let Some(ref mut f) = target_file {
-                let _ = writeln!(f, "{line}");
-            }
-            log(line);
-            drained += 1;
+    for (is_err, line) in drain_batch(&log_buf) {
+        record_line(is_err, &line);
+    }
+    if !status.success() {
+        let stderr_slice: Vec<String> = stderr_tail.into_iter().collect();
+        let combined_slice: Vec<String> = combined_tail.into_iter().collect();
+        let summary = scrubber.scrub(&summarize_command_failure(
+            raw_prog,
+            status,
+            &stderr_slice,
+            &combined_slice,
+        ));
+        if let Some(ref mut f) = target_file {
+            let _ = writeln!(f, "[GitSpace] {summary}");
+            let _ = f.flush();
         }
+        return Err(io::Error::other(summary));
     }
     if let Some(ref mut f) = target_file {
         let _ = f.flush();
-    }
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "命令退出码 {}",
-            status.code().unwrap_or(-1)
-        )));
     }
     Ok(())
 }
@@ -1408,6 +1663,7 @@ pub fn execute_cicd_run(
         manual_protected,
         cd_tools: CdToolOverrides::default(),
         toolchain: CicdToolchainConfig::default(),
+        pull_before_primary_build: false,
     };
     execute_cicd_run_with_context(ctx, env, mode, resources, requests, cancel, on_event)
 }
@@ -1471,7 +1727,35 @@ pub fn execute_cicd_run_with_context(
         on_event(CicdEvent::Target(Box::new(rec.clone())));
     };
 
+    let emit_failure_summary = || {
+        let failed: Vec<(String, String)> = records
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .filter(|r| r.stage == TargetStage::Failed)
+                    .map(|r| {
+                        (
+                            r.label.clone(),
+                            r.error
+                                .clone()
+                                .unwrap_or_else(|| "未知错误（请查看目标日志）".into()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !failed.is_empty() {
+            emit_log("=== 失败诊断汇总 ===".into());
+            for (label, err) in failed {
+                emit_log(format!("[{label}] {err}"));
+            }
+        }
+    };
+
     let finish = |passed: bool, cancelled: bool| -> CicdRunRecord {
+        if !passed && !cancelled {
+            emit_failure_summary();
+        }
         let final_records = records.lock().map(|v| v.clone()).unwrap_or_default();
         let log_tail = logs.lock().map(|v| v.clone()).unwrap_or_default();
         let record = CicdRunRecord {
@@ -1768,6 +2052,64 @@ pub fn execute_cicd_run_with_context(
                                     req.config.repo_rel,
                                     path.display()
                                 ));
+                                let is_primary =
+                                    path.canonicalize().ok() == req.repo_root.canonicalize().ok();
+                                if is_primary
+                                    && req
+                                        .config
+                                        .should_pull_primary(ctx.pull_before_primary_build)
+                                    && mode != CicdRunMode::DeployOnly
+                                {
+                                    if mode == CicdRunMode::DryRun {
+                                        let (br, rem, rem_br, is_dirty) =
+                                            inspect_primary_pull_target(
+                                                path,
+                                                &req.config.remote_name,
+                                            )?;
+                                        emit_log(format!(
+                                            "[{}] 预演：构建前将尝试从 {rem}/{rem_br} 快进拉取至主检出分支「{br}」{}",
+                                            req.config.repo_rel,
+                                            if is_dirty {
+                                                "（警告：当前存在未提交变更，正式执行将被拦截）"
+                                            } else {
+                                                ""
+                                            }
+                                        ));
+                                    } else {
+                                        emit_log(format!(
+                                            "[{}] 构建前拉取主检出远程最新代码…",
+                                            req.config.repo_rel
+                                        ));
+                                        let pulled = pull_primary_checkout(
+                                            path,
+                                            &req.config.remote_name,
+                                        )?;
+                                        let before_s =
+                                            &pulled.before_oid[..pulled.before_oid.len().min(8)];
+                                        let after_s =
+                                            &pulled.after_oid[..pulled.after_oid.len().min(8)];
+                                        if pulled.updated {
+                                            emit_log(format!(
+                                                "[{}] 已拉取 {}/{} → {before_s} → {after_s}",
+                                                req.config.repo_rel,
+                                                pulled.remote,
+                                                pulled.remote_branch
+                                            ));
+                                        } else if pulled.ahead_count > 0 {
+                                            emit_log(format!(
+                                                "[{}] 主检出分支「{}」本地领先远端 {} 笔（已含远端最新提交），无需拉取 ({after_s})",
+                                                req.config.repo_rel,
+                                                pulled.branch,
+                                                pulled.ahead_count
+                                            ));
+                                        } else {
+                                            emit_log(format!(
+                                                "[{}] 主检出分支「{}」已是最新 ({after_s})",
+                                                req.config.repo_rel, pulled.branch
+                                            ));
+                                        }
+                                    }
+                                }
                                 let (br, oid, dirty) = gitspace_git::head_status(path)?;
                                 rec.branch = br;
                                 rec.commit_oid = oid.unwrap_or_default();
@@ -2060,6 +2402,7 @@ pub fn execute_cicd_run_with_context(
                             &extra_tool_bins,
                             target_log_path.as_deref(),
                             true,
+                            &active_scrubber,
                             &cancel,
                             &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
                         ) {
@@ -2100,6 +2443,7 @@ pub fn execute_cicd_run_with_context(
                                 &extra_tool_bins,
                                 target_log_path.as_deref(),
                                 true,
+                                &active_scrubber,
                                 &cancel,
                                 &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
                             ) {
@@ -2324,10 +2668,29 @@ pub fn execute_cicd_run_with_context(
     if (!build_all_ok || cancelled)
         && matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly)
     {
+        let failed_names: Vec<String> = records
+            .lock()
+            .map(|list| {
+                list.iter()
+                    .filter(|r| r.stage == TargetStage::Failed)
+                    .map(|r| r.label.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let msg = if cancelled {
-            "用户中止，已取消发布阶段"
+            "用户中止，已取消发布阶段".to_owned()
+        } else if failed_names.is_empty() {
+            "存在构建或校验失败目标，已拦截全部发布（可点击「重试失败」）".to_owned()
+        } else if mode == CicdRunMode::DeployOnly {
+            format!(
+                "制品校验已通过，因「{}」失败，发布闸门已拦截本次发布",
+                failed_names.join("、")
+            )
         } else {
-            "存在构建或校验失败目标，已拦截全部发布（可点击「仅重试失败项」）"
+            format!(
+                "构建已通过，因「{}」失败，发布闸门已拦截本次发布",
+                failed_names.join("、")
+            )
         };
         emit_log(format!("[闸门] {msg}"));
         for p in &prepared {
@@ -2337,7 +2700,7 @@ pub fn execute_cicd_run_with_context(
                 .and_then(|l| l.get(p.idx).cloned())
                 .unwrap_or_default();
             rec.stage = TargetStage::Skipped;
-            rec.error = Some(msg.into());
+            rec.error = Some(msg.clone());
             emit_target(p.idx, &rec);
         }
         cleanup_prepared(prepared);
@@ -2553,6 +2916,7 @@ pub fn execute_cicd_run_with_context(
                     &extra_tool_bins,
                     cd_log.as_deref(),
                     false,
+                    &active_scrubber,
                     &cancel,
                     &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
                 ) {
@@ -2613,7 +2977,7 @@ pub fn execute_cicd_run_with_context(
                 req.config.repo_rel
             ));
             let started = Instant::now();
-            match deploy_remote_target(
+            match deploy_remote_target_with_tail(
                 server,
                 &env_creds,
                 &ctx.cd_tools,
@@ -2630,7 +2994,7 @@ pub fn execute_cicd_run_with_context(
                 &cancel,
                 &|line| emit_log(format!("[{}][CD] {line}", req.config.repo_rel)),
             ) {
-                Ok(0) => {
+                Ok((0, _)) => {
                     rec.cd_exit_code = Some(0);
                     let health_url = req
                         .config
@@ -2685,17 +3049,15 @@ pub fn execute_cicd_run_with_context(
                     }
                     emit_target(idx, &rec);
                 }
-                Ok(code) => {
+                Ok((code, tail)) => {
                     deploy_all_ok = false;
                     rec.cd_exit_code = Some(code);
                     rec.stage = TargetStage::Failed;
-                    rec.error = Some(format!("远端 CD 退出码 {code}"));
+                    let diag = describe_remote_failure("远端 CD 部署", code, &tail);
+                    rec.error = Some(diag.clone());
                     rec.elapsed_ms += started.elapsed().as_millis() as u64;
                     emit_target(idx, &rec);
-                    emit_log(format!(
-                        "[{}] 远端 CD 失败（退出码 {code}），已停止后续目标",
-                        req.config.repo_rel
-                    ));
+                    emit_log(format!("[{}] {diag}，已停止后续目标", req.config.repo_rel));
                     break;
                 }
                 Err(e) => {
@@ -2842,6 +3204,7 @@ pub fn execute_cicd_run_with_context(
                 &extra_tool_bins,
                 target_log.as_deref(),
                 false,
+                &active_scrubber,
                 &cancel,
                 &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
             ) {

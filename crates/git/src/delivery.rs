@@ -161,7 +161,14 @@ pub fn commit_collides_with_ignored(root: &Path, oid: &Oid) -> io::Result<Vec<Pa
         let refs: Vec<&Path> = chunk.iter().map(PathBuf::as_path).collect();
         let raw = run(
             root,
-            &["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--"],
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ],
             &refs,
             false,
         )?;
@@ -420,14 +427,12 @@ fn execute_with_env(
     let output = child.wait_with_output()?;
     written?;
     if !output.status.success() {
-        let reason = super::scrub_git_stderr(&output.stderr, &output.stdout);
-        return Err(io::Error::other(match reason {
-            Some(msg) => format!("Git 操作未通过 · {} · {msg}", output.status),
-            None => format!(
-                "Git 操作未通过 · {}，请核对仓库身份、提交钩子、冲突或未提交文件",
-                output.status
-            ),
-        }));
+        return Err(io::Error::other(super::format_git_failure(
+            "Git 操作",
+            output.status,
+            &output.stderr,
+            &output.stdout,
+        )));
     }
     Ok(())
 }

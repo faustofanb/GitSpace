@@ -43,7 +43,7 @@ fn item(
 ) -> PopupMenuItem {
     let view = owner.clone();
     PopupMenuItem::new(action.label())
-        .icon(shell::icon(glyph(action)))
+        .icon(shell::menu_icon(glyph(action)))
         .on_click(move |_, w, cx| {
             let _ = view.update(cx, |v, cx| {
                 if ticket == v.ticket {
@@ -75,7 +75,7 @@ pub(super) fn object_menu(
     let copy = id.clone();
     menu = menu.item(
         PopupMenuItem::new(format!("复制 SHA   {}", id.short()))
-            .icon(shell::icon("copy"))
+            .icon(shell::menu_icon("copy"))
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.as_str().to_owned()))
             }),
@@ -83,7 +83,7 @@ pub(super) fn object_menu(
     if let Some(text) = short.clone() {
         menu = menu.item(
             PopupMenuItem::new("复制引用名")
-                .icon(shell::icon("git-branch"))
+                .icon(shell::menu_icon("git-branch"))
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
                 }),
@@ -99,7 +99,7 @@ pub(super) fn object_menu(
         let base = id.clone();
         menu = menu.separator().item(
             PopupMenuItem::new("设为比较起点")
-                .icon(shell::icon("pin"))
+                .icon(shell::menu_icon("pin"))
                 .on_click(move |_, _, cx| {
                     let _ = view.update(cx, |v, cx| {
                         if ticket == v.ticket
@@ -117,7 +117,7 @@ pub(super) fn object_menu(
             let view = owner.clone();
             menu = menu.item(
                 PopupMenuItem::new(format!("比较  {} → {}", left.short(), id.short()))
-                    .icon(shell::icon("git-compare"))
+                    .icon(shell::menu_icon("git-compare"))
                     .on_click(move |_, w, cx| {
                         let _ = view.update(cx, |v, cx| {
                             if ticket == v.ticket {
@@ -595,7 +595,11 @@ impl WorkspacePreview {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        let dedup = Some(format!("copy-content:{}:{}", root.display(), rel_path.display()));
+        let dedup = Some(format!(
+            "copy-content:{}:{}",
+            root.display(),
+            rel_path.display()
+        ));
         self.run_read(
             Lane::GitFile,
             "读取文件内容",
@@ -647,9 +651,7 @@ impl WorkspacePreview {
                 need_clear_filter = true;
             }
         }
-        if need_clear_filter
-            && let Some(p) = &mut self.git
-        {
+        if need_clear_filter && let Some(p) = &mut self.git {
             p.repo_files_search
                 .update(cx, |s, cx| s.set_value(String::new(), w, cx));
             p.filter_repo_files(cx);
@@ -796,7 +798,7 @@ impl WorkspacePreview {
     }
 
     /// 单一有效远端或已明确的引用可以直接进入复核。需要填写的操作保留可编辑参数栏。
-    pub(super) fn choose_action(
+    pub(in crate::preview) fn choose_action(
         &mut self,
         action: GitAction,
         id: Option<Oid>,
@@ -926,12 +928,7 @@ impl WorkspacePreview {
                     .flex_shrink_0()
                     .text_color(t.muted_foreground),
             )
-            .child(
-                div()
-                    .max_w(px(240.))
-                    .truncate()
-                    .child(branch_name),
-            )
+            .child(div().max_w(px(240.)).truncate().child(branch_name))
             .child(
                 shell::icon("chevron-down")
                     .size(px(11.))
@@ -993,7 +990,8 @@ impl WorkspacePreview {
                         "新开该仓主检出页签"
                     })
                     .on_click(cx.listener(move |v, _, w, cx| {
-                        v.open_or_switch_git(Query::new(primary.clone()), w, cx)
+                        let q = v.query_for_checkout(primary.clone());
+                        v.open_or_switch_git(q, w, cx)
                     })),
             );
         }
