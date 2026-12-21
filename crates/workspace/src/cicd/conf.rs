@@ -616,6 +616,15 @@ pub fn load_env_from_conf(
         .map(|raw| split_args_simple(&raw))
         .unwrap_or_default();
 
+    let remote_app_dir = get("REMOTE_APP_DIR").unwrap_or_default();
+    let remote_script = get("REMOTE_SCRIPT").unwrap_or_else(|| {
+        if !remote_app_dir.trim().is_empty() {
+            format!("{}/deploy.sh", remote_app_dir.trim_end_matches('/'))
+        } else {
+            String::new()
+        }
+    });
+
     let server = ServerSshConfig {
         host: get("SERVER_HOST").unwrap_or_default(),
         port,
@@ -624,12 +633,12 @@ pub fn load_env_from_conf(
         ssh_key_path: ssh_key_path.clone(),
         use_sudo,
         conf_prefix: p.clone(),
-        remote_app_dir: get("REMOTE_APP_DIR").unwrap_or_default(),
+        remote_app_dir,
         remote_upload_dir: get("REMOTE_UPLOAD_DIR").unwrap_or_else(default_remote_upload_dir),
         keep_uploaded_artifact: get("KEEP_UPLOADED_ARTIFACT")
             .map(|v| parse_bool(&v))
             .unwrap_or(false),
-        remote_script: get("REMOTE_SCRIPT").unwrap_or_default(),
+        remote_script,
         remote_script_args,
         preflight_cmd: get("PREFLIGHT_CMD"),
         health_check_url: get("HEALTH_URL"),
@@ -817,4 +826,130 @@ pub fn sync_env_to_conf(
     }
     fix_conf_0600(path)?;
     Ok(())
+}
+
+/// 面向界面的非敏感服务器部署目标预览（严禁包含任何明文密码字段）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvServerPreview {
+    /// 合并后的非敏感服务器 SSH / CD 配置。
+    pub server: ServerSshConfig,
+    /// 若 `env.server` 为空、本预览由外部 `.conf` 自动水合而来则为 `true`。
+    pub from_conf_fallback: bool,
+    /// 关联的外部 `.conf` 文件路径。
+    pub conf_path: Option<String>,
+    /// 外部 `.conf` 文件是否存在。
+    pub conf_exists: bool,
+    /// 外部 `.conf` 文件权限是否为严格 `0600`。
+    pub conf_is_0600: bool,
+    /// 外部 `.conf` 中是否已配置 SSH 密码（仅布尔提示，不返回明文）。
+    pub has_ssh_password: bool,
+    /// 外部 `.conf` 中是否已配置 sudo 密码（仅布尔提示，不返回明文）。
+    pub has_sudo_password: bool,
+}
+
+/// 解析指定部署环境的非敏感服务器部署目标预览（自动兼容仅配置 `config_path` 的场景）。
+pub fn resolve_env_server_preview(env: &super::DeployEnv) -> Option<EnvServerPreview> {
+    let conf_path = env
+        .config_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut conf_exists = false;
+    let mut conf_is_0600 = false;
+    let mut has_ssh_password = false;
+    let mut has_sudo_password = false;
+    let mut from_conf: Option<ServerSshConfig> = None;
+
+    if let Some(ref cp) = conf_path {
+        let p = Path::new(cp);
+        if p.is_file() {
+            conf_exists = true;
+            conf_is_0600 = check_conf_0600(p).is_ok();
+            let prefix = env
+                .server
+                .as_ref()
+                .map(|s| normalize_conf_prefix(&s.conf_prefix, &env.id))
+                .unwrap_or_else(|| normalize_conf_prefix("", &env.id));
+            if let Ok((loaded_srv, creds)) = load_env_from_conf(p, &prefix, false) {
+                has_ssh_password = creds
+                    .ssh_password
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                has_sudo_password = creds
+                    .sudo_password
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                from_conf = Some(loaded_srv);
+            }
+        }
+    }
+
+    if let Some(ref explicit) = env.server
+        && !explicit.host.trim().is_empty()
+    {
+        let mut merged = explicit.clone();
+        if let Some(ref cf) = from_conf {
+            if merged.remote_app_dir.trim().is_empty() && !cf.remote_app_dir.trim().is_empty() {
+                merged.remote_app_dir = cf.remote_app_dir.clone();
+            }
+            if merged.remote_script.trim().is_empty() && !cf.remote_script.trim().is_empty() {
+                merged.remote_script = cf.remote_script.clone();
+            }
+        }
+        return Some(EnvServerPreview {
+            server: merged,
+            from_conf_fallback: false,
+            conf_path,
+            conf_exists,
+            conf_is_0600,
+            has_ssh_password,
+            has_sudo_password,
+        });
+    }
+
+    if let Some(cf) = from_conf
+        && !cf.host.trim().is_empty()
+    {
+        return Some(EnvServerPreview {
+            server: cf,
+            from_conf_fallback: true,
+            conf_path,
+            conf_exists,
+            conf_is_0600,
+            has_ssh_password,
+            has_sudo_password,
+        });
+    }
+
+    None
+}
+
+/// 从外部 `.conf` 只读提取可选的构建工具路径（如 `MAVEN_BIN`、`NODE_BIN`、`JAVA_HOME/bin`）。
+pub fn read_conf_tool_bins(path: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(map) = read_external_conf(path, false) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for key in ["MAVEN_BIN", "NODE_BIN", "PNPM_BIN", "NPM_BIN", "JAVA_BIN"] {
+        if let Some(val) = map.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let p = std::path::PathBuf::from(val);
+            if p.exists() {
+                out.push(p);
+            }
+        }
+    }
+    for home_key in ["JAVA_HOME", "MAVEN_HOME", "M2_HOME"] {
+        if let Some(val) = map
+            .get(home_key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let bin_dir = std::path::PathBuf::from(val).join("bin");
+            if bin_dir.is_dir() {
+                out.push(bin_dir);
+            }
+        }
+    }
+    out
 }
