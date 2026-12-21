@@ -138,8 +138,10 @@ impl Proposal {
             draft.workflow = work.workflow;
             draft.action = Action::Conclude;
         } else {
-            if doc.state.as_deref() != Some("new") || doc.round != Some(1) {
-                return Err(invalid("只能采用未立项的初始需求文档"));
+            if !matches!(doc.state.as_deref(), Some("new" | "active" | "review"))
+                || doc.round != Some(1)
+            {
+                return Err(invalid("只能采用未立项的初始需求文档（非已完成且第 1 轮）"));
             }
             draft.action = Action::Adopt;
         }

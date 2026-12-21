@@ -124,6 +124,8 @@ pub enum QuickIndexOp {
     DiscardTrackedPaths(Vec<std::path::PathBuf>),
     /// 批量删除未跟踪文件（需确认弹窗）。
     DeleteUntrackedPaths(Vec<std::path::PathBuf>),
+    /// 将指定相对路径追加至仓库 `.gitignore` 并刷新工作区状态。
+    IgnorePath(std::path::PathBuf),
 }
 
 /// 快速索引操作完成后返回的最新工作区状态与提示文案。
@@ -977,6 +979,7 @@ impl LocalWorkspace {
             QuickIndexOp::DiscardTrackedPaths(_) | QuickIndexOp::DeleteUntrackedPaths(_) => {
                 DiscardFile
             }
+            QuickIndexOp::IgnorePath(_) => Stage,
         };
         let active_policy = self
             .registry
@@ -1028,6 +1031,10 @@ impl LocalWorkspace {
             QuickIndexOp::DeleteUntrackedPaths(paths) => (
                 actions::delete_untracked_paths(&root, &co.git_dir, paths)?,
                 format!("已删除 {} 个未跟踪文件", paths.len()),
+            ),
+            QuickIndexOp::IgnorePath(path) => (
+                actions::append_gitignore(&root, &co.git_dir, path)?,
+                format!("已添加到 .gitignore · {}", path.display()),
             ),
         };
         Ok(QuickIndexResult { status, message })

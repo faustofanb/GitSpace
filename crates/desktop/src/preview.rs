@@ -26,11 +26,13 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Sizable, Theme, ThemeMode, WindowExt,
         button::{Button, ButtonVariants},
+        clipboard::Clipboard,
         dialog::DialogFooter,
         h_flex,
         menu::{DropdownMenu, PopupMenuItem},
         resizable::ResizableState,
         spinner::Spinner,
+        tooltip::Tooltip,
         v_flex,
     },
     prelude::FluentBuilder,
@@ -1299,7 +1301,44 @@ impl WorkspacePreview {
         cx.notify();
     }
 
-    /// 所有控件读取 Kit 主题，切换不重建工作区。
+    /// 将页面字体/字号与代码字体/字号应用至全局主题与当前窗口根 `rem`。
+pub(super) fn apply_appearance(
+    cfg: &gitspace_workspace::AppearanceConfig,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    let clean = cfg.normalized();
+    let theme = Theme::global_mut(cx);
+    theme.font_family = if clean.ui_font_family.is_empty() {
+        ".SystemUIFont".into()
+    } else {
+        clean.ui_font_family.clone().into()
+    };
+    theme.font_size = px(clean.ui_font_size as f32);
+    theme.mono_font_family = if clean.code_font_family.is_empty() {
+        "Menlo".into()
+    } else {
+        clean.code_font_family.clone().into()
+    };
+    theme.mono_font_size = px(clean.code_font_size as f32);
+    Theme::sync_base(cx);
+    if let Some(w) = window {
+        let rem = px(16.0 * (clean.ui_font_size as f32 / 13.0));
+        w.set_rem_size(rem);
+    }
+    cx.refresh_windows();
+}
+
+/// 读取已持久化的全局字体配置并重新应用（用于启动与主题模式切换后防止被默认值覆盖）。
+pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut App) {
+    let cfg = LocalRegistry::for_user()
+        .ok()
+        .and_then(|db| db.load_appearance().ok())
+        .unwrap_or_default();
+    Self::apply_appearance(&cfg, window, cx);
+}
+
+/// 所有控件读取 Kit 主题，切换不重建工作区。
     pub(super) fn theme(window: &mut Window, cx: &mut App) {
         let next = if cx.theme().is_dark() {
             ThemeMode::Light
@@ -1307,6 +1346,7 @@ impl WorkspacePreview {
             ThemeMode::Dark
         };
         Theme::change(next, Some(window), cx);
+        Self::reapply_persisted_appearance(Some(window), cx);
     }
 
     /// 是否正在执行目录扫描。
@@ -1324,8 +1364,8 @@ impl WorkspacePreview {
         self.tasks.is_writing()
     }
 
-    /// 供命令面板和全局快捷键定位当前页面的搜索框。
-    pub(super) fn focus_current_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 供命令面板和全局快捷键定位当前页面的搜索框（变更视图下 `⌘F` 打开差异内查找）。
+    pub(super) fn focus_current_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selection.is_some() {
             self.focus_search(window, cx);
             return;
@@ -1336,6 +1376,8 @@ impl WorkspacePreview {
                     && page.in_history()
                 {
                     page.focus_search(window, cx);
+                } else if self.git.is_some() {
+                    self.open_diff_find(window, cx);
                 }
             }
             PrimaryView::Documents => {
@@ -1524,7 +1566,270 @@ impl WorkspacePreview {
         body.into_any_element()
     }
 
+    /// 渲染底部状态栏左侧常驻上下文（Git 结构化分支/变更片段，其余视图图标 + 摘要）。
+    fn context_status_el(&self, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        if self.selection.is_none()
+            && self.policy.is_none()
+            && self.active_view == PrimaryView::Git
+            && let Some(p) = &self.git
+        {
+            let branch = crate::repositories::head(&p.snapshot.head);
+            let ahead_behind = p.snapshot.status.ahead_behind;
+            let changes_len = p.snapshot.status.changes.len();
+            let op = p.snapshot.status.operation.clone();
+            let is_primary = p.snapshot.checkout.git_dir == p.snapshot.checkout.repo.common.path;
+            let tip = p.status();
+            return h_flex()
+                .id("status-git-ctx")
+                .flex_shrink_1()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            shell::icon("git-branch")
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(t.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(220.))
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.foreground)
+                                .child(branch),
+                        ),
+                )
+                .when_some(ahead_behind, |row, (a, b)| {
+                    if a == 0 && b == 0 {
+                        row
+                    } else {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(t.mono_font_family.clone())
+                                .text_size(px(11.))
+                                .text_color(t.muted_foreground)
+                                .child(format!("↑{a} ↓{b}")),
+                        )
+                    }
+                })
+                .when(changes_len > 0, |row| {
+                    row.child(shell::badge(
+                        format!("{changes_len} 变更"),
+                        shell::Tone::Neutral,
+                        cx,
+                    ))
+                })
+                .when_some(op, |row, op_name| {
+                    row.child(shell::badge(format!("{op_name}中"), shell::Tone::Warning, cx))
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(t.muted_foreground.opacity(0.85))
+                        .child(if is_primary { "主检出" } else { "工作树" }),
+                )
+                .into_any_element();
+        }
+
+        let (icon_name, summary) = if let Some(selection) = &self.selection {
+            ("folder-git-2", selection.status())
+        } else if let Some(page) = &self.policy {
+            ("settings", page.status())
+        } else {
+            match self.active_view {
+                PrimaryView::Mcp => (
+                    "plug",
+                    "仅本区 · 本机连接 · 配置含短期凭据，请勿转发".into(),
+                ),
+                PrimaryView::Settings => (
+                    "settings",
+                    "设置 · 外观、布局、发现、策略与文档库配置".into(),
+                ),
+                PrimaryView::Git => ("git-branch", "Git · 选择仓库或工作树".into()),
+                PrimaryView::Ops => (
+                    "terminal",
+                    self.ops
+                        .as_ref()
+                        .map_or_else(|| "运维 · 正在核对".into(), ops::Ops::status),
+                ),
+                PrimaryView::Documents => (
+                    "book-open",
+                    self.desk
+                        .as_ref()
+                        .map_or_else(|| "文档 · 正在核对".into(), documents::Desk::status),
+                ),
+                PrimaryView::Work => (
+                    "list-checks",
+                    self.board
+                        .as_ref()
+                        .map(work::Board::status)
+                        .or_else(|| {
+                            self.session.profile.as_ref().map(|p| {
+                                format!(
+                                    "{}   ·   已登记 {} 仓   ·   Git 实况待核对",
+                                    p.workspace.root.path.display(),
+                                    p.repositories.len()
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| "工作区未选择   ·   ⌘O 选择目录".into()),
+                ),
+            }
+        };
+        let tip = summary.clone();
+        h_flex()
+            .id("status-ctx")
+            .flex_shrink_1()
+            .min_w_0()
+            .gap_1p5()
+            .items_center()
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .child(
+                shell::icon(icon_name)
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(t.muted_foreground),
+            )
+            .child(div().min_w_0().truncate().child(summary))
+            .into_any_element()
+    }
+
+    /// 渲染底部状态栏可关闭反馈胶囊（加载中、错误或操作回执），不覆盖左侧常驻上下文。
+    fn feedback_status_el(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let t = cx.theme();
+        let active_label = self.tasks.write_label().or_else(|| {
+            self.tasks.loading_label_for(&[
+                Lane::GitRepo,
+                Lane::GitPageMore,
+                Lane::GitCommit,
+                Lane::GitDiff,
+                Lane::GitBlame,
+                Lane::GitSearch,
+                Lane::GitTree,
+                Lane::GitFile,
+                Lane::Work,
+                Lane::Documents,
+                Lane::Ops,
+                Lane::Mcp,
+                Lane::Policy,
+                Lane::Scan,
+            ])
+        });
+        if let Some(label) = active_label {
+            return Some(
+                h_flex()
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .max_w(px(360.))
+                    .h(px(20.))
+                    .px_2()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_full()
+                    .bg(t.primary.opacity(0.10))
+                    .text_color(t.primary)
+                    .child(Spinner::new().xsmall())
+                    .child(div().truncate().child(format!("{label}…")))
+                    .into_any_element(),
+            );
+        }
+        if let Some(error) = &self.error {
+            let err_copy = error.clone();
+            let err_tip = error.clone();
+            return Some(
+                h_flex()
+                    .id("status-feedback-err")
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .max_w(px(440.))
+                    .h(px(20.))
+                    .pl_2()
+                    .pr_1()
+                    .gap_1()
+                    .items_center()
+                    .rounded_full()
+                    .bg(t.danger.opacity(0.12))
+                    .text_color(t.danger)
+                    .tooltip(move |w, cx| Tooltip::new(err_tip.clone()).build(w, cx))
+                    .child(shell::icon("circle-alert").size(px(12.)).flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(error.clone()))
+                    .child(
+                        Clipboard::new("copy-error")
+                            .value(err_copy)
+                            .tooltip("复制错误信息"),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-status-err")
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.danger.opacity(0.18)))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.error = None;
+                                cx.notify();
+                            }))
+                            .child(shell::icon("x").size(px(10.))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if let Some(receipt) = &self.receipt {
+            let ok_tip = receipt.clone();
+            return Some(
+                h_flex()
+                    .id("status-feedback-ok")
+                    .flex_shrink_1()
+                    .min_w_0()
+                    .max_w(px(360.))
+                    .h(px(20.))
+                    .pl_2()
+                    .pr_1()
+                    .gap_1()
+                    .items_center()
+                    .rounded_full()
+                    .bg(t.success.opacity(0.12))
+                    .text_color(t.success)
+                    .tooltip(move |w, cx| Tooltip::new(ok_tip.clone()).build(w, cx))
+                    .child(shell::icon("circle-check").size(px(12.)).flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(receipt.clone()))
+                    .child(
+                        div()
+                            .id("dismiss-status-ok")
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.success.opacity(0.18)))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.receipt = None;
+                                cx.notify();
+                            }))
+                            .child(shell::icon("x").size(px(10.))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        None
+    }
+
     /// 读取中、出错和零结果都保持各自独立的状态。
+    #[allow(dead_code)]
     fn status(&self) -> String {
         if let Some(label) = self.tasks.write_label() {
             return format!("{label}…");
@@ -1723,12 +2028,73 @@ impl Render for WorkspacePreview {
         } else {
             &[("⌘T", "工作区"), ("⌘R", "刷新"), ("⌘⇧D", "详情")]
         };
-        let loading = self.tasks.any_loading() || self.tasks.is_writing();
+        let mut right_extras: Vec<AnyElement> = Vec::new();
+        if self.active_view == PrimaryView::Git
+            && let Some(p) = &self.git
+        {
+            let term_open = p.term_open;
+            let t = cx.theme();
+            let toggle = h_flex()
+                .id("status-term-toggle")
+                .flex_shrink_0()
+                .h(px(20.))
+                .px_2()
+                .gap_1()
+                .items_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .when(term_open, |el| {
+                    el.bg(t.primary.opacity(0.12))
+                        .text_color(t.primary)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!term_open, |el| {
+                    el.text_color(t.muted_foreground)
+                        .hover(|s| s.bg(t.list_hover).text_color(t.foreground))
+                })
+                .tooltip(|w, cx| Tooltip::new("显示或收起底部单仓终端抽屉").build(w, cx))
+                .on_click(cx.listener(|v, _, w, cx| {
+                    let open_now = if let Some(p) = &mut v.git {
+                        p.term_open = !p.term_open;
+                        if !p.term_open {
+                            p.term_expanded = false;
+                        }
+                        p.term_open
+                    } else {
+                        false
+                    };
+                    if open_now
+                        && let Some(p) = &v.git
+                        && p.active_bg_run.is_none()
+                        && v.latest_bg_for_checkout(&p.snapshot.checkout).is_none()
+                    {
+                        v.ensure_active_terminal_shell(w, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(shell::icon("terminal").size(px(12.)))
+                .child("终端");
+            right_extras.push(toggle.into_any_element());
+        }
+        if let Some(pill) = self.render_bg_status_pill(cx) {
+            right_extras.push(pill);
+        }
+        let left_context = self.context_status_el(cx);
+        let feedback = self.feedback_status_el(cx);
         v_flex()
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
+                    if view.active_view == PrimaryView::Git
+                        && (view.close_diff_find(window, cx)
+                            || view.clear_diff_selection(cx)
+                            || view.clear_repo_file_selection(cx))
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
                     view.cancel(window, cx);
                 } else if view.focus.is_focused(window)
                     && view.selection.is_none()
@@ -1736,7 +2102,7 @@ impl Render for WorkspacePreview {
                 {
                     match view.active_view {
                         PrimaryView::Git if view.git.is_some() => {
-                            view.navigate_git(&event.keystroke.key, window, cx);
+                            view.navigate_git(event, window, cx);
                         }
                         PrimaryView::Documents if view.desk.is_some() => {
                             view.navigate_documents(&event.keystroke.key, window, cx);
@@ -1775,10 +2141,9 @@ impl Render for WorkspacePreview {
                     )),
             )
             .child(shell::status_bar(
-                self.status(),
-                loading,
-                self.error.is_some(),
-                self.render_bg_status_pill(cx),
+                left_context,
+                feedback,
+                right_extras,
                 hints,
                 cx,
             ))

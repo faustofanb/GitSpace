@@ -96,7 +96,7 @@ pub(super) fn extract_req_from_worktree(branch: &str, path: &Path) -> Option<(St
 }
 
 /// 扫描当前工作区全部已登记仓库的活跃关联工作树，按需求编号聚合（只读、零副作用）。
-fn scan_worktree_reqs(
+pub(super) fn scan_worktree_reqs(
     db: &LocalRegistry,
     catalog: &gitspace_application::Catalog,
     profile: &gitspace_application::Registration,
@@ -1156,7 +1156,20 @@ impl WorkspacePreview {
         let draft = if let Some(draft) = b.draft() {
             Ok(draft.clone())
         } else if let Some(page) = b.page() {
-            Proposal::from_page(page)
+            if let Some(existing) = b
+                .data
+                .book
+                .drafts
+                .values()
+                .find(|d| d.action == Action::Adopt && d.id == page.document.key.id)
+                .cloned()
+            {
+                let mut refreshed = existing;
+                refreshed.base = Some(page.version.clone());
+                Ok(refreshed)
+            } else {
+                Proposal::from_page(page)
+            }
         } else {
             return;
         };

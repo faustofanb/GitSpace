@@ -301,6 +301,30 @@ impl WorkspacePreview {
         }
     }
 
+    /// 关闭并移除指定后台会话（若仍在运行先发送中止信号），并自动切换到当前检出的下一个会话。
+    pub(super) fn close_background_run(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(pos) = self.bg_runs.iter().position(|r| r.id == id) else {
+            return;
+        };
+        let co = self.bg_runs[pos].checkout.clone();
+        if self.bg_runs[pos].is_running() {
+            let term = self.bg_runs[pos].terminal.clone();
+            term.update(cx, |t, cx| t.terminate(cx));
+        }
+        self.bg_runs.remove(pos);
+        if let Some(p) = &mut self.git
+            && p.active_bg_run == Some(id)
+        {
+            p.active_bg_run = self
+                .bg_runs
+                .iter()
+                .rev()
+                .find(|r| Self::same_checkout(&r.checkout, &co))
+                .map(|r| r.id);
+        }
+        cx.notify();
+    }
+
     /// 清理所有已结束的后台命令记录。
     pub(super) fn clear_finished_bg_runs(&mut self, cx: &mut Context<Self>) {
         self.bg_runs.retain(|r| r.is_running());
@@ -415,6 +439,7 @@ impl WorkspacePreview {
         };
         let mut btn = Button::new("status-bg-jobs")
             .xsmall()
+            .h(px(20.))
             .when(running_count > 0, |b| b.outline())
             .when(running_count == 0, |b| b.ghost())
             .label(pill_label)

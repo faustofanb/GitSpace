@@ -65,8 +65,8 @@ fn render_script_viewer(page: &Page, disk_path: &Path, cx: &App) -> Div {
                         .flex_shrink_0()
                         .pr_2()
                         .text_right()
-                        .font_family("Menlo")
-                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(cx.theme().mono_font_size)
                         .text_color(cx.theme().muted_foreground.opacity(0.65))
                         .child(format!("{}", idx + 1)),
                 )
@@ -74,8 +74,8 @@ fn render_script_viewer(page: &Page, disk_path: &Path, cx: &App) -> Div {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family("Menlo")
-                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(cx.theme().mono_font_size)
                         .child(styled),
                 ),
         );

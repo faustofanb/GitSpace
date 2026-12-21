@@ -15,7 +15,7 @@ use gitspace_workspace::{
     CicdToolchainConfig, build_effective_toolchain_env_for_dir, collect_descendant_tree,
     resolve_executable_in_path,
 };
-use gpui_kit::{component::ActiveTheme, *};
+use gpui_kit::{component::ActiveTheme, prelude::FluentBuilder, *};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     collections::BTreeSet,
@@ -36,13 +36,13 @@ const DEFAULT_ROWS: u16 = 24;
 /// 默认初始终端列数。
 const DEFAULT_COLS: u16 = 100;
 /// 终端水平内边距（像素）。
-const TERM_PAD_X: f32 = 10.0;
+const TERM_PAD_X: f32 = 14.0;
 /// 终端垂直内边距（像素）。
-const TERM_PAD_Y: f32 = 6.0;
+const TERM_PAD_Y: f32 = 10.0;
 /// 终端默认字号（像素）。
 const TERM_FONT_SIZE: f32 = 12.0;
 /// 终端行高倍率。
-const TERM_LINE_HEIGHT_RATIO: f32 = 1.42;
+const TERM_LINE_HEIGHT_RATIO: f32 = 1.48;
 
 /// 终端网格尺寸实现，供 `Term::new` 与 `Term::resize` 使用。
 #[derive(Clone, Copy, Debug)]
@@ -163,11 +163,24 @@ impl TermPalette {
                 hex(0x8c959f), // Bright White
             ]
         };
+        let (bg, fg, selection) = if is_dark {
+            (
+                hex(0x13161c).into(),
+                hex(0xe6edf3).into(),
+                t.primary.opacity(0.32),
+            )
+        } else {
+            (
+                hex(0xf6f8fa).into(),
+                hex(0x1f2328).into(),
+                t.primary.opacity(0.20),
+            )
+        };
         Self {
-            bg: t.background,
-            fg: t.foreground,
+            bg,
+            fg,
             cursor: t.primary,
-            selection: t.primary.opacity(if is_dark { 0.34 } else { 0.22 }),
+            selection,
             dim_factor: 0.62,
             ansi,
         }
@@ -810,6 +823,23 @@ impl TerminalView {
         lines.join("\n")
     }
 
+    /// 返回当前回滚偏移行数（0 表示位于底部最新输出）。
+    pub(super) fn scroll_offset(&self) -> usize {
+        self.term
+            .lock()
+            .ok()
+            .map_or(0, |t| t.grid().display_offset())
+    }
+
+    /// 一键回滚到终端底部最新输出。
+    pub(super) fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut t) = self.term.lock() {
+            t.scroll_display(Scroll::Bottom);
+        }
+        self.rev.fetch_add(1, Ordering::Relaxed);
+        cx.notify();
+    }
+
     /// 清空回滚与屏幕缓冲（等效于 `Cmd+K` / `clear`）。
     pub(super) fn clear_screen(&mut self, cx: &mut Context<Self>) {
         if let Ok(mut t) = self.term.lock() {
@@ -1158,17 +1188,25 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = TermPalette::from_theme(cx);
         let font_family = cx.theme().mono_font_family.clone();
-        let font_size = px(TERM_FONT_SIZE);
-        let line_height = px(TERM_FONT_SIZE * TERM_LINE_HEIGHT_RATIO);
+        let term_px = f32::from(cx.theme().mono_font_size).clamp(10.0, 20.0);
+        let font_size = px(term_px);
+        let line_height = px(term_px * TERM_LINE_HEIGHT_RATIO);
         let view_entity = cx.entity().clone();
         let focus_handle = self.focus_handle.clone();
         let is_focused = self.focus_handle.is_focused(window);
         let term_arc = Arc::clone(&self.term);
         let marked_text = self.marked_text.clone();
         let bg = palette.bg;
+        let is_running = self.is_running();
+        let scroll_off = self.scroll_offset();
+        let border_col = cx.theme().border;
+        let fg_col_btn = cx.theme().foreground;
+        let bg_col_btn = cx.theme().background;
+        let muted_fg = cx.theme().muted_foreground;
 
         div()
             .id("native-pty-terminal")
+            .relative()
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -1257,7 +1295,7 @@ impl Render for TerminalView {
                                 None,
                             );
                             let cell_w = f32::from(shaped_m.width).max(6.0);
-                            let cell_h = TERM_FONT_SIZE * TERM_LINE_HEIGHT_RATIO;
+                            let cell_h = term_px * TERM_LINE_HEIGHT_RATIO;
                             view_pre.update(cx, |v, _| {
                                 v.resize_to_bounds(bounds, cell_w, cell_h);
                             });
@@ -1281,6 +1319,7 @@ impl Render for TerminalView {
                         let cols = term.columns();
                         let rows = term.screen_lines();
                         let display_offset = content.display_offset as i32;
+                        let history_size = term.grid().history_size();
                         let selection = content.selection;
                         let cursor = content.cursor;
                         let colors = content.colors;
@@ -1430,9 +1469,10 @@ impl Render for TerminalView {
                             );
                         }
 
-                        // 光标渲染（聚焦实心/按形状，未聚焦空心框）
+                        // 光标渲染（仅运行中会话绘制；聚焦实心/按形状，未聚焦柔和空心框）
                         let cur_r = cursor.point.line.0 + display_offset;
-                        if cur_r >= 0
+                        if is_running
+                            && cur_r >= 0
                             && (cur_r as usize) < rows
                             && cursor.shape != CursorShape::Hidden
                         {
@@ -1457,7 +1497,7 @@ impl Render for TerminalView {
                             } else {
                                 window.paint_quad(outline(
                                     cur_bounds,
-                                    palette.cursor.opacity(0.65),
+                                    palette.cursor.opacity(0.40),
                                     BorderStyle::Solid,
                                 ));
                             }
@@ -1507,9 +1547,67 @@ impl Render for TerminalView {
                                 );
                             }
                         }
+
+                        // 右侧轻量回滚滚动条滑块
+                        if history_size > 0 && rows > 0 {
+                            let track_h = (f32::from(bounds.size.height) - 8.0).max(24.0);
+                            let total_lines = (rows + history_size) as f32;
+                            let thumb_h = (track_h * (rows as f32 / total_lines))
+                                .clamp(20.0, track_h);
+                            let ratio = (content.display_offset as f32 / history_size as f32)
+                                .clamp(0.0, 1.0);
+                            let thumb_y = f32::from(bounds.origin.y)
+                                + 4.0
+                                + (track_h - thumb_h) * (1.0 - ratio);
+                            let thumb_x = f32::from(bounds.origin.x)
+                                + f32::from(bounds.size.width)
+                                - 7.0;
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(thumb_x), px(thumb_y)),
+                                    size(px(3.5), px(thumb_h)),
+                                ),
+                                muted_fg.opacity(if content.display_offset > 0 {
+                                    0.55
+                                } else {
+                                    0.28
+                                }),
+                            ));
+                        }
                     },
                 )
                 .size_full(),
             )
+            .when(scroll_off > 0, |root| {
+                root.child(
+                    gpui_kit::component::h_flex()
+                        .id("tm-scroll-bottom")
+                        .absolute()
+                        .bottom_2()
+                        .right_3()
+                        .h(px(24.))
+                        .px_2()
+                        .gap_1()
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(border_col)
+                        .bg(bg_col_btn.opacity(0.92))
+                        .shadow_sm()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(fg_col_btn)
+                        .hover(|s| s.opacity(1.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|v, _, _, cx| {
+                                cx.stop_propagation();
+                                v.scroll_to_bottom(cx);
+                            }),
+                        )
+                        .child(crate::shell::icon("arrow-down").size(px(11.)))
+                        .child("回到底部"),
+                )
+            })
     }
 }

@@ -2,7 +2,11 @@
 use super::*;
 use gitspace_application::services::{Launch, Stop, View};
 use gitspace_domain::services::{Instance, Spec};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{
+    input::{Input, InputState},
+    resizable::{h_resizable, resizable_panel},
+    tooltip::Tooltip,
+};
 use std::{collections::BTreeMap, time::Duration};
 
 /// 只保留在原窗口里的输入和左右分屏关系，重启不回放。
@@ -364,16 +368,310 @@ impl WorkspacePreview {
 }
 
 impl WorkspacePreview {
-    /// 在原筛选器内列已配置动作和真实实例；左右两侧均保留各自输入框。
-    pub(super) fn service_body(&self, ops: &Ops, main: Div, cx: &Context<Self>) -> AnyElement {
+    /// 统一托管快捷命令/交互终端后台会话与受管需求服务，采用左列表 + 右实时终端分栏。
+    pub(super) fn service_body(&self, ops: &Ops, top_bar: Div, cx: &Context<Self>) -> AnyElement {
         let [left, right] = self.console.visible(ops);
-        let mut lines = v_flex()
-            .id("service-launchers")
-            .max_h(px(164.))
-            .flex_shrink_0()
-            .overflow_y_scroll()
-            .gap_1()
-            .p_1();
+        let ws_root = self.workspace_root_path().map(Path::to_path_buf);
+        let short_co_label = |label: &str, cwd: &Path| -> String {
+            if let Some(root) = &ws_root
+                && let Ok(rel) = cwd.strip_prefix(root)
+            {
+                let s = rel.display().to_string();
+                if let Some(tail) = s.split("__").last()
+                    && !tail.is_empty()
+                {
+                    return tail.to_owned();
+                }
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+            label
+                .split("__")
+                .last()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(label)
+                .to_owned()
+        };
+
+        // 整理后台快捷命令与终端会话（运行中置顶，同组按新到旧）。
+        struct BgRunItem {
+            id: u64,
+            title: String,
+            short_repo: String,
+            cmd_txt: String,
+            cwd_full: String,
+            is_run: bool,
+            is_cancel: bool,
+            exit_code: Option<i32>,
+            ms: u64,
+        }
+        let mut bg_items: Vec<BgRunItem> = self
+            .bg_runs
+            .iter()
+            .map(|r| BgRunItem {
+                id: r.id,
+                title: r.title.clone(),
+                short_repo: short_co_label(&r.checkout_label, &r.cwd),
+                cmd_txt: if r.is_shell {
+                    String::new()
+                } else {
+                    r.display_cmd.clone()
+                },
+                cwd_full: r.cwd.display().to_string(),
+                is_run: r.is_running(),
+                is_cancel: r.is_cancelled(cx),
+                exit_code: r.exit_code(cx),
+                ms: r.elapsed_ms(cx),
+            })
+            .collect();
+        bg_items.sort_by(|a, b| b.is_run.cmp(&a.is_run).then_with(|| b.id.cmp(&a.id)));
+        let has_finished_bg = bg_items.iter().any(|it| !it.is_run);
+
+        // 判断右侧优先展示哪个 bg_run（未选中受管实例时自动选中首条运行中或最新会话）。
+        let managed_selected = left.is_some() || right.is_some();
+        let active_bg_id = ops
+            .selected_bg_run
+            .filter(|id| self.bg_runs.iter().any(|r| r.id == *id))
+            .or_else(|| {
+                if !managed_selected {
+                    bg_items.first().map(|it| it.id)
+                } else {
+                    None
+                }
+            });
+
+        // 左栏：分区 1（快捷命令与终端会话）+ 分区 2（受管需求服务启动器与运行实例）
+        let mut left_scroll = v_flex()
+            .id("svc-left-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+
+        let bg_header = shell::section_header("快捷命令与终端会话", Some(bg_items.len()), cx)
+            .when(has_finished_bg, |hdr| {
+                hdr.child(
+                    Button::new("svc-clear-finished-bg")
+                        .xsmall()
+                        .ghost()
+                        .label("清理已结束")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.clear_finished_bg_runs(cx);
+                        })),
+                )
+            });
+        left_scroll = left_scroll.child(bg_header);
+
+        if !bg_items.is_empty() {
+            let mut bg_list = v_flex().p_2().gap_1p5();
+            for BgRunItem {
+                id,
+                title,
+                short_repo,
+                cmd_txt,
+                cwd_full,
+                is_run,
+                is_cancel,
+                exit_code,
+                ms,
+            } in &bg_items
+            {
+                let rid = *id;
+                let selected = active_bg_id == Some(rid);
+                let dot: AnyElement = if *is_run {
+                    shell::pulse_dot(("svc-bg-dot", rid as usize), cx.theme().success)
+                        .into_any_element()
+                } else if *is_cancel {
+                    div()
+                        .size(px(7.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(cx.theme().warning)
+                        .into_any_element()
+                } else {
+                    div()
+                        .size(px(7.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(match exit_code {
+                            Some(0) => cx.theme().success,
+                            Some(_) => cx.theme().danger,
+                            None => cx.theme().muted_foreground.opacity(0.6),
+                        })
+                        .into_any_element()
+                };
+                let status_txt = if *is_run {
+                    format!(
+                        "运行中 {}",
+                        crate::preview::bg_jobs::format_bg_elapsed(*ms)
+                    )
+                } else if *is_cancel {
+                    "已中止".into()
+                } else {
+                    match exit_code {
+                        Some(0) => format!(
+                            "退出 0 · {}",
+                            crate::preview::bg_jobs::format_bg_elapsed(*ms)
+                        ),
+                        Some(c) => format!("退出 {c}"),
+                        None => "已结束".into(),
+                    }
+                };
+                let status_tone = if *is_run {
+                    shell::Tone::Primary
+                } else if *is_cancel {
+                    shell::Tone::Warning
+                } else if *exit_code == Some(0) {
+                    shell::Tone::Success
+                } else if exit_code.is_some() {
+                    shell::Tone::Danger
+                } else {
+                    shell::Tone::Neutral
+                };
+                let tip_cwd = cwd_full.clone();
+                let is_running_card = *is_run;
+                bg_list = bg_list.child(
+                    v_flex()
+                        .id(("svc-bg-card", rid as usize))
+                        .w_full()
+                        .px_2p5()
+                        .py_2()
+                        .gap_1()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(if selected {
+                            cx.theme().primary.opacity(0.5)
+                        } else {
+                            cx.theme().border
+                        })
+                        .bg(if selected {
+                            cx.theme().list_active
+                        } else {
+                            cx.theme().background
+                        })
+                        .when(!selected, |e| e.hover(|s| s.bg(cx.theme().list_hover)))
+                        .cursor_pointer()
+                        .tooltip(move |w, cx| Tooltip::new(tip_cwd.clone()).build(w, cx))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                o.selected_bg_run = Some(rid);
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .items_center()
+                                .child(dot)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(title.clone()),
+                                )
+                                .child(shell::badge(status_txt, status_tone, cx)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    shell::icon("folder-git-2")
+                                        .size(px(11.))
+                                        .flex_shrink_0()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(short_repo.clone()),
+                                ),
+                        )
+                        .when(!cmd_txt.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(cx.theme().muted_foreground.opacity(0.85))
+                                    .child(format!("$ {cmd_txt}")),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .pt_0p5()
+                                .gap_1()
+                                .justify_end()
+                                .child(
+                                    Button::new(("svc-bg-git", rid as usize))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("在 Git 打开")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            cx.stop_propagation();
+                                            v.focus_bg_run(rid, w, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("svc-bg-restart", rid as usize))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("重启")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            cx.stop_propagation();
+                                            v.restart_background_run(rid, w, cx);
+                                        })),
+                                )
+                                .child(if is_running_card {
+                                    Button::new(("svc-bg-stop", rid as usize))
+                                        .xsmall()
+                                        .outline()
+                                        .label("停止")
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            cx.stop_propagation();
+                                            v.stop_background_run(rid, cx);
+                                        }))
+                                        .into_any_element()
+                                } else {
+                                    Button::new(("svc-bg-close", rid as usize))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("关闭")
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            cx.stop_propagation();
+                                            v.close_background_run(rid, cx);
+                                        }))
+                                        .into_any_element()
+                                }),
+                        ),
+                );
+            }
+            left_scroll = left_scroll.child(bg_list);
+        } else {
+            left_scroll = left_scroll.child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .whitespace_normal()
+                    .child("暂无后台快捷命令或终端会话。在 Git 页执行快捷命令或打开内置终端后，会统一出现在这里。"),
+            );
+        }
+
+        // 分区 2：受管需求服务与终端（仅在有内容时展开详情列表）
+        let mut lines = v_flex().p_2().gap_1();
         let mut count = 0usize;
         for (i, g) in ops.groups.iter().enumerate() {
             if !ops.all && ops.current != i {
@@ -392,8 +690,12 @@ impl WorkspacePreview {
                     lines = lines.child(
                         h_flex()
                             .px_2()
+                            .py_1()
                             .gap_2()
-                            .flex_shrink_0()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.6))
+                            .items_center()
                             .child(shell::text(
                                 ("launch-label", id),
                                 format!(
@@ -402,7 +704,7 @@ impl WorkspacePreview {
                                 ),
                             ))
                             .child(
-                                div().text_xs().child(
+                                div().text_xs().text_color(cx.theme().muted_foreground).child(
                                     if !s.permitted {
                                         "策略未授权"
                                     } else if !root.ready {
@@ -417,7 +719,7 @@ impl WorkspacePreview {
                             )
                             .child(
                                 Button::new(("launch-spec", id))
-                                    .small()
+                                    .xsmall()
                                     .outline()
                                     .label(label)
                                     .disabled(
@@ -434,128 +736,324 @@ impl WorkspacePreview {
                 lines = lines.child(div().px_2().text_xs().child(format!("{repo} · {reason}")));
             }
         }
-        if count == 0 {
-            lines = lines.child(
-                v_flex()
-                    .w_full()
-                    .p_3()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("暂无已装配的长驻开发服务或交互终端"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .whitespace_normal()
-                            .child("「服务与终端」用于托管研发需求任务树下的常驻进程（如后端/前端 dev server）与交互 PTY 终端；需要在策略中配置 service.* 或 terminal.* 并创建研发需求任务树后自动装配。"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .pt_1()
-                            .child(
-                                Button::new("svc-goto-repos")
-                                    .xsmall()
-                                    .outline()
-                                    .label("前往仓库命令")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        if let Some(o) = &mut v.ops {
-                                            o.mode = Mode::Repos;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("svc-goto-policy")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("前往策略设置")
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.open_settings(w, cx);
-                                    })),
-                            ),
-                    ),
-            );
-        }
-        let mut tabs = h_flex()
-            .id("instance-tabs")
-            .gap_1()
-            .p_1()
-            .flex_shrink_0()
-            .overflow_x_scroll();
-        for (i, v) in ops.live.iter().enumerate().filter(|(_, v)| ops.includes(v)) {
-            let it = &v.instance;
-            let active = [left, right]
-                .iter()
-                .flatten()
-                .any(|v| v.instance.id == it.id);
-            let context = Console::context(ops);
-            let id = it.id.to_string();
-            let (scope, other) = (context.clone(), id.clone());
-            let primary = left.map(|l| l.instance.id.to_string());
-            let label = format!(
-                "{} · {} / {} · {}",
-                it.owner.key.id,
-                it.owner.repo,
-                it.name,
-                it.process
-                    .as_ref()
-                    .map(|p| p.pid.to_string())
-                    .unwrap_or_else(|| "待核".into())
-            );
-            tabs = tabs.child(
-                Button::new(("session", i))
-                    .small()
-                    .ghost()
-                    .label(label)
-                    .when(active, |b| b.outline())
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.console
-                            .tabs
-                            .insert(context.clone(), [Some(id.clone()), None]);
-                        cx.notify();
-                    })),
-            );
-            if primary.is_some() && primary.as_ref() != Some(&other) {
-                tabs = tabs.child(
-                    Button::new(("split-session", i))
-                        .small()
-                        .ghost()
-                        .label("分屏")
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.console
-                                .tabs
-                                .insert(scope.clone(), [primary.clone(), Some(other.clone())]);
-                            cx.notify();
-                        })),
-                );
-            }
-        }
-        let mut main = main.child(lines).child(tabs);
-        if left.is_none() && right.is_none() {
-            main = main.child(shell::empty(
-                "terminal",
-                "选择实例",
-                "服务日志只读，PTY 接受本人单行输入。切走视图不会停止进程。",
+        let managed_live: Vec<_> = ops
+            .live
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| ops.includes(v))
+            .collect();
+        if count > 0 || !managed_live.is_empty() {
+            left_scroll = left_scroll.child(shell::section_header(
+                "受管需求服务与终端",
+                Some(managed_live.len()),
                 cx,
             ));
-        } else {
+            if count > 0 {
+                left_scroll = left_scroll.child(lines);
+            }
+            if !managed_live.is_empty() {
+                let mut tabs = v_flex().p_2().gap_1();
+                for (i, v) in managed_live {
+                    let it = &v.instance;
+                    let active = active_bg_id.is_none()
+                        && [left, right]
+                            .iter()
+                            .flatten()
+                            .any(|x| x.instance.id == it.id);
+                    let context = Console::context(ops);
+                    let id = it.id.to_string();
+                    let (scope, other) = (context.clone(), id.clone());
+                    let primary = left.map(|l| l.instance.id.to_string());
+                    let label = format!(
+                        "{} · {} / {} · {}",
+                        it.owner.key.id,
+                        it.owner.repo,
+                        it.name,
+                        it.process
+                            .as_ref()
+                            .map(|p| p.pid.to_string())
+                            .unwrap_or_else(|| "待核".into())
+                    );
+                    tabs = tabs.child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(("session", i))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(label)
+                                    .when(active, |b| b.outline())
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if let Some(o) = &mut v.ops {
+                                            o.selected_bg_run = None;
+                                        }
+                                        v.console
+                                            .tabs
+                                            .insert(context.clone(), [Some(id.clone()), None]);
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(primary.is_some() && primary.as_ref() != Some(&other), |row| {
+                                row.child(
+                                    Button::new(("split-session", i))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("分屏")
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if let Some(o) = &mut v.ops {
+                                                o.selected_bg_run = None;
+                                            }
+                                            v.console.tabs.insert(
+                                                scope.clone(),
+                                                [primary.clone(), Some(other.clone())],
+                                            );
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    );
+                }
+                left_scroll = left_scroll.child(tabs);
+            }
+        }
+
+        let left_pane = shell::pane(cx)
+            .bg(cx.theme().sidebar.opacity(0.45))
+            .child(left_scroll);
+
+        // 右栏：优先展示当前选中的后台快捷命令/终端会话，其次受管需求实例
+        let right_pane: Div = if let Some(run) = active_bg_id.and_then(|id| self.bg_run_by_id(id)) {
+            let rid = run.id;
+            let is_run = run.is_running();
+            let is_cancel = run.is_cancelled(cx);
+            let exit_code = run.exit_code(cx);
+            let ms = run.elapsed_ms(cx);
+            let term = run.terminal.clone();
+            let copy_term = term.clone();
+            let cwd_full = run.cwd.display().to_string();
+            let cwd_short = ws_root
+                .as_ref()
+                .and_then(|root| run.cwd.strip_prefix(root).ok())
+                .map(|rel| {
+                    let s = rel.display().to_string();
+                    if s.is_empty() { ".".to_owned() } else { s }
+                })
+                .unwrap_or_else(|| cwd_full.clone());
+            let badge_txt = if is_run {
+                format!(
+                    "运行中 · {}",
+                    crate::preview::bg_jobs::format_bg_elapsed(ms)
+                )
+            } else if is_cancel {
+                "已中止".into()
+            } else {
+                match exit_code {
+                    Some(0) => format!(
+                        "退出 0 · {}",
+                        crate::preview::bg_jobs::format_bg_elapsed(ms)
+                    ),
+                    Some(c) => format!("退出 {c}"),
+                    None => "已结束".into(),
+                }
+            };
+            let badge_tone = if is_run {
+                shell::Tone::Primary
+            } else if is_cancel {
+                shell::Tone::Warning
+            } else if exit_code == Some(0) {
+                shell::Tone::Success
+            } else if exit_code.is_some() {
+                shell::Tone::Danger
+            } else {
+                shell::Tone::Neutral
+            };
+            let cwd_copy = cwd_full.clone();
+            let cwd_tip = cwd_full.clone();
+            let cmd_label = (!run.is_shell && !run.display_cmd.trim().is_empty())
+                .then(|| run.display_cmd.clone());
+            shell::pane(cx)
+                .child(
+                    shell::toolbar(cx)
+                        .px_3()
+                        .gap_1p5()
+                        .child(shell::icon("terminal").size(px(14.)))
+                        .child(shell::title(run.title.clone()))
+                        .child(shell::badge(badge_txt, badge_tone, cx))
+                        .when(is_run, |b| b.child(Spinner::new().xsmall()))
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("svc-rt-git")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("git-branch").size(px(12.)))
+                                .label("跳转到 Git 终端")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.focus_bg_run(rid, w, cx);
+                                })),
+                        )
+                        .child(
+                            shell::tool("svc-rt-restart", "rotate-ccw", "重启此会话")
+                                .xsmall()
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.restart_background_run(rid, w, cx);
+                                })),
+                        )
+                        .child(
+                            shell::tool("svc-rt-copy", "copy", "复制选区或当前终端屏幕内容")
+                                .xsmall()
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    let text = copy_term.read(cx).copy_selection_or_screen();
+                                    if !text.is_empty() {
+                                        v.copy_with_receipt(text, "已复制终端内容", cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            shell::tool("svc-rt-clear", "trash", "清空终端画面与回滚缓冲")
+                                .xsmall()
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.clear_bg_run_lines(rid, cx);
+                                })),
+                        )
+                        .when(is_run, |b| {
+                            b.child(
+                                Button::new("svc-rt-stop")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(shell::icon("x").size(px(11.)))
+                                    .label("中止")
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.stop_background_run(rid, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .h(px(24.))
+                        .flex_shrink_0()
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.5))
+                        .bg(cx.theme().muted.opacity(0.16))
+                        .child(
+                            h_flex()
+                                .id("svc-rt-cwd")
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .hover(|s| s.text_color(cx.theme().foreground))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(format!("{cwd_tip}\n点击复制完整路径")).build(w, cx)
+                                })
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.copy_with_receipt(
+                                        cwd_copy.clone(),
+                                        "已复制终端工作目录",
+                                        cx,
+                                    );
+                                }))
+                                .child(shell::icon("folder-open").size(px(11.)).flex_shrink_0())
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .truncate()
+                                        .child(cwd_short),
+                                ),
+                        )
+                        .when_some(cmd_label, |row, cmd_txt| {
+                            let tip = cmd_txt.clone();
+                            row.child(
+                                div()
+                                    .id("svc-rt-cmd")
+                                    .flex_shrink_0()
+                                    .max_w(px(380.))
+                                    .h(px(17.))
+                                    .px_1p5()
+                                    .rounded(px(4.))
+                                    .bg(cx.theme().muted.opacity(0.75))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(10.5))
+                                    .line_height(px(17.))
+                                    .text_color(cx.theme().foreground.opacity(0.82))
+                                    .truncate()
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    .child(format!("$ {cmd_txt}")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(term),
+                )
+        } else if left.is_some() || right.is_some() {
             let mut panels = h_flex().min_h_0().flex_1().gap_2();
             for (i, v) in [left, right].into_iter().enumerate() {
                 if let Some(v) = v {
                     panels = panels.child(self.process_panel(i, v, ops, cx));
                 }
             }
-            main = main.child(panels)
-        }
+            shell::pane(cx).child(panels)
+        } else {
+            shell::pane(cx).child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(shell::empty(
+                        "terminal",
+                        "暂无活跃服务或终端会话",
+                        "这里统一托管两类进程：① 从 Git 快捷命令或内置终端启动的后台会话；② 受管研发需求任务树下的常驻服务（service.*）与交互 PTY（terminal.*）。",
+                        cx,
+                    ))
+                    .child(
+                        Button::new("svc-goto-repos-empty")
+                            .small()
+                            .outline()
+                            .icon(shell::icon("terminal").size(px(13.)))
+                            .label("前往仓库命令")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(o) = &mut v.ops {
+                                    o.mode = Mode::Repos;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+        };
+
+        let group = h_resizable("ops-svc-columns")
+            .with_state(&ops.svc_panes)
+            .child(
+                resizable_panel()
+                    .size(px(330.))
+                    .flex_grow_0()
+                    .size_range(px(240.)..px(520.))
+                    .child(left_pane),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(360.)..Pixels::MAX)
+                    .child(right_pane),
+            );
+
         shell::panel(cx)
             .flex_1()
             .w_full()
-            .child(main)
+            .child(top_bar)
+            .child(div().flex_1().min_h_0().w_full().child(group))
             .into_any_element()
     }
 

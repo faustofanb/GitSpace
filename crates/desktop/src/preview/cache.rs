@@ -85,6 +85,10 @@ pub(super) struct CachedPatch {
     pub(super) note: String,
     /// 回退展示的原始文本。
     pub(super) raw: Option<Arc<str>>,
+    /// 行尾缺少换行符的源码行索引集合（仅作视觉提示，不污染源码文本与复制结果）。
+    pub(super) no_eof_newline: Arc<std::collections::BTreeSet<usize>>,
+    /// 包含原始 `\t` 的行文本映射（仅在文件含 Tab 时非空，供复制时保真还原 `\t`）。
+    pub(super) tab_lines: Arc<std::collections::BTreeMap<usize, String>>,
     /// 新增行数。
     pub(super) added: usize,
     /// 删除行数。
@@ -280,6 +284,8 @@ mod tests {
             diff: None,
             note: String::new(),
             raw: None,
+            no_eof_newline: Arc::default(),
+            tab_lines: Arc::default(),
             added: 1,
             removed: 0,
             widest: 10,

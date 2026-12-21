@@ -9,7 +9,6 @@ use gpui_kit::{
         h_flex,
         kbd::Kbd,
         skeleton::Skeleton,
-        spinner::Spinner,
         tooltip::Tooltip,
         v_flex,
     },
@@ -127,15 +126,18 @@ pub fn section_header(title: impl Into<SharedString>, count: Option<usize>, cx: 
 pub fn kbd_hint(keys: &'static str, caption: &'static str, cx: &App) -> Div {
     h_flex()
         .flex_shrink_0()
-        .gap_1()
+        .gap(px(4.))
         .items_center()
         .child(Kbd::label(keys))
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(cx.theme().muted_foreground)
-                .child(caption),
-        )
+        .when(!caption.is_empty(), |row| {
+            row.child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(caption),
+            )
+        })
 }
 
 /// 克制的呼吸圆点，仅用于实时连接或待审批提醒，自动遵循系统减少动态效果设置。
@@ -649,44 +651,60 @@ pub fn feedback(message: String, error: bool, cx: &App) -> Div {
         })
 }
 
-/// 窗口底部状态栏，整合加载旋转指示、错误复制、后台任务胶囊与右侧键盘提示。
+/// 窗口底部状态栏，采用全宽分区布局：左侧常驻上下文、可关闭反馈胶囊、右侧工具胶囊与键盘提示。
 pub fn status_bar(
-    message: String,
-    loading: bool,
-    error: bool,
-    extra: Option<AnyElement>,
+    left_context: AnyElement,
+    feedback: Option<AnyElement>,
+    right_extras: Vec<AnyElement>,
     hints: &[(&'static str, &'static str)],
     cx: &App,
 ) -> Div {
+    let t = cx.theme();
+    let has_right_tools = !right_extras.is_empty();
     h_flex()
         .h(px(28.))
+        .w_full()
         .flex_shrink_0()
-        .pl(px(64.))
-        .pr_2()
+        .px_3()
         .gap_2()
         .items_center()
-        .text_xs()
-        .text_color(if error {
-            cx.theme().danger
-        } else {
-            cx.theme().muted_foreground
-        })
-        .when(loading && !error, |bar| bar.child(Spinner::new().xsmall()))
-        .when(error, |bar| bar.child(icon("circle-alert").size(px(14.))))
-        .child(text("feedback", message.clone()))
-        .when(error, |bar| {
+        .border_t_1()
+        .border_color(t.border.opacity(0.75))
+        .bg(t.sidebar.opacity(0.7))
+        .text_size(px(11.))
+        .text_color(t.muted_foreground)
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .child(left_context)
+                .when_some(feedback, |row, el| row.child(el)),
+        )
+        .when(has_right_tools, |bar| {
             bar.child(
-                Clipboard::new("copy-error")
-                    .value(message)
-                    .tooltip("复制错误信息"),
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .items_center()
+                    .children(right_extras),
             )
         })
-        .when_some(extra, |bar, el| bar.child(el))
+        .when(has_right_tools && !hints.is_empty(), |bar| {
+            bar.child(
+                div()
+                    .w(px(1.))
+                    .h(px(12.))
+                    .flex_shrink_0()
+                    .bg(t.border.opacity(0.75)),
+            )
+        })
         .when(!hints.is_empty(), |bar| {
             bar.child(
                 h_flex()
                     .flex_shrink_0()
-                    .gap_2()
+                    .gap_2p5()
                     .items_center()
                     .children(hints.iter().map(|(keys, cap)| kbd_hint(keys, cap, cx))),
             )

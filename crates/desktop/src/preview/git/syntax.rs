@@ -576,15 +576,33 @@ pub(in crate::preview) fn highlight_line(
     out
 }
 
-/// 将语法前景色区间与词级 diff 背景标记切片合并，确保严格递增且互不重叠。
-pub(super) fn merge_with_mark(
+/// 将语法前景色、词级 diff 背景标记与文本选区背景叠加合并（背景优先级：`selection > diff_mark`）。
+pub(super) fn merge_highlights(
     syntax: Vec<(Range<usize>, HighlightStyle)>,
-    mark: Option<(Range<usize>, Hsla)>,
+    diff_mark: Option<(Range<usize>, Hsla)>,
+    selection_mark: Option<(Range<usize>, Hsla)>,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let Some((mr, bg)) = mark.filter(|(r, _)| r.start < r.end) else {
+    merge_highlights_with_search(syntax, diff_mark, &[], selection_mark)
+}
+
+/// 将语法前景色、词级 diff 背景、页内搜索命中背景与文本选区背景叠加合并
+///（背景优先级：`selection > search > diff_mark`）。
+pub(super) fn merge_highlights_with_search(
+    syntax: Vec<(Range<usize>, HighlightStyle)>,
+    diff_mark: Option<(Range<usize>, Hsla)>,
+    search_marks: &[(Range<usize>, Hsla)],
+    selection_mark: Option<(Range<usize>, Hsla)>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let diff_mark = diff_mark.filter(|(r, _)| r.start < r.end);
+    let selection_mark = selection_mark.filter(|(r, _)| r.start < r.end);
+    if diff_mark.is_none() && selection_mark.is_none() && search_marks.is_empty() {
         return syntax;
-    };
-    if syntax.is_empty() {
+    }
+    if syntax.is_empty()
+        && selection_mark.is_none()
+        && search_marks.is_empty()
+        && let Some((mr, bg)) = diff_mark
+    {
         return vec![(
             mr,
             HighlightStyle {
@@ -593,9 +611,34 @@ pub(super) fn merge_with_mark(
             },
         )];
     }
-    let mut points = Vec::with_capacity(syntax.len() * 2 + 2);
-    points.push(mr.start);
-    points.push(mr.end);
+    if syntax.is_empty()
+        && diff_mark.is_none()
+        && search_marks.is_empty()
+        && let Some((sr, bg)) = selection_mark
+    {
+        return vec![(
+            sr,
+            HighlightStyle {
+                background_color: Some(bg),
+                ..Default::default()
+            },
+        )];
+    }
+    let mut points = Vec::with_capacity(syntax.len() * 2 + search_marks.len() * 2 + 4);
+    if let Some((r, _)) = &diff_mark {
+        points.push(r.start);
+        points.push(r.end);
+    }
+    for (r, _) in search_marks {
+        if r.start < r.end {
+            points.push(r.start);
+            points.push(r.end);
+        }
+    }
+    if let Some((r, _)) = &selection_mark {
+        points.push(r.start);
+        points.push(r.end);
+    }
     for (r, _) in &syntax {
         points.push(r.start);
         points.push(r.end);
@@ -612,7 +655,20 @@ pub(super) fn merge_with_mark(
             .iter()
             .find(|(r, _)| r.start <= a && r.end >= b)
             .and_then(|(_, s)| s.color);
-        let background_color = (mr.start <= a && mr.end >= b).then_some(bg);
+        let sel_bg = selection_mark
+            .as_ref()
+            .filter(|(r, _)| r.start <= a && r.end >= b)
+            .map(|(_, c)| *c);
+        let search_bg = search_marks
+            .iter()
+            .rev()
+            .find(|(r, _)| r.start <= a && r.end >= b)
+            .map(|(_, c)| *c);
+        let diff_bg = diff_mark
+            .as_ref()
+            .filter(|(r, _)| r.start <= a && r.end >= b)
+            .map(|(_, c)| *c);
+        let background_color = sel_bg.or(search_bg).or(diff_bg);
         if color.is_some() || background_color.is_some() {
             out.push((
                 a..b,

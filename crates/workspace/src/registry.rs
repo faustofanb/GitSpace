@@ -102,6 +102,72 @@ struct GitAnnotationsFile {
     items: Vec<GitLineAnnotation>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandOriginsFile {
+    schema_version: u32,
+    #[serde(default)]
+    scopes: crate::repo_ops::CommandOrigins,
+}
+
+/// 全局页面与代码字体偏好配置（持久化于 `appearance.json`，不绑定单一工作区）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppearanceConfig {
+    /// 结构版本。
+    #[serde(default = "default_appearance_schema")]
+    pub schema_version: u32,
+    /// 页面字体族名称（空串表示系统默认 `.SystemUIFont`）。
+    #[serde(default)]
+    pub ui_font_family: String,
+    /// 页面基准字号（px，有效范围 `11..=18`）。
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: u16,
+    /// 代码与终端等宽字体族名称（空串表示系统默认 `Menlo`）。
+    #[serde(default)]
+    pub code_font_family: String,
+    /// 代码与终端等宽字号（px，有效范围 `10..=20`）。
+    #[serde(default = "default_code_font_size")]
+    pub code_font_size: u16,
+}
+
+fn default_appearance_schema() -> u32 {
+    1
+}
+
+fn default_ui_font_size() -> u16 {
+    13
+}
+
+fn default_code_font_size() -> u16 {
+    12
+}
+
+impl Default for AppearanceConfig {
+    /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px）。
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            ui_font_family: String::new(),
+            ui_font_size: default_ui_font_size(),
+            code_font_family: String::new(),
+            code_font_size: default_code_font_size(),
+        }
+    }
+}
+
+impl AppearanceConfig {
+    /// 裁剪字体名称首尾空白并将字号钳制在合法范围内。
+    pub fn normalized(&self) -> Self {
+        Self {
+            schema_version: 1,
+            ui_font_family: self.ui_font_family.trim().to_owned(),
+            ui_font_size: self.ui_font_size.clamp(11, 18),
+            code_font_family: self.code_font_family.trim().to_owned(),
+            code_font_size: self.code_font_size.clamp(10, 20),
+        }
+    }
+}
+
 /// 单工作区可持久化的界面布局与视图偏好，严格隔离存储于 `<workspace_uid>/ui-state.json`，不含审批或正文。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +246,9 @@ pub struct WorkspaceUiState {
     /// 用户自定义快捷键显示映射（动作键 → 组合键）。
     #[serde(default)]
     pub custom_shortcuts: std::collections::BTreeMap<String, String>,
+    /// 各仓库命令自定义显示顺序（仓库相对路径 → 按先后排列的命令策略键，如 `job.build`、`service.dev`）。
+    #[serde(default)]
+    pub repo_command_order: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// 供 `WorkspaceUiState` 默认启用的布尔开关复用。
@@ -243,6 +312,7 @@ impl Default for WorkspaceUiState {
             cache_budget_mb: default_cache_mb(),
             read_concurrency: default_concurrency(),
             custom_shortcuts: std::collections::BTreeMap::new(),
+            repo_command_order: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -448,6 +518,77 @@ impl LocalRegistry {
             items: items.to_vec(),
         };
         write_json(&dir.join("git-annotations.json"), &file, true)
+    }
+
+    /// 读取指定工作区的仓库命令来源标记（独立文件 `command-origins.json`）。
+    pub fn load_command_origins(
+        &self,
+        key: WorkspaceKey,
+    ) -> io::Result<crate::repo_ops::CommandOrigins> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        match read_json::<CommandOriginsFile>(&dir.join("command-origins.json")) {
+            Ok(file) if file.schema_version == 1 => Ok(file.scopes),
+            Ok(_) => Err(io::Error::other("不支持的命令来源文件版本")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 原子更新指定作用域（`""` 为工作区级，其余为仓库相对路径）下某条命令的来源标记（仅允许 `Manual` / `Ai` 或清除）。
+    pub fn set_command_origin(
+        &self,
+        key: WorkspaceKey,
+        scope_key: &str,
+        policy_key: &str,
+        origin: Option<crate::repo_ops::CommandOrigin>,
+    ) -> io::Result<()> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        if let Some(o) = origin
+            && !matches!(
+                o,
+                crate::repo_ops::CommandOrigin::Manual | crate::repo_ops::CommandOrigin::Ai
+            )
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "仅允许持久化记录 manual 或 ai 命令来源",
+            ));
+        }
+        let _guard = self.lock_registry()?;
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        let path = dir.join("command-origins.json");
+        let mut scopes = match read_json::<CommandOriginsFile>(&path) {
+            Ok(file) if file.schema_version == 1 => file.scopes,
+            Ok(_) => return Err(io::Error::other("不支持的命令来源文件版本")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(e),
+        };
+        match origin {
+            Some(o) => {
+                scopes
+                    .entry(scope_key.to_owned())
+                    .or_default()
+                    .insert(policy_key.to_owned(), o);
+            }
+            None => {
+                if let Some(map) = scopes.get_mut(scope_key) {
+                    map.remove(policy_key);
+                }
+            }
+        }
+        scopes.retain(|_, m| !m.is_empty());
+        let file = CommandOriginsFile {
+            schema_version: 1,
+            scopes,
+        };
+        write_json(&path, &file, true)
     }
 
     /// 每个工作区只读取自身的可选差量，不使用客户目录中的历史清单。
@@ -656,6 +797,31 @@ impl LocalRegistry {
         Ok(config)
     }
 
+    /// 全局外观与字体偏好文件路径（不绑定单一客户工作区）。
+    pub fn appearance_path(&self) -> PathBuf {
+        self.directory.join("appearance.json")
+    }
+
+    /// 读取全局外观与字体偏好；缺失或版本不符时返回默认值。
+    pub fn load_appearance(&self) -> io::Result<AppearanceConfig> {
+        if require_directory(&self.directory).is_err() {
+            return Ok(AppearanceConfig::default());
+        }
+        match read_json::<AppearanceConfig>(&self.appearance_path()) {
+            Ok(cfg) if cfg.schema_version == 1 => Ok(cfg.normalized()),
+            Ok(_) | Err(_) => Ok(AppearanceConfig::default()),
+        }
+    }
+
+    /// 原子保存全局外观与字体偏好。
+    pub fn save_appearance(&self, cfg: &AppearanceConfig) -> io::Result<()> {
+        if !self.directory.exists() {
+            fs::create_dir_all(&self.directory)?;
+        }
+        let clean = cfg.normalized();
+        write_json(&self.appearance_path(), &clean, true)
+    }
+
     /// 切换、登记和策略启用共用同一锁。返回文件的生命周期覆盖比较与发布。
     fn lock_registry(&self) -> io::Result<File> {
         require_directory(&self.directory)?;
@@ -664,6 +830,7 @@ impl LocalRegistry {
     }
 
     /// 物理仓和资源门禁保留独立锁文件，不以文件存在与否推断进程存活。
+    /// 遇到瞬态锁争用时做有界短重试（上限约 45ms），避免并发测试下 `fork/exec` 抖动误报失败。
     fn exclusive(lock_path: &Path) -> io::Result<File> {
         if let Ok(meta) = lock_path.symlink_metadata()
             && !meta.is_file()
@@ -682,9 +849,17 @@ impl LocalRegistry {
             .create(true)
             .truncate(false)
             .open(lock_path)?;
-        lock.try_lock()
-            .map_err(|_| io::Error::other("登记表正在写入，请稍后重试"))?;
-        Ok(lock)
+        let mut attempt = 0u8;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(_) if attempt < 3 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(_) => return Err(io::Error::other("登记表正在写入，请稍后重试")),
+            }
+        }
     }
 
     /// 仅在第一次确认时建立私有目录。先前存在的未知目录不自动采纳。
@@ -1262,6 +1437,10 @@ mod tests {
             git_file_tree: true,
             git_tabs: vec!["backend".into()],
             git_active: Some("backend".into()),
+            repo_command_order: std::collections::BTreeMap::from([(
+                "backend".into(),
+                vec!["job.test".into(), "job.compile".into()],
+            )]),
             ..WorkspaceUiState::default()
         };
         db.save_ui_state(a.workspace.key, &ui_a)?;
@@ -1318,6 +1497,75 @@ mod tests {
         Ok(())
     }
 
+    /// 仓库命令来源标记按工作区隔离持久化，清除后自动清理空作用域并拒绝越权写入。
+    #[test]
+    fn command_origins_persist_and_isolate_by_workspace() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let temp_dir = temp.path().canonicalize()?;
+        let db = LocalRegistry::at(temp_dir.join("native"));
+        let a = synthetic(&temp_dir.join("甲"));
+        let b = synthetic(&temp_dir.join("乙"));
+        let mut catalog = Catalog::default();
+        for profile in [&a, &b] {
+            let before = catalog.clone();
+            catalog.active = Some(profile.workspace.key);
+            catalog.workspaces.push(profile.workspace.clone());
+            db.publish(&before, &catalog, Some(profile))?;
+        }
+
+        assert!(db.load_command_origins(a.workspace.key)?.is_empty());
+        db.set_command_origin(
+            a.workspace.key,
+            "backend",
+            "job.ai-check",
+            Some(crate::repo_ops::CommandOrigin::Ai),
+        )?;
+        db.set_command_origin(
+            a.workspace.key,
+            "",
+            "job.build",
+            Some(crate::repo_ops::CommandOrigin::Manual),
+        )?;
+        let loaded = db.load_command_origins(a.workspace.key)?;
+        assert_eq!(
+            loaded
+                .get("backend")
+                .and_then(|m| m.get("job.ai-check"))
+                .copied(),
+            Some(crate::repo_ops::CommandOrigin::Ai)
+        );
+        assert_eq!(
+            loaded.get("").and_then(|m| m.get("job.build")).copied(),
+            Some(crate::repo_ops::CommandOrigin::Manual)
+        );
+        assert!(db.load_command_origins(b.workspace.key)?.is_empty());
+        assert!(
+            db.scoped(a.workspace.clone())
+                .set_command_origin(
+                    b.workspace.key,
+                    "backend",
+                    "job.x",
+                    Some(crate::repo_ops::CommandOrigin::Ai),
+                )
+                .is_err()
+        );
+        assert!(
+            db.set_command_origin(
+                a.workspace.key,
+                "backend",
+                "job.bad",
+                Some(crate::repo_ops::CommandOrigin::Auto),
+            )
+            .is_err()
+        );
+
+        db.set_command_origin(a.workspace.key, "backend", "job.ai-check", None)?;
+        let after = db.load_command_origins(a.workspace.key)?;
+        assert!(!after.contains_key("backend"));
+        assert!(after.contains_key(""));
+        Ok(())
+    }
+
     /// 离线目录与同路径被替换的目录均明确报错，绝不自动绑定同名目录。
     #[test]
     fn verify_workspace_detects_offline_and_replaced_directory() -> io::Result<()> {
@@ -1370,6 +1618,29 @@ mod tests {
             db.verify_workspace(&entry).err().map(|e| e.kind()),
             Some(io::ErrorKind::InvalidData)
         );
+        Ok(())
+    }
+
+    /// 验证全局外观字体配置读写往返与字号越界钳制。
+    #[test]
+    fn appearance_config_roundtrips_and_clamps_sizes() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = LocalRegistry::at(temp.path().join("native"));
+        assert_eq!(db.load_appearance()?, AppearanceConfig::default());
+
+        let raw = AppearanceConfig {
+            schema_version: 1,
+            ui_font_family: "  PingFang SC  ".into(),
+            ui_font_size: 40,
+            code_font_family: "  JetBrains Mono ".into(),
+            code_font_size: 4,
+        };
+        db.save_appearance(&raw)?;
+        let loaded = db.load_appearance()?;
+        assert_eq!(loaded.ui_font_family, "PingFang SC");
+        assert_eq!(loaded.ui_font_size, 18);
+        assert_eq!(loaded.code_font_family, "JetBrains Mono");
+        assert_eq!(loaded.code_font_size, 10);
         Ok(())
     }
 }
