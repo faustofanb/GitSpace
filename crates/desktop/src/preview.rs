@@ -585,7 +585,10 @@ impl WorkspacePreview {
             if self.active_view == PrimaryView::Git
                 && let Some(page) = &mut self.git
             {
-                page.reflow(window, cx);
+                let show_sign =
+                    git::diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style)
+                        .show_sign();
+                page.reflow(show_sign, window, cx);
             }
         }
         cx.notify();
@@ -1598,7 +1601,10 @@ impl Render for WorkspacePreview {
         if self.active_view == PrimaryView::Git
             && let Some(p) = &mut self.git
         {
-            p.reflow(window, cx);
+            let show_sign =
+                git::diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style)
+                    .show_sign();
+            p.reflow(show_sign, window, cx);
         }
         let body = if self.selection.is_some() {
             self.repositories(window, cx)

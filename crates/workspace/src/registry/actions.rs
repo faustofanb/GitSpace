@@ -4,7 +4,7 @@ use crate::LocalWorkspace;
 use gitspace_application::{
     Registry,
     history::{GitPreview, HistoryReader, preview_git_tips},
-    policy::Fingerprint,
+    policy::{Fingerprint, PolicyStore, Source},
     trees::TreePort,
 };
 use gitspace_domain::{
@@ -94,6 +94,28 @@ struct Receipt {
     target: Option<Oid>,
     started: SystemTime,
     state: String,
+}
+
+/// 快速索引暂存/取消暂存操作类型（绕过逐行差异指纹与全量历史重载）。
+#[derive(Clone, Debug)]
+pub enum QuickIndexOp {
+    /// 暂存单个工作区变更或未跟踪文件。
+    StageFile(Change),
+    /// 取消暂存单个索引条目。
+    UnstageFile(Change),
+    /// 暂存全部未暂存及未跟踪文件。
+    StageAll,
+    /// 取消暂存全部索引条目。
+    UnstageAll,
+}
+
+/// 快速索引操作完成后返回的最新工作区状态与提示文案。
+#[derive(Clone, Debug)]
+pub struct QuickIndexResult {
+    /// 最新 `git status` 快照。
+    pub status: gitspace_domain::history::Status,
+    /// 面向状态栏的简短结果文案。
+    pub message: String,
 }
 
 /// 单仓历史只显示真实后态，缺失不能推断为成功或失败。
@@ -568,12 +590,18 @@ impl LocalWorkspace {
         let outcome = if let Some(i) = &fresh.index {
             let restore = (old.intent.action == Unstage).then_some(plan.shown.oid.as_ref());
             self.publish_index(co, &i.change, i.partial.as_deref(), restore, || {
-                let mut now = self.history_tips(co, &fresh.tips, fresh.limit)?;
-                if now.status.operation.as_deref() != Some("索引被锁定") {
+                let inspected =
+                    gitspace_git::inspect_checkout(&root, co.git_dir == co.repo.common.path)?;
+                let mut status = gitspace_git::history::read_status(&root, &co.git_dir)?;
+                if status.operation.as_deref() != Some("索引被锁定") {
                     return Err(io::Error::other("索引锁已失效或有其他未结束操作"));
                 }
-                now.status.operation = None;
-                if now != *plan.shown
+                status.operation = None;
+                let mut now = (*plan.shown).clone();
+                now.status = status;
+                if inspected.head != plan.shown.head
+                    || inspected.oid.as_deref() != plan.shown.oid.as_ref().map(Oid::as_str)
+                    || now.status != plan.shown.status
                     || Fingerprint::of(&Stamp::capture(&root, &now)?)?
                         != Fingerprint::of(&plan.stamp)?
                 {
@@ -600,7 +628,18 @@ impl LocalWorkspace {
                 &fresh.order,
             )
         };
-        let h = self.history(co, None, 64)?;
+        let is_index_action = matches!(old.intent.action, Stage | Unstage | StageAll | UnstageAll);
+        let h = if is_index_action {
+            let inspected =
+                gitspace_git::inspect_checkout(&root, co.git_dir == co.repo.common.path)?;
+            let mut updated = (*plan.shown).clone();
+            updated.head = inspected.head;
+            updated.oid = inspected.oid.as_deref().and_then(Oid::parse);
+            updated.status = gitspace_git::history::read_status(&root, &co.git_dir)?;
+            updated
+        } else {
+            self.history(co, None, 64)?
+        };
         let after = Stamp::capture(&root, &h)?;
         let verified = outcome.is_ok()
             && (old.intent.action != SaveStash || after.index == plan.stamp.index)
@@ -744,6 +783,69 @@ fn verify_after(root: &Path, before: &History, h: &History, p: &GitPreview) -> i
 }
 
 impl LocalWorkspace {
+    /// 读取指定检出目录的最新工作区状态（仅执行轻量 `status`，不重载提交历史）。
+    pub fn read_checkout_status(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+    ) -> io::Result<gitspace_domain::history::Status> {
+        let root = self.checkout_root(co)?;
+        gitspace_git::history::read_status(&root, &co.git_dir)
+    }
+
+    /// 轻量快速路径执行整文件或全量暂存/取消暂存，仅核对权限/保护/锁并返回最新 `status`。
+    pub fn quick_index_action(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        has_head: bool,
+        op: QuickIndexOp,
+    ) -> io::Result<QuickIndexResult> {
+        if Some(co.repo.workspace) != self.catalog.active {
+            return Err(io::Error::other("当前区与仓库不符"));
+        }
+        let root = self.checkout_root(co)?;
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other("本区人工验收保护中"));
+        }
+        let entry = self.catalog.find(co.repo.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let primary_co = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == co.repo)
+            .ok_or_else(|| io::Error::other("所选仓尚未在本区登记"))?;
+        let primary_name = primary_co
+            .relative_path
+            .to_str()
+            .ok_or_else(|| io::Error::other("仓名无法表示"))?;
+        let (action, change_ref, message) = match &op {
+            QuickIndexOp::StageFile(c) => {
+                (Stage, Some(c), format!("已暂存 {}", c.path.display()))
+            }
+            QuickIndexOp::UnstageFile(c) => {
+                (Unstage, Some(c), format!("已取消暂存 {}", c.path.display()))
+            }
+            QuickIndexOp::StageAll => (StageAll, None, "已全部暂存".to_owned()),
+            QuickIndexOp::UnstageAll => (UnstageAll, None, "已全部取消暂存".to_owned()),
+        };
+        let active_policy = self.registry.inputs(co.repo.workspace, Source::Active)?.active;
+        active_policy
+            .allows_git_action(primary_name, action)
+            .map_err(io::Error::other)?;
+        let journal = self.journal(&primary_co)?;
+        if journal
+            .steps
+            .iter()
+            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+        {
+            return Err(io::Error::other(
+                "当前或目标分支存在进行中任务或绑定，请核对后再操作",
+            ));
+        }
+        let _repo = self.repo_lock(co)?;
+        let status = actions::quick_index(&root, &co.git_dir, has_head, action, change_ref)?;
+        Ok(QuickIndexResult { status, message })
+    }
+
     /// 读取独立主仓中某个未合并文件的当前工作区文本（用于手工冲突编辑）。
     pub fn read_conflict_file(
         &self,

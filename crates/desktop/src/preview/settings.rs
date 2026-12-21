@@ -1782,6 +1782,7 @@ impl WorkspacePreview {
         let full = self.ui_state.git_full.unwrap_or(false);
         let tree_mode = self.ui_state.git_file_tree;
         let syntax_on = self.ui_state.git_syntax_highlight;
+        let marker = super::git::diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style);
         let show_author = self.ui_state.git_show_author;
         let show_date = self.ui_state.git_show_date;
         let show_sha = self.ui_state.git_show_sha;
@@ -1853,6 +1854,32 @@ impl WorkspacePreview {
                                 cx.notify();
                             })),
                     ),
+                false,
+                cx,
+            ))
+            .child(card_row(
+                "修改行标记方式",
+                "选择使用行背景色、+- 符号或两者同时标示增删行。",
+                {
+                    use super::git::diff::DiffMarkerStyle;
+                    let mut seg = shell::segmented_wrap(cx);
+                    for (id, opt) in [
+                        ("set-diff-marker-both", DiffMarkerStyle::Both),
+                        ("set-diff-marker-color", DiffMarkerStyle::ColorOnly),
+                        ("set-diff-marker-sign", DiffMarkerStyle::SignOnly),
+                    ] {
+                        seg = seg.child(
+                            shell::segmented_item(id, marker == opt, cx)
+                                .child(opt.label())
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.ui_state.git_diff_marker_style = opt.as_key().into();
+                                    v.persist_ui_state(cx);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    seg
+                },
                 false,
                 cx,
             ))

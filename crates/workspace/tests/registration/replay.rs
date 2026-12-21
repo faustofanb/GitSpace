@@ -553,3 +553,72 @@ fn single_repository_receipts_and_replay() -> io::Result<()> {
     assert!(reopened.action_records(co)?.iter().any(|r| r.pending));
     Ok(())
 }
+
+/// 快速暂存与取消暂存路径覆盖单文件、全量及人工验收保护拒绝。
+#[test]
+fn quick_index_stages_unstages_and_respects_manual_protection() -> io::Result<()> {
+    use gitspace_workspace::QuickIndexOp;
+    let temp = isolated_directory()?;
+    let base = temp.path().canonicalize()?;
+    let db = LocalRegistry::at(base.join("d"));
+    let profile = register(&db, &base, "one", &["alpha"])?;
+    let co = &profile.repositories[0];
+    let root = profile.workspace.root.path.join("alpha");
+    let port = LocalWorkspace::new(db.clone(), db.load()?);
+
+    // 创建一个修改和一个未跟踪文件
+    fs::write(root.join(FILE), "edited\n")?;
+    fs::write(root.join("extra.txt"), "new\n")?;
+    let h = port.history(co, None, 16)?;
+    let has_head = h.oid.is_some();
+    let edited = h
+        .status
+        .changes
+        .iter()
+        .find(|c| c.path == Path::new(FILE) && c.side == Side::Working)
+        .cloned()
+        .ok_or_else(missing)?;
+
+    // 单文件暂存
+    let res = port.quick_index_action(co, has_head, QuickIndexOp::StageFile(edited))?;
+    assert!(res
+        .status
+        .changes
+        .iter()
+        .any(|c| c.path == Path::new(FILE) && c.side == Side::Index));
+    assert!(res
+        .status
+        .changes
+        .iter()
+        .any(|c| c.path == Path::new("extra.txt") && c.side == Side::New));
+
+    // 单文件取消暂存
+    let staged = res
+        .status
+        .changes
+        .iter()
+        .find(|c| c.path == Path::new(FILE) && c.side == Side::Index)
+        .cloned()
+        .ok_or_else(missing)?;
+    let res = port.quick_index_action(co, has_head, QuickIndexOp::UnstageFile(staged))?;
+    assert!(!res.status.changes.iter().any(|c| c.side == Side::Index));
+
+    // 全部暂存
+    let res = port.quick_index_action(co, has_head, QuickIndexOp::StageAll)?;
+    assert!(res
+        .status
+        .changes
+        .iter()
+        .all(|c| c.side == Side::Index));
+    assert_eq!(res.status.changes.len(), 2);
+
+    // 全部取消暂存
+    let res = port.quick_index_action(co, has_head, QuickIndexOp::UnstageAll)?;
+    assert!(!res.status.changes.iter().any(|c| c.side == Side::Index));
+    assert_eq!(res.status.changes.len(), 2);
+
+    // 人工验收保护中必须拒绝快速暂存
+    db.protect_acceptance(co.repo.workspace, false)?;
+    assert!(port.quick_index_action(co, has_head, QuickIndexOp::StageAll).is_err());
+    Ok(())
+}

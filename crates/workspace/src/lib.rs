@@ -20,7 +20,8 @@ pub use cicd::{
     EnvServerCredentials, EnvServerPreview, ParsedBashScript, ReleaseCheckoutStrategy,
     RemoteOpKind, RemoteOpsTemplates, RemoteStagingGuard, RepoLockEntry, SecretScrubber,
     ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage, ToolchainStatus, UploadItem,
-    build_effective_toolchain_env, check_conf_0600, compare_target_with_deployed,
+    build_effective_toolchain_env, build_effective_toolchain_env_for_dir, check_conf_0600,
+    compare_target_with_deployed,
     create_bash_script_from_template, deploy_remote_target, detect_toolchains,
     discover_bash_deploy_scripts, execute_cicd_run, execute_cicd_run_with_context,
     execute_external_bash_script, execute_remote_op, extract_cicd_config_from_deploy_dir,
@@ -52,15 +53,18 @@ pub use gitspace_git::cicd::{
 pub use gitspace_git::history::RepoFilePreview;
 pub use history::CheckoutOption;
 pub use presets::{GeneratedPreset, PresetProfile, generate_workspace_preset};
-pub use registry::actions::{ActionPlan, ActionRecord};
+pub use registry::actions::{ActionPlan, ActionRecord, QuickIndexOp, QuickIndexResult};
 pub use registry::documents::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
 pub use registry::mcp;
 pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
-pub use registry::{DocSettingsDraft, LocalRegistry, WindowTabs, WorkspaceUiState};
+pub use registry::{
+    DocSettingsDraft, GitLineAnnotation, LocalRegistry, WindowTabs, WorkspaceUiState,
+};
 pub use repo_ops::{
-    RepoCommand, RepoCommandOutput, assemble_repo_commands, normalize_repo_command_spec,
-    parse_diagnostic_locations, run_repo_command_blocking, upsert_repo_command_policy,
+    LiveLogBuffer, RepoCommand, RepoCommandOutput, assemble_repo_commands,
+    normalize_repo_command_spec, parse_diagnostic_locations, run_repo_command_blocking,
+    run_repo_command_streaming, run_shell_command_streaming, upsert_repo_command_policy,
 };
 use serde::Deserialize;
 use std::{

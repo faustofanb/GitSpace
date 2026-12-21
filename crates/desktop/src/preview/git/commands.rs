@@ -389,13 +389,13 @@ impl WorkspacePreview {
         })
     }
 
-    /// 选中变更行并在单次后台任务内重新读取双侧差异与索引证据后生成暂存/取消暂存预览。
+    /// 通过轻量快速路径执行单文件暂存/取消暂存，并原地刷新工作区状态。
     pub(super) fn stage_file_row(&mut self, row: usize, w: &mut Window, cx: &mut Context<Self>) {
-        use gitspace_domain::review::Selection;
+        use gitspace_workspace::QuickIndexOp;
         if self.busy() {
             return;
         }
-        let Some(p) = &mut self.git else { return };
+        let Some(p) = &self.git else { return };
         if p.mode != GitMode::Changes {
             return;
         }
@@ -405,40 +405,67 @@ impl WorkspacePreview {
         if !matches!(change.side, Side::Working | Side::New | Side::Index) {
             return;
         }
-        p.detail.row = Some(row);
-        let h = p.snapshot.clone();
-        let q = p.query.clone();
+        let checkout = p.query.checkout.clone();
+        let has_head = p.snapshot.oid.is_some();
+        let is_unstage = change.side == Side::Index;
+        let affected_path = change.path.clone();
+        let op = if is_unstage {
+            QuickIndexOp::UnstageFile(change)
+        } else {
+            QuickIndexOp::StageFile(change)
+        };
         let catalog = self.session.catalog.clone();
-        let verb = if change.side == Side::Index {
+        let verb = if is_unstage {
             "正在取消暂存"
         } else {
             "正在暂存"
         };
         self.run(verb, None, w, cx, move |db| {
-            let reader = LocalWorkspace::new(db, catalog);
-            let patch = Patch::read_pair(&reader, &h, &change, ConflictView::default());
-            let Some(evidence) = patch.evidence else {
-                let reason = if patch.note.is_empty() {
-                    "未能读取当前文件变更证据，请刷新后重试。".to_owned()
-                } else {
-                    patch.note
-                };
-                return Err(io::Error::other(reason));
-            };
-            let plan = reader.prepare_index(
-                h,
-                q.tips(),
-                q.limit,
-                &change,
-                Selection::File,
-                evidence,
-            )?;
-            if plan.preview().reasons.is_empty() {
-                let res = reader.execute_action(&plan).map_err(|e| e.to_string());
-                Ok(Response::Executed(res).outcome())
-            } else {
-                Ok(Response::Impact(Box::new(plan)).outcome())
+            let res = LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
+            Ok(Response::StatusRefreshed {
+                checkout,
+                status: res.status,
+                message: res.message,
+                affected_path: Some(affected_path),
+                was_staged: Some(!is_unstage),
             }
+            .outcome())
+        })
+    }
+
+    /// 通过轻量快速路径执行全部暂存或全部取消暂存，并原地刷新工作区状态。
+    pub(super) fn stage_all_changes(&mut self, stage: bool, w: &mut Window, cx: &mut Context<Self>) {
+        use gitspace_workspace::QuickIndexOp;
+        if self.busy() {
+            return;
+        }
+        let Some(p) = &self.git else { return };
+        if p.mode != GitMode::Changes {
+            return;
+        }
+        let checkout = p.query.checkout.clone();
+        let has_head = p.snapshot.oid.is_some();
+        let op = if stage {
+            QuickIndexOp::StageAll
+        } else {
+            QuickIndexOp::UnstageAll
+        };
+        let catalog = self.session.catalog.clone();
+        let verb = if stage {
+            "正在全部暂存"
+        } else {
+            "正在全部取消暂存"
+        };
+        self.run(verb, None, w, cx, move |db| {
+            let res = LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
+            Ok(Response::StatusRefreshed {
+                checkout,
+                status: res.status,
+                message: res.message,
+                affected_path: None,
+                was_staged: Some(stage),
+            }
+            .outcome())
         })
     }
 
@@ -655,8 +682,9 @@ impl WorkspacePreview {
                         })),
                 );
             }
-            if let Some((req_id, _, req_repo, _)) =
-                self.find_linked_requirement(&p.snapshot.checkout, &p.snapshot.head)
+            if p.mode != GitMode::Changes
+                && let Some((req_id, _, req_repo, _)) =
+                    self.find_linked_requirement(&p.snapshot.checkout, &p.snapshot.head)
             {
                 bar = bar.child(
                     Button::new("git-linked-req")

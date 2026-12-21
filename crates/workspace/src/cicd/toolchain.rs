@@ -25,13 +25,16 @@ const ALLOWED_SHELL_VARS: &[&str] = &[
     "JAVA_HOME",
     "MAVEN_HOME",
     "M2_HOME",
+    "MAVEN_OPTS",
     "GRADLE_HOME",
+    "NODE_HOME",
     "GOROOT",
     "GOPATH",
     "CARGO_HOME",
     "RUSTUP_HOME",
     "PNPM_HOME",
     "NVM_DIR",
+    "SDKMAN_DIR",
     "MISE_DATA_DIR",
     "MISE_CONFIG_DIR",
 ];
@@ -97,9 +100,82 @@ fn probe_login_shell_env() -> &'static BTreeMap<String, String> {
     CACHE.get_or_init(capture_login_shell_env)
 }
 
-/// 执行登录 Shell 探测并解析 `__GITSPACE_ENV__\0` 之后的 NUL 分隔环境变量。
-fn capture_login_shell_env() -> BTreeMap<String, String> {
+/// 解析登录 Shell 输出中最后一个 `__GITSPACE_ENV__\0` 标记后的白名单环境变量。
+pub(super) fn parse_shell_env_output(raw: &[u8]) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
+    let marker = b"__GITSPACE_ENV__\0";
+    let Some(pos) = raw.windows(marker.len()).rposition(|w| w == marker) else {
+        return result;
+    };
+    for chunk in raw[pos + marker.len()..].split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(chunk);
+        if let Some((k, v)) = entry.split_once('=')
+            && ALLOWED_SHELL_VARS.contains(&k)
+            && !v.is_empty()
+        {
+            result.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    result
+}
+
+/// 按给定参数探测 Shell 环境变量（有界 512 KiB、3 秒超时）。
+fn probe_shell_args(shell: &str, args: &[&str]) -> BTreeMap<String, String> {
+    let Ok(mut child) = Command::new(shell)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return BTreeMap::new();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return BTreeMap::new();
+    };
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let buf_t = Arc::clone(&buf);
+    let reader = std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        let _ = stdout.take(512 * 1024).read_to_end(&mut raw);
+        if let Ok(mut g) = buf_t.lock() {
+            *g = raw;
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut ok = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                ok = st.success();
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let _ = reader.join();
+    if !ok {
+        return BTreeMap::new();
+    }
+    let raw = buf.lock().map(|g| g.clone()).unwrap_or_default();
+    parse_shell_env_output(&raw)
+}
+
+/// 执行登录 Shell 探测并解析 `__GITSPACE_ENV__\0` 之后的 NUL 分隔环境变量。
+/// 优先使用交互式登录 Shell（`-l -i -c`）以读取 `~/.zshrc` / `~/.bashrc`，失败时回退 `-l -c`。
+fn capture_login_shell_env() -> BTreeMap<String, String> {
     let mut candidates = Vec::new();
     if let Ok(sh) = std::env::var("SHELL")
         && !sh.trim().is_empty()
@@ -111,74 +187,19 @@ fn capture_login_shell_env() -> BTreeMap<String, String> {
             candidates.push(fallback.into());
         }
     }
+    const SCRIPT: &str = "printf '__GITSPACE_ENV__\\0'; env -0";
     for shell in candidates {
-        let Ok(mut child) = Command::new(&shell)
-            .args(["-l", "-c", "printf '__GITSPACE_ENV__\\0'; env -0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            continue;
-        };
-        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let buf_t = Arc::clone(&buf);
-        let reader = std::thread::spawn(move || {
-            let mut raw = Vec::new();
-            let _ = stdout.take(512 * 1024).read_to_end(&mut raw);
-            if let Ok(mut g) = buf_t.lock() {
-                *g = raw;
+        for args in [
+            &["-l", "-i", "-c", SCRIPT][..],
+            &["-l", "-c", SCRIPT][..],
+        ] {
+            let env = probe_shell_args(&shell, args);
+            if env.contains_key("PATH") {
+                return env;
             }
-        });
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut ok = false;
-        loop {
-            match child.try_wait() {
-                Ok(Some(st)) => {
-                    ok = st.success();
-                    break;
-                }
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-        }
-        let _ = reader.join();
-        if !ok {
-            continue;
-        }
-        let raw = buf.lock().map(|g| g.clone()).unwrap_or_default();
-        let marker = b"__GITSPACE_ENV__\0";
-        let Some(pos) = raw.windows(marker.len()).position(|w| w == marker) else {
-            continue;
-        };
-        for chunk in raw[pos + marker.len()..].split(|&b| b == 0) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let entry = String::from_utf8_lossy(chunk);
-            if let Some((k, v)) = entry.split_once('=')
-                && ALLOWED_SHELL_VARS.contains(&k)
-                && !v.is_empty()
-            {
-                result.insert(k.to_owned(), v.to_owned());
-            }
-        }
-        if result.contains_key("PATH") {
-            break;
         }
     }
-    result
+    BTreeMap::new()
 }
 
 /// 按顺序向去重目录列表追加非空路径。
@@ -192,10 +213,80 @@ fn push_unique_dir(dirs: &mut Vec<String>, seen: &mut BTreeSet<String>, raw: &st
     }
 }
 
-/// 构造生效的 `(PATH, 合并后白名单环境变量表)`。
+/// 按目录调用 `mise env --json` 抓取白名单工具链变量（有界 256 KiB、2 秒超时）。
+fn probe_mise_env_for_dir(mise_bin: &str, cwd: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(mut child) = Command::new(mise_bin)
+        .args(["env", "--json"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return out;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return out;
+    };
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let buf_t = Arc::clone(&buf);
+    let reader = std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        let _ = stdout.take(256 * 1024).read_to_end(&mut raw);
+        if let Ok(mut g) = buf_t.lock() {
+            *g = raw;
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut ok = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                ok = st.success();
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let _ = reader.join();
+    if !ok {
+        return out;
+    }
+    let raw = buf.lock().map(|g| g.clone()).unwrap_or_default();
+    if let Ok(parsed) = serde_json::from_slice::<BTreeMap<String, String>>(&raw) {
+        for (k, v) in parsed {
+            if ALLOWED_SHELL_VARS.contains(&k.as_str()) && !v.is_empty() {
+                out.insert(k, v);
+            }
+        }
+    }
+    out
+}
+
+/// 构造生效的 `(PATH, 合并后白名单环境变量表)`（无目录上下文时使用全局环境）。
 pub fn build_effective_toolchain_env(
     cfg: &CicdToolchainConfig,
     extra_tool_bins: &[PathBuf],
+) -> (String, BTreeMap<String, String>) {
+    build_effective_toolchain_env_for_dir(cfg, extra_tool_bins, None)
+}
+
+/// 按可选目标目录构造生效的 `(PATH, 合并后白名单环境变量表)`。
+/// 启用 `mise` 且目录存在时会叠加 `mise env --json`，并过滤已失效的旧版 `*_HOME` 路径。
+pub fn build_effective_toolchain_env_for_dir(
+    cfg: &CicdToolchainConfig,
+    extra_tool_bins: &[PathBuf],
+    cwd: Option<&Path>,
 ) -> (String, BTreeMap<String, String>) {
     let mut dirs = Vec::new();
     let mut seen = BTreeSet::new();
@@ -231,19 +322,62 @@ pub fn build_effective_toolchain_env(
         }
     }
 
-    // 4. 登录 Shell 继承的 PATH 与白名单工具变量
+    // 4. 登录 Shell 继承的 PATH 与白名单工具变量（忽略磁盘上已不存在的旧版 *_HOME）
+    let mut shell_dirs = Vec::new();
+    let mut shell_seen = BTreeSet::new();
     let mut env_map = BTreeMap::new();
     if cfg.inherit_login_shell_env {
         let shell_env = probe_login_shell_env();
         for (k, v) in shell_env {
             if k == "PATH" {
                 for seg in v.split(':') {
-                    push_unique_dir(&mut dirs, &mut seen, seg);
+                    push_unique_dir(&mut shell_dirs, &mut shell_seen, seg);
                 }
             } else {
+                let must_exist = matches!(
+                    k.as_str(),
+                    "JAVA_HOME" | "MAVEN_HOME" | "M2_HOME" | "GRADLE_HOME" | "GOROOT" | "NODE_HOME"
+                );
+                if must_exist && !Path::new(&v).exists() {
+                    continue;
+                }
                 env_map.insert(k.clone(), v.clone());
             }
         }
+    }
+
+    // 4.5. 目录级 `mise env --json`（优先于全局登录 Shell PATH 与 *_HOME）
+    if cfg.use_mise
+        && let Some(dir) = cwd.filter(|d| d.is_dir())
+    {
+        let mut probe_dirs = dirs.clone();
+        let mut probe_seen = seen.clone();
+        for seg in &shell_dirs {
+            push_unique_dir(&mut probe_dirs, &mut probe_seen, seg);
+        }
+        for sys_dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            if Path::new(sys_dir).is_dir() {
+                push_unique_dir(&mut probe_dirs, &mut probe_seen, sys_dir);
+            }
+        }
+        let mise_bin = resolve_executable_in_path("mise", &probe_dirs.join(":"));
+        if Path::new(&mise_bin).is_file() {
+            let mise_env = probe_mise_env_for_dir(&mise_bin, dir);
+            if let Some(mpath) = mise_env.get("PATH") {
+                for seg in mpath.split(':') {
+                    push_unique_dir(&mut dirs, &mut seen, seg);
+                }
+            }
+            for (k, v) in mise_env {
+                if k != "PATH" {
+                    env_map.insert(k, v);
+                }
+            }
+        }
+    }
+
+    for seg in shell_dirs {
+        push_unique_dir(&mut dirs, &mut seen, &seg);
     }
 
     // 5. 常见本机工具安装目录兜底
