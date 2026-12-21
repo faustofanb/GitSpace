@@ -273,7 +273,14 @@ impl WorkspacePreview {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(shell::title("工作区级常驻 MCP"))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(cx.theme().foreground)
+                                    .child("工作区级常驻 MCP"),
+                            )
                             .child(shell::badge(
                                 format!("常驻工作区模式 · {tool_count} 个工具"),
                                 shell::Tone::Primary,
@@ -291,6 +298,7 @@ impl WorkspacePreview {
                 Button::new("copy-ws-mcp")
                     .small()
                     .outline()
+                    .flex_shrink_0()
                     .icon(shell::icon("copy").size(px(12.)))
                     .label("复制常驻配置")
                     .tooltip("复制 --mcp-workspace 模式配置 JSON（无需临时令牌）")
@@ -312,6 +320,7 @@ impl WorkspacePreview {
                 Button::new("sync-ws-mcp")
                     .small()
                     .primary()
+                    .flex_shrink_0()
                     .icon(shell::icon("terminal").size(px(12.)))
                     .label("一键接入客户端")
                     .tooltip("将 --mcp-workspace 常驻配置写入本机 Antigravity / Claude Code / Codex")
@@ -917,22 +926,17 @@ impl WorkspacePreview {
                 cx,
             ))
             .child(
-                h_flex()
+                Button::new("mcp-copy-ws")
+                    .small()
+                    .outline()
                     .w_full()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .child(
-                        Button::new("mcp-copy-ws")
-                            .small()
-                            .outline()
-                            .icon(shell::icon("copy").size(px(12.)))
-                            .label("复制工作区 ID")
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(ws_copy.clone()));
-                                v.receipt = Some("已复制工作区 ID".into());
-                                cx.notify();
-                            })),
-                    ),
+                    .icon(shell::icon("copy").size(px(12.)))
+                    .label("复制工作区 ID")
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(ws_copy.clone()));
+                        v.receipt = Some("已复制工作区 ID".into());
+                        cx.notify();
+                    })),
             )
             .child(
                 Button::new("mcp-open-settings")

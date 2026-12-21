@@ -23,6 +23,7 @@ fn glyph(a: GitAction) -> &'static str {
         ResetSoft | ResetMixed | ResetHard => "rotate-ccw",
         Revert => "undo-2",
         Pick => "cherry",
+        DropCommit => "trash",
         CreateTag => "tag",
         ApplyStash | PopStash => "archive-restore",
         SaveStash => "archive",
@@ -143,12 +144,13 @@ pub(super) fn object_menu(
                 actions.push(AmendCommit);
             }
             actions.extend([
-                NewBranch, CreateTag, Merge, Pick, Revert, Rebase, ResetSoft, ResetMixed, ResetHard,
+                NewBranch, CreateTag, Merge, Pick, Revert, Rebase, DropCommit, ResetSoft,
+                ResetMixed, ResetHard,
             ]);
         }
     }
     for (i, a) in actions.into_iter().enumerate() {
-        if i == 0 || a == ResetSoft {
+        if i == 0 || a == DropCommit {
             menu = menu.separator();
         }
         let param = match a {
@@ -819,7 +821,15 @@ impl WorkspacePreview {
                         ),
                         (
                             "提交与历史",
-                            &[AmendCommit, Pick, Revert, ResetSoft, ResetMixed, ResetHard][..],
+                            &[
+                                AmendCommit,
+                                Pick,
+                                Revert,
+                                DropCommit,
+                                ResetSoft,
+                                ResetMixed,
+                                ResetHard,
+                            ][..],
                         ),
                         ("储藏", &[SaveStash, ApplyStash, PopStash, DropStash][..]),
                         ("标签", &[CreateTag, DeleteTag][..]),

@@ -140,7 +140,7 @@ pub fn preview_git_tips(
     {
         reasons.push("当前项目或仓库策略不允许该操作".into());
     }
-    if matches!(intent.action, Rebase | AmendCommit)
+    if matches!(intent.action, Rebase | AmendCommit | DropCommit)
         && !row.proposed.allowed.contains(&Operation::Reorder)
     {
         reasons.push("改写未推送本地历史超出当前执行权限".into());

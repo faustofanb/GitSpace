@@ -173,14 +173,7 @@ fn transmit(
         {
             return Err(denied());
         }
-        let mut merge_cmd = checked_command_with_path(root, true, true, extra_path)?;
-        return perform(merge_cmd.args([
-            "merge",
-            "--ff-only",
-            "--no-overwrite-ignore",
-            "--no-edit",
-            oid.as_str(),
-        ]));
+        return merge_fetched_oid(root, oid.as_str(), extra_path);
     }
     let oid = h.oid.as_ref().ok_or_else(denied)?.as_str();
     let target = format!("refs/heads/{branch}");
@@ -208,6 +201,17 @@ fn transmit(
     }
     Ok(())
 }
+
+/// 将已获取的远端提交合入当前分支（可快进时自动快进，分叉时生成合并提交，冲突则中止保留现场）。
+pub(crate) fn merge_fetched_oid(
+    root: &Path,
+    oid: &str,
+    extra_path: Option<&str>,
+) -> io::Result<()> {
+    let mut merge_cmd = checked_command_with_path(root, true, true, extra_path)?;
+    perform(merge_cmd.args(["merge", "--no-overwrite-ignore", "--no-edit", oid]))
+}
+
 /// 只接受完整排列，禁止通过指令、消息或省略变相执行脚本和删除提交。
 pub fn permutation(input: &str, ids: &[Oid]) -> io::Result<Vec<Oid>> {
     if !(2..=32).contains(&ids.len()) {
@@ -446,10 +450,19 @@ pub fn execute_with_options(
     }
     let name = i.parameter.as_str();
     let selected = || i.commit.as_ref().map(Oid::as_str).ok_or_else(denied);
-    let enable_hooks = matches!(i.action, Merge | Pick | Revert | Rebase);
+    let enable_hooks = matches!(i.action, Merge | Pick | Revert | Rebase | DropCommit);
     let allow_global = matches!(
         i.action,
-        Merge | Pick | Revert | Rebase | CommitIndex | AmendCommit | Fetch | Pull | Push
+        Merge
+            | Pick
+            | Revert
+            | Rebase
+            | DropCommit
+            | CommitIndex
+            | AmendCommit
+            | Fetch
+            | Pull
+            | Push
     );
     let mut cmd = checked_command_with_path(root, enable_hooks, allow_global, extra_path)?;
     let args = match i.action {
@@ -519,6 +532,27 @@ pub fn execute_with_options(
         ResetMixed => vec!["reset", "--mixed", selected()?],
         ResetHard => vec!["reset", "--hard", selected()?],
         Pick => vec!["cherry-pick", "--no-edit", selected()?],
+        DropCommit => {
+            let target_str = selected()?;
+            let commit = h
+                .commits
+                .iter()
+                .find(|c| c.oid.as_str() == target_str)
+                .ok_or_else(denied)?;
+            let [parent] = commit.parents.as_slice() else {
+                return Err(denied());
+            };
+            vec![
+                "rebase",
+                "--no-autosquash",
+                "--no-autostash",
+                "--no-update-refs",
+                "--no-rebase-merges",
+                "--onto",
+                parent.as_str(),
+                target_str,
+            ]
+        }
         Revert => vec!["revert", "--no-edit", selected()?],
         SaveStash => vec!["stash", "push", "--keep-index"],
         ApplyStash => vec!["stash", "apply", name],
@@ -1000,6 +1034,172 @@ mod tests {
             assert!(st.changes.is_empty());
             assert!(!base.join("dir/u1.txt").exists());
             assert!(!base.join("dir/u2.txt").exists());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn pull_merges_diverged_branches_cleanly() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-diverged-pull-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<String> {
+                let out = Command::new("git")
+                    .current_dir(&base)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            run_git(&["init", "-b", "main"])?;
+            std::fs::write(base.join("base.txt"), "base\n")?;
+            run_git(&["add", "base.txt"])?;
+            run_git(&["commit", "-m", "base"])?;
+            let c_base = run_git(&["rev-parse", "HEAD"])?;
+
+            // 模拟远端提交
+            run_git(&["checkout", "-b", "remote-side"])?;
+            std::fs::write(base.join("remote.txt"), "remote\n")?;
+            run_git(&["add", "remote.txt"])?;
+            run_git(&["commit", "-m", "remote commit"])?;
+            let c_remote = run_git(&["rev-parse", "HEAD"])?;
+
+            // 模拟本地分叉提交
+            run_git(&["checkout", "main"])?;
+            std::fs::write(base.join("local.txt"), "local\n")?;
+            run_git(&["add", "local.txt"])?;
+            run_git(&["commit", "-m", "local commit"])?;
+            let c_local = run_git(&["rev-parse", "HEAD"])?;
+
+            // 通过生产合并路径合入已拉取的分叉提交
+            let canon = base.canonicalize()?;
+            merge_fetched_oid(&canon, &c_remote, None)?;
+            let merged = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad oid"))?;
+            let o_base = Oid::parse(&c_base).ok_or_else(|| io::Error::other("bad base"))?;
+            let o_remote = Oid::parse(&c_remote).ok_or_else(|| io::Error::other("bad remote"))?;
+            let o_local = Oid::parse(&c_local).ok_or_else(|| io::Error::other("bad local"))?;
+            assert!(super::super::history::ancestor(&canon, &o_base, &merged)?);
+            assert!(super::super::history::ancestor(&canon, &o_remote, &merged)?);
+            assert!(super::super::history::ancestor(&canon, &o_local, &merged)?);
+            assert!(canon.join("remote.txt").exists());
+            assert!(canon.join("local.txt").exists());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn drop_commit_removes_middle_and_head_commit() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-drop-commit-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<String> {
+                let out = Command::new("git")
+                    .current_dir(&base)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            run_git(&["init", "-b", "main"])?;
+            std::fs::write(base.join("c1.txt"), "1\n")?;
+            run_git(&["add", "c1.txt"])?;
+            run_git(&["commit", "-m", "c1"])?;
+            let c1 = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad c1"))?;
+
+            std::fs::write(base.join("c2.txt"), "2\n")?;
+            run_git(&["add", "c2.txt"])?;
+            run_git(&["commit", "-m", "c2"])?;
+            let c2 = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad c2"))?;
+
+            std::fs::write(base.join("c3.txt"), "3\n")?;
+            run_git(&["add", "c3.txt"])?;
+            run_git(&["commit", "-m", "c3"])?;
+
+            let canon = base.canonicalize()?;
+            let co = gitspace_domain::CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: gitspace_domain::WorkspaceKey::fresh(),
+                    common: gitspace_domain::DirectoryIdentity {
+                        path: canon.join(".git"),
+                        inode: 0,
+                        created: None,
+                    },
+                },
+                git_dir: canon.join(".git"),
+                relative_path: PathBuf::from("."),
+            };
+
+            // 1. 删除中间提交 c2，保留 c3 的改动
+            let h1 = super::super::history::read(&canon, &co, None, 10)?;
+            execute_with_options(
+                &canon,
+                &h1,
+                &Intent {
+                    action: GitAction::DropCommit,
+                    parameter: String::new(),
+                    commit: Some(c2.clone()),
+                },
+                None,
+                &[],
+                None,
+                false,
+            )?;
+            assert!(canon.join("c1.txt").exists());
+            assert!(!canon.join("c2.txt").exists());
+            assert!(canon.join("c3.txt").exists());
+
+            // 2. 删除当前 HEAD（重放后的 c3），回退至 c1
+            let h2 = super::super::history::read(&canon, &co, None, 10)?;
+            let new_head = h2.oid.clone().ok_or_else(|| io::Error::other("no head"))?;
+            execute_with_options(
+                &canon,
+                &h2,
+                &Intent {
+                    action: GitAction::DropCommit,
+                    parameter: String::new(),
+                    commit: Some(new_head),
+                },
+                None,
+                &[],
+                None,
+                false,
+            )?;
+            let h3 = super::super::history::read(&canon, &co, None, 10)?;
+            assert_eq!(h3.oid, Some(c1));
+            assert!(!canon.join("c3.txt").exists());
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&base);
