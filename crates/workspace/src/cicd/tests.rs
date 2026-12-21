@@ -1,0 +1,1866 @@
+//! 本地 CI/CD 引擎与 Git 原语的隔离集成单元测试。
+//! 全部使用 `tempfile` 临时仓库与本地 stub 脚本运行，无网络访问，不使用 `.unwrap()` / `.expect()`。
+
+use super::*;
+use gitspace_git::cicd::{
+    CommitDeployStatus, ReleaseBranchOutcome, ReleaseCheckoutMode,
+    assemble_selective_release_branch, compare_branch_with_deployed, delete_local_branch,
+    fetch_remote_branch, list_recent_commits, resolve_commit_oid, sync_reusable_deploy_dir,
+};
+use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
+
+/// 在临时仓库中执行一次确定性 Git 命令（固定作者、关闭钩子与签名）。
+fn run_git(dir: &Path, args: &[&str]) -> io::Result<String> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!(
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// 在目录中写入一个文件并提交，返回完整 commit OID。
+fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str) -> io::Result<String> {
+    let path = dir.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, content)?;
+    run_git(dir, &["add", "--", rel])?;
+    run_git(dir, &["commit", "-m", msg])?;
+    resolve_commit_oid(dir, "HEAD")
+}
+
+/// 创建包含 `main` 分支的本地 bare 远端与克隆工作仓。
+fn setup_bare_and_clone(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let bare = root.join("origin.git");
+    fs::create_dir_all(&bare)?;
+    run_git(&bare, &["init", "--bare", "-b", "main"])?;
+    let work = root.join("repo");
+    run_git(root, &["clone", &bare.display().to_string(), "repo"])?;
+    run_git(&work, &["checkout", "-B", "main"])?;
+    Ok((bare, work))
+}
+
+/// 写一个可执行 shell 脚本。
+fn write_exec_script(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// 构造测试用最小 `CicdRunContext`。
+fn test_ctx(root: &Path) -> CicdRunContext {
+    CicdRunContext {
+        lock_path: root.join("cicd.lock"),
+        tmp_root: root.join("cicd-tmp"),
+        log_root: root.join("cicd-logs"),
+        artifact_root: root.join("cicd-artifacts"),
+        cache_root: root.join("cicd-cache"),
+        keep_logs: 30,
+        keep_runs: 5,
+        manual_protected: false,
+        cd_tools: CdToolOverrides::default(),
+    }
+}
+
+/// 构造测试用最小 `DeployEnv`。
+fn test_env(script: Option<&Path>) -> DeployEnv {
+    DeployEnv {
+        id: "test".into(),
+        name: "测试环境".into(),
+        production: false,
+        config_path: None,
+        require_0600: false,
+        deploy_script: script.map(|p| p.display().to_string()),
+        deploy_args: vec!["{env}".into(), "{target}".into(), "{commit}".into()],
+        server: None,
+    }
+}
+
+#[test]
+fn git_fetches_remote_and_syncs_reusable_deploy_dir_preserving_ignored() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (bare, dev_repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&dev_repo, ".gitignore", "node_modules/\n", "chore: ignore")?;
+    let oid1 = commit_file(&dev_repo, "a.txt", "v1\n", "feat: v1")?;
+    run_git(&dev_repo, &["push", "-u", "origin", "main"])?;
+
+    let deploy_dir = temp.path().join("deploy-clone");
+    run_git(
+        temp.path(),
+        &["clone", &bare.display().to_string(), "deploy-clone"],
+    )?;
+    fs::create_dir_all(deploy_dir.join("node_modules"))?;
+    fs::write(deploy_dir.join("node_modules/marker"), "keep-me")?;
+    fs::write(deploy_dir.join("a.txt"), "dirty-change\n")?;
+
+    // 开发仓推送新提交
+    let oid2 = commit_file(&dev_repo, "a.txt", "v2\n", "feat: v2")?;
+    run_git(&dev_repo, &["push", "origin", "main"])?;
+
+    let fetched = fetch_remote_branch(&deploy_dir, "origin", "main")?;
+    assert_eq!(fetched, oid2);
+    assert_ne!(fetched, oid1);
+
+    // 未授权清理时，脏目录必须拒绝覆盖
+    assert!(sync_reusable_deploy_dir(&deploy_dir, "main", &fetched, false).is_err());
+
+    // 授权清理后，同步至最新提交且保留 .gitignore 内的 node_modules/marker
+    let synced = sync_reusable_deploy_dir(&deploy_dir, "main", &fetched, true)?;
+    assert_eq!(synced, oid2);
+    assert_eq!(fs::read_to_string(deploy_dir.join("a.txt"))?, "v2\n");
+    assert_eq!(
+        fs::read_to_string(deploy_dir.join("node_modules/marker"))?,
+        "keep-me"
+    );
+    Ok(())
+}
+
+#[test]
+fn git_selective_release_branch_drops_middle_commit_and_detects_patch_match() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    let oid_a = commit_file(&repo, "a.txt", "A\n", "feat: A")?;
+    let oid_b = commit_file(&repo, "b.txt", "B\n", "feat: B")?;
+    let oid_c = commit_file(&repo, "c.txt", "C\n", "feat: C")?;
+    let oid_d = commit_file(&repo, "d.txt", "D\n", "feat: D")?;
+
+    let recent = list_recent_commits(&repo, &oid_d, 20)?;
+    let dropped = BTreeSet::from([oid_b.clone()]);
+    let deploy_dir = temp.path().join("deploy-dir");
+    run_git(
+        temp.path(),
+        &["clone", &repo.display().to_string(), "deploy-dir"],
+    )?;
+
+    let outcome = assemble_selective_release_branch(
+        &repo,
+        &ReleaseCheckoutMode::ReusableDir {
+            dir: deploy_dir.clone(),
+            allow_clean_reset: true,
+        },
+        &oid_d,
+        &recent,
+        &dropped,
+        "release/test/r1",
+        true,
+    )?;
+
+    let release_oid = match outcome {
+        ReleaseBranchOutcome::Ready {
+            branch,
+            oid,
+            picked_oids,
+            dropped_oids,
+            ..
+        } => {
+            assert_eq!(branch, "release/test/r1");
+            assert_eq!(picked_oids, vec![oid_c.clone(), oid_d.clone()]);
+            assert_eq!(dropped_oids, vec![oid_b.clone()]);
+            assert!(deploy_dir.join("a.txt").exists());
+            assert!(!deploy_dir.join("b.txt").exists());
+            assert!(deploy_dir.join("c.txt").exists());
+            assert!(deploy_dir.join("d.txt").exists());
+            oid
+        }
+        ReleaseBranchOutcome::Conflict(cf) => {
+            return Err(io::Error::other(format!("unexpected conflict: {:?}", cf)));
+        }
+    };
+
+    // 拉取该发布提交回开发仓对象库，模拟后续开发分支继续提交 E
+    run_git(
+        &repo,
+        &["fetch", &deploy_dir.display().to_string(), &release_oid],
+    )?;
+    let oid_e = commit_file(&repo, "e.txt", "E\n", "feat: E")?;
+
+    let report =
+        compare_branch_with_deployed(&repo, &oid_e, Some(&release_oid), &[oid_b.clone()], 20)?;
+    assert!(report.deployed_reachable);
+    let status_of = |oid: &str| {
+        report
+            .commits
+            .iter()
+            .find(|i| i.commit.oid == oid)
+            .map(|i| (i.status, i.previously_dropped))
+    };
+    assert_eq!(
+        status_of(&oid_a),
+        Some((CommitDeployStatus::DeployedExact, false))
+    );
+    assert_eq!(
+        status_of(&oid_c),
+        Some((CommitDeployStatus::DeployedPatchMatch, false))
+    );
+    assert_eq!(
+        status_of(&oid_d),
+        Some((CommitDeployStatus::DeployedPatchMatch, false))
+    );
+    assert_eq!(
+        status_of(&oid_b),
+        Some((CommitDeployStatus::PendingNew, true))
+    );
+    assert_eq!(
+        status_of(&oid_e),
+        Some((CommitDeployStatus::PendingNew, false))
+    );
+    assert!(report.server_only.is_empty());
+    Ok(())
+}
+
+#[test]
+fn git_selective_release_branch_reports_conflict_cleanly() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "shared.txt", "line1\n", "feat: base")?;
+    let oid_b = commit_file(&repo, "shared.txt", "line1\nline2-from-B\n", "feat: B")?;
+    let oid_c = commit_file(
+        &repo,
+        "shared.txt",
+        "line1\nline2-from-B\nline3-from-C\n",
+        "feat: C",
+    )?;
+    let recent = list_recent_commits(&repo, &oid_c, 20)?;
+    let dropped = BTreeSet::from([oid_b]);
+    let wt_dir = temp.path().join("conflict-wt");
+
+    let outcome = assemble_selective_release_branch(
+        &repo,
+        &ReleaseCheckoutMode::TempWorktree {
+            dir: wt_dir.clone(),
+        },
+        &oid_c,
+        &recent,
+        &dropped,
+        "release/test/conflict",
+        true,
+    )?;
+
+    match outcome {
+        ReleaseBranchOutcome::Conflict(cf) => {
+            assert_eq!(cf.commit_oid, oid_c);
+            assert!(cf.conflict_files.iter().any(|f| f == "shared.txt"));
+            assert!(!wt_dir.exists(), "abort_on_conflict 应清理临时工作树");
+        }
+        ReleaseBranchOutcome::Ready { .. } => {
+            return Err(io::Error::other("预期发生 cherry-pick 冲突但实际成功"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn git_selective_release_branch_temp_worktree_and_branch_cleanup() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "a.txt", "A\n", "feat: A")?;
+    let oid_b = commit_file(&repo, "b.txt", "B\n", "feat: B")?;
+    let oid_c = commit_file(&repo, "c.txt", "C\n", "feat: C")?;
+    let recent = list_recent_commits(&repo, &oid_c, 20)?;
+    let wt_dir = temp.path().join("temp-wt");
+    let dropped = BTreeSet::from([oid_b]);
+
+    let outcome = assemble_selective_release_branch(
+        &repo,
+        &ReleaseCheckoutMode::TempWorktree {
+            dir: wt_dir.clone(),
+        },
+        &oid_c,
+        &recent,
+        &dropped,
+        "release/test/tmp-wt",
+        true,
+    )?;
+    assert!(matches!(outcome, ReleaseBranchOutcome::Ready { .. }));
+    assert!(wt_dir.join("c.txt").exists());
+    gitspace_git::remove_detached_worktree(&repo, &wt_dir)?;
+    delete_local_branch(&repo, "release/test/tmp-wt")?;
+    assert!(resolve_commit_oid(&repo, "refs/heads/release/test/tmp-wt").is_err());
+    Ok(())
+}
+
+#[test]
+fn concurrent_build_pool_runs_targets_in_parallel_and_writes_per_target_logs() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "hello.txt", "hi\n", "init")?;
+
+    let build_sh = temp.path().join("build.sh");
+    write_exec_script(
+        &build_sh,
+        "#!/bin/sh\nset -e\necho \"building $1\"\nsleep 0.15\necho \"ok-$1\" > \"$1.out\"\n",
+    )?;
+    let make_req = |id: &str| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: id.into(),
+            label: id.into(),
+            repo_rel: id.into(),
+            enabled: true,
+            build_cmd: vec![build_sh.display().to_string(), id.into()],
+            artifact_path: format!("{id}.out"),
+            verify_archive: false,
+            ..base_target_config(id, id.into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let ctx = test_ctx(temp.path());
+    let resources = CicdResources {
+        build_jobs: 2,
+        ..CicdResources::default()
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let record = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        resources,
+        vec![make_req("alpha"), make_req("beta")],
+        cancel,
+        &|_| {},
+    );
+
+    assert!(record.passed);
+    assert_eq!(record.targets.len(), 2);
+    for t in &record.targets {
+        assert_eq!(t.stage, TargetStage::Passed);
+        let log_path = t
+            .build_log_path
+            .as_deref()
+            .ok_or_else(|| io::Error::other("缺少目标日志路径"))?;
+        let text = fs::read_to_string(log_path)?;
+        assert!(text.contains(&format!("building {}", t.id)));
+    }
+    let run_log = record
+        .run_log_path
+        .as_deref()
+        .ok_or_else(|| io::Error::other("缺少总运行日志路径"))?;
+    let run_text = fs::read_to_string(run_log)?;
+    assert!(run_text.contains(logs::DEPLOY_META_PREFIX));
+    let manifest_path = ctx.log_root.join(&record.run_id).join("manifest.json");
+    assert!(manifest_path.is_file());
+    Ok(())
+}
+
+#[test]
+fn fail_fast_skips_pending_targets_and_blocks_deploy_gate() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "hello.txt", "hi\n", "init")?;
+
+    let deploy_marker = temp.path().join("deployed.flag");
+    let deploy_sh = temp.path().join("deploy.sh");
+    write_exec_script(
+        &deploy_sh,
+        &format!("#!/bin/sh\necho done > \"{}\"\n", deploy_marker.display()),
+    )?;
+
+    let make_req = |id: &str, cmd: Vec<String>| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: id.into(),
+            label: id.into(),
+            repo_rel: id.into(),
+            enabled: true,
+            build_cmd: cmd,
+            artifact_path: String::new(),
+            ..base_target_config(id, id.into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let reqs = vec![
+        make_req(
+            "first-fail",
+            vec!["/bin/sh".into(), "-c".into(), "echo boom; exit 1".into()],
+        ),
+        make_req(
+            "second-skip",
+            vec!["/bin/sh".into(), "-c".into(), "echo never".into()],
+        ),
+    ];
+
+    let record = execute_cicd_run_with_context(
+        test_ctx(temp.path()),
+        test_env(Some(&deploy_sh)),
+        CicdRunMode::BuildAndDeploy,
+        CicdResources {
+            build_jobs: 1,
+            ..CicdResources::default()
+        },
+        reqs,
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+
+    assert!(!record.passed);
+    assert_eq!(record.targets[0].stage, TargetStage::Failed);
+    assert_eq!(record.targets[1].stage, TargetStage::Skipped);
+    assert!(!deploy_marker.exists(), "构建失败必须阻断发布闸门");
+    let fail_log = record.targets[0]
+        .build_log_path
+        .as_deref()
+        .ok_or_else(|| io::Error::other("缺少失败日志路径"))?;
+    assert!(fs::read_to_string(fail_log)?.contains("boom"));
+    Ok(())
+}
+
+#[test]
+fn reusable_deploy_dir_rejects_clean_reset_on_primary_repo() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "hello.txt", "hi\n", "init")?;
+
+    let req = CicdTargetRequest {
+        config: base_target_config("app", "app".into()),
+        repo_root: repo.clone(),
+        source: CicdSource::DevBranchLatest {
+            remote: "origin".into(),
+            branch: "main".into(),
+            fetch_remote: false,
+            checkout_strategy: ReleaseCheckoutStrategy::ReusableDeployDir {
+                path: repo.clone(),
+                allow_clean_reset: true,
+            },
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let record = execute_cicd_run_with_context(
+        test_ctx(temp.path()),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![req],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!record.passed);
+    assert_eq!(record.targets[0].stage, TargetStage::Failed);
+    assert!(
+        record.targets[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("主开发仓"))
+    );
+    Ok(())
+}
+
+#[test]
+fn selective_release_branch_end_to_end_and_log_version_diff() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    let oid_a = commit_file(&repo, "a.txt", "A\n", "feat: A")?;
+    let oid_b = commit_file(&repo, "b.txt", "B\n", "feat: B")?;
+    let oid_c = commit_file(&repo, "c.txt", "C\n", "feat: C")?;
+
+    let deploy_dir = temp.path().join("deploy-reusable");
+    run_git(
+        temp.path(),
+        &["clone", &repo.display().to_string(), "deploy-reusable"],
+    )?;
+
+    let deploy_sh = temp.path().join("deploy-stub.sh");
+    write_exec_script(&deploy_sh, "#!/bin/sh\necho \"deployed $1 $2 $3\"\n")?;
+
+    let req = CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "svc".into(),
+            label: "服务".into(),
+            repo_rel: "svc".into(),
+            enabled: true,
+            build_cmd: vec!["/bin/sh".into(), "-c".into(), "echo built > out.txt".into()],
+            artifact_path: "out.txt".into(),
+            verify_archive: false,
+            ..base_target_config("svc", "svc".into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::SelectiveReleaseBranch {
+            remote: "origin".into(),
+            dev_branch: "main".into(),
+            fetch_remote: false,
+            new_branch: "release/test/r1".into(),
+            dropped_oids: vec![oid_b.clone()],
+            keep_branch: true,
+            checkout_strategy: ReleaseCheckoutStrategy::ReusableDeployDir {
+                path: deploy_dir.clone(),
+                allow_clean_reset: true,
+            },
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let ctx = test_ctx(temp.path());
+    let record = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(Some(&deploy_sh)),
+        CicdRunMode::BuildAndDeploy,
+        CicdResources::default(),
+        vec![req],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(record.passed);
+    let release_oid = record.targets[0].commit_oid.clone();
+    assert_eq!(
+        record.targets[0].release_branch.as_deref(),
+        Some("release/test/r1")
+    );
+
+    // 将发布分支对象同步回主仓供对比测试（模拟共享远端后拉取）
+    run_git(
+        &repo,
+        &["fetch", &deploy_dir.display().to_string(), &release_oid],
+    )?;
+    let oid_d = commit_file(&repo, "d.txt", "D\n", "feat: D")?;
+
+    // 传空 runs 数组，验证直接从 log_root 的 manifest.json / run.log 也能反推部署版本！
+    let (deployed_opt, report) = compare_target_with_deployed(
+        &repo,
+        &oid_d,
+        &[],
+        &[ctx.log_root.clone()],
+        "test",
+        "svc",
+        "svc",
+        20,
+    )?;
+    let deployed = deployed_opt.ok_or_else(|| io::Error::other("未能从日志识别出部署版本"))?;
+    assert_eq!(deployed.commit_oid, release_oid);
+    assert_eq!(deployed.branch, "release/test/r1");
+    assert_eq!(deployed.dropped_commits, vec![oid_b.clone()]);
+    assert!(report.deployed_reachable);
+
+    let find = |oid: &str| {
+        report
+            .commits
+            .iter()
+            .find(|i| i.commit.oid == oid)
+            .map(|i| (i.status, i.previously_dropped))
+    };
+    assert_eq!(
+        find(&oid_a),
+        Some((CommitDeployStatus::DeployedExact, false))
+    );
+    assert_eq!(
+        find(&oid_c),
+        Some((CommitDeployStatus::DeployedPatchMatch, false))
+    );
+    assert_eq!(find(&oid_b), Some((CommitDeployStatus::PendingNew, true)));
+    assert_eq!(find(&oid_d), Some((CommitDeployStatus::PendingNew, false)));
+    Ok(())
+}
+
+#[test]
+fn archive_packages_dir_fixes_permissions_checks_entry_and_rejects_symlinks() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dist = temp.path().join("dist");
+    fs::create_dir_all(dist.join("assets"))?;
+    let index = dist.join("index.html");
+    fs::write(&index, "<script src=\"/app/assets/main.js\"></script>")?;
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o600))?;
+    fs::write(dist.join("assets/main.js"), "console.log(1);")?;
+
+    let zip_out = temp.path().join("out/dist.zip");
+    let verified = archive::verify_and_prepare_artifact(
+        &dist,
+        Some(&zip_out),
+        true,
+        true,
+        Some("index.html"),
+        Some("/app/"),
+    )?;
+    assert_eq!(verified.path, zip_out);
+    assert!(verified.bytes > 0);
+    assert!(verified.sha256.is_some());
+    // 确认打包前权限已修复为全局可读（0644+）
+    let mode = fs::metadata(&index)?.permissions().mode() & 0o777;
+    assert_eq!(mode & 0o444, 0o444);
+
+    // 前缀不匹配时拒绝
+    assert!(
+        archive::verify_and_prepare_artifact(
+            &dist,
+            Some(&temp.path().join("out/bad.zip")),
+            true,
+            true,
+            Some("index.html"),
+            Some("/other/"),
+        )
+        .is_err()
+    );
+
+    // 存在符号链接且 forbid_symlinks = true 时拒绝
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dist.join("assets/main.js"), dist.join("link.js"))?;
+        assert!(
+            archive::verify_and_prepare_artifact(
+                &dist,
+                Some(&temp.path().join("out/sym.zip")),
+                true,
+                true,
+                Some("index.html"),
+                None,
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn build_cache_hits_on_unchanged_inputs_and_invalidates_on_edit() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(
+        &repo,
+        ".gitignore",
+        "dist.bin\n",
+        "chore: ignore build artifact",
+    )?;
+    commit_file(&repo, "src.txt", "v1\n", "init")?;
+
+    let count_file = temp.path().join("build-count.txt");
+    let build_sh = temp.path().join("count-build.sh");
+    write_exec_script(
+        &build_sh,
+        &format!(
+            "#!/bin/sh\nset -e\nprintf 'x' >> \"{}\"\ncat src.txt > dist.bin\n",
+            count_file.display()
+        ),
+    )?;
+
+    let make_req = || CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "cached".into(),
+            label: "cached".into(),
+            repo_rel: "cached".into(),
+            enabled: true,
+            build_cmd: vec![build_sh.display().to_string()],
+            artifact_path: "dist.bin".into(),
+            verify_archive: false,
+            use_build_cache: true,
+            ..base_target_config("cached", "cached".into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let ctx = test_ctx(temp.path());
+    let r1 = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req()],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(r1.passed);
+    assert!(!r1.targets[0].cache_hit);
+    assert_eq!(fs::read_to_string(&count_file)?.len(), 1);
+
+    // 二次未改动：命中缓存，不执行构建脚本
+    let r2 = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req()],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(r2.passed);
+    assert!(r2.targets[0].cache_hit);
+    assert_eq!(fs::read_to_string(&count_file)?.len(), 1);
+
+    // 修改源文件：缓存失效并重新执行构建脚本
+    fs::write(repo.join("src.txt"), "v2\n")?;
+    let r3 = execute_cicd_run_with_context(
+        ctx,
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req()],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(r3.passed);
+    assert!(!r3.targets[0].cache_hit);
+    assert_eq!(fs::read_to_string(&count_file)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn log_pruning_keeps_configured_count_and_preserves_unrelated_files() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let log_root = temp.path().join("logs");
+    for i in 1..=5 {
+        let dir = log_root.join(format!("run-100{i}-000-0"));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("run.log"), format!("run {i}\n"))?;
+        // 错开修改时间确保排序稳定
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let notes_dir = log_root.join("notes");
+    fs::create_dir_all(&notes_dir)?;
+    fs::write(notes_dir.join("keep.txt"), "do not delete")?;
+
+    let removed = logs::prune_old_entries(&log_root, 2, "run-")?;
+    assert_eq!(removed, 3);
+    assert!(notes_dir.join("keep.txt").is_file());
+    let remaining: Vec<String> = fs::read_dir(&log_root)?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("run-"))
+        .collect();
+    assert_eq!(remaining.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn legacy_cicd_config_json_deserializes_with_defaults() -> io::Result<()> {
+    let legacy = r#"{
+        "schema_version": 1,
+        "environments": [{
+            "id": "test",
+            "name": "测试环境",
+            "production": false,
+            "require_0600": true,
+            "deploy_args": ["{env}", "{target}"]
+        }],
+        "targets": [{
+            "id": "api",
+            "label": "API",
+            "repo_rel": "api",
+            "enabled": true,
+            "build_cmd": ["mvn", "package"],
+            "artifact_path": "target/*.jar"
+        }],
+        "resources": {
+            "build_jobs": 1,
+            "build_workers": 2,
+            "node_heap_mb": 4096,
+            "jvm_heap_mb": 2048,
+            "background_nice": true,
+            "use_cache": true
+        }
+    }"#;
+    let cfg: CicdWorkspaceConfig =
+        serde_json::from_str(legacy).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    assert_eq!(cfg.keep_runs, 5);
+    assert_eq!(cfg.keep_logs, 30);
+    assert!(!cfg.cache_enabled);
+    assert_eq!(cfg.targets[0].remote_name, "origin");
+    assert!(!cfg.targets[0].package_as_zip);
+    assert!(!cfg.targets[0].use_build_cache);
+    Ok(())
+}
+
+#[test]
+fn dev_branch_latest_isolated_worktree_checks_out_fetched_remote_oid() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (bare, local_repo) = setup_bare_and_clone(temp.path())?;
+    let local_oid = commit_file(&local_repo, "ver.txt", "local-v1\n", "feat: v1")?;
+    run_git(&local_repo, &["push", "-u", "origin", "main"])?;
+
+    // 另一克隆向远端推送新提交 v2，而 local_repo 的本地 main 停留在 v1
+    let other = temp.path().join("other-dev");
+    run_git(
+        temp.path(),
+        &["clone", &bare.display().to_string(), "other-dev"],
+    )?;
+    let remote_oid = commit_file(&other, "ver.txt", "remote-v2\n", "feat: v2")?;
+    run_git(&other, &["push", "origin", "main"])?;
+    assert_ne!(local_oid, remote_oid);
+
+    let req = CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "dev-latest".into(),
+            label: "dev-latest".into(),
+            repo_rel: "dev-latest".into(),
+            enabled: true,
+            build_cmd: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "cat ver.txt > built-ver.txt".into(),
+            ],
+            artifact_path: "built-ver.txt".into(),
+            verify_archive: false,
+            ..base_target_config("dev-latest", "dev-latest".into())
+        },
+        repo_root: local_repo.clone(),
+        source: CicdSource::DevBranchLatest {
+            remote: "origin".into(),
+            branch: "main".into(),
+            fetch_remote: true,
+            checkout_strategy: ReleaseCheckoutStrategy::IsolatedWorktree {
+                keep_worktree: false,
+            },
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let record = execute_cicd_run_with_context(
+        test_ctx(temp.path()),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![req],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+
+    assert!(record.passed);
+    assert_eq!(record.targets[0].commit_oid, remote_oid);
+    // 主仓本地 main 仍保持原提交与原内容未被篡改
+    assert_eq!(
+        resolve_commit_oid(&local_repo, "refs/heads/main")?,
+        local_oid
+    );
+    assert_eq!(
+        fs::read_to_string(local_repo.join("ver.txt"))?,
+        "local-v1\n"
+    );
+    // 确认构建时读到的是远端最新提交的内容
+    let log_path = record.targets[0]
+        .build_log_path
+        .as_deref()
+        .ok_or_else(|| io::Error::other("缺少目标构建日志路径"))?;
+    assert!(Path::new(log_path).is_file());
+    // 再用 keep_worktree=true 核验实际文件内容确实为 remote-v2
+    let req_keep = CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "dev-latest-keep".into(),
+            label: "dev-latest-keep".into(),
+            repo_rel: "dev-latest-keep".into(),
+            enabled: true,
+            build_cmd: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "test \"$(cat ver.txt)\" = 'remote-v2' && echo ok > ok.txt".into(),
+            ],
+            artifact_path: "ok.txt".into(),
+            verify_archive: false,
+            ..base_target_config("dev-latest-keep", "dev-latest-keep".into())
+        },
+        repo_root: local_repo.clone(),
+        source: CicdSource::DevBranchLatest {
+            remote: "origin".into(),
+            branch: "main".into(),
+            fetch_remote: true,
+            checkout_strategy: ReleaseCheckoutStrategy::IsolatedWorktree {
+                keep_worktree: true,
+            },
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+    let rec_keep = execute_cicd_run_with_context(
+        test_ctx(temp.path()),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![req_keep],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(rec_keep.passed);
+    assert_eq!(rec_keep.targets[0].commit_oid, remote_oid);
+    assert_eq!(
+        resolve_commit_oid(&local_repo, "refs/heads/main")?,
+        local_oid
+    );
+    Ok(())
+}
+
+// ============================================================================
+// Stage 2：外部 0600 .conf 同步与原生 SSH/SCP/sudo 服务器 CD 协议桩测试
+// ============================================================================
+
+/// 构造测试用密钥认证 `ServerSshConfig`（使用保留测试占位域名，不含真实内网地址）。
+fn test_server_cfg(auth_mode: SshAuthMode) -> ServerSshConfig {
+    ServerSshConfig {
+        host: "deploy-host.example.invalid".into(),
+        port: 2222,
+        user: "deploy".into(),
+        auth_mode,
+        ssh_key_path: None,
+        use_sudo: false,
+        conf_prefix: "TEST".into(),
+        remote_app_dir: "/opt/demo-app".into(),
+        remote_upload_dir: "/tmp/demo-upload".into(),
+        keep_uploaded_artifact: false,
+        remote_script: "/opt/demo-app/deploy.sh".into(),
+        remote_script_args: vec![
+            "deploy".into(),
+            "{target}".into(),
+            "{remote_artifact}".into(),
+        ],
+        preflight_cmd: None,
+        health_check_url: None,
+        health_timeout_secs: 10,
+        remote_ops: RemoteOpsTemplates::default(),
+    }
+}
+
+#[test]
+fn external_conf_roundtrip_preserves_comments_other_envs_and_enforces_0600() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let conf_path = temp.path().join("deploy.conf");
+    let initial = "# 顶部注释\nPROD_SERVER_HOST='prod.example.invalid'\nPROD_SERVER_PASSWORD='prod-keep-secret'\n\n# 测试环境\nTEST_SERVER_HOST='old.example.invalid'\nTEST_SERVER_PASSWORD='old-secret'\n";
+    fs::write(&conf_path, initial)?;
+    fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o644))?;
+
+    // require_0600 = true 时必须拒绝 0644 文件
+    assert!(read_external_conf(&conf_path, true).is_err());
+
+    // 更新非密字段但留空密码，keep_existing_passwords_if_none=true 应保留原密码与 PROD 配置
+    let srv = test_server_cfg(SshAuthMode::Password);
+    sync_env_to_conf(
+        &conf_path,
+        "TEST",
+        &srv,
+        &EnvServerCredentials {
+            ssh_password: None,
+            sudo_password: None,
+            ssh_key_path: None,
+        },
+        true,
+    )?;
+
+    let mode = fs::metadata(&conf_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let raw = fs::read_to_string(&conf_path)?;
+    assert!(raw.contains("# 顶部注释"));
+    assert!(raw.contains("PROD_SERVER_HOST='prod.example.invalid'"));
+    assert!(raw.contains("PROD_SERVER_PASSWORD='prod-keep-secret'"));
+
+    let (loaded, creds) = load_env_from_conf(&conf_path, "TEST", true)?;
+    assert_eq!(loaded.host, "deploy-host.example.invalid");
+    assert_eq!(loaded.port, 2222);
+    assert_eq!(loaded.auth_mode, SshAuthMode::Password);
+    assert_eq!(creds.ssh_password.as_deref(), Some("old-secret"));
+
+    // 更新包含单引号的新密码并确认无损往返且 Debug 脱敏
+    let tricky_pw = "pa'ss$word!1";
+    sync_env_to_conf(
+        &conf_path,
+        "TEST",
+        &srv,
+        &EnvServerCredentials {
+            ssh_password: Some(tricky_pw.into()),
+            sudo_password: Some("sudo-val".into()),
+            ssh_key_path: None,
+        },
+        true,
+    )?;
+    let (_, creds2) = load_env_from_conf(&conf_path, "TEST", true)?;
+    assert_eq!(creds2.ssh_password.as_deref(), Some(tricky_pw));
+    assert_eq!(creds2.sudo_password.as_deref(), Some("sudo-val"));
+    let dbg = format!("{creds2:?}");
+    assert!(!dbg.contains(tricky_pw));
+    assert!(!dbg.contains("sudo-val"));
+    assert!(dbg.contains("***"));
+    Ok(())
+}
+
+#[test]
+fn server_ssh_config_validation_rejects_shell_injection() -> io::Result<()> {
+    let valid = test_server_cfg(SshAuthMode::Key);
+    validate_server_ssh_config(&valid)?;
+
+    let mut bad_host = valid.clone();
+    bad_host.host = "host;id".into();
+    assert!(validate_server_ssh_config(&bad_host).is_err());
+
+    let mut dash_host = valid.clone();
+    dash_host.host = "-oProxyCommand=id".into();
+    assert!(validate_server_ssh_config(&dash_host).is_err());
+
+    let mut bad_user = valid.clone();
+    bad_user.user = "user$(whoami)".into();
+    assert!(validate_server_ssh_config(&bad_user).is_err());
+
+    let mut zero_port = valid.clone();
+    zero_port.port = 0;
+    assert!(validate_server_ssh_config(&zero_port).is_err());
+
+    let mut rel_upload = valid.clone();
+    rel_upload.remote_upload_dir = "tmp/relative".into();
+    assert!(validate_server_ssh_config(&rel_upload).is_err());
+
+    let mut dotdot_script = valid.clone();
+    dotdot_script.remote_script = "/opt/app/../evil.sh".into();
+    assert!(validate_server_ssh_config(&dotdot_script).is_err());
+
+    let mut bad_url = valid;
+    bad_url.health_check_url = Some("file:///etc/passwd".into());
+    assert!(validate_server_ssh_config(&bad_url).is_err());
+    Ok(())
+}
+
+#[test]
+fn native_cd_parallel_upload_barrier_and_sequential_remote_deploy() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "init.txt", "ok\n", "init")?;
+
+    let events_log = temp.path().join("events.log");
+    let fake_scp = temp.path().join("fake-scp");
+    write_exec_script(
+        &fake_scp,
+        &format!(
+            "#!/bin/sh\nset -e\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\nname=\"$(basename \"$last\")\"\necho \"UPLOAD_START $name\" >> \"{ev}\"\nsleep 0.15\necho \"UPLOAD_END $name\" >> \"{ev}\"\necho \"uploaded $name\"\n",
+            ev = events_log.display()
+        ),
+    )?;
+    let fake_ssh = temp.path().join("fake-ssh");
+    write_exec_script(
+        &fake_ssh,
+        &format!(
+            "#!/bin/sh\nset -e\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  *\"test -d \"*) echo \"preflight-ok\"; exit 0 ;;\n  *\"deploy.sh\"*)\n    echo \"DEPLOY_START $last\" >> \"{ev}\"\n    sleep 0.05\n    echo \"DEPLOY_END $last\" >> \"{ev}\"\n    echo \"deploy-ok\"\n    exit 0 ;;\n  *\"rm -f --\"*) echo \"CLEANUP $last\" >> \"{ev}\"; exit 0 ;;\nesac\nexit 0\n",
+            ev = events_log.display()
+        ),
+    )?;
+
+    let mut ctx = test_ctx(temp.path());
+    ctx.cd_tools = CdToolOverrides {
+        ssh_bin: Some(fake_ssh),
+        scp_bin: Some(fake_scp),
+        curl_bin: None,
+        expect_bin: None,
+    };
+    let mut env = test_env(None);
+    env.server = Some(test_server_cfg(SshAuthMode::Key));
+
+    let make_req = |id: &str| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: id.into(),
+            label: id.into(),
+            repo_rel: id.into(),
+            enabled: true,
+            build_cmd: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo built-{id} > {id}.bin"),
+            ],
+            artifact_path: format!("{id}.bin"),
+            verify_archive: false,
+            deploy_target_key: id.into(),
+            ..base_target_config(id, id.into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let record = execute_cicd_run_with_context(
+        ctx,
+        env,
+        CicdRunMode::BuildAndDeploy,
+        CicdResources {
+            build_jobs: 2,
+            upload_jobs: 2,
+            ..CicdResources::default()
+        },
+        vec![make_req("alpha"), make_req("beta")],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(record.passed);
+    for t in &record.targets {
+        assert_eq!(t.stage, TargetStage::Passed);
+        assert_eq!(t.cd_exit_code, Some(0));
+        assert!(t.upload_log_path.is_some());
+        assert!(t.cd_log_path.is_some());
+    }
+
+    let lines: Vec<String> = fs::read_to_string(&events_log)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let last_upload_end = lines
+        .iter()
+        .rposition(|l| l.starts_with("UPLOAD_END "))
+        .ok_or_else(|| io::Error::other("缺少 UPLOAD_END 事件"))?;
+    let first_deploy_start = lines
+        .iter()
+        .position(|l| l.starts_with("DEPLOY_START "))
+        .ok_or_else(|| io::Error::other("缺少 DEPLOY_START 事件"))?;
+    assert!(
+        last_upload_end < first_deploy_start,
+        "全上传闸门应保证所有 UPLOAD_END 早于首个 DEPLOY_START: {lines:?}"
+    );
+    let deploy_events: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.starts_with("DEPLOY_"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(deploy_events.len(), 4);
+    assert!(deploy_events[0].starts_with("DEPLOY_START "));
+    assert!(deploy_events[1].starts_with("DEPLOY_END "));
+    assert!(deploy_events[2].starts_with("DEPLOY_START "));
+    assert!(deploy_events[3].starts_with("DEPLOY_END "));
+    Ok(())
+}
+
+#[test]
+fn native_cd_upload_failure_blocks_all_remote_deploys_and_cleans_staging() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "init.txt", "ok\n", "init")?;
+
+    let events_log = temp.path().join("events.log");
+    let fake_scp = temp.path().join("fake-scp");
+    write_exec_script(
+        &fake_scp,
+        "#!/bin/sh\nset -e\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  *beta*) echo 'scp boom' >&2; exit 23 ;;\n  *) echo 'scp ok'; exit 0 ;;\nesac\n",
+    )?;
+    let fake_ssh = temp.path().join("fake-ssh");
+    write_exec_script(
+        &fake_ssh,
+        &format!(
+            "#!/bin/sh\nset -e\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  *\"test -d \"*) exit 0 ;;\n  *\"deploy.sh\"*) echo \"DEPLOYED\" >> \"{ev}\"; exit 0 ;;\n  *\"rm -f --\"*) echo \"CLEANUP $last\" >> \"{ev}\"; exit 0 ;;\nesac\nexit 0\n",
+            ev = events_log.display()
+        ),
+    )?;
+
+    let mut ctx = test_ctx(temp.path());
+    ctx.cd_tools = CdToolOverrides {
+        ssh_bin: Some(fake_ssh),
+        scp_bin: Some(fake_scp),
+        curl_bin: None,
+        expect_bin: None,
+    };
+    let mut env = test_env(None);
+    env.server = Some(test_server_cfg(SshAuthMode::Key));
+
+    let make_req = |id: &str| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: id.into(),
+            label: id.into(),
+            repo_rel: id.into(),
+            enabled: true,
+            build_cmd: vec!["/bin/sh".into(), "-c".into(), format!("echo ok > {id}.bin")],
+            artifact_path: format!("{id}.bin"),
+            verify_archive: false,
+            deploy_target_key: id.into(),
+            ..base_target_config(id, id.into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let record = execute_cicd_run_with_context(
+        ctx,
+        env,
+        CicdRunMode::BuildAndDeploy,
+        CicdResources {
+            build_jobs: 1,
+            upload_jobs: 1,
+            ..CicdResources::default()
+        },
+        vec![make_req("alpha"), make_req("beta")],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!record.passed);
+    let ev = fs::read_to_string(&events_log)?;
+    assert!(!ev.contains("DEPLOYED"), "上传失败不得触发任何远端部署");
+    assert!(ev.contains("CLEANUP "), "上传失败应自动清理远端暂存文件");
+    assert_eq!(record.targets[1].stage, TargetStage::Failed);
+    Ok(())
+}
+
+#[test]
+fn native_cd_password_mode_uses_expect_env_and_scrubs_secrets() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "init.txt", "ok\n", "init")?;
+
+    let ssh_secret = "test-ssh-secret-99";
+    let sudo_secret = "test-sudo-secret-77";
+    let conf_path = temp.path().join("deploy.conf");
+    let mut srv = test_server_cfg(SshAuthMode::Password);
+    srv.use_sudo = true;
+    sync_env_to_conf(
+        &conf_path,
+        "TEST",
+        &srv,
+        &EnvServerCredentials {
+            ssh_password: Some(ssh_secret.into()),
+            sudo_password: Some(sudo_secret.into()),
+            ssh_key_path: None,
+        },
+        false,
+    )?;
+
+    let fake_scp = temp.path().join("fake-scp");
+    write_exec_script(
+        &fake_scp,
+        &format!(
+            "#!/bin/sh\nprintf 'Password: '\nIFS= read -r pw\nif [ \"$pw\" != '{ssh_secret}' ]; then\n  echo 'Permission denied'\n  exit 5\nfi\necho \"SCP_DONE {ssh_secret}\"\nexit 0\n"
+        ),
+    )?;
+    let fake_ssh = temp.path().join("fake-ssh");
+    write_exec_script(
+        &fake_ssh,
+        &format!(
+            "#!/bin/sh\nprintf 'Password: '\nIFS= read -r pw\nif [ \"$pw\" != '{ssh_secret}' ]; then\n  echo 'Permission denied'\n  exit 5\nfi\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  *GITSPACE_SUDO_PROMPT:*)\n    printf 'GITSPACE_SUDO_PROMPT:'\n    IFS= read -r spw\n    if [ \"$spw\" != '{sudo_secret}' ]; then\n      echo 'sudo denied'\n      exit 6\n    fi\n    echo \"SSH_SUDO_OK {ssh_secret} {sudo_secret}\"\n    exit 0 ;;\nesac\necho \"SSH_OK {ssh_secret}\"\nexit 0\n"
+        ),
+    )?;
+
+    let mut ctx = test_ctx(temp.path());
+    ctx.cd_tools = CdToolOverrides {
+        ssh_bin: Some(fake_ssh),
+        scp_bin: Some(fake_scp),
+        curl_bin: None,
+        expect_bin: Some(PathBuf::from("/usr/bin/expect")),
+    };
+    let mut env = test_env(None);
+    env.config_path = Some(conf_path.display().to_string());
+    env.require_0600 = true;
+    env.server = Some(srv);
+
+    let req = CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "pw-svc".into(),
+            label: "pw-svc".into(),
+            repo_rel: "pw-svc".into(),
+            enabled: true,
+            build_cmd: vec!["/bin/sh".into(), "-c".into(), "echo pkg > app.bin".into()],
+            artifact_path: "app.bin".into(),
+            verify_archive: false,
+            deploy_target_key: "pw-svc".into(),
+            ..base_target_config("pw-svc", "pw-svc".into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo,
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let record = execute_cicd_run_with_context(
+        ctx.clone(),
+        env,
+        CicdRunMode::BuildAndDeploy,
+        CicdResources::default(),
+        vec![req],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(
+        record.passed,
+        "密码模式 Expect 交互应成功: {:?}",
+        record.log_tail
+    );
+    assert_eq!(record.targets[0].cd_exit_code, Some(0));
+
+    // 核验全部日志与 manifest 均不包含明文密码
+    let check_scrubbed = |label: &str, text: &str| {
+        assert!(
+            !text.contains(ssh_secret),
+            "{label} 泄露了 SSH 密码: {text}"
+        );
+        assert!(
+            !text.contains(sudo_secret),
+            "{label} 泄露了 sudo 密码: {text}"
+        );
+    };
+    check_scrubbed("log_tail", &record.log_tail.join("\n"));
+    let run_dir = ctx.log_root.join(&record.run_id);
+    check_scrubbed("run.log", &fs::read_to_string(run_dir.join("run.log"))?);
+    check_scrubbed(
+        "manifest.json",
+        &fs::read_to_string(run_dir.join("manifest.json"))?,
+    );
+    if let Some(ref p) = record.targets[0].upload_log_path {
+        check_scrubbed("upload.log", &fs::read_to_string(p)?);
+    }
+    if let Some(ref p) = record.targets[0].cd_log_path {
+        check_scrubbed("cd.log", &fs::read_to_string(p)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn deploy_only_mode_skips_build_verifies_explicit_artifact_and_deploys() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    let oid = commit_file(&repo, "init.txt", "ok\n", "init")?;
+
+    let explicit = temp.path().join("prebuilt.bin");
+    fs::write(&explicit, "prebuilt-payload")?;
+
+    let fake_scp = temp.path().join("fake-scp");
+    write_exec_script(&fake_scp, "#!/bin/sh\necho scp-ok\nexit 0\n")?;
+    let fake_ssh = temp.path().join("fake-ssh");
+    write_exec_script(&fake_ssh, "#!/bin/sh\necho ssh-ok\nexit 0\n")?;
+
+    let mut ctx = test_ctx(temp.path());
+    ctx.cd_tools = CdToolOverrides {
+        ssh_bin: Some(fake_ssh),
+        scp_bin: Some(fake_scp),
+        curl_bin: None,
+        expect_bin: None,
+    };
+    let mut env = test_env(None);
+    env.server = Some(test_server_cfg(SshAuthMode::Key));
+
+    let req = CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "direct".into(),
+            label: "direct".into(),
+            repo_rel: "direct".into(),
+            enabled: true,
+            // 若未跳过构建，false 会直接导致失败
+            build_cmd: vec!["/usr/bin/false".into()],
+            artifact_path: "unused.bin".into(),
+            verify_archive: false,
+            deploy_target_key: "direct".into(),
+            ..base_target_config("direct", "direct".into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo,
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: Some(explicit),
+    };
+
+    let record = execute_cicd_run_with_context(
+        ctx.clone(),
+        env,
+        CicdRunMode::DeployOnly,
+        CicdResources::default(),
+        vec![req],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(record.passed);
+    assert_eq!(record.targets[0].stage, TargetStage::Passed);
+    assert_eq!(record.targets[0].commit_oid, oid);
+
+    // 确认 infer_latest_deployed_version 认可 deploy_only 模式记录
+    let inferred = infer_latest_deployed_version(&[], &[ctx.log_root], "test", "direct", "direct")
+        .ok_or_else(|| io::Error::other("未能识别 deploy_only 部署版本"))?;
+    assert_eq!(inferred.commit_oid, oid);
+    Ok(())
+}
+
+#[test]
+fn native_cd_preflight_failure_blocks_build_before_compiling() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "init.txt", "ok\n", "init")?;
+
+    let build_marker = temp.path().join("build-ran.flag");
+    let fake_ssh = temp.path().join("fake-ssh");
+    write_exec_script(&fake_ssh, "#!/bin/sh\necho 'missing script' >&2\nexit 12\n")?;
+
+    let mut ctx = test_ctx(temp.path());
+    ctx.cd_tools = CdToolOverrides {
+        ssh_bin: Some(fake_ssh),
+        scp_bin: None,
+        curl_bin: None,
+        expect_bin: None,
+    };
+    let mut env = test_env(None);
+    env.server = Some(test_server_cfg(SshAuthMode::Key));
+
+    let req = CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "pf".into(),
+            label: "pf".into(),
+            repo_rel: "pf".into(),
+            enabled: true,
+            build_cmd: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo ran > \"{}\"", build_marker.display()),
+            ],
+            artifact_path: String::new(),
+            verify_archive: false,
+            ..base_target_config("pf", "pf".into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo,
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let record = execute_cicd_run_with_context(
+        ctx,
+        env,
+        CicdRunMode::BuildAndDeploy,
+        CicdResources::default(),
+        vec![req],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!record.passed);
+    assert!(!build_marker.exists(), "远端预检失败必须在编译前拦截");
+    assert_eq!(record.targets[0].stage, TargetStage::Failed);
+    Ok(())
+}
+
+#[test]
+fn remote_health_probe_and_remote_quick_ops() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let count_file = temp.path().join("curl-count.txt");
+    let fake_curl = temp.path().join("fake-curl");
+    write_exec_script(
+        &fake_curl,
+        &format!(
+            "#!/bin/sh\ncnt=0\nif [ -f \"{cf}\" ]; then cnt=$(cat \"{cf}\"); fi\ncnt=$((cnt+1))\necho \"$cnt\" > \"{cf}\"\nif [ \"$cnt\" -eq 1 ]; then printf '503'; exit 22; fi\nprintf '200'\nexit 0\n",
+            cf = count_file.display()
+        ),
+    )?;
+    let cmd_log = temp.path().join("ops.log");
+    let fake_ssh = temp.path().join("fake-ssh");
+    write_exec_script(
+        &fake_ssh,
+        &format!(
+            "#!/bin/sh\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\necho \"$last\" >> \"{ol}\"\necho \"op-out:$last\"\nexit 0\n",
+            ol = cmd_log.display()
+        ),
+    )?;
+
+    let tools = CdToolOverrides {
+        ssh_bin: Some(fake_ssh),
+        scp_bin: None,
+        curl_bin: Some(fake_curl),
+        expect_bin: None,
+    };
+    let srv = test_server_cfg(SshAuthMode::Key);
+    let creds = EnvServerCredentials::default();
+    let scrubber = SecretScrubber::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    wait_for_http_health("http://127.0.0.1:9999/health", 10, &tools, &cancel, &|_| {})?;
+    assert_eq!(fs::read_to_string(&count_file)?.trim(), "2");
+
+    let (c1, _) = execute_remote_op(
+        &srv,
+        &creds,
+        &tools,
+        &scrubber,
+        RemoteOpKind::Status,
+        &cancel,
+    )?;
+    assert_eq!(c1, 0);
+    let (c2, _) = execute_remote_op(
+        &srv,
+        &creds,
+        &tools,
+        &scrubber,
+        RemoteOpKind::ListBackups,
+        &cancel,
+    )?;
+    assert_eq!(c2, 0);
+    let (c3, _) = execute_remote_op(
+        &srv,
+        &creds,
+        &tools,
+        &scrubber,
+        RemoteOpKind::Rollback {
+            version: Some("v2026.12.20".into()),
+        },
+        &cancel,
+    )?;
+    assert_eq!(c3, 0);
+    let (c4, _) = execute_remote_op(
+        &srv,
+        &creds,
+        &tools,
+        &scrubber,
+        RemoteOpKind::ServiceLogs,
+        &cancel,
+    )?;
+    assert_eq!(c4, 0);
+
+    // 注入式回滚版本号必须拦截
+    assert!(
+        execute_remote_op(
+            &srv,
+            &creds,
+            &tools,
+            &scrubber,
+            RemoteOpKind::Rollback {
+                version: Some("v1;rm -rf /".into()),
+            },
+            &cancel,
+        )
+        .is_err()
+    );
+
+    let logged = fs::read_to_string(&cmd_log)?;
+    assert!(logged.contains("status"));
+    assert!(logged.contains("list-backups"));
+    assert!(logged.contains("rollback 'v2026.12.20'"));
+    assert!(logged.contains("service logs"));
+    Ok(())
+}
+
+// ============================================================================
+// Stage 3：外部独立 Bash CI/CD 脚本静态解析、发现、建议、执行与日志读取测试
+// ============================================================================
+
+#[test]
+fn bash_parser_extracts_envs_targets_flags_conf_and_dirs_statically() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let deploy_dir = temp.path().join("deploy");
+    fs::create_dir_all(&deploy_dir)?;
+    let side_effect = temp.path().join("must-not-exist.flag");
+    let script_path = deploy_dir.join("pipeline.sh");
+    let content = format!(
+        r#"#!/usr/bin/env bash
+# 多仓本地 CI/CD 一体化发布脚本
+# 支持按环境与目标构建并上传
+set -euo pipefail
+touch "{flag}"
+exit 99
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CONF_FILE="$SCRIPT_DIR/deploy.conf"
+LOG_DIR="${{LOG_DIR:-$SCRIPT_DIR/logs}}"
+ARTIFACT_DIR="$SCRIPT_DIR/artifacts"
+REPOS_DIR="$SCRIPT_DIR/repos"
+TARGETS=(api web admin)
+
+# --env <ENV> 目标环境
+# --dry-run 预演
+# --build-only 仅构建
+# --deploy-only 仅发布
+case "${{1:-}}" in
+  test|prod) echo "$1" ;;
+esac
+case "${{1:-}}" in
+  --env)
+    shift 2 ;;
+  --build-only)
+    BUILD_ONLY=1 ;;
+  --deploy-only)
+    DEPLOY_ONLY=1 ;;
+  --dry-run)
+    DRY_RUN=1 ;;
+esac
+echo "$TEST_SERVER_HOST"
+echo "$PROD_SERVER_HOST"
+scp out.zip user@host:/tmp/
+"#,
+        flag = side_effect.display()
+    );
+    write_exec_script(&script_path, &content)?;
+
+    let parsed = parse_bash_deploy_script(temp.path(), &script_path)?;
+    assert!(
+        !side_effect.exists(),
+        "静态解析绝不能执行脚本或产生任何副作用"
+    );
+    assert_eq!(parsed.role, BashScriptRole::FullCicd);
+    assert!(parsed.executable);
+    assert!(parsed.environments.contains(&"test".to_owned()));
+    assert!(parsed.environments.contains(&"prod".to_owned()));
+    assert_eq!(parsed.targets, vec!["admin", "api", "web"]);
+    let env_flag = parsed
+        .flags
+        .iter()
+        .find(|f| f.flag == "--env")
+        .ok_or_else(|| io::Error::other("缺少 --env 标志"))?;
+    assert!(env_flag.takes_value);
+    assert!(parsed.flags.iter().any(|f| f.flag == "--dry-run"));
+    assert!(parsed.flags.iter().any(|f| f.flag == "--build-only"));
+    assert!(parsed.flags.iter().any(|f| f.flag == "--deploy-only"));
+    assert!(
+        parsed
+            .referenced_conf_files
+            .iter()
+            .any(|p| p.ends_with("deploy/deploy.conf"))
+    );
+    assert!(parsed.log_dirs.iter().any(|p| p.ends_with("deploy/logs")));
+    assert!(
+        parsed
+            .artifact_dirs
+            .iter()
+            .any(|p| p.ends_with("deploy/artifacts"))
+    );
+    assert!(
+        parsed
+            .deploy_repos_dirs
+            .iter()
+            .any(|p| p.ends_with("deploy/repos"))
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_parser_detects_server_cd_script_and_repos_lock_with_credential_redaction() -> io::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let deploy_dir = temp.path().join("deploy");
+    fs::create_dir_all(&deploy_dir)?;
+    let lock_path = deploy_dir.join("repos.lock.conf");
+    fs::write(
+        &lock_path,
+        "# 锁定仓库清单\napi|https://alice:top-secret-pw@git.example.invalid/org/api.git|main|repos/api\nweb ssh://bob:pw2@git.example.invalid/org/web.git develop repos/web\n",
+    )?;
+    let entries = parse_repos_lock_file(&lock_path)?;
+    assert_eq!(entries.len(), 2);
+    let api = &entries[0];
+    assert_eq!(api.key, "api");
+    assert_eq!(api.branch.as_deref(), Some("main"));
+    let hint = api
+        .remote_hint
+        .as_deref()
+        .ok_or_else(|| io::Error::other("缺少 remote_hint"))?;
+    assert!(!hint.contains("top-secret-pw"));
+    assert!(hint.contains("://***@git.example.invalid"));
+    assert!(
+        entries[1]
+            .remote_hint
+            .as_deref()
+            .is_some_and(|u| !u.contains("pw2") && u.contains("://***@"))
+    );
+
+    let srv_script = deploy_dir.join("server-deploy.sh");
+    write_exec_script(
+        &srv_script,
+        r#"#!/usr/bin/env bash
+# 远端部署脚本
+LOCK_FILE="$SCRIPT_DIR/repos.lock.conf"
+flock -n 9 || exit 1
+case "${1:-}" in
+  deploy) systemctl restart app ;;
+  rollback) echo rollback ;;
+  list-backups) ls -1 ;;
+  status) systemctl status app ;;
+  service) echo svc ;;
+esac
+"#,
+    )?;
+    let parsed = parse_bash_deploy_script(temp.path(), &srv_script)?;
+    assert_eq!(parsed.role, BashScriptRole::ServerDeploy);
+    assert!(parsed.subcommands.contains(&"deploy".to_owned()));
+    assert!(parsed.subcommands.contains(&"rollback".to_owned()));
+    assert!(parsed.subcommands.contains(&"list-backups".to_owned()));
+    assert!(parsed.subcommands.contains(&"status".to_owned()));
+    assert_eq!(parsed.lock_entries.len(), 2);
+    assert!(parsed.lock_entries.iter().all(|e| {
+        e.remote_hint
+            .as_deref()
+            .is_none_or(|u| !u.contains("top-secret-pw") && !u.contains("pw2"))
+    }));
+    Ok(())
+}
+
+#[test]
+fn bash_discovery_scans_conventional_dirs_skips_tests_and_honors_extra_paths() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let d1 = temp.path().join("deploy");
+    let d2 = temp.path().join("scripts/deploy");
+    let custom = temp.path().join("custom-ops");
+    fs::create_dir_all(&d1)?;
+    fs::create_dir_all(&d2)?;
+    fs::create_dir_all(&custom)?;
+
+    write_exec_script(&d1.join("deploy-all.sh"), "#!/bin/sh\n# --build-only\n")?;
+    write_exec_script(&d1.join("test-deploy.sh"), "#!/bin/sh\necho skip\n")?;
+    write_exec_script(&d2.join("publish.sh"), "#!/bin/sh\n# deploy\n")?;
+    let extra_script = custom.join("extra-cd.sh");
+    write_exec_script(&extra_script, "#!/bin/sh\n# systemctl restart x\n")?;
+
+    let found = discover_bash_deploy_scripts(temp.path(), &[custom.display().to_string()]);
+    let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.contains(&"deploy-all.sh"));
+    assert!(names.contains(&"publish.sh"));
+    assert!(names.contains(&"extra-cd.sh"));
+    assert!(!names.contains(&"test-deploy.sh"));
+    Ok(())
+}
+
+#[test]
+fn execute_external_bash_script_streams_scrubbed_logs_and_respects_manual_guard() -> io::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let secret = "bash-run-secret-42";
+    let script = temp.path().join("run-me.sh");
+    write_exec_script(
+        &script,
+        &format!("#!/bin/sh\necho \"args=$*\"\necho \"leak={secret}\"\nexit 0\n"),
+    )?;
+    let log_root = temp.path().join("bash-logs");
+    let scrubber = SecretScrubber::new([secret.to_owned()]);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 人工验收保护期拦截未带安全参数的运行
+    let blocked = execute_external_bash_script(
+        &script,
+        &["--env".into(), "prod".into()],
+        temp.path(),
+        &log_root,
+        10,
+        true,
+        &scrubber,
+        &cancel,
+        &|_| {},
+    );
+    assert!(blocked.is_err());
+
+    // 携带 --dry-run 允许运行并脱敏输出
+    let streamed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let streamed_cb = Arc::clone(&streamed);
+    let res = execute_external_bash_script(
+        &script,
+        &["--env".into(), "test".into(), "--dry-run".into()],
+        temp.path(),
+        &log_root,
+        10,
+        true,
+        &scrubber,
+        &cancel,
+        &move |l| {
+            if let Ok(mut g) = streamed_cb.lock() {
+                g.push(l);
+            }
+        },
+    )?;
+    assert!(res.passed);
+    assert_eq!(res.exit_code, 0);
+    let tail_text = res.log_tail.join("\n");
+    assert!(tail_text.contains("args=--env test --dry-run"));
+    assert!(tail_text.contains("leak=***"));
+    assert!(!tail_text.contains(secret));
+    let log_path = res
+        .run_log_path
+        .as_deref()
+        .ok_or_else(|| io::Error::other("缺少 bash 运行日志路径"))?;
+    let file_text = fs::read_to_string(log_path)?;
+    assert!(!file_text.contains(secret));
+    assert!(
+        streamed
+            .lock()
+            .map(|g| !g.is_empty() && g.iter().all(|l| !l.contains(secret)))
+            .unwrap_or(false)
+    );
+    Ok(())
+}
+
+#[test]
+fn suggest_config_from_bash_script_maps_paths_cleanly() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let deploy_dir = temp.path().join("deploy");
+    fs::create_dir_all(&deploy_dir)?;
+    let existing_conf = deploy_dir.join("prod.conf");
+    fs::write(&existing_conf, "# placeholder\n")?;
+    let script = deploy_dir.join("deploy.sh");
+    write_exec_script(
+        &script,
+        r#"#!/usr/bin/env bash
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CONF_A="$SCRIPT_DIR/missing.conf"
+CONF_B="$SCRIPT_DIR/prod.conf"
+LOG_DIR="$SCRIPT_DIR/logs"
+ARTIFACT_DIR="$SCRIPT_DIR/dist"
+REPOS_DIR="$SCRIPT_DIR/repos"
+TARGETS=(svc-a svc-b)
+case "${1:-}" in test|prod) ;; esac
+"#,
+    )?;
+    let parsed = parse_bash_deploy_script(temp.path(), &script)?;
+    let sug = suggest_config_from_bash_script(&parsed);
+    assert_eq!(
+        sug.conf_path.as_deref(),
+        Some(existing_conf.display().to_string()).as_deref()
+    );
+    assert!(
+        sug.log_dir
+            .as_deref()
+            .is_some_and(|p| p.ends_with("deploy/logs"))
+    );
+    assert!(
+        sug.artifact_dir
+            .as_deref()
+            .is_some_and(|p| p.ends_with("deploy/dist"))
+    );
+    assert!(
+        sug.deploy_repos_root
+            .as_deref()
+            .is_some_and(|p| p.ends_with("deploy/repos"))
+    );
+    assert_eq!(sug.targets, vec!["svc-a", "svc-b"]);
+    assert_eq!(sug.environments, vec!["prod", "test"]);
+    Ok(())
+}
+
+#[test]
+fn read_log_tail_lines_returns_bounded_tail() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let log = temp.path().join("sample.log");
+    let content: String = (1..=12).map(|i| format!("line-{i}\n")).collect();
+    fs::write(&log, content)?;
+    let tail = read_log_tail_lines(&log, 4)?;
+    assert_eq!(tail, vec!["line-9", "line-10", "line-11", "line-12"]);
+    assert!(read_log_tail_lines(&temp.path().join("missing.log"), 10).is_err());
+    Ok(())
+}

@@ -1,0 +1,953 @@
+//! 本地 CI/CD 专用的 Git 原语：远端分支拉取、最近提交列表、基于补丁指纹的线上版本对比、
+//! 独立部署目录复用同步以及挑提交新建发布分支。
+//!
+//! 不同于只读浏览器的 `command()`，本模块命令不硬编码 `--git-dir=.git --work-tree=.`，
+//! 以兼容主仓、关联工作树及独立未纳管的部署克隆目录；所有写入均关闭钩子、签名与交互提示。
+
+use crate::output_line;
+use gitspace_domain::policy::branch_name;
+use std::{
+    collections::BTreeSet,
+    io,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+/// 单笔提交的精简元数据，供发布前挑选提交与线上版本对比使用。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitBrief {
+    /// 完整对象号（40 或 64 位小写十六进制）。
+    pub oid: String,
+    /// 短对象号（默认前 8 位）。
+    pub short_oid: String,
+    /// 父提交完整对象号列表（长度 > 1 表示合并提交）。
+    pub parents: Vec<String>,
+    /// 作者名称。
+    pub author: String,
+    /// 作者时间（ISO 8601）。
+    pub date_iso: String,
+    /// 提交首行主题。
+    pub subject: String,
+}
+
+/// 某笔提交相对服务器当前运行版本的部署状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitDeployStatus {
+    /// 开发分支提交是服务器版本的直接祖先，已精确部署。
+    DeployedExact,
+    /// 经 `git cherry` 补丁指纹比对，该提交内容已通过 cherry-pick 等方式部署到服务器。
+    DeployedPatchMatch,
+    /// 开发分支新增或此前剔除、尚未在服务器版本中检测到。
+    PendingNew,
+    /// 仅服务器版本包含、开发分支未包含的提交。
+    ServerOnly,
+}
+
+/// 线上版本对比结果中的单条提交项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitCompareItem {
+    /// 提交元数据。
+    pub commit: CommitBrief,
+    /// 部署状态分类。
+    pub status: CommitDeployStatus,
+    /// 上一次发布记录中是否明确剔除了该提交。
+    pub previously_dropped: bool,
+    /// 是否为合并提交。
+    pub is_merge: bool,
+}
+
+/// 开发分支与服务器已部署版本的提交对比报告。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchCompareReport {
+    /// 参与对比的开发分支引用。
+    pub dev_ref: String,
+    /// 开发分支当前完整 OID。
+    pub dev_oid: String,
+    /// 日志/记录识别出的服务器当前部署 OID（可能为空）。
+    pub deployed_oid: Option<String>,
+    /// 该部署 OID 是否能在本地对象库中访问。
+    pub deployed_reachable: bool,
+    /// 按从新到旧排列的开发分支提交及部署状态。
+    pub commits: Vec<CommitCompareItem>,
+    /// 仅存在于服务器版本而开发分支缺失的提交（按从新到旧，最多 50 笔）。
+    pub server_only: Vec<CommitBrief>,
+}
+
+/// 组装或同步发布分支时的检出策略。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseCheckoutMode {
+    /// 复用独立未纳管的部署克隆目录（不新建工作树，保留 `.gitignore` 依赖与缓存）。
+    ReusableDir {
+        /// 独立部署目录绝对路径。
+        dir: PathBuf,
+        /// 是否允许在同步前执行 `git reset --hard` 与 `git clean -fd`（绝不使用 `-x`）。
+        allow_clean_reset: bool,
+    },
+    /// 在指定目录按需创建隔离工作树。
+    TempWorktree {
+        /// 目标临时工作树路径。
+        dir: PathBuf,
+    },
+    /// 在当前仓库原地检出新建分支（强制要求工作区干净）。
+    InPlace,
+}
+
+/// 挑提交 cherry-pick 时遇到的冲突明细。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CherryPickConflict {
+    /// 触发冲突的源提交完整 OID。
+    pub commit_oid: String,
+    /// 触发冲突的源提交主题。
+    pub subject: String,
+    /// 未合并的冲突文件相对路径列表。
+    pub conflict_files: Vec<String>,
+    /// 冲突发生所在的工作目录。
+    pub work_dir: PathBuf,
+}
+
+/// 组装挑提交发布分支的最终结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseBranchOutcome {
+    /// 发布分支已就绪，可以直接进入构建阶段。
+    Ready {
+        /// 新建发布分支名。
+        branch: String,
+        /// 发布分支当前 HEAD 完整 OID。
+        oid: String,
+        /// 实际用于构建的工作目录。
+        work_dir: PathBuf,
+        /// 挑提交重放的基线完整 OID。
+        base_oid: String,
+        /// 实际重放并包含的提交 OID 列表（从旧到新）。
+        picked_oids: Vec<String>,
+        /// 本次明确剔除的提交 OID 列表。
+        dropped_oids: Vec<String>,
+    },
+    /// 某笔提交重放时出现冲突。
+    Conflict(CherryPickConflict),
+}
+
+/// 校验完整提交哈希（40 或 64 位十六进制）。
+pub fn is_valid_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 校验远端名称（不含斜杠、空白、控制字符或前导短横线）。
+pub fn is_valid_remote_name(remote: &str) -> bool {
+    !remote.is_empty()
+        && !remote.starts_with('-')
+        && !remote.contains('/')
+        && !remote.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 校验修订表达式（仅允许 `HEAD`、完整 OID、本地分支引用、远端分支引用或合法分支短名）。
+fn is_valid_rev(rev: &str) -> bool {
+    if rev == "HEAD" || is_valid_oid(rev) {
+        return true;
+    }
+    if let Some(rest) = rev.strip_prefix("refs/heads/") {
+        return branch_name(rest);
+    }
+    if let Some(rest) = rev.strip_prefix("refs/remotes/") {
+        return rest
+            .split_once('/')
+            .is_some_and(|(remote, branch)| is_valid_remote_name(remote) && branch_name(branch));
+    }
+    branch_name(rev)
+}
+
+/// 构造 CI/CD 专用的安全 Git 命令，兼容主仓、关联工作树与独立部署目录。
+fn cicd_git(dir: &Path, args: &[&str]) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("LC_ALL", "C")
+        .args([
+            "--no-pager",
+            "--no-replace-objects",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            if cfg!(windows) {
+                "core.hooksPath=NUL"
+            } else {
+                "core.hooksPath=/dev/null"
+            },
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "merge.autoStash=false",
+        ])
+        .args(args)
+        .stdin(Stdio::null());
+    git
+}
+
+/// 提取脱敏后的 Git 失败消息，避免暴露过多底层噪声。
+fn git_err(prefix: &str, out: &Output) -> io::Error {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        io::Error::other(prefix.to_owned())
+    } else {
+        io::Error::other(format!("{prefix} · {detail}"))
+    }
+}
+
+/// 从远端抓取指定分支到本地跟踪引用，并返回远端最新完整提交 OID。
+pub fn fetch_remote_branch(repo_dir: &Path, remote: &str, branch: &str) -> io::Result<String> {
+    if !is_valid_remote_name(remote) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("远端名称无效 · {remote}"),
+        ));
+    }
+    if !branch_name(branch) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("分支名称无效 · {branch}"),
+        ));
+    }
+    let check = cicd_git(repo_dir, &["remote", "get-url", "--", remote]).output()?;
+    if !check.status.success() {
+        return Err(git_err(
+            &format!("远端「{remote}」不存在或不可读取"),
+            &check,
+        ));
+    }
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    let out = cicd_git(
+        repo_dir,
+        &["fetch", "--no-tags", "--prune", "--", remote, &refspec],
+    )
+    .output()?;
+    if !out.status.success() {
+        return Err(git_err(
+            &format!("拉取远端分支 {remote}/{branch} 失败"),
+            &out,
+        ));
+    }
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    resolve_commit_oid(repo_dir, &tracking)
+}
+
+/// 将已校验的修订解析为完整小写提交 OID。
+pub fn resolve_commit_oid(repo_dir: &Path, rev: &str) -> io::Result<String> {
+    if !is_valid_rev(rev) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("无效的 Git 引用 · {rev}"),
+        ));
+    }
+    let spec = format!("{rev}^{{commit}}");
+    let out = cicd_git(
+        repo_dir,
+        &["rev-parse", "--verify", "--end-of-options", &spec],
+    )
+    .output()?;
+    if !out.status.success() {
+        return Err(git_err(&format!("无法解析提交 · {rev}"), &out));
+    }
+    let oid = output_line(&out.stdout)?.to_ascii_lowercase();
+    if !is_valid_oid(&oid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("解析结果不是有效提交 OID · {rev}"),
+        ));
+    }
+    Ok(oid)
+}
+
+/// 判断提交 OID 是否在当前仓库对象库中可达。
+fn commit_exists(repo_dir: &Path, oid: &str) -> bool {
+    if !is_valid_oid(oid) {
+        return false;
+    }
+    let spec = format!("{oid}^{{commit}}");
+    cicd_git(repo_dir, &["cat-file", "-e", &spec])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// 读取 `git log --no-notes --topo-order -z --pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s` 的输出。
+fn parse_commit_log(raw: &[u8]) -> io::Result<Vec<CommitBrief>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(raw);
+    let parts: Vec<&str> = text
+        .strip_suffix('\0')
+        .unwrap_or(text.as_ref())
+        .split('\0')
+        .collect();
+    if parts.len() == 1 && parts[0].trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut commits = Vec::new();
+    let mut idx = 0;
+    while idx + 4 < parts.len() {
+        let oid = parts[idx]
+            .trim_start_matches(['\n', '\r'])
+            .trim()
+            .to_ascii_lowercase();
+        let parents_raw = parts[idx + 1].trim();
+        let author = parts[idx + 2].to_owned();
+        let date_iso = parts[idx + 3].to_owned();
+        let subject = parts[idx + 4].trim_end_matches(['\r', '\n']).to_owned();
+        idx += 5;
+        if !is_valid_oid(&oid) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "提交日志包含无效对象号",
+            ));
+        }
+        let parents: Vec<String> = parents_raw
+            .split_whitespace()
+            .filter(|s| is_valid_oid(s))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        let short_oid = oid[..oid.len().min(8)].to_owned();
+        commits.push(CommitBrief {
+            oid,
+            short_oid,
+            parents,
+            author,
+            date_iso,
+            subject,
+        });
+    }
+    Ok(commits)
+}
+
+/// 解析 `git cherry <upstream> <head>` 输出，返回 `(补丁已匹配 OID 集合, 未匹配 OID 集合)`。
+fn parse_cherry_output(raw: &[u8]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut matched = BTreeSet::new();
+    let mut unmatched = BTreeSet::new();
+    for line in String::from_utf8_lossy(raw).lines() {
+        let trimmed = line.trim();
+        if let Some(oid) = trimmed.strip_prefix("- ").map(str::trim)
+            && is_valid_oid(oid)
+        {
+            matched.insert(oid.to_ascii_lowercase());
+        } else if let Some(oid) = trimmed.strip_prefix("+ ").map(str::trim)
+            && is_valid_oid(oid)
+        {
+            unmatched.insert(oid.to_ascii_lowercase());
+        }
+    }
+    (matched, unmatched)
+}
+
+/// 列出指定修订最近的提交（从新到旧，最多 200 条）。
+pub fn list_recent_commits(
+    repo_dir: &Path,
+    rev: &str,
+    limit: usize,
+) -> io::Result<Vec<CommitBrief>> {
+    let oid = resolve_commit_oid(repo_dir, rev)?;
+    let count = format!("--max-count={}", limit.clamp(1, 200));
+    let out = cicd_git(
+        repo_dir,
+        &[
+            "log",
+            "--no-notes",
+            "--topo-order",
+            &count,
+            "-z",
+            "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s",
+            &oid,
+            "--",
+        ],
+    )
+    .output()?;
+    if !out.status.success() {
+        return Err(git_err("读取最近提交历史失败", &out));
+    }
+    parse_commit_log(&out.stdout)
+}
+
+/// 对比开发分支与服务器当前部署版本，区分精确已部署、补丁匹配已部署、新增待部署与历史剔除提交。
+pub fn compare_branch_with_deployed(
+    repo_dir: &Path,
+    dev_ref: &str,
+    deployed_oid: Option<&str>,
+    previously_dropped: &[String],
+    limit: usize,
+) -> io::Result<BranchCompareReport> {
+    let dev_oid = resolve_commit_oid(repo_dir, dev_ref)?;
+    let recent = list_recent_commits(repo_dir, &dev_oid, limit)?;
+    let dropped_set: BTreeSet<String> = previously_dropped
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+
+    let clean_deployed = deployed_oid
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let reachable = clean_deployed
+        .as_deref()
+        .is_some_and(|oid| commit_exists(repo_dir, oid));
+
+    let mut ahead_set = BTreeSet::new();
+    let mut patch_matched = BTreeSet::new();
+    let mut server_only = Vec::new();
+
+    if reachable && let Some(dep_oid) = clean_deployed.as_deref() {
+        let range_spec = format!("{dep_oid}..{dev_oid}");
+        let rev_out = cicd_git(repo_dir, &["rev-list", &range_spec]).output()?;
+        if !rev_out.status.success() {
+            return Err(git_err("计算开发分支与线上版本差异提交失败", &rev_out));
+        }
+        for line in String::from_utf8_lossy(&rev_out.stdout).lines() {
+            let oid = line.trim().to_ascii_lowercase();
+            if is_valid_oid(&oid) {
+                ahead_set.insert(oid);
+            }
+        }
+
+        let cherry_out = cicd_git(repo_dir, &["cherry", dep_oid, &dev_oid]).output()?;
+        if cherry_out.status.success() {
+            let (matched, _) = parse_cherry_output(&cherry_out.stdout);
+            patch_matched = matched;
+        }
+
+        let srv_out = cicd_git(
+            repo_dir,
+            &[
+                "log",
+                "--no-notes",
+                "--max-count=50",
+                "-z",
+                "--pretty=tformat:%H%x00%P%x00%an%x00%aI%x00%s",
+                dep_oid,
+                "--not",
+                &dev_oid,
+                "--",
+            ],
+        )
+        .output()?;
+        if srv_out.status.success() {
+            let srv_commits = parse_commit_log(&srv_out.stdout).unwrap_or_default();
+            let srv_cherry = cicd_git(repo_dir, &["cherry", &dev_oid, dep_oid]).output()?;
+            let srv_matched = if srv_cherry.status.success() {
+                parse_cherry_output(&srv_cherry.stdout).0
+            } else {
+                BTreeSet::new()
+            };
+            server_only = srv_commits
+                .into_iter()
+                .filter(|c| !srv_matched.contains(&c.oid))
+                .collect();
+        }
+    }
+
+    let commits = recent
+        .into_iter()
+        .map(|commit| {
+            let status = if !reachable {
+                CommitDeployStatus::PendingNew
+            } else if !ahead_set.contains(&commit.oid) {
+                CommitDeployStatus::DeployedExact
+            } else if patch_matched.contains(&commit.oid) {
+                CommitDeployStatus::DeployedPatchMatch
+            } else {
+                CommitDeployStatus::PendingNew
+            };
+            let previously_dropped = dropped_set.contains(&commit.oid);
+            let is_merge = commit.parents.len() > 1;
+            CommitCompareItem {
+                commit,
+                status,
+                previously_dropped,
+                is_merge,
+            }
+        })
+        .collect();
+
+    Ok(BranchCompareReport {
+        dev_ref: dev_ref.to_owned(),
+        dev_oid,
+        deployed_oid: clean_deployed,
+        deployed_reachable: reachable,
+        commits,
+        server_only,
+    })
+}
+
+/// 校验目录工作树是否干净（忽略 `.gitignore` 内的依赖与缓存）。
+fn is_worktree_clean(dir: &Path) -> io::Result<bool> {
+    let out = cicd_git(dir, &["status", "--porcelain", "--untracked-files=normal"]).output()?;
+    if !out.status.success() {
+        return Err(git_err("检查工作区状态失败", &out));
+    }
+    Ok(out.stdout.is_empty())
+}
+
+/// 准备干净的部署目录（仅在明确授权 `allow_clean_reset` 时执行 `reset --hard` 与 `clean -fd`，绝不使用 `-x`）。
+fn prepare_clean_dir(dir: &Path, allow_clean_reset: bool) -> io::Result<()> {
+    if !dir.join(".git").exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("独立部署目录不是有效 Git 仓库 · {}", dir.display()),
+        ));
+    }
+    if allow_clean_reset {
+        let reset = cicd_git(dir, &["reset", "--hard"]).output()?;
+        if !reset.status.success() {
+            return Err(git_err("重置独立部署目录失败", &reset));
+        }
+        let clean = cicd_git(dir, &["clean", "-fd"]).output()?;
+        if !clean.status.success() {
+            return Err(git_err("清理独立部署目录未跟踪文件失败", &clean));
+        }
+    } else if !is_worktree_clean(dir)? {
+        return Err(io::Error::other(format!(
+            "独立部署目录存在未提交修改，未授权自动清理 · {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 同步独立未纳管部署目录到目标分支与完整 OID（保留 `.gitignore` 中的 `node_modules`/构建缓存）。
+pub fn sync_reusable_deploy_dir(
+    deploy_dir: &Path,
+    branch: &str,
+    target_oid: &str,
+    allow_clean_reset: bool,
+) -> io::Result<String> {
+    if !branch_name(branch) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("分支名称无效 · {branch}"),
+        ));
+    }
+    let clean_oid = target_oid.trim().to_ascii_lowercase();
+    if !is_valid_oid(&clean_oid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("目标提交号无效 · {target_oid}"),
+        ));
+    }
+    prepare_clean_dir(deploy_dir, allow_clean_reset)?;
+    let out = cicd_git(deploy_dir, &["checkout", "-B", branch, &clean_oid]).output()?;
+    if !out.status.success() {
+        return Err(git_err(&format!("切换部署目录分支至 {branch} 失败"), &out));
+    }
+    let head = resolve_commit_oid(deploy_dir, "HEAD")?;
+    if head != clean_oid {
+        return Err(io::Error::other(format!(
+            "部署目录同步后 HEAD 与目标不一致（期望 {clean_oid}，实际 {head}）"
+        )));
+    }
+    Ok(head)
+}
+
+/// 检查本地分支是否已存在。
+fn branch_exists(repo_dir: &Path, branch: &str) -> io::Result<bool> {
+    let full = format!("refs/heads/{branch}");
+    let out = cicd_git(repo_dir, &["show-ref", "--verify", "--quiet", &full]).output()?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(git_err("检查本地分支是否存在失败", &out)),
+    }
+}
+
+/// 查询当前未合并的冲突文件清单。
+fn list_conflict_files(work_dir: &Path) -> Vec<String> {
+    cicd_git(work_dir, &["diff", "--name-only", "--diff-filter=U"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 读取当前分支短名（若为游离 HEAD 则返回 `None`）。
+fn current_branch_short(dir: &Path) -> Option<String> {
+    let out = cicd_git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = output_line(&out.stdout).ok()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// 基于开发分支 OID 与需要剔除的提交集合，组装命名本地发布分支。
+///
+/// 策略说明：
+/// - 若 `dropped_oids` 为空，则直接以 `dev_oid` 创建新发布分支。
+/// - 否则定位 `recent_commits_newest_first` 中最旧的被剔除提交，以其第一父提交作为基线，
+///   将基线之后未剔除的提交按从旧到新顺序逐笔 `cherry-pick --no-edit -x`。
+/// - 待重放提交中若包含合并提交（`parents.len() > 1`），拒绝盲目重放并返回明确错误。
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_selective_release_branch(
+    repo_dir: &Path,
+    checkout_mode: &ReleaseCheckoutMode,
+    dev_oid: &str,
+    recent_commits_newest_first: &[CommitBrief],
+    dropped_oids: &BTreeSet<String>,
+    new_branch_name: &str,
+    abort_on_conflict: bool,
+) -> io::Result<ReleaseBranchOutcome> {
+    if !branch_name(new_branch_name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("新建发布分支名无效 · {new_branch_name}"),
+        ));
+    }
+    let clean_dev_oid = dev_oid.trim().to_ascii_lowercase();
+    if !is_valid_oid(&clean_dev_oid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("开发分支提交号无效 · {dev_oid}"),
+        ));
+    }
+
+    let target_repo = match checkout_mode {
+        ReleaseCheckoutMode::ReusableDir { dir, .. } => dir.as_path(),
+        ReleaseCheckoutMode::TempWorktree { .. } | ReleaseCheckoutMode::InPlace => repo_dir,
+    };
+    if branch_exists(target_repo, new_branch_name)? {
+        return Err(io::Error::other(format!(
+            "发布分支已存在，拒绝覆盖 · {new_branch_name}"
+        )));
+    }
+
+    let norm_dropped: BTreeSet<String> = dropped_oids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    let (base_oid, to_pick) = if norm_dropped.is_empty() {
+        (clean_dev_oid.clone(), Vec::new())
+    } else {
+        let mut oldest_idx: Option<usize> = None;
+        for oid in &norm_dropped {
+            let Some(pos) = recent_commits_newest_first
+                .iter()
+                .position(|c| &c.oid == oid)
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("待剔除提交不在当前对比窗口内，请扩大加载范围或刷新 · {oid}"),
+                ));
+            };
+            oldest_idx = Some(oldest_idx.map_or(pos, |cur| cur.max(pos)));
+        }
+        let Some(oldest) = oldest_idx else {
+            return Err(io::Error::other("无法定位待剔除提交基线"));
+        };
+        let oldest_commit = &recent_commits_newest_first[oldest];
+        let Some(parent) = oldest_commit.parents.first() else {
+            return Err(io::Error::other(format!(
+                "根提交无法剔除 · {} {}",
+                oldest_commit.short_oid, oldest_commit.subject
+            )));
+        };
+        let mut pick_list: Vec<&CommitBrief> = recent_commits_newest_first[..oldest]
+            .iter()
+            .filter(|c| !norm_dropped.contains(&c.oid))
+            .collect();
+        pick_list.reverse();
+        if let Some(merge_c) = pick_list.iter().find(|c| c.parents.len() > 1) {
+            return Err(io::Error::other(format!(
+                "待重放范围包含合并提交，拒绝自动 cherry-pick · {} {}",
+                merge_c.short_oid, merge_c.subject
+            )));
+        }
+        (parent.clone(), pick_list)
+    };
+
+    let prev_branch_in_place = if matches!(checkout_mode, ReleaseCheckoutMode::InPlace) {
+        current_branch_short(repo_dir)
+    } else {
+        None
+    };
+    let prev_oid_in_place = if matches!(checkout_mode, ReleaseCheckoutMode::InPlace) {
+        resolve_commit_oid(repo_dir, "HEAD").ok()
+    } else {
+        None
+    };
+
+    let work_dir = match checkout_mode {
+        ReleaseCheckoutMode::ReusableDir {
+            dir,
+            allow_clean_reset,
+        } => {
+            prepare_clean_dir(dir, *allow_clean_reset)?;
+            let out = cicd_git(dir, &["checkout", "-b", new_branch_name, &base_oid]).output()?;
+            if !out.status.success() {
+                return Err(git_err(
+                    &format!("在部署目录创建发布分支 {new_branch_name} 失败"),
+                    &out,
+                ));
+            }
+            dir.clone()
+        }
+        ReleaseCheckoutMode::TempWorktree { dir } => {
+            if let Some(parent) = dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let dir_str = dir.to_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "临时工作树路径非 UTF-8")
+            })?;
+            let out = cicd_git(
+                repo_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "--no-track",
+                    "-b",
+                    new_branch_name,
+                    dir_str,
+                    &base_oid,
+                ],
+            )
+            .output()?;
+            if !out.status.success() {
+                return Err(git_err(
+                    &format!("创建发布分支工作树 {new_branch_name} 失败"),
+                    &out,
+                ));
+            }
+            dir.clone()
+        }
+        ReleaseCheckoutMode::InPlace => {
+            if !is_worktree_clean(repo_dir)? {
+                return Err(io::Error::other(
+                    "当前工作区存在未提交改动，拒绝原地新建并切换发布分支",
+                ));
+            }
+            let out =
+                cicd_git(repo_dir, &["checkout", "-b", new_branch_name, &base_oid]).output()?;
+            if !out.status.success() {
+                return Err(git_err(
+                    &format!("原地创建发布分支 {new_branch_name} 失败"),
+                    &out,
+                ));
+            }
+            repo_dir.to_path_buf()
+        }
+    };
+
+    let mut picked_oids = Vec::with_capacity(to_pick.len());
+    for commit in to_pick {
+        let out = cicd_git(&work_dir, &["cherry-pick", "--no-edit", "-x", &commit.oid]).output()?;
+        if !out.status.success() {
+            let conflict_files = list_conflict_files(&work_dir);
+            if abort_on_conflict {
+                let _ = cicd_git(&work_dir, &["cherry-pick", "--abort"]).output();
+                match checkout_mode {
+                    ReleaseCheckoutMode::TempWorktree { dir } => {
+                        let _ = crate::remove_detached_worktree(repo_dir, dir);
+                        let _ = delete_local_branch(repo_dir, new_branch_name);
+                    }
+                    ReleaseCheckoutMode::ReusableDir { dir, .. } => {
+                        let _ = detach_head(dir);
+                        let _ = delete_local_branch(dir, new_branch_name);
+                    }
+                    ReleaseCheckoutMode::InPlace => {
+                        if let Some(prev) = prev_branch_in_place.as_deref() {
+                            let _ = cicd_git(repo_dir, &["checkout", prev]).output();
+                        } else if let Some(oid) = prev_oid_in_place.as_deref() {
+                            let _ = cicd_git(repo_dir, &["checkout", "--detach", oid]).output();
+                        } else {
+                            let _ = detach_head(repo_dir);
+                        }
+                        let _ = delete_local_branch(repo_dir, new_branch_name);
+                    }
+                }
+            }
+            if conflict_files.is_empty() {
+                return Err(git_err(
+                    &format!("重放提交 {} {} 失败", commit.short_oid, commit.subject),
+                    &out,
+                ));
+            }
+            return Ok(ReleaseBranchOutcome::Conflict(CherryPickConflict {
+                commit_oid: commit.oid.clone(),
+                subject: commit.subject.clone(),
+                conflict_files,
+                work_dir,
+            }));
+        }
+        picked_oids.push(commit.oid.clone());
+    }
+
+    let head_oid = resolve_commit_oid(&work_dir, "HEAD")?;
+    let mut dropped_list: Vec<String> = norm_dropped.into_iter().collect();
+    dropped_list.sort();
+
+    Ok(ReleaseBranchOutcome::Ready {
+        branch: new_branch_name.to_owned(),
+        oid: head_oid,
+        work_dir,
+        base_oid,
+        picked_oids,
+        dropped_oids: dropped_list,
+    })
+}
+
+/// 在指定临时目录按完整提交 OID 创建游离工作树，用于精确隔离打包远端最新提交而不改动本地分支。
+pub fn add_detached_worktree_at_oid(
+    repo_root: &Path,
+    target_dir: &Path,
+    oid: &str,
+) -> io::Result<String> {
+    let clean_oid = oid.trim().to_ascii_lowercase();
+    if !is_valid_oid(&clean_oid) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("无效的提交号 · {oid}"),
+        ));
+    }
+    if !commit_exists(repo_root, &clean_oid) {
+        return Err(io::Error::other(format!("提交对象不存在 · {clean_oid}")));
+    }
+    if let Some(parent) = target_dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let target_str = target_dir
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "临时工作树路径非 UTF-8"))?;
+    let out = cicd_git(
+        repo_root,
+        &["worktree", "add", "--detach", target_str, &clean_oid],
+    )
+    .output()?;
+    if !out.status.success() {
+        return Err(git_err("按提交号创建隔离工作树失败", &out));
+    }
+    Ok(clean_oid)
+}
+
+/// 将指定工作目录的 HEAD 设为游离态，用于在删除临时发布分支前安全释放检出占用。
+pub fn detach_head(repo_dir: &Path) -> io::Result<()> {
+    let out = cicd_git(repo_dir, &["checkout", "--detach", "HEAD"]).output()?;
+    if !out.status.success() {
+        return Err(git_err("解除分支检出占用失败", &out));
+    }
+    Ok(())
+}
+
+/// 删除未被任何工作树检出的本地分支。
+pub fn delete_local_branch(repo_dir: &Path, branch: &str) -> io::Result<()> {
+    if !branch_name(branch) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("分支名称无效 · {branch}"),
+        ));
+    }
+    let full = format!("refs/heads/{branch}");
+    let list = cicd_git(repo_dir, &["worktree", "list", "--porcelain", "-z"]).output()?;
+    if list.status.success() {
+        let target_marker = format!("branch {full}");
+        let checked_out = list
+            .stdout
+            .split(|b| *b == 0)
+            .any(|field| field == target_marker.as_bytes());
+        if checked_out {
+            return Err(io::Error::other(format!(
+                "分支 {branch} 当前仍被某个工作树检出，拒绝删除"
+            )));
+        }
+    }
+    let out = cicd_git(repo_dir, &["branch", "-D", "--", branch]).output()?;
+    if !out.status.success() {
+        return Err(git_err(&format!("删除本地分支 {branch} 失败"), &out));
+    }
+    Ok(())
+}
+
+/// 列出仓库中所有已跟踪及未忽略的未跟踪文件（NUL 分隔），供内容指纹构建缓存使用。
+pub fn list_tracked_and_untracked_files(repo_dir: &Path) -> io::Result<Vec<String>> {
+    let out = cicd_git(
+        repo_dir,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    )
+    .output()?;
+    if !out.status.success() {
+        return Err(git_err("枚举仓库文件清单失败", &out));
+    }
+    let mut files = Vec::new();
+    for entry in out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        if let Ok(s) = std::str::from_utf8(entry) {
+            files.push(s.to_owned());
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commit_log_and_cherry_output() -> io::Result<()> {
+        let oid_a = "a".repeat(40);
+        let oid_b = "b".repeat(40);
+        let oid_c = "c".repeat(40);
+        let raw = format!(
+            "{oid_b}\0{oid_a}\0Alice\02026-12-20T10:00:00+08:00\0feat: 中文 提交\0\
+             {oid_a}\0\0Bob\02026-12-19T09:00:00+08:00\0init\0"
+        );
+        let parsed = parse_commit_log(raw.as_bytes())?;
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].oid, oid_b);
+        assert_eq!(parsed[0].short_oid, "bbbbbbbb");
+        assert_eq!(parsed[0].parents, vec![oid_a.clone()]);
+        assert_eq!(parsed[0].subject, "feat: 中文 提交");
+        assert!(parsed[1].parents.is_empty());
+
+        let cherry_raw = format!("- {oid_a}\n+ {oid_c}\n");
+        let (matched, unmatched) = parse_cherry_output(cherry_raw.as_bytes());
+        assert!(matched.contains(&oid_a));
+        assert!(unmatched.contains(&oid_c));
+        assert!(!matched.contains(&oid_c));
+        Ok(())
+    }
+
+    #[test]
+    fn validates_remote_and_oid_guards() {
+        assert!(is_valid_remote_name("origin"));
+        assert!(!is_valid_remote_name("-evil"));
+        assert!(!is_valid_remote_name("a/b"));
+        assert!(!is_valid_remote_name(""));
+        assert!(is_valid_oid(&"0".repeat(40)));
+        assert!(is_valid_oid(&"f".repeat(64)));
+        assert!(!is_valid_oid("abc1234"));
+        assert!(is_valid_rev("refs/remotes/origin/main"));
+        assert!(is_valid_rev("refs/heads/release/2026"));
+        assert!(!is_valid_rev("HEAD~1"));
+    }
+}

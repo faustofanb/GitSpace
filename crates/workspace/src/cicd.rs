@@ -1,21 +1,64 @@
-//! 通用本地 CI/CD 引擎。支持按仓库独立配置构建与产物、选取主检出/任务工作树
-//! 或任意本地分支（临时游离工作树隔离构建）、资源并发预算、预演、制品校验与受控发布。
-//! 不读取或持久化任何明文密码，不执行 `git reset`/`git clean` 破坏用户工作区。
+//! 通用本地 CI/CD 与原生服务器 CD 引擎。支持按仓库独立配置构建与产物、选取主检出/任务工作树、
+//! 任意本地分支、开发分支最新提交或挑提交新建发布分支，支持真并发构建池、
+//! 纯 Rust 内容指纹缓存、产物打包与权限规范化、日志/产物轮转、外部 `0600` `.conf` 同步、
+//! SSH/SCP/sudo 并发上传与双闸门串行远端部署，以及从日志反推线上版本对比。
+//! 不执行破坏主仓工作区的 `git reset`/`git clean`，不将明文密码写入持久化配置或日志。
+
+mod archive;
+pub mod bash_parser;
+mod cache;
+pub mod cd;
+pub mod conf;
+pub mod logs;
+
+#[cfg(test)]
+mod tests;
+
+pub use bash_parser::{
+    BashScriptConfigSuggestion, BashScriptFlag, BashScriptRole, BashScriptRunResult,
+    ParsedBashScript, RepoLockEntry, discover_bash_deploy_scripts, execute_external_bash_script,
+    parse_bash_deploy_script, parse_repos_lock_file, suggest_config_from_bash_script,
+};
+pub use cd::{
+    CdToolOverrides, RemoteOpKind, RemoteStagingGuard, UploadItem, deploy_remote_target,
+    execute_remote_op, preflight_remote_server, shell_quote, upload_artifacts_parallel,
+    wait_for_http_health,
+};
+pub use conf::{
+    EnvServerCredentials, RemoteOpsTemplates, SecretScrubber, ServerSshConfig, SshAuthMode,
+    check_conf_0600, fix_conf_0600, load_env_from_conf, normalize_conf_prefix, read_external_conf,
+    sync_env_to_conf, validate_posix_remote_path, validate_server_ssh_config,
+};
+pub use logs::{
+    DeployedVersionInfo, compare_target_with_deployed, infer_latest_deployed_version,
+    read_log_tail_lines,
+};
 
 use crate::registry::{LocalRegistry, read_json, require_directory, write_json};
+use archive::{resolve_artifact, verify_and_prepare_artifact};
+use cache::{compute_build_cache_key, restore_cached_artifact, store_cached_artifact};
 use gitspace_domain::{WorkspaceKey, discovery::Override, policy::Policy};
+use gitspace_git::cicd::{
+    ReleaseBranchOutcome, ReleaseCheckoutMode, add_detached_worktree_at_oid,
+    assemble_selective_release_branch, delete_local_branch, detach_head, fetch_remote_branch,
+    list_recent_commits, resolve_commit_oid, sync_reusable_deploy_dir,
+};
+use logs::{DeployMetaLine, RunLogWriter, prune_old_entries};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
-    io::{self, BufRead, BufReader, Read},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 部署环境定义（不含任何凭据，仅引用外部配置文件路径）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +82,9 @@ pub struct DeployEnv {
     /// 默认发布参数模板，支持 `{env}`、`{target}`、`{artifact}`、`{extra_artifact}`、`{worktree}`、`{branch}`、`{commit}`、`{dry_run_flag}`。
     #[serde(default)]
     pub deploy_args: Vec<String>,
+    /// 可选原生服务器 SSH / CD 配置（不含密码；凭据从 `config_path` 外部 `0600` 文件读取）。
+    #[serde(default)]
+    pub server: Option<ServerSshConfig>,
 }
 
 /// 本地构建并发与内存预算。
@@ -47,6 +93,9 @@ pub struct CicdResources {
     /// 并行目标数上限（建议默认 1，适配受限内存环境）。
     #[serde(default = "default_one")]
     pub build_jobs: usize,
+    /// 并行上传目标数上限（1–6，默认 2）。
+    #[serde(default = "default_two")]
+    pub upload_jobs: usize,
     /// 前端/工具内部工作线程数。
     #[serde(default = "default_two")]
     pub build_workers: usize,
@@ -70,6 +119,12 @@ fn default_one() -> usize {
 fn default_two() -> usize {
     2
 }
+fn default_five() -> usize {
+    5
+}
+fn default_thirty() -> usize {
+    30
+}
 fn default_node_heap() -> usize {
     4096
 }
@@ -82,17 +137,51 @@ fn default_true() -> bool {
 fn default_schema_version() -> u32 {
     1
 }
+fn default_origin() -> String {
+    "origin".into()
+}
 
 impl Default for CicdResources {
     /// 返回适配受限内存环境的安全默认资源预算。
     fn default() -> Self {
         Self {
             build_jobs: 1,
+            upload_jobs: 2,
             build_workers: 2,
             node_heap_mb: 4096,
             jvm_heap_mb: 2048,
             background_nice: true,
             use_cache: true,
+        }
+    }
+}
+
+/// 发布源检出策略（优先支持复用独立部署目录，避免工作树占用磁盘空间）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseCheckoutStrategy {
+    /// 复用独立未纳管的部署克隆目录（保留 `.gitignore` 中的依赖与编译缓存）。
+    ReusableDeployDir {
+        /// 独立部署目录绝对路径（禁止指向主开发仓本身进行清理重置）。
+        path: PathBuf,
+        /// 是否允许在同步前执行 `git reset --hard` 与 `git clean -fd`（绝不使用 `-x`）。
+        allow_clean_reset: bool,
+    },
+    /// 按需在应用临时目录下创建隔离工作树。
+    IsolatedWorktree {
+        /// 运行结束后是否保留该工作树（默认 `false` 自动清理）。
+        keep_worktree: bool,
+    },
+    /// 直接在当前仓库原地新建并检出分支（强制要求工作区干净）。
+    InPlaceCheckout,
+}
+
+impl ReleaseCheckoutStrategy {
+    /// 返回简洁中文策略标签。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ReusableDeployDir { .. } => "复用部署目录",
+            Self::IsolatedWorktree { .. } => "隔离工作树",
+            Self::InPlaceCheckout => "原地检出",
         }
     }
 }
@@ -112,6 +201,34 @@ pub enum CicdSource {
         /// 本地分支短名（`refs/heads/<branch>`）。
         branch: String,
     },
+    /// 模式 1：选取开发分支最新提交（可选先 fetch 远端），按选定检出策略准备构建目录。
+    DevBranchLatest {
+        /// 远端名称（如 `origin`）。
+        remote: String,
+        /// 开发分支短名。
+        branch: String,
+        /// 构建前是否先拉取远端最新提交。
+        fetch_remote: bool,
+        /// 检出目录策略。
+        checkout_strategy: ReleaseCheckoutStrategy,
+    },
+    /// 模式 2：基于开发分支剔除不需要部署的提交，新建命名发布分支。
+    SelectiveReleaseBranch {
+        /// 远端名称（如 `origin`）。
+        remote: String,
+        /// 基准开发分支短名。
+        dev_branch: String,
+        /// 构建前是否先拉取远端最新提交。
+        fetch_remote: bool,
+        /// 新建发布分支短名。
+        new_branch: String,
+        /// 明确剔除不参与本次部署的提交 OID 列表。
+        dropped_oids: Vec<String>,
+        /// 构建/发布结束后是否保留该本地发布分支。
+        keep_branch: bool,
+        /// 检出目录策略。
+        checkout_strategy: ReleaseCheckoutStrategy,
+    },
 }
 
 impl CicdSource {
@@ -120,6 +237,32 @@ impl CicdSource {
         match self {
             Self::CurrentCheckout { label, .. } => label.clone(),
             Self::LocalBranch { branch } => format!("本地分支 · {branch}（隔离打包）"),
+            Self::DevBranchLatest {
+                remote,
+                branch,
+                fetch_remote,
+                checkout_strategy,
+            } => {
+                if *fetch_remote {
+                    format!(
+                        "开发最新 · {remote}/{branch}（{}）",
+                        checkout_strategy.label()
+                    )
+                } else {
+                    format!("开发本地 · {branch}（{}）", checkout_strategy.label())
+                }
+            }
+            Self::SelectiveReleaseBranch {
+                dev_branch,
+                new_branch,
+                dropped_oids,
+                checkout_strategy,
+                ..
+            } => format!(
+                "挑提交 · {new_branch}（基于 {dev_branch}，剔除 {} 笔，{}）",
+                dropped_oids.len(),
+                checkout_strategy.label()
+            ),
         }
     }
 }
@@ -166,6 +309,51 @@ pub struct CicdTargetConfig {
     /// 可选单仓发布命令模板覆写；留空继承环境默认脚本与参数。
     #[serde(default)]
     pub deploy_cmd_override: Vec<String>,
+    /// 默认开发分支短名（供模式 1/2 与线上对比使用）。
+    #[serde(default)]
+    pub dev_branch: Option<String>,
+    /// 远端名称（默认 `origin`）。
+    #[serde(default = "default_origin")]
+    pub remote_name: String,
+    /// 可选独立未纳管部署克隆目录路径（复用该目录构建以节省磁盘空间）。
+    #[serde(default)]
+    pub reusable_deploy_dir: Option<String>,
+    /// 当主产物为目录时是否自动修复权限并打包为 ZIP。
+    #[serde(default)]
+    pub package_as_zip: bool,
+    /// 可选必需入口文件名（如 `index.html`）。
+    #[serde(default)]
+    pub verify_required_entry: Option<String>,
+    /// 可选入口文件必须包含的特征文本（如应用资源前缀）。
+    #[serde(default)]
+    pub verify_entry_pattern: Option<String>,
+    /// 是否禁止产物目录中包含符号链接。
+    #[serde(default)]
+    pub forbid_symlinks: bool,
+    /// 是否为该目标启用纯 Rust 内容指纹构建缓存。
+    #[serde(default)]
+    pub use_build_cache: bool,
+    /// 可选单仓构建线程数覆写。
+    #[serde(default)]
+    pub workers_override: Option<usize>,
+    /// 可选单仓 Node 堆上限覆写（MiB）。
+    #[serde(default)]
+    pub node_heap_override_mb: Option<usize>,
+    /// 可选单仓 macOS 后台 I/O 调度开关覆写（`taskpolicy -b`）。
+    #[serde(default)]
+    pub background_io_override: Option<bool>,
+    /// 可选目标产物在服务器上的最终原子落盘绝对路径。
+    #[serde(default)]
+    pub remote_dest_path: Option<String>,
+    /// 可选单仓远端部署脚本绝对路径覆写。
+    #[serde(default)]
+    pub remote_script_override: Option<String>,
+    /// 可选单仓远端部署脚本参数模板覆写。
+    #[serde(default)]
+    pub remote_script_args_override: Vec<String>,
+    /// 可选单仓部署后 HTTP 健康检查 URL（覆写环境默认）。
+    #[serde(default)]
+    pub post_deploy_health_url: Option<String>,
 }
 
 /// 工作区级本地 CI/CD 配置（`<workspace_uid>/cicd-config.json`）。
@@ -183,6 +371,27 @@ pub struct CicdWorkspaceConfig {
     /// 本机构建资源预算。
     #[serde(default)]
     pub resources: CicdResources,
+    /// 可选自定义构建日志根目录（留空使用工作区私有 `cicd-logs`）。
+    #[serde(default)]
+    pub log_dir: Option<String>,
+    /// 可选自定义构建产物留存根目录（留空使用工作区私有 `cicd-artifacts`）。
+    #[serde(default)]
+    pub artifact_dir: Option<String>,
+    /// 可选独立部署仓库根目录。
+    #[serde(default)]
+    pub deploy_repos_root: Option<String>,
+    /// 自动保留最近构建产物份数。
+    #[serde(default = "default_five")]
+    pub keep_runs: usize,
+    /// 自动保留最近构建日志份数。
+    #[serde(default = "default_thirty")]
+    pub keep_logs: usize,
+    /// 全局默认是否启用构建产物内容指纹缓存。
+    #[serde(default)]
+    pub cache_enabled: bool,
+    /// 用户额外登记的外部独立 Bash CI/CD 脚本或扫描目录路径。
+    #[serde(default)]
+    pub external_bash_scripts: Vec<String>,
 }
 
 impl Default for CicdWorkspaceConfig {
@@ -193,6 +402,13 @@ impl Default for CicdWorkspaceConfig {
             environments: default_environments(),
             targets: Vec::new(),
             resources: CicdResources::default(),
+            log_dir: None,
+            artifact_dir: None,
+            deploy_repos_root: None,
+            keep_runs: default_five(),
+            keep_logs: default_thirty(),
+            cache_enabled: false,
+            external_bash_scripts: Vec::new(),
         }
     }
 }
@@ -213,6 +429,7 @@ pub fn default_environments() -> Vec<DeployEnv> {
                 "{artifact}".into(),
                 "{dry_run_flag}".into(),
             ],
+            server: None,
         },
         DeployEnv {
             id: "prod".into(),
@@ -227,6 +444,7 @@ pub fn default_environments() -> Vec<DeployEnv> {
                 "{artifact}".into(),
                 "{dry_run_flag}".into(),
             ],
+            server: None,
         },
     ]
 }
@@ -239,7 +457,9 @@ pub enum CicdRunMode {
     DryRun,
     /// 仅在本地执行构建与制品校验，不触发发布。
     BuildOnly,
-    /// 完整五段式：预检 → 构建打包 → 制品校验 → 受控发布。
+    /// 仅跳过构建直接校验既有/显式产物并执行上传与发布。
+    DeployOnly,
+    /// 完整流程：预检 → 并发构建 → 制品校验 → 并发上传 → 串行发布。
     BuildAndDeploy,
 }
 
@@ -249,7 +469,18 @@ impl CicdRunMode {
         match self {
             Self::DryRun => "预演",
             Self::BuildOnly => "仅构建",
+            Self::DeployOnly => "仅发布",
             Self::BuildAndDeploy => "构建并发布",
+        }
+    }
+
+    /// 持久化/元数据键名。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::DryRun => "dry_run",
+            Self::BuildOnly => "build_only",
+            Self::DeployOnly => "deploy_only",
+            Self::BuildAndDeploy => "build_and_deploy",
         }
     }
 }
@@ -261,12 +492,14 @@ pub enum TargetStage {
     /// 等待开始执行。
     #[default]
     Pending,
-    /// 预检源码来源、权限与状态。
+    /// 预检源码来源、权限与远端状态。
     Preflight,
     /// 执行构建与打包命令。
     Building,
     /// 校验产物存在性、非空与归档头。
     Verifying,
+    /// 并发上传制品至服务器暂存目录。
+    Uploading,
     /// 执行预演或受控发布。
     Deploying,
     /// 当前目标执行通过。
@@ -287,6 +520,7 @@ impl TargetStage {
             Self::Preflight => "预检中",
             Self::Building => "构建中",
             Self::Verifying => "校验中",
+            Self::Uploading => "上传中",
             Self::Deploying => "发布中",
             Self::Passed => "已通过",
             Self::Failed => "失败",
@@ -305,7 +539,7 @@ pub struct TargetRunRecord {
     pub repo_rel: String,
     /// 目标名称。
     pub label: String,
-    /// 源码来源描述（工作树或本地分支）。
+    /// 源码来源描述（工作树、本地分支或挑提交发布分支）。
     pub source_label: String,
     /// 实际参与构建的分支名。
     pub branch: String,
@@ -331,6 +565,39 @@ pub struct TargetRunRecord {
     /// 失败或跳过原因。
     #[serde(default)]
     pub error: Option<String>,
+    /// 基准开发分支完整提交 OID（模式 1/2 时记录）。
+    #[serde(default)]
+    pub base_dev_oid: Option<String>,
+    /// 新建命名发布分支名（模式 2 时记录）。
+    #[serde(default)]
+    pub release_branch: Option<String>,
+    /// 挑提交重放包含的提交 OID 列表。
+    #[serde(default)]
+    pub included_commits: Vec<String>,
+    /// 本次明确剔除不部署的提交 OID 列表。
+    #[serde(default)]
+    pub dropped_commits: Vec<String>,
+    /// 该目标独立构建日志文件路径。
+    #[serde(default)]
+    pub build_log_path: Option<String>,
+    /// 主制品 SHA256 摘要（单文件产物）。
+    #[serde(default)]
+    pub artifact_sha256: Option<String>,
+    /// 本次构建是否命中了内容指纹缓存。
+    #[serde(default)]
+    pub cache_hit: bool,
+    /// 该目标独立上传日志文件路径。
+    #[serde(default)]
+    pub upload_log_path: Option<String>,
+    /// 该目标独立远端 CD 日志文件路径。
+    #[serde(default)]
+    pub cd_log_path: Option<String>,
+    /// 远端暂存上传路径。
+    #[serde(default)]
+    pub remote_staged_path: Option<String>,
+    /// 远端 CD 脚本或命令退出码。
+    #[serde(default)]
+    pub cd_exit_code: Option<i32>,
 }
 
 /// 一次本地 CI/CD 运行的持久化记录。
@@ -356,6 +623,15 @@ pub struct CicdRunRecord {
     /// 截断后的日志尾部（最多 1000 行）。
     #[serde(default)]
     pub log_tail: Vec<String>,
+    /// 本次运行日志目录路径。
+    #[serde(default)]
+    pub log_dir: Option<String>,
+    /// 本次运行总日志文件 `run.log` 路径。
+    #[serde(default)]
+    pub run_log_path: Option<String>,
+    /// 本次运行产物目录路径。
+    #[serde(default)]
+    pub artifact_dir: Option<String>,
 }
 
 /// 后台执行期间推送给界面的增量事件。
@@ -372,12 +648,37 @@ pub enum CicdEvent {
 pub struct CicdTargetRequest {
     /// 目标配置。
     pub config: CicdTargetConfig,
-    /// 所属仓库主检出根目录（用于创建/移除临时游离工作树）。
+    /// 所属仓库主检出根目录（用于创建/移除临时游离工作树或对比安全保护）。
     pub repo_root: PathBuf,
-    /// 选定的源码来源（当前工作树或指定本地分支）。
+    /// 选定的源码来源（当前工作树、本地分支、开发分支最新或挑提交发布分支）。
     pub source: CicdSource,
     /// 是否同时打包/发布附属产物。
     pub include_extra: bool,
+    /// 可选显式指定待发布制品绝对路径（供 `DeployOnly` 直发模式使用）。
+    pub explicit_artifact: Option<PathBuf>,
+}
+
+/// 一次 CI/CD 执行的运行时路径、轮转与保护上下文。
+#[derive(Clone, Debug)]
+pub struct CicdRunContext {
+    /// 本区并发锁目录路径。
+    pub lock_path: PathBuf,
+    /// 临时工作树父目录路径。
+    pub tmp_root: PathBuf,
+    /// 构建日志根目录。
+    pub log_root: PathBuf,
+    /// 构建产物留存根目录。
+    pub artifact_root: PathBuf,
+    /// 纯 Rust 内容指纹缓存根目录。
+    pub cache_root: PathBuf,
+    /// 自动保留最近构建日志份数。
+    pub keep_logs: usize,
+    /// 自动保留最近构建产物份数。
+    pub keep_runs: usize,
+    /// 是否处于人工验收保护期（开启时拦截真实发布）。
+    pub manual_protected: bool,
+    /// 原生 CD 底层工具路径覆写（默认使用系统 `ssh`/`scp`/`curl`/`/usr/bin/expect`）。
+    pub cd_tools: CdToolOverrides,
 }
 
 impl LocalRegistry {
@@ -393,6 +694,12 @@ impl LocalRegistry {
                 if cfg.environments.is_empty() {
                     cfg.environments = default_environments();
                 }
+                if cfg.keep_runs == 0 {
+                    cfg.keep_runs = default_five();
+                }
+                if cfg.keep_logs == 0 {
+                    cfg.keep_logs = default_thirty();
+                }
                 Ok(cfg)
             }
             Ok(_) | Err(_) => Ok(CicdWorkspaceConfig::default()),
@@ -400,11 +707,7 @@ impl LocalRegistry {
     }
 
     /// 原子保存本区 CI/CD 配置。
-    pub fn save_cicd_config(
-        &self,
-        key: WorkspaceKey,
-        cfg: &CicdWorkspaceConfig,
-    ) -> io::Result<()> {
+    pub fn save_cicd_config(&self, key: WorkspaceKey, cfg: &CicdWorkspaceConfig) -> io::Result<()> {
         self.check_scope(key)?;
         let dir = self.folder(key);
         require_directory(&dir)?;
@@ -449,6 +752,45 @@ impl LocalRegistry {
     /// 获取本区 CI/CD 隔离临时工作树父目录。
     pub fn cicd_tmp_root(&self, key: WorkspaceKey) -> PathBuf {
         self.folder(key).join("cicd-tmp")
+    }
+
+    /// 获取本区默认 CI/CD 日志根目录。
+    pub fn cicd_log_root(&self, key: WorkspaceKey) -> PathBuf {
+        self.folder(key).join("cicd-logs")
+    }
+
+    /// 获取本区默认 CI/CD 产物留存根目录。
+    pub fn cicd_artifact_root(&self, key: WorkspaceKey) -> PathBuf {
+        self.folder(key).join("cicd-artifacts")
+    }
+
+    /// 获取本区默认 CI/CD 内容指纹缓存根目录。
+    pub fn cicd_cache_root(&self, key: WorkspaceKey) -> PathBuf {
+        self.folder(key).join("cicd-cache")
+    }
+
+    /// 解析本区实际生效的 `(日志根目录, 产物根目录, 缓存根目录)`。
+    pub fn resolve_cicd_dirs(
+        &self,
+        key: WorkspaceKey,
+        cfg: &CicdWorkspaceConfig,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let log_root = cfg
+            .log_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.cicd_log_root(key));
+        let artifact_root = cfg
+            .artifact_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.cicd_artifact_root(key));
+        let cache_root = self.cicd_cache_root(key);
+        (log_root, artifact_root, cache_root)
     }
 }
 
@@ -548,6 +890,7 @@ pub fn seed_cicd_targets(
         environments: envs,
         targets,
         resources,
+        ..CicdWorkspaceConfig::default()
     }
 }
 
@@ -564,7 +907,11 @@ pub fn reconcile_cicd_targets(
     }
     let mut merged = Vec::new();
     for seed in seeded.targets {
-        if let Some(old) = existing.targets.iter().find(|t| t.repo_rel == seed.repo_rel) {
+        if let Some(old) = existing
+            .targets
+            .iter()
+            .find(|t| t.repo_rel == seed.repo_rel)
+        {
             merged.push(old.clone());
         } else {
             merged.push(seed);
@@ -574,128 +921,90 @@ pub fn reconcile_cicd_targets(
     existing
 }
 
+/// 构造目标配置的通用默认值。
+fn base_target_config(rel: &str, key: String) -> CicdTargetConfig {
+    CicdTargetConfig {
+        id: key.clone(),
+        label: rel.to_owned(),
+        repo_rel: rel.to_owned(),
+        enabled: false,
+        build_cmd: Vec::new(),
+        artifact_path: String::new(),
+        verify_archive: false,
+        extra_label: None,
+        extra_enabled: false,
+        extra_requires_primary: true,
+        extra_build_cmd: Vec::new(),
+        extra_artifact_path: String::new(),
+        deploy_target_key: key,
+        deploy_cmd_override: Vec::new(),
+        dev_branch: None,
+        remote_name: default_origin(),
+        reusable_deploy_dir: None,
+        package_as_zip: false,
+        verify_required_entry: None,
+        verify_entry_pattern: None,
+        forbid_symlinks: false,
+        use_build_cache: false,
+        workers_override: None,
+        node_heap_override_mb: None,
+        background_io_override: None,
+        remote_dest_path: None,
+        remote_script_override: None,
+        remote_script_args_override: Vec::new(),
+        post_deploy_health_url: None,
+    }
+}
+
 /// 根据单个仓库的清单文件推断安全默认构建命令与产物路径。
 fn infer_repo_target(rel: &str, root: &Path) -> CicdTargetConfig {
     let key = rel.replace('/', "-");
     let has = |name: &str| root.join(name).exists();
+    let mut cfg = base_target_config(rel, key);
     if has("pom.xml") {
-        CicdTargetConfig {
-            id: key.clone(),
-            label: rel.to_owned(),
-            repo_rel: rel.to_owned(),
-            enabled: false,
-            build_cmd: vec![
-                "mvn".into(),
-                "-B".into(),
-                "clean".into(),
-                "package".into(),
-                "-Dmaven.compile.fork=true".into(),
-                "-Dmaven.test.skip=true".into(),
-            ],
-            artifact_path: "target/*.jar".into(),
-            verify_archive: true,
-            extra_label: None,
-            extra_enabled: false,
-            extra_requires_primary: true,
-            extra_build_cmd: Vec::new(),
-            extra_artifact_path: String::new(),
-            deploy_target_key: key,
-            deploy_cmd_override: Vec::new(),
-        }
+        cfg.build_cmd = vec![
+            "mvn".into(),
+            "-B".into(),
+            "clean".into(),
+            "package".into(),
+            "-Dmaven.compile.fork=true".into(),
+            "-Dmaven.test.skip=true".into(),
+        ];
+        cfg.artifact_path = "target/*.jar".into();
+        cfg.verify_archive = true;
     } else if has("package.json") {
         let is_uniapp = has("pages.config.ts")
             || has("manifest.config.ts")
             || root.join("src/manifest.json").exists();
-        let build_cmd = if has("pnpm-lock.yaml") {
+        cfg.build_cmd = if has("pnpm-lock.yaml") {
             vec!["pnpm".into(), "run".into(), "build".into()]
         } else if has("yarn.lock") {
             vec!["yarn".into(), "build".into()]
         } else {
             vec!["npm".into(), "run".into(), "build".into()]
         };
-        let (artifact, extra_label, extra_cmd, extra_art) = if is_uniapp {
-            let extra = if has("pnpm-lock.yaml") {
+        cfg.verify_archive = true;
+        if is_uniapp {
+            cfg.artifact_path = "dist/build/dist.zip".into();
+            cfg.extra_label = Some("更新包 (WGT)".into());
+            cfg.extra_build_cmd = if has("pnpm-lock.yaml") {
                 vec!["pnpm".into(), "run".into(), "build:app-android".into()]
             } else {
                 vec!["npm".into(), "run".into(), "build:app-android".into()]
             };
-            (
-                "dist/build/dist.zip".into(),
-                Some("更新包 (WGT)".into()),
-                extra,
-                "dist/build/app".into(),
-            )
+            cfg.extra_artifact_path = "dist/build/app".into();
         } else {
-            ("dist".into(), None, Vec::new(), String::new())
-        };
-        CicdTargetConfig {
-            id: key.clone(),
-            label: rel.to_owned(),
-            repo_rel: rel.to_owned(),
-            enabled: false,
-            build_cmd,
-            artifact_path: artifact,
-            verify_archive: true,
-            extra_label,
-            extra_enabled: false,
-            extra_requires_primary: true,
-            extra_build_cmd: extra_cmd,
-            extra_artifact_path: extra_art,
-            deploy_target_key: key,
-            deploy_cmd_override: Vec::new(),
+            cfg.artifact_path = "dist".into();
+            cfg.verify_required_entry = Some("index.html".into());
         }
     } else if has("Cargo.toml") {
-        CicdTargetConfig {
-            id: key.clone(),
-            label: rel.to_owned(),
-            repo_rel: rel.to_owned(),
-            enabled: false,
-            build_cmd: vec!["cargo".into(), "build".into(), "--release".into()],
-            artifact_path: "target/release".into(),
-            verify_archive: false,
-            extra_label: None,
-            extra_enabled: false,
-            extra_requires_primary: true,
-            extra_build_cmd: Vec::new(),
-            extra_artifact_path: String::new(),
-            deploy_target_key: key,
-            deploy_cmd_override: Vec::new(),
-        }
+        cfg.build_cmd = vec!["cargo".into(), "build".into(), "--release".into()];
+        cfg.artifact_path = "target/release".into();
     } else if has("go.mod") {
-        CicdTargetConfig {
-            id: key.clone(),
-            label: rel.to_owned(),
-            repo_rel: rel.to_owned(),
-            enabled: false,
-            build_cmd: vec!["go".into(), "build".into(), "./...".into()],
-            artifact_path: "bin".into(),
-            verify_archive: false,
-            extra_label: None,
-            extra_enabled: false,
-            extra_requires_primary: true,
-            extra_build_cmd: Vec::new(),
-            extra_artifact_path: String::new(),
-            deploy_target_key: key,
-            deploy_cmd_override: Vec::new(),
-        }
-    } else {
-        CicdTargetConfig {
-            id: key.clone(),
-            label: rel.to_owned(),
-            repo_rel: rel.to_owned(),
-            enabled: false,
-            build_cmd: Vec::new(),
-            artifact_path: String::new(),
-            verify_archive: false,
-            extra_label: None,
-            extra_enabled: false,
-            extra_requires_primary: true,
-            extra_build_cmd: Vec::new(),
-            extra_artifact_path: String::new(),
-            deploy_target_key: key,
-            deploy_cmd_override: Vec::new(),
-        }
+        cfg.build_cmd = vec!["go".into(), "build".into(), "./...".into()];
+        cfg.artifact_path = "bin".into();
     }
+    cfg
 }
 
 /// RAII 并发锁守卫（基于目录原子创建）。
@@ -732,13 +1041,15 @@ impl Drop for TempWorktreeGuard {
     }
 }
 
-/// 格式化 Unix 秒数为简单可读 UTC 时间。
+/// 格式化单调且唯一的运行 ID 与可读 UTC 时间标签。
 fn now_stamp() -> (String, String) {
-    let secs = SystemTime::now()
+    let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let run_id = format!("run-{secs}");
+        .unwrap_or_default();
+    let secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let run_id = format!("run-{secs}-{millis:03}-{seq}");
     let day_secs = secs % 86400;
     let h = day_secs / 3600;
     let m = (day_secs % 3600) / 60;
@@ -768,116 +1079,6 @@ fn check_config_0600(path: &str) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// 在工作目录下解析相对产物路径（支持末段包含单个 `*` 通配，优先取最新修改项）。
-fn resolve_artifact(base: &Path, pattern: &str) -> io::Result<PathBuf> {
-    let pat = pattern.trim();
-    if pat.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "未配置产物路径"));
-    }
-    if !pat.contains('*') {
-        let p = if Path::new(pat).is_absolute() {
-            PathBuf::from(pat)
-        } else {
-            base.join(pat)
-        };
-        if p.exists() {
-            return Ok(p);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("未找到产物 · {pat}"),
-        ));
-    }
-    let rel = Path::new(pat);
-    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
-    let file_pat = rel
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无效的产物通配模式"))?;
-    let (prefix, suffix) = file_pat
-        .split_once('*')
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "仅支持末段单个 * 通配"))?;
-    let dir = if parent.as_os_str().is_empty() {
-        base.to_path_buf()
-    } else {
-        base.join(parent)
-    };
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(prefix) && name.ends_with(suffix) && name.len() >= prefix.len() + suffix.len() {
-            let path = entry.path();
-            let modified = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
-            if best.as_ref().is_none_or(|(t, _)| modified > *t) {
-                best = Some((modified, path));
-            }
-        }
-    }
-    best.map(|(_, p)| p)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("未匹配到产物 · {pat}")))
-}
-
-/// 计算文件或目录字节总大小，并按扩展名核验归档魔数（`.zip`/`.jar`/`.wgt`）。
-fn verify_artifact(path: &Path, check_archive: bool) -> io::Result<u64> {
-    if path.is_file() {
-        let len = fs::metadata(path)?.len();
-        if len == 0 {
-            return Err(io::Error::other(format!("产物文件为空 · {}", path.display())));
-        }
-        if check_archive {
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(ext.as_str(), "zip" | "jar" | "wgt") {
-                let mut f = File::open(path)?;
-                let mut magic = [0u8; 4];
-                let n = f.read(&mut magic)?;
-                if n < 4 || magic[0] != b'P' || magic[1] != b'K' {
-                    return Err(io::Error::other(format!(
-                        "归档完整性校验失败（非有效 ZIP/JAR 头）· {}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        return Ok(len);
-    }
-    if path.is_dir() {
-        let mut total = 0u64;
-        let mut count = 0usize;
-        let mut stack = vec![path.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    if let Ok(meta) = entry.metadata() {
-                        if meta.is_file() {
-                            total += meta.len();
-                            count += 1;
-                        } else if meta.is_dir() {
-                            stack.push(entry.path());
-                        }
-                    }
-                }
-            }
-        }
-        if count == 0 {
-            return Err(io::Error::other(format!("产物目录为空 · {}", path.display())));
-        }
-        return Ok(total);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("产物不可读 · {}", path.display()),
-    ))
 }
 
 /// 替换结构化参数模板占位符（跳过因 `dry_run_flag` 为空产生的空项）。
@@ -913,11 +1114,14 @@ fn expand_deploy_args(
     out
 }
 
-/// 受控执行单个外部命令并实时逐行回传输出，支持协作式取消。
+/// 受控执行单个外部命令并实时逐行回传输出，支持独立日志文件与协作式取消。
+#[allow(clippy::too_many_arguments)]
 fn run_streaming_cmd(
     argv: &[String],
     cwd: &Path,
     resources: &CicdResources,
+    target_cfg: Option<&CicdTargetConfig>,
+    target_log: Option<&Path>,
     is_build: bool,
     cancel: &Arc<AtomicBool>,
     log: &dyn Fn(String),
@@ -925,29 +1129,53 @@ fn run_streaming_cmd(
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "命令为空"))?;
+
+    let use_taskpolicy = is_build
+        && cfg!(target_os = "macos")
+        && target_cfg.and_then(|t| t.background_io_override) == Some(true)
+        && Path::new("/usr/sbin/taskpolicy").is_file();
+
     let mut cmd = if is_build && resources.background_nice && cfg!(target_os = "macos") {
         let mut c = Command::new("/usr/bin/nice");
-        c.arg("-n").arg("10").arg(prog).args(args);
+        c.arg("-n").arg("10");
+        if use_taskpolicy {
+            c.arg("/usr/sbin/taskpolicy").arg("-b");
+        }
+        c.arg(prog).args(args);
+        c
+    } else if use_taskpolicy {
+        let mut c = Command::new("/usr/sbin/taskpolicy");
+        c.arg("-b").arg(prog).args(args);
         c
     } else {
         let mut c = Command::new(prog);
         c.args(args);
         c
     };
+
     cmd.current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
     if is_build {
+        let workers = target_cfg
+            .and_then(|t| t.workers_override)
+            .unwrap_or(resources.build_workers)
+            .clamp(1, 8)
+            .to_string();
+        let node_heap = target_cfg
+            .and_then(|t| t.node_heap_override_mb)
+            .unwrap_or(resources.node_heap_mb)
+            .clamp(512, 16384);
         let existing_node = std::env::var("NODE_OPTIONS").unwrap_or_default();
         let node_opts = if existing_node.contains("max-old-space-size") {
             existing_node
         } else {
-            format!("{existing_node} --max-old-space-size={}", resources.node_heap_mb)
+            format!("{existing_node} --max-old-space-size={node_heap}")
                 .trim()
                 .to_owned()
         };
-        let workers = resources.build_workers.clamp(1, 8).to_string();
         cmd.env("NODE_OPTIONS", node_opts)
             .env("UV_THREADPOOL_SIZE", &workers)
             .env("GOMAXPROCS", &workers)
@@ -960,12 +1188,16 @@ fn run_streaming_cmd(
             cmd.env("MAVEN_OPTS", maven_opts);
         }
     }
+
+    let mut target_file: Option<File> =
+        target_log.and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok());
+
     let mut child = cmd
         .spawn()
         .map_err(|e| io::Error::other(format!("无法启动命令「{prog}」· {e}")))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let log_buf = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log_buf = Arc::new(Mutex::new(Vec::<String>::new()));
     let mut handles = Vec::new();
     if let Some(out) = stdout {
         let buf = Arc::clone(&log_buf);
@@ -999,23 +1231,34 @@ fn run_streaming_cmd(
         }
         if let Ok(b) = log_buf.lock() {
             while drained < b.len() {
-                log(b[drained].clone());
+                let line = b[drained].clone();
+                if let Some(ref mut f) = target_file {
+                    let _ = writeln!(f, "{line}");
+                }
+                log(line);
                 drained += 1;
             }
         }
         if let Some(st) = child.try_wait()? {
             break st;
         }
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        std::thread::sleep(std::time::Duration::from_millis(60));
     };
     for h in handles {
         let _ = h.join();
     }
     if let Ok(b) = log_buf.lock() {
         while drained < b.len() {
-            log(b[drained].clone());
+            let line = b[drained].clone();
+            if let Some(ref mut f) = target_file {
+                let _ = writeln!(f, "{line}");
+            }
+            log(line);
             drained += 1;
         }
+    }
+    if let Some(ref mut f) = target_file {
+        let _ = f.flush();
     }
     if !status.success() {
         return Err(io::Error::other(format!(
@@ -1037,12 +1280,83 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 执行五段式本地 CI/CD 流水线（应在后台线程调用）。
-/// - Stage 1 预检（并发锁、人工验收保护、外部配置 0600 校验、源码来源与 Git 状态读取）
-/// - Stage 2 源准备（当前工作树直接复用 / 任意本地分支创建隔离游离工作树）
-/// - Stage 3 构建打包（全部成功才进入发布闸门）
-/// - Stage 4 制品校验（存在性、非空与归档魔数）
-/// - Stage 5 预演或受控发布（失败即停）
+/// 校验独立部署目录未指向主开发仓本身（避免 `allow_clean_reset` 误删开发代码）。
+fn ensure_safe_reusable_dir(
+    deploy_dir: &Path,
+    repo_root: &Path,
+    allow_reset: bool,
+) -> io::Result<()> {
+    if !allow_reset {
+        return Ok(());
+    }
+    let dep_canon = deploy_dir
+        .canonicalize()
+        .unwrap_or_else(|_| deploy_dir.to_path_buf());
+    let repo_canon = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    if dep_canon == repo_canon {
+        return Err(io::Error::other(
+            "安全拦截：禁止对主开发仓根目录执行独立部署目录清理重置（请配置未纳管的独立部署目录）",
+        ));
+    }
+    Ok(())
+}
+
+/// 将应用层 `ReleaseCheckoutStrategy` 转换为 Git 原语 `ReleaseCheckoutMode`。
+fn to_git_checkout_mode(
+    strategy: &ReleaseCheckoutStrategy,
+    repo_root: &Path,
+    tmp_dir: &Path,
+) -> io::Result<ReleaseCheckoutMode> {
+    match strategy {
+        ReleaseCheckoutStrategy::ReusableDeployDir {
+            path,
+            allow_clean_reset,
+        } => {
+            ensure_safe_reusable_dir(path, repo_root, *allow_clean_reset)?;
+            Ok(ReleaseCheckoutMode::ReusableDir {
+                dir: path.clone(),
+                allow_clean_reset: *allow_clean_reset,
+            })
+        }
+        ReleaseCheckoutStrategy::IsolatedWorktree { .. } => Ok(ReleaseCheckoutMode::TempWorktree {
+            dir: tmp_dir.to_path_buf(),
+        }),
+        ReleaseCheckoutStrategy::InPlaceCheckout => Ok(ReleaseCheckoutMode::InPlace),
+    }
+}
+
+/// 单个目标完成源准备后的返回元组别名。
+type SourcePrepOutput = (
+    PathBuf,
+    Option<TempWorktreeGuard>,
+    Option<(PathBuf, String)>,
+);
+
+/// 单个目标完成源准备与构建后的上下文。
+struct PreparedTarget {
+    idx: usize,
+    work_dir: PathBuf,
+    artifact: Option<PathBuf>,
+    extra_artifact: Option<PathBuf>,
+    tmp_guard: Option<TempWorktreeGuard>,
+    /// 若 `keep_branch == false`，保存 `(目标仓目录, 分支名)` 供释放工作树后安全删除。
+    cleanup_branch: Option<(PathBuf, String)>,
+}
+
+/// 释放临时工作树与可选临时发布分支（严格保证先删树再删分支）。
+fn cleanup_prepared(items: Vec<PreparedTarget>) {
+    for mut item in items {
+        drop(item.tmp_guard.take());
+        if let Some((repo_dir, branch)) = item.cleanup_branch.take() {
+            let _ = detach_head(&item.work_dir);
+            let _ = delete_local_branch(&repo_dir, &branch);
+        }
+    }
+}
+
+/// 兼容旧调用签名的五段式本地 CI/CD 执行入口。
 #[allow(clippy::too_many_arguments)]
 pub fn execute_cicd_run(
     lock_path: PathBuf,
@@ -1055,33 +1369,87 @@ pub fn execute_cicd_run(
     cancel: Arc<AtomicBool>,
     on_event: &(dyn Fn(CicdEvent) + Send + Sync),
 ) -> CicdRunRecord {
+    let base_parent = lock_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| tmp_root.clone());
+    let ctx = CicdRunContext {
+        lock_path,
+        tmp_root,
+        log_root: base_parent.join("cicd-logs"),
+        artifact_root: base_parent.join("cicd-artifacts"),
+        cache_root: base_parent.join("cicd-cache"),
+        keep_logs: default_thirty(),
+        keep_runs: default_five(),
+        manual_protected,
+        cd_tools: CdToolOverrides::default(),
+    };
+    execute_cicd_run_with_context(ctx, env, mode, resources, requests, cancel, on_event)
+}
+
+/// 执行带真并发构建池、分目标日志、轮转与内容指纹缓存的五段式本地 CI/CD 流水线（应在后台线程调用）。
+pub fn execute_cicd_run_with_context(
+    ctx: CicdRunContext,
+    env: DeployEnv,
+    mode: CicdRunMode,
+    resources: CicdResources,
+    requests: Vec<CicdTargetRequest>,
+    cancel: Arc<AtomicBool>,
+    on_event: &(dyn Fn(CicdEvent) + Send + Sync),
+) -> CicdRunRecord {
     let (run_id, started_at) = now_stamp();
-    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let _ = prune_old_entries(&ctx.log_root, ctx.keep_logs.max(1), "run-");
+    let _ = prune_old_entries(&ctx.artifact_root, ctx.keep_runs.max(1), "run-");
+    let run_artifact_dir = ctx.artifact_root.join(&run_id);
+    let writer = RunLogWriter::create(&ctx.log_root, &run_id)
+        .ok()
+        .map(Arc::new);
+
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let scrubber_slot: Arc<Mutex<Arc<SecretScrubber>>> =
+        Arc::new(Mutex::new(Arc::new(SecretScrubber::default())));
     let emit_log = |line: String| {
+        let scrubbed = scrubber_slot.lock().map(|s| s.scrub(&line)).unwrap_or(line);
+        if let Some(ref w) = writer {
+            w.append_run(&scrubbed);
+        }
         if let Ok(mut buf) = logs.lock() {
             if buf.len() >= 1000 {
                 let drop_n = buf.len() - 999;
                 buf.drain(..drop_n);
             }
-            buf.push(line.clone());
+            buf.push(scrubbed.clone());
         }
-        on_event(CicdEvent::Log(line));
+        on_event(CicdEvent::Log(scrubbed));
     };
-    let mut records: Vec<TargetRunRecord> = requests
-        .iter()
-        .map(|r| TargetRunRecord {
-            id: r.config.id.clone(),
-            repo_rel: r.config.repo_rel.clone(),
-            label: r.config.label.clone(),
-            source_label: r.source.label(),
-            stage: TargetStage::Pending,
-            ..Default::default()
-        })
-        .collect();
 
-    let finish = |records: Vec<TargetRunRecord>, passed: bool, cancelled: bool| -> CicdRunRecord {
+    let records = Arc::new(Mutex::new(
+        requests
+            .iter()
+            .map(|r| TargetRunRecord {
+                id: r.config.id.clone(),
+                repo_rel: r.config.repo_rel.clone(),
+                label: r.config.label.clone(),
+                source_label: r.source.label(),
+                stage: TargetStage::Pending,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+    ));
+
+    let emit_target = |idx: usize, rec: &TargetRunRecord| {
+        if let Ok(mut list) = records.lock()
+            && let Some(slot) = list.get_mut(idx)
+        {
+            *slot = rec.clone();
+        }
+        on_event(CicdEvent::Target(Box::new(rec.clone())));
+    };
+
+    let finish = |passed: bool, cancelled: bool| -> CicdRunRecord {
+        let final_records = records.lock().map(|v| v.clone()).unwrap_or_default();
         let log_tail = logs.lock().map(|v| v.clone()).unwrap_or_default();
-        CicdRunRecord {
+        let record = CicdRunRecord {
             run_id: run_id.clone(),
             started_at: started_at.clone(),
             env_id: env.id.clone(),
@@ -1089,41 +1457,62 @@ pub fn execute_cicd_run(
             mode,
             passed,
             cancelled,
-            targets: records,
+            targets: final_records,
             log_tail,
+            log_dir: writer.as_ref().map(|w| w.run_dir.display().to_string()),
+            run_log_path: writer
+                .as_ref()
+                .map(|w| w.run_log_path.display().to_string()),
+            artifact_dir: Some(run_artifact_dir.display().to_string()),
+        };
+        if let Some(ref w) = writer {
+            w.write_manifest(&record);
         }
+        record
     };
 
     emit_log(format!(
-        "=== 开始 {} · 环境「{}」· 目标 {} 个 ===",
+        "=== 开始 {} · 环境「{}」· 目标 {} 个 · 并发 {} ===",
         mode.label(),
         env.name,
-        requests.len()
+        requests.len(),
+        resources.build_jobs.clamp(1, 8)
     ));
 
-    if mode == CicdRunMode::BuildAndDeploy && manual_protected {
+    if matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly) && ctx.manual_protected
+    {
         let msg = "当前处于人工验收保护期，已拦截真实发布（仍可使用预演或仅构建）".to_owned();
         emit_log(format!("[拦截] {msg}"));
-        for rec in &mut records {
+        for idx in 0..requests.len() {
+            let mut rec = records
+                .lock()
+                .ok()
+                .and_then(|l| l.get(idx).cloned())
+                .unwrap_or_default();
             rec.stage = TargetStage::Skipped;
             rec.error = Some(msg.clone());
-            on_event(CicdEvent::Target(Box::new(rec.clone())));
+            emit_target(idx, &rec);
         }
-        return finish(records, false, false);
+        return finish(false, false);
     }
 
     let _lock = if mode != CicdRunMode::DryRun {
-        match DirLockGuard::acquire(lock_path) {
+        match DirLockGuard::acquire(ctx.lock_path.clone()) {
             Ok(g) => Some(g),
             Err(e) => {
                 let msg = e.to_string();
                 emit_log(format!("[错误] {msg}"));
-                for rec in &mut records {
+                for idx in 0..requests.len() {
+                    let mut rec = records
+                        .lock()
+                        .ok()
+                        .and_then(|l| l.get(idx).cloned())
+                        .unwrap_or_default();
                     rec.stage = TargetStage::Failed;
                     rec.error = Some(msg.clone());
-                    on_event(CicdEvent::Target(Box::new(rec.clone())));
+                    emit_target(idx, &rec);
                 }
-                return finish(records, false, false);
+                return finish(false, false);
             }
         }
     } else {
@@ -1136,362 +1525,1342 @@ pub fn execute_cicd_run(
     {
         let msg = e.to_string();
         emit_log(format!("[预检失败] {msg}"));
-        for rec in &mut records {
+        for idx in 0..requests.len() {
+            let mut rec = records
+                .lock()
+                .ok()
+                .and_then(|l| l.get(idx).cloned())
+                .unwrap_or_default();
             rec.stage = TargetStage::Failed;
             rec.error = Some(msg.clone());
-            on_event(CicdEvent::Target(Box::new(rec.clone())));
+            emit_target(idx, &rec);
         }
-        return finish(records, false, false);
+        return finish(false, false);
     }
 
-    // 保留本轮所有需要发布的上下文（以及隔离临时工作树守卫）。
-    struct Prepared {
-        idx: usize,
-        work_dir: PathBuf,
-        artifact: Option<PathBuf>,
-        extra_artifact: Option<PathBuf>,
-        _tmp_guard: Option<TempWorktreeGuard>,
-    }
-
-    let mut prepared: Vec<Prepared> = Vec::new();
-    let mut build_all_ok = true;
-    let mut cancelled = false;
-
-    for (idx, req) in requests.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            records[idx].stage = TargetStage::Cancelled;
-            records[idx].error = Some("用户中止".into());
-            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-            continue;
+    // 加载外部 `.conf` 中的内存凭据并激活全局日志脱敏（密码绝不落盘或进日志）。
+    let mut env_creds = EnvServerCredentials::default();
+    if let Some(ref server) = env.server {
+        if let Some(cfg_path) = env.config_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            let prefix = normalize_conf_prefix(&server.conf_prefix, &env.id);
+            match load_env_from_conf(Path::new(cfg_path), &prefix, env.require_0600) {
+                Ok((_, loaded)) => {
+                    env_creds = loaded;
+                }
+                Err(e) if mode != CicdRunMode::DryRun => {
+                    let msg = format!("读取外部凭据配置失败 · {e}");
+                    emit_log(format!("[预检失败] {msg}"));
+                    for idx in 0..requests.len() {
+                        let mut rec = records
+                            .lock()
+                            .ok()
+                            .and_then(|l| l.get(idx).cloned())
+                            .unwrap_or_default();
+                        rec.stage = TargetStage::Failed;
+                        rec.error = Some(msg.clone());
+                        emit_target(idx, &rec);
+                    }
+                    return finish(false, false);
+                }
+                Err(_) => {}
+            }
         }
-        let started = Instant::now();
-        records[idx].stage = TargetStage::Preflight;
-        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
+        let scrubber = Arc::new(SecretScrubber::from_credentials(&env_creds));
+        if let Ok(mut slot) = scrubber_slot.lock() {
+            *slot = Arc::clone(&scrubber);
+        }
 
-        let (work_dir, tmp_guard) = match &req.source {
-            CicdSource::CurrentCheckout { path, label } => {
-                emit_log(format!("[{}] 预检来源 · {label} ({})", req.config.repo_rel, path.display()));
-                match gitspace_git::head_status(path) {
-                    Ok((br, oid, dirty)) => {
-                        records[idx].branch = br;
-                        records[idx].commit_oid = oid.unwrap_or_default();
-                        records[idx].dirty = dirty;
-                        if dirty {
-                            emit_log(format!(
-                                "[{}] 提示：工作树存在未提交改动，按当前磁盘内容打包（不清理、不重置）",
-                                req.config.repo_rel
-                            ));
-                        }
+        let has_native_cd_target = requests
+            .iter()
+            .any(|r| r.config.deploy_cmd_override.is_empty());
+        if has_native_cd_target {
+            if mode == CicdRunMode::DryRun {
+                if let Err(e) = validate_server_ssh_config(server) {
+                    let msg = format!("服务器 SSH 配置校验失败 · {e}");
+                    emit_log(format!("[预检失败] {msg}"));
+                    for idx in 0..requests.len() {
+                        let mut rec = records
+                            .lock()
+                            .ok()
+                            .and_then(|l| l.get(idx).cloned())
+                            .unwrap_or_default();
+                        rec.stage = TargetStage::Failed;
+                        rec.error = Some(msg.clone());
+                        emit_target(idx, &rec);
                     }
-                    Err(e) => {
-                        let msg = format!("读取检出状态失败 · {e}");
-                        records[idx].stage = TargetStage::Failed;
-                        records[idx].error = Some(msg.clone());
-                        records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-                        emit_log(format!("[{}] 失败：{msg}", req.config.repo_rel));
-                        build_all_ok = false;
-                        continue;
-                    }
+                    return finish(false, false);
                 }
-                (path.clone(), None)
-            }
-            CicdSource::LocalBranch { branch } => {
-                let tmp_dir = tmp_root.join(&run_id).join(&req.config.id);
+            } else if matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly) {
                 emit_log(format!(
-                    "[{}] 为本地分支「{branch}」创建隔离构建工作树…",
-                    req.config.repo_rel
+                    "[远端预检] 正在校验 {}@{}:{}…",
+                    server.user.trim(),
+                    server.host.trim(),
+                    server.port
                 ));
-                match gitspace_git::add_detached_worktree(&req.repo_root, &tmp_dir, branch) {
-                    Ok(oid) => {
-                        records[idx].branch = branch.clone();
-                        records[idx].commit_oid = oid;
-                        records[idx].dirty = false;
-                        let guard = TempWorktreeGuard {
-                            repo_root: req.repo_root.clone(),
-                            dir: tmp_dir.clone(),
-                        };
-                        (tmp_dir, Some(guard))
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        records[idx].stage = TargetStage::Failed;
-                        records[idx].error = Some(msg.clone());
-                        records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-                        emit_log(format!("[{}] 失败：{msg}", req.config.repo_rel));
-                        build_all_ok = false;
-                        continue;
-                    }
-                }
-            }
-        };
-
-        // Stage 3: 构建打包（DryRun 不运行耗时的编译命令）
-        if mode != CicdRunMode::DryRun && !req.config.build_cmd.is_empty() {
-            records[idx].stage = TargetStage::Building;
-            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-            emit_log(format!(
-                "[{}] 执行构建 · {}",
-                req.config.repo_rel,
-                req.config.build_cmd.join(" ")
-            ));
-            if let Err(e) = run_streaming_cmd(
-                &req.config.build_cmd,
-                &work_dir,
-                &resources,
-                true,
-                &cancel,
-                &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
-            ) {
-                let is_int = e.kind() == io::ErrorKind::Interrupted;
-                records[idx].stage = if is_int {
-                    cancelled = true;
-                    TargetStage::Cancelled
-                } else {
-                    build_all_ok = false;
-                    TargetStage::Failed
-                };
-                records[idx].error = Some(e.to_string());
-                records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-                emit_log(format!("[{}] 构建未通过 · {e}", req.config.repo_rel));
-                continue;
-            }
-            if req.include_extra && !req.config.extra_build_cmd.is_empty() {
-                emit_log(format!(
-                    "[{}] 执行附属构建 · {}",
-                    req.config.repo_rel,
-                    req.config.extra_build_cmd.join(" ")
-                ));
-                if let Err(e) = run_streaming_cmd(
-                    &req.config.extra_build_cmd,
-                    &work_dir,
-                    &resources,
-                    true,
+                if let Err(e) = preflight_remote_server(
+                    server,
+                    &env_creds,
+                    &ctx.cd_tools,
+                    &scrubber,
                     &cancel,
-                    &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
+                    &|line| emit_log(format!("[远端预检] {line}")),
                 ) {
+                    let msg = e.to_string();
                     let is_int = e.kind() == io::ErrorKind::Interrupted;
-                    records[idx].stage = if is_int {
-                        cancelled = true;
-                        TargetStage::Cancelled
-                    } else {
-                        build_all_ok = false;
-                        TargetStage::Failed
-                    };
-                    records[idx].error = Some(e.to_string());
-                    records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                    on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-                    emit_log(format!("[{}] 附属构建未通过 · {e}", req.config.repo_rel));
-                    continue;
+                    emit_log(format!("[远端预检失败] {msg}"));
+                    for idx in 0..requests.len() {
+                        let mut rec = records
+                            .lock()
+                            .ok()
+                            .and_then(|l| l.get(idx).cloned())
+                            .unwrap_or_default();
+                        rec.stage = if is_int {
+                            TargetStage::Cancelled
+                        } else {
+                            TargetStage::Failed
+                        };
+                        rec.error = Some(msg.clone());
+                        emit_target(idx, &rec);
+                    }
+                    return finish(false, is_int);
                 }
+                emit_log("[远端预检] 通过".into());
             }
         }
+    }
+    let active_scrubber = scrubber_slot
+        .lock()
+        .map(|s| Arc::clone(&s))
+        .unwrap_or_else(|_| Arc::new(SecretScrubber::default()));
 
-        // Stage 4: 制品校验
-        records[idx].stage = TargetStage::Verifying;
-        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-        let mut main_art = None;
-        let mut extra_art = None;
-        if !req.config.artifact_path.trim().is_empty() {
-            match resolve_artifact(&work_dir, &req.config.artifact_path).and_then(|p| {
-                let sz = verify_artifact(&p, req.config.verify_archive)?;
-                Ok((p, sz))
-            }) {
-                Ok((p, sz)) => {
-                    records[idx].artifact_resolved = Some(p.display().to_string());
-                    records[idx].artifact_bytes = Some(sz);
-                    emit_log(format!(
-                        "[{}] 制品校验通过 · {} ({})",
-                        req.config.repo_rel,
-                        p.display(),
-                        format_bytes(sz)
-                    ));
-                    main_art = Some(p);
-                }
-                Err(e) => {
-                    if mode == CicdRunMode::DryRun {
+    // 每仓 Git 准备串行锁，避免多目标共享同一仓库时竞争 `.git/index.lock`。
+    let mut repo_locks: BTreeMap<PathBuf, Arc<Mutex<()>>> = BTreeMap::new();
+    for req in &requests {
+        let lock_key = match &req.source {
+            CicdSource::DevBranchLatest {
+                checkout_strategy: ReleaseCheckoutStrategy::ReusableDeployDir { path, .. },
+                ..
+            }
+            | CicdSource::SelectiveReleaseBranch {
+                checkout_strategy: ReleaseCheckoutStrategy::ReusableDeployDir { path, .. },
+                ..
+            } => path.canonicalize().unwrap_or_else(|_| path.clone()),
+            _ => req
+                .repo_root
+                .canonicalize()
+                .unwrap_or_else(|_| req.repo_root.clone()),
+        };
+        repo_locks
+            .entry(lock_key)
+            .or_insert_with(|| Arc::new(Mutex::new(())));
+    }
+
+    let queue = Mutex::new((0..requests.len()).collect::<VecDeque<usize>>());
+    let any_failed = AtomicBool::new(false);
+    let any_cancelled = AtomicBool::new(false);
+    let prepared_slot: Mutex<Vec<PreparedTarget>> = Mutex::new(Vec::new());
+    let worker_count = resources.build_jobs.clamp(1, 8).min(requests.len()).max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let next_idx = {
+                        let Ok(mut q) = queue.lock() else {
+                            return;
+                        };
+                        q.pop_front()
+                    };
+                    let Some(idx) = next_idx else {
+                        return;
+                    };
+                    let req = &requests[idx];
+                    let mut rec = records
+                        .lock()
+                        .ok()
+                        .and_then(|l| l.get(idx).cloned())
+                        .unwrap_or_default();
+
+                    if cancel.load(Ordering::Relaxed) {
+                        any_cancelled.store(true, Ordering::Relaxed);
+                        rec.stage = TargetStage::Cancelled;
+                        rec.error = Some("用户中止".into());
+                        emit_target(idx, &rec);
+                        continue;
+                    }
+                    if any_failed.load(Ordering::Relaxed) {
+                        rec.stage = TargetStage::Skipped;
+                        rec.error = Some("因其他目标构建失败已跳过".into());
+                        emit_target(idx, &rec);
                         emit_log(format!(
-                            "[{}] 预演提示：{e}（正式构建后将重新生成并校验）",
+                            "[{}] 已跳过（因其他目标构建失败）",
                             req.config.repo_rel
                         ));
-                    } else {
-                        records[idx].stage = TargetStage::Failed;
-                        records[idx].error = Some(e.to_string());
-                        records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-                        emit_log(format!("[{}] 制品校验失败 · {e}", req.config.repo_rel));
-                        build_all_ok = false;
                         continue;
                     }
-                }
-            }
-        }
-        if req.include_extra && !req.config.extra_artifact_path.trim().is_empty() {
-            match resolve_artifact(&work_dir, &req.config.extra_artifact_path) {
-                Ok(p) => {
-                    records[idx].extra_artifact_resolved = Some(p.display().to_string());
-                    extra_art = Some(p);
-                }
-                Err(e) => {
-                    if mode == CicdRunMode::DryRun {
-                        emit_log(format!("[{}] 预演提示：附属产物 · {e}", req.config.repo_rel));
-                    } else {
-                        records[idx].stage = TargetStage::Failed;
-                        records[idx].error = Some(format!("附属产物校验失败 · {e}"));
-                        records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-                        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-                        build_all_ok = false;
-                        continue;
+
+                    let started = Instant::now();
+                    let target_log_path = writer
+                        .as_ref()
+                        .map(|w| w.target_log_path(&req.config.id));
+                    rec.build_log_path = target_log_path
+                        .as_ref()
+                        .map(|p| p.display().to_string());
+                    rec.stage = TargetStage::Preflight;
+                    emit_target(idx, &rec);
+
+                    let lock_key = match &req.source {
+                        CicdSource::DevBranchLatest {
+                            checkout_strategy:
+                                ReleaseCheckoutStrategy::ReusableDeployDir { path, .. },
+                            ..
+                        }
+                        | CicdSource::SelectiveReleaseBranch {
+                            checkout_strategy:
+                                ReleaseCheckoutStrategy::ReusableDeployDir { path, .. },
+                            ..
+                        } => path.canonicalize().unwrap_or_else(|_| path.clone()),
+                        _ => req
+                            .repo_root
+                            .canonicalize()
+                            .unwrap_or_else(|_| req.repo_root.clone()),
+                    };
+
+                    let prep_res = (|| -> io::Result<SourcePrepOutput> {
+                        let _repo_guard = repo_locks
+                            .get(&lock_key)
+                            .and_then(|m| m.lock().ok());
+                        match &req.source {
+                            CicdSource::CurrentCheckout { path, label } => {
+                                emit_log(format!(
+                                    "[{}] 预检来源 · {label} ({})",
+                                    req.config.repo_rel,
+                                    path.display()
+                                ));
+                                let (br, oid, dirty) = gitspace_git::head_status(path)?;
+                                rec.branch = br;
+                                rec.commit_oid = oid.unwrap_or_default();
+                                rec.dirty = dirty;
+                                if dirty {
+                                    emit_log(format!(
+                                        "[{}] 提示：工作树存在未提交改动，按当前磁盘内容打包（不清理、不重置）",
+                                        req.config.repo_rel
+                                    ));
+                                }
+                                Ok((path.clone(), None, None))
+                            }
+                            CicdSource::LocalBranch { branch } => {
+                                let tmp_dir = ctx.tmp_root.join(&run_id).join(&req.config.id);
+                                emit_log(format!(
+                                    "[{}] 为本地分支「{branch}」创建隔离构建工作树…",
+                                    req.config.repo_rel
+                                ));
+                                let oid = gitspace_git::add_detached_worktree(
+                                    &req.repo_root,
+                                    &tmp_dir,
+                                    branch,
+                                )?;
+                                rec.branch = branch.clone();
+                                rec.commit_oid = oid;
+                                rec.dirty = false;
+                                let guard = TempWorktreeGuard {
+                                    repo_root: req.repo_root.clone(),
+                                    dir: tmp_dir.clone(),
+                                };
+                                Ok((tmp_dir, Some(guard), None))
+                            }
+                            CicdSource::DevBranchLatest {
+                                remote,
+                                branch,
+                                fetch_remote,
+                                checkout_strategy,
+                            } => {
+                                let target_repo = match checkout_strategy {
+                                    ReleaseCheckoutStrategy::ReusableDeployDir { path, .. } => {
+                                        path.as_path()
+                                    }
+                                    _ => req.repo_root.as_path(),
+                                };
+                                let dev_oid = if *fetch_remote {
+                                    emit_log(format!(
+                                        "[{}] 拉取远端分支 {remote}/{branch} 最新提交…",
+                                        req.config.repo_rel
+                                    ));
+                                    fetch_remote_branch(target_repo, remote, branch)?
+                                } else {
+                                    resolve_commit_oid(target_repo, branch)?
+                                };
+                                rec.base_dev_oid = Some(dev_oid.clone());
+                                rec.branch = branch.clone();
+                                rec.commit_oid = dev_oid.clone();
+                                rec.dirty = false;
+
+                                if mode == CicdRunMode::DryRun {
+                                    emit_log(format!(
+                                        "[{}] 预演：开发分支 {branch} -> {}",
+                                        req.config.repo_rel,
+                                        &dev_oid[..dev_oid.len().min(8)]
+                                    ));
+                                    return Ok((target_repo.to_path_buf(), None, None));
+                                }
+
+                                match checkout_strategy {
+                                    ReleaseCheckoutStrategy::ReusableDeployDir {
+                                        path,
+                                        allow_clean_reset,
+                                    } => {
+                                        ensure_safe_reusable_dir(
+                                            path,
+                                            &req.repo_root,
+                                            *allow_clean_reset,
+                                        )?;
+                                        sync_reusable_deploy_dir(
+                                            path,
+                                            branch,
+                                            &dev_oid,
+                                            *allow_clean_reset,
+                                        )?;
+                                        Ok((path.clone(), None, None))
+                                    }
+                                    ReleaseCheckoutStrategy::IsolatedWorktree {
+                                        keep_worktree,
+                                    } => {
+                                        let tmp_dir =
+                                            ctx.tmp_root.join(&run_id).join(&req.config.id);
+                                        add_detached_worktree_at_oid(
+                                            &req.repo_root,
+                                            &tmp_dir,
+                                            &dev_oid,
+                                        )?;
+                                        let guard = (!keep_worktree).then(|| TempWorktreeGuard {
+                                            repo_root: req.repo_root.clone(),
+                                            dir: tmp_dir.clone(),
+                                        });
+                                        Ok((tmp_dir, guard, None))
+                                    }
+                                    ReleaseCheckoutStrategy::InPlaceCheckout => {
+                                        let head = sync_reusable_deploy_dir(
+                                            &req.repo_root,
+                                            branch,
+                                            &dev_oid,
+                                            false,
+                                        )?;
+                                        rec.commit_oid = head;
+                                        Ok((req.repo_root.clone(), None, None))
+                                    }
+                                }
+                            }
+                            CicdSource::SelectiveReleaseBranch {
+                                remote,
+                                dev_branch,
+                                fetch_remote,
+                                new_branch,
+                                dropped_oids,
+                                keep_branch,
+                                checkout_strategy,
+                            } => {
+                                let target_repo = match checkout_strategy {
+                                    ReleaseCheckoutStrategy::ReusableDeployDir { path, .. } => {
+                                        path.as_path()
+                                    }
+                                    _ => req.repo_root.as_path(),
+                                };
+                                let dev_oid = if *fetch_remote {
+                                    emit_log(format!(
+                                        "[{}] 拉取基准开发分支 {remote}/{dev_branch}…",
+                                        req.config.repo_rel
+                                    ));
+                                    fetch_remote_branch(target_repo, remote, dev_branch)?
+                                } else {
+                                    resolve_commit_oid(target_repo, dev_branch)?
+                                };
+                                rec.base_dev_oid = Some(dev_oid.clone());
+                                rec.release_branch = Some(new_branch.clone());
+                                rec.dropped_commits = dropped_oids.clone();
+
+                                if mode == CicdRunMode::DryRun {
+                                    emit_log(format!(
+                                        "[{}] 预演：将基于 {dev_branch} ({}) 新建发布分支 {new_branch}（剔除 {} 笔）",
+                                        req.config.repo_rel,
+                                        &dev_oid[..dev_oid.len().min(8)],
+                                        dropped_oids.len()
+                                    ));
+                                    rec.branch = new_branch.clone();
+                                    rec.commit_oid = dev_oid;
+                                    return Ok((target_repo.to_path_buf(), None, None));
+                                }
+
+                                let recent = list_recent_commits(target_repo, &dev_oid, 200)?;
+                                let tmp_dir = ctx.tmp_root.join(&run_id).join(&req.config.id);
+                                let git_mode = to_git_checkout_mode(
+                                    checkout_strategy,
+                                    &req.repo_root,
+                                    &tmp_dir,
+                                )?;
+                                let drop_set: BTreeSet<String> =
+                                    dropped_oids.iter().cloned().collect();
+                                emit_log(format!(
+                                    "[{}] 组装发布分支 {new_branch}（剔除 {} 笔，策略：{}）…",
+                                    req.config.repo_rel,
+                                    drop_set.len(),
+                                    checkout_strategy.label()
+                                ));
+                                match assemble_selective_release_branch(
+                                    &req.repo_root,
+                                    &git_mode,
+                                    &dev_oid,
+                                    &recent,
+                                    &drop_set,
+                                    new_branch,
+                                    true,
+                                )? {
+                                    ReleaseBranchOutcome::Ready {
+                                        branch,
+                                        oid,
+                                        work_dir,
+                                        picked_oids,
+                                        dropped_oids,
+                                        ..
+                                    } => {
+                                        rec.branch = branch.clone();
+                                        rec.commit_oid = oid;
+                                        rec.included_commits = picked_oids;
+                                        rec.dropped_commits = dropped_oids;
+                                        let guard = match checkout_strategy {
+                                            ReleaseCheckoutStrategy::IsolatedWorktree {
+                                                keep_worktree: false,
+                                            } => Some(TempWorktreeGuard {
+                                                repo_root: req.repo_root.clone(),
+                                                dir: work_dir.clone(),
+                                            }),
+                                            _ => None,
+                                        };
+                                        let cleanup_branch = (!keep_branch)
+                                            .then(|| (target_repo.to_path_buf(), branch));
+                                        Ok((work_dir, guard, cleanup_branch))
+                                    }
+                                    ReleaseBranchOutcome::Conflict(cf) => Err(io::Error::other(
+                                        format!(
+                                            "挑提交冲突：{}（{}），冲突文件：{}",
+                                            &cf.commit_oid[..cf.commit_oid.len().min(8)],
+                                            cf.subject,
+                                            cf.conflict_files.join(", ")
+                                        ),
+                                    )),
+                                }
+                            }
+                        }
+                    })();
+
+                    let (work_dir, tmp_guard, cleanup_branch) = match prep_res {
+                        Ok(tuple) => tuple,
+                        Err(e) => {
+                            let msg = e.to_string();
+                            rec.stage = TargetStage::Failed;
+                            rec.error = Some(msg.clone());
+                            rec.elapsed_ms = started.elapsed().as_millis() as u64;
+                            emit_target(idx, &rec);
+                            emit_log(format!("[{}] 源准备失败：{msg}", req.config.repo_rel));
+                            any_failed.store(true, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+
+                    // Stage 3: 构建打包（支持纯 Rust 内容指纹缓存；DeployOnly 模式跳过构建）
+                    let is_deploy_only = mode == CicdRunMode::DeployOnly;
+                    let cache_active = req.config.use_build_cache
+                        && mode != CicdRunMode::DryRun
+                        && !is_deploy_only;
+                    let cache_dir = ctx.cache_root.join(&req.config.id);
+                    let mut cache_key: Option<String> = None;
+                    let mut restored_artifact: Option<PathBuf> = None;
+
+                    if cache_active
+                        && !req.config.build_cmd.is_empty()
+                        && let Ok(key) = compute_build_cache_key(
+                            &work_dir,
+                            &req.config.id,
+                            &req.config.build_cmd,
+                            &req.config.artifact_path,
+                        )
+                    {
+                        let ext = if req.config.package_as_zip {
+                            "zip"
+                        } else {
+                            Path::new(&req.config.artifact_path)
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.is_empty() && !s.contains('*'))
+                                .unwrap_or("bin")
+                        };
+                        let dst = run_artifact_dir
+                            .join(&req.config.id)
+                            .join(format!("cached.{ext}"));
+                        if restore_cached_artifact(&cache_dir, &key, &dst) {
+                            rec.cache_hit = true;
+                            restored_artifact = Some(dst);
+                            emit_log(format!(
+                                "[{}] 命中构建指纹缓存，跳过编译",
+                                req.config.repo_rel
+                            ));
+                        } else {
+                            cache_key = Some(key);
+                        }
+                    }
+
+                    if mode != CicdRunMode::DryRun
+                        && !is_deploy_only
+                        && !req.config.build_cmd.is_empty()
+                        && restored_artifact.is_none()
+                    {
+                        rec.stage = TargetStage::Building;
+                        emit_target(idx, &rec);
+                        emit_log(format!(
+                            "[{}] 执行构建 · {}",
+                            req.config.repo_rel,
+                            req.config.build_cmd.join(" ")
+                        ));
+                        if let Err(e) = run_streaming_cmd(
+                            &req.config.build_cmd,
+                            &work_dir,
+                            &resources,
+                            Some(&req.config),
+                            target_log_path.as_deref(),
+                            true,
+                            &cancel,
+                            &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
+                        ) {
+                            let is_int = e.kind() == io::ErrorKind::Interrupted;
+                            if is_int {
+                                any_cancelled.store(true, Ordering::Relaxed);
+                                rec.stage = TargetStage::Cancelled;
+                            } else {
+                                any_failed.store(true, Ordering::Relaxed);
+                                rec.stage = TargetStage::Failed;
+                            }
+                            rec.error = Some(e.to_string());
+                            rec.elapsed_ms = started.elapsed().as_millis() as u64;
+                            emit_target(idx, &rec);
+                            emit_log(format!("[{}] 构建未通过 · {e}", req.config.repo_rel));
+                            cleanup_prepared(vec![PreparedTarget {
+                                idx,
+                                work_dir,
+                                artifact: None,
+                                extra_artifact: None,
+                                tmp_guard,
+                                cleanup_branch,
+                            }]);
+                            continue;
+                        }
+                        if req.include_extra && !req.config.extra_build_cmd.is_empty() {
+                            emit_log(format!(
+                                "[{}] 执行附属构建 · {}",
+                                req.config.repo_rel,
+                                req.config.extra_build_cmd.join(" ")
+                            ));
+                            if let Err(e) = run_streaming_cmd(
+                                &req.config.extra_build_cmd,
+                                &work_dir,
+                                &resources,
+                                Some(&req.config),
+                                target_log_path.as_deref(),
+                                true,
+                                &cancel,
+                                &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
+                            ) {
+                                let is_int = e.kind() == io::ErrorKind::Interrupted;
+                                if is_int {
+                                    any_cancelled.store(true, Ordering::Relaxed);
+                                    rec.stage = TargetStage::Cancelled;
+                                } else {
+                                    any_failed.store(true, Ordering::Relaxed);
+                                    rec.stage = TargetStage::Failed;
+                                }
+                                rec.error = Some(e.to_string());
+                                rec.elapsed_ms = started.elapsed().as_millis() as u64;
+                                emit_target(idx, &rec);
+                                emit_log(format!("[{}] 附属构建未通过 · {e}", req.config.repo_rel));
+                                cleanup_prepared(vec![PreparedTarget {
+                                    idx,
+                                    work_dir,
+                                    artifact: None,
+                                    extra_artifact: None,
+                                    tmp_guard,
+                                    cleanup_branch,
+                                }]);
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Stage 4: 制品解析、目录打包、权限规范化、软链与内容校验
+                    rec.stage = TargetStage::Verifying;
+                    emit_target(idx, &rec);
+                    let mut main_art = None;
+                    let mut extra_art = None;
+                    if req.explicit_artifact.is_some() || !req.config.artifact_path.trim().is_empty() {
+                        let verify_res = if let Some(explicit) = req.explicit_artifact.clone() {
+                            verify_and_prepare_artifact(
+                                &explicit,
+                                None,
+                                req.config.verify_archive,
+                                req.config.forbid_symlinks,
+                                req.config.verify_required_entry.as_deref(),
+                                req.config.verify_entry_pattern.as_deref(),
+                            )
+                        } else if let Some(cached) = restored_artifact.clone() {
+                            verify_and_prepare_artifact(
+                                &cached,
+                                None,
+                                req.config.verify_archive,
+                                req.config.forbid_symlinks,
+                                req.config.verify_required_entry.as_deref(),
+                                req.config.verify_entry_pattern.as_deref(),
+                            )
+                        } else {
+                            let zip_dest = (req.config.package_as_zip
+                                && !matches!(mode, CicdRunMode::DryRun | CicdRunMode::DeployOnly))
+                            .then(|| {
+                                run_artifact_dir
+                                    .join(&req.config.id)
+                                    .join("dist.zip")
+                            });
+                            resolve_artifact(&work_dir, &req.config.artifact_path).and_then(|p| {
+                                verify_and_prepare_artifact(
+                                    &p,
+                                    zip_dest.as_deref(),
+                                    req.config.verify_archive,
+                                    req.config.forbid_symlinks,
+                                    req.config.verify_required_entry.as_deref(),
+                                    req.config.verify_entry_pattern.as_deref(),
+                                )
+                            })
+                        };
+
+                        match verify_res {
+                            Ok(ver) => {
+                                rec.artifact_resolved = Some(ver.path.display().to_string());
+                                rec.artifact_bytes = Some(ver.bytes);
+                                rec.artifact_sha256 = ver.sha256.clone();
+                                emit_log(format!(
+                                    "[{}] 制品校验通过 · {} ({})",
+                                    req.config.repo_rel,
+                                    ver.path.display(),
+                                    format_bytes(ver.bytes)
+                                ));
+                                // 构后双检输入指纹一致才写入缓存，避免编译期间改文件污染缓存。
+                                if let Some(ref key) = cache_key
+                                    && let Ok(after_key) = compute_build_cache_key(
+                                        &work_dir,
+                                        &req.config.id,
+                                        &req.config.build_cmd,
+                                        &req.config.artifact_path,
+                                    )
+                                {
+                                    if &after_key == key {
+                                        let _ = store_cached_artifact(&cache_dir, key, &ver.path);
+                                    } else {
+                                        emit_log(format!(
+                                            "[{}] 构建期间输入发生变化，跳过缓存保存",
+                                            req.config.repo_rel
+                                        ));
+                                    }
+                                }
+                                main_art = Some(ver.path);
+                            }
+                            Err(e) => {
+                                if mode == CicdRunMode::DryRun {
+                                    emit_log(format!(
+                                        "[{}] 预演提示：{e}（正式构建后将重新生成并校验）",
+                                        req.config.repo_rel
+                                    ));
+                                } else {
+                                    rec.stage = TargetStage::Failed;
+                                    rec.error = Some(e.to_string());
+                                    rec.elapsed_ms = started.elapsed().as_millis() as u64;
+                                    emit_target(idx, &rec);
+                                    emit_log(format!("[{}] 制品校验失败 · {e}", req.config.repo_rel));
+                                    any_failed.store(true, Ordering::Relaxed);
+                                    cleanup_prepared(vec![PreparedTarget {
+                                        idx,
+                                        work_dir,
+                                        artifact: None,
+                                        extra_artifact: None,
+                                        tmp_guard,
+                                        cleanup_branch,
+                                    }]);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    if req.include_extra && !req.config.extra_artifact_path.trim().is_empty() {
+                        match resolve_artifact(&work_dir, &req.config.extra_artifact_path) {
+                            Ok(p) => {
+                                rec.extra_artifact_resolved = Some(p.display().to_string());
+                                extra_art = Some(p);
+                            }
+                            Err(e) => {
+                                if mode == CicdRunMode::DryRun {
+                                    emit_log(format!(
+                                        "[{}] 预演提示：附属产物 · {e}",
+                                        req.config.repo_rel
+                                    ));
+                                } else {
+                                    rec.stage = TargetStage::Failed;
+                                    rec.error = Some(format!("附属产物校验失败 · {e}"));
+                                    rec.elapsed_ms = started.elapsed().as_millis() as u64;
+                                    emit_target(idx, &rec);
+                                    any_failed.store(true, Ordering::Relaxed);
+                                    cleanup_prepared(vec![PreparedTarget {
+                                        idx,
+                                        work_dir,
+                                        artifact: None,
+                                        extra_artifact: None,
+                                        tmp_guard,
+                                        cleanup_branch,
+                                    }]);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    rec.elapsed_ms = started.elapsed().as_millis() as u64;
+                    if mode == CicdRunMode::BuildOnly {
+                        rec.stage = TargetStage::Passed;
+                        if let Some(ref w) = writer {
+                            w.write_meta(&DeployMetaLine {
+                                env: env.id.clone(),
+                                mode: mode.key().into(),
+                                target: rec.id.clone(),
+                                repo: rec.repo_rel.clone(),
+                                branch: rec.branch.clone(),
+                                commit: rec.commit_oid.clone(),
+                                base_oid: rec.base_dev_oid.clone(),
+                                release_branch: rec.release_branch.clone(),
+                                included: rec.included_commits.clone(),
+                                dropped: rec.dropped_commits.clone(),
+                                passed: true,
+                            });
+                        }
+                    }
+                    emit_target(idx, &rec);
+
+                    if let Ok(mut list) = prepared_slot.lock() {
+                        list.push(PreparedTarget {
+                            idx,
+                            work_dir,
+                            artifact: main_art,
+                            extra_artifact: extra_art,
+                            tmp_guard,
+                            cleanup_branch,
+                        });
                     }
                 }
-            }
+            });
         }
-        records[idx].elapsed_ms = started.elapsed().as_millis() as u64;
-        if mode == CicdRunMode::BuildOnly {
-            records[idx].stage = TargetStage::Passed;
-            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-        }
-        prepared.push(Prepared {
-            idx,
-            work_dir,
-            artifact: main_art,
-            extra_artifact: extra_art,
-            _tmp_guard: tmp_guard,
-        });
-    }
+    });
+
+    let mut prepared = prepared_slot.into_inner().unwrap_or_default();
+    prepared.sort_by_key(|p| p.idx);
+    let build_all_ok = !any_failed.load(Ordering::Relaxed);
+    let mut cancelled = any_cancelled.load(Ordering::Relaxed);
 
     if mode == CicdRunMode::BuildOnly {
+        cleanup_prepared(prepared);
+        let _ = fs::remove_dir_all(ctx.tmp_root.join(&run_id));
         let passed = build_all_ok && !cancelled;
         emit_log(format!(
             "=== 构建阶段结束 · {} ===",
-            if passed { "全部通过" } else if cancelled { "已中止" } else { "存在失败目标" }
+            if passed {
+                "全部通过"
+            } else if cancelled {
+                "已中止"
+            } else {
+                "存在失败目标"
+            }
         ));
-        return finish(records, passed, cancelled);
+        return finish(passed, cancelled);
     }
 
-    // 全构建闸门：任一目标构建失败或中止时，不进入任何目标的发布阶段。
-    if (!build_all_ok || cancelled) && mode == CicdRunMode::BuildAndDeploy {
+    // 全构建闸门：任一目标构建/校验失败或中止时，不进入任何目标的上传与发布阶段。
+    if (!build_all_ok || cancelled)
+        && matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly)
+    {
         let msg = if cancelled {
             "用户中止，已取消发布阶段"
         } else {
-            "存在构建失败目标，已拦截全部发布（可点击「仅重试失败项」）"
+            "存在构建或校验失败目标，已拦截全部发布（可点击「仅重试失败项」）"
         };
         emit_log(format!("[闸门] {msg}"));
         for p in &prepared {
-            records[p.idx].stage = TargetStage::Skipped;
-            records[p.idx].error = Some(msg.into());
-            on_event(CicdEvent::Target(Box::new(records[p.idx].clone())));
+            let mut rec = records
+                .lock()
+                .ok()
+                .and_then(|l| l.get(p.idx).cloned())
+                .unwrap_or_default();
+            rec.stage = TargetStage::Skipped;
+            rec.error = Some(msg.into());
+            emit_target(p.idx, &rec);
         }
-        return finish(records, false, cancelled);
+        cleanup_prepared(prepared);
+        let _ = fs::remove_dir_all(ctx.tmp_root.join(&run_id));
+        return finish(false, cancelled);
     }
 
-    // Stage 5: 预演或受控发布
+    // Stage 5: 原生服务器 CD（并发上传 → 全上传闸门 → 串行远端部署 + 健康探针）或兼容旧发布脚本
     let mut deploy_all_ok = build_all_ok;
     let is_dry = mode == CicdRunMode::DryRun;
-    for p in &prepared {
-        let idx = p.idx;
-        let req = &requests[idx];
-        if cancel.load(Ordering::Relaxed) {
-            cancelled = true;
-            records[idx].stage = TargetStage::Cancelled;
-            records[idx].error = Some("用户中止".into());
-            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-            continue;
-        }
-        let cmd_template: Option<Vec<String>> = if !req.config.deploy_cmd_override.is_empty() {
-            Some(req.config.deploy_cmd_override.clone())
-        } else if let Some(script) = env.deploy_script.as_deref().filter(|s| !s.trim().is_empty()) {
-            let mut v = vec![script.to_owned()];
-            v.extend(env.deploy_args.clone());
-            Some(v)
-        } else {
-            None
-        };
-        let Some(tpl) = cmd_template else {
-            if is_dry {
-                emit_log(format!(
-                    "[{}] 预演通过（未配置发布脚本，仅完成分支/工作树与环境预检）",
-                    req.config.repo_rel
-                ));
-                records[idx].stage = TargetStage::Passed;
-            } else {
-                emit_log(format!(
-                    "[{}] 未配置发布脚本，已保留构建制品，请在环境或单仓配置中设置发布入口",
-                    req.config.repo_rel
-                ));
-                records[idx].stage = TargetStage::Skipped;
-                records[idx].error = Some("未配置发布脚本".into());
-                deploy_all_ok = false;
-            }
-            on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-            continue;
-        };
-        let art_str = p
-            .artifact
-            .as_ref()
-            .map(|a| a.display().to_string())
-            .unwrap_or_else(|| req.config.artifact_path.clone());
-        let extra_str = p
-            .extra_artifact
-            .as_ref()
-            .map(|a| a.display().to_string())
-            .unwrap_or_default();
-        let argv = expand_deploy_args(
-            &tpl,
-            &env.id,
-            &req.config.deploy_target_key,
-            &art_str,
-            &extra_str,
-            &p.work_dir.display().to_string(),
-            &records[idx].branch,
-            &records[idx].commit_oid,
-            is_dry,
+
+    if let Some(ref server) = env.server
+        && !is_dry
+    {
+        let staging_guard = RemoteStagingGuard::new(
+            server.clone(),
+            env_creds.clone(),
+            ctx.cd_tools.clone(),
+            Arc::clone(&active_scrubber),
+            server.keep_uploaded_artifact,
         );
-        records[idx].stage = TargetStage::Deploying;
-        on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-        emit_log(format!(
-            "[{}] {} · {}",
-            req.config.repo_rel,
-            if is_dry { "执行预演命令" } else { "执行发布命令" },
-            argv.join(" ")
-        ));
-        let started = Instant::now();
-        match run_streaming_cmd(&argv, &p.work_dir, &resources, false, &cancel, &|line| {
-            emit_log(format!("[{}] {line}", req.config.repo_rel))
-        }) {
-            Ok(()) => {
-                records[idx].stage = TargetStage::Passed;
-                records[idx].elapsed_ms += started.elapsed().as_millis() as u64;
-                on_event(CicdEvent::Target(Box::new(records[idx].clone())));
+        let mut upload_items: Vec<UploadItem> = Vec::new();
+        for p in &prepared {
+            let req = &requests[p.idx];
+            if !req.config.deploy_cmd_override.is_empty() {
+                continue;
             }
-            Err(e) => {
-                let is_int = e.kind() == io::ErrorKind::Interrupted;
-                records[idx].stage = if is_int {
-                    cancelled = true;
-                    TargetStage::Cancelled
-                } else {
+            let Some(ref local_art) = p.artifact else {
+                continue;
+            };
+            let ext = local_art
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(".{s}"))
+                .unwrap_or_default();
+            let safe_tid: String = req
+                .config
+                .id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let upload_root = server.remote_upload_dir.trim().trim_end_matches('/');
+            let upload_root = if upload_root.is_empty() {
+                "/"
+            } else {
+                upload_root
+            };
+            let remote_staged = format!(
+                "{}/gitspace-{}-{}-{}{ext}",
+                if upload_root == "/" { "" } else { upload_root },
+                env.id,
+                run_id,
+                safe_tid
+            );
+            let upload_log_path = writer.as_ref().map(|w| w.upload_log_path(&req.config.id));
+            upload_items.push(UploadItem {
+                idx: p.idx,
+                target_id: req.config.id.clone(),
+                repo_rel: req.config.repo_rel.clone(),
+                local_artifact: local_art.clone(),
+                remote_staged_path: remote_staged,
+                upload_log_path,
+            });
+        }
+
+        let (upload_ok, upload_cancelled, staged_map) = if upload_items.is_empty() {
+            (true, false, BTreeMap::new())
+        } else {
+            emit_log(format!(
+                "=== 开始并发上传 · 目标 {} 个 · 上传并发 {} ===",
+                upload_items.len(),
+                resources.upload_jobs.clamp(1, 6)
+            ));
+            upload_artifacts_parallel(
+                &upload_items,
+                resources.upload_jobs,
+                resources.background_nice,
+                server,
+                &env_creds,
+                &ctx.cd_tools,
+                &active_scrubber,
+                &staging_guard,
+                &cancel,
+                &|idx, staged| {
+                    let mut rec = records
+                        .lock()
+                        .ok()
+                        .and_then(|l| l.get(idx).cloned())
+                        .unwrap_or_default();
+                    rec.stage = TargetStage::Uploading;
+                    rec.remote_staged_path = Some(staged.to_owned());
+                    rec.upload_log_path = writer
+                        .as_ref()
+                        .map(|w| w.upload_log_path(&rec.id).display().to_string());
+                    emit_target(idx, &rec);
+                },
+                &|idx, res, elapsed| {
+                    let mut rec = records
+                        .lock()
+                        .ok()
+                        .and_then(|l| l.get(idx).cloned())
+                        .unwrap_or_default();
+                    rec.elapsed_ms += elapsed;
+                    match res {
+                        Ok(staged) => {
+                            rec.remote_staged_path = Some(staged);
+                            emit_log(format!("[{}] 上传完成", rec.repo_rel));
+                        }
+                        Err(msg) => {
+                            rec.stage = if msg.contains("中止") {
+                                TargetStage::Cancelled
+                            } else if msg.contains("跳过") {
+                                TargetStage::Skipped
+                            } else {
+                                TargetStage::Failed
+                            };
+                            rec.error = Some(msg.clone());
+                            emit_log(format!("[{}] 上传未通过 · {msg}", rec.repo_rel));
+                        }
+                    }
+                    emit_target(idx, &rec);
+                },
+                &|line| emit_log(line),
+            )
+        };
+
+        if upload_cancelled {
+            cancelled = true;
+        }
+        // 全上传闸门：任一上传失败或取消时，清理远端暂存并阻断全部远端部署。
+        if !upload_ok || upload_cancelled {
+            let msg = if upload_cancelled {
+                "用户中止，已清理远端暂存并取消全部发布"
+            } else {
+                "存在上传失败目标，已清理远端暂存并阻断全部远端部署"
+            };
+            emit_log(format!("[上传闸门] {msg}"));
+            for p in &prepared {
+                let mut rec = records
+                    .lock()
+                    .ok()
+                    .and_then(|l| l.get(p.idx).cloned())
+                    .unwrap_or_default();
+                if matches!(rec.stage, TargetStage::Uploading | TargetStage::Verifying) {
+                    rec.stage = TargetStage::Skipped;
+                    rec.error = Some(msg.into());
+                    emit_target(p.idx, &rec);
+                }
+            }
+            staging_guard.cleanup_now();
+            cleanup_prepared(prepared);
+            let _ = fs::remove_dir_all(ctx.tmp_root.join(&run_id));
+            return finish(false, cancelled);
+        }
+
+        // Stage 5b: 串行远端部署与健康检查
+        for p in &prepared {
+            let idx = p.idx;
+            let req = &requests[idx];
+            let mut rec = records
+                .lock()
+                .ok()
+                .and_then(|l| l.get(idx).cloned())
+                .unwrap_or_default();
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                rec.stage = TargetStage::Cancelled;
+                rec.error = Some("用户中止".into());
+                emit_target(idx, &rec);
+                continue;
+            }
+            if !req.config.deploy_cmd_override.is_empty() {
+                // 单仓自定义本地发布脚本覆写
+                let art_str = p
+                    .artifact
+                    .as_ref()
+                    .map(|a| a.display().to_string())
+                    .unwrap_or_else(|| req.config.artifact_path.clone());
+                let extra_str = p
+                    .extra_artifact
+                    .as_ref()
+                    .map(|a| a.display().to_string())
+                    .unwrap_or_default();
+                let argv = expand_deploy_args(
+                    &req.config.deploy_cmd_override,
+                    &env.id,
+                    &req.config.deploy_target_key,
+                    &art_str,
+                    &extra_str,
+                    &p.work_dir.display().to_string(),
+                    &rec.branch,
+                    &rec.commit_oid,
+                    false,
+                );
+                rec.stage = TargetStage::Deploying;
+                emit_target(idx, &rec);
+                let started = Instant::now();
+                let cd_log = writer.as_ref().map(|w| w.cd_log_path(&req.config.id));
+                rec.cd_log_path = cd_log.as_ref().map(|d| d.display().to_string());
+                match run_streaming_cmd(
+                    &argv,
+                    &p.work_dir,
+                    &resources,
+                    Some(&req.config),
+                    cd_log.as_deref(),
+                    false,
+                    &cancel,
+                    &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
+                ) {
+                    Ok(()) => {
+                        rec.stage = TargetStage::Passed;
+                        rec.cd_exit_code = Some(0);
+                        rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                        if let Some(ref w) = writer {
+                            w.write_meta(&DeployMetaLine {
+                                env: env.id.clone(),
+                                mode: mode.key().into(),
+                                target: rec.id.clone(),
+                                repo: rec.repo_rel.clone(),
+                                branch: rec.branch.clone(),
+                                commit: rec.commit_oid.clone(),
+                                base_oid: rec.base_dev_oid.clone(),
+                                release_branch: rec.release_branch.clone(),
+                                included: rec.included_commits.clone(),
+                                dropped: rec.dropped_commits.clone(),
+                                passed: true,
+                            });
+                        }
+                        emit_target(idx, &rec);
+                    }
+                    Err(e) => {
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            cancelled = true;
+                            rec.stage = TargetStage::Cancelled;
+                        } else {
+                            deploy_all_ok = false;
+                            rec.stage = TargetStage::Failed;
+                        }
+                        rec.error = Some(e.to_string());
+                        rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                        emit_target(idx, &rec);
+                        break;
+                    }
+                }
+                continue;
+            }
+            let Some(staged_path) = staged_map.get(&idx) else {
+                emit_log(format!(
+                    "[{}] 跳过远端发布（无待上传产物）",
+                    req.config.repo_rel
+                ));
+                rec.stage = TargetStage::Skipped;
+                rec.error = Some("未找到可上传产物".into());
+                deploy_all_ok = false;
+                emit_target(idx, &rec);
+                continue;
+            };
+            let cd_log = writer.as_ref().map(|w| w.cd_log_path(&req.config.id));
+            rec.cd_log_path = cd_log.as_ref().map(|d| d.display().to_string());
+            rec.stage = TargetStage::Deploying;
+            emit_target(idx, &rec);
+            emit_log(format!(
+                "[{}] 执行远端 CD 部署（串行）…",
+                req.config.repo_rel
+            ));
+            let started = Instant::now();
+            match deploy_remote_target(
+                server,
+                &env_creds,
+                &ctx.cd_tools,
+                &active_scrubber,
+                &env.id,
+                &req.config.deploy_target_key,
+                staged_path,
+                req.config.remote_dest_path.as_deref(),
+                req.config.remote_script_override.as_deref(),
+                &req.config.remote_script_args_override,
+                &rec.branch,
+                &rec.commit_oid,
+                cd_log.as_deref(),
+                &cancel,
+                &|line| emit_log(format!("[{}][CD] {line}", req.config.repo_rel)),
+            ) {
+                Ok(0) => {
+                    rec.cd_exit_code = Some(0);
+                    let health_url = req
+                        .config
+                        .post_deploy_health_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            server
+                                .health_check_url
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                    if let Some(url) = health_url
+                        && let Err(he) = wait_for_http_health(
+                            url,
+                            server.health_timeout_secs,
+                            &ctx.cd_tools,
+                            &cancel,
+                            &|line| emit_log(format!("[{}][健康检查] {line}", req.config.repo_rel)),
+                        )
+                    {
+                        if he.kind() == io::ErrorKind::Interrupted {
+                            cancelled = true;
+                            rec.stage = TargetStage::Cancelled;
+                        } else {
+                            deploy_all_ok = false;
+                            rec.stage = TargetStage::Failed;
+                        }
+                        rec.error = Some(he.to_string());
+                        rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                        emit_target(idx, &rec);
+                        break;
+                    }
+                    rec.stage = TargetStage::Passed;
+                    rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                    if let Some(ref w) = writer {
+                        w.write_meta(&DeployMetaLine {
+                            env: env.id.clone(),
+                            mode: mode.key().into(),
+                            target: rec.id.clone(),
+                            repo: rec.repo_rel.clone(),
+                            branch: rec.branch.clone(),
+                            commit: rec.commit_oid.clone(),
+                            base_oid: rec.base_dev_oid.clone(),
+                            release_branch: rec.release_branch.clone(),
+                            included: rec.included_commits.clone(),
+                            dropped: rec.dropped_commits.clone(),
+                            passed: true,
+                        });
+                    }
+                    emit_target(idx, &rec);
+                }
+                Ok(code) => {
                     deploy_all_ok = false;
-                    TargetStage::Failed
-                };
-                records[idx].error = Some(e.to_string());
-                records[idx].elapsed_ms += started.elapsed().as_millis() as u64;
-                on_event(CicdEvent::Target(Box::new(records[idx].clone())));
-                emit_log(format!("[{}] 发布未通过 · {e}（已停止后续目标）", req.config.repo_rel));
-                break;
+                    rec.cd_exit_code = Some(code);
+                    rec.stage = TargetStage::Failed;
+                    rec.error = Some(format!("远端 CD 退出码 {code}"));
+                    rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                    emit_target(idx, &rec);
+                    emit_log(format!(
+                        "[{}] 远端 CD 失败（退出码 {code}），已停止后续目标",
+                        req.config.repo_rel
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    let is_int = e.kind() == io::ErrorKind::Interrupted;
+                    if is_int {
+                        cancelled = true;
+                        rec.stage = TargetStage::Cancelled;
+                    } else {
+                        deploy_all_ok = false;
+                        rec.stage = TargetStage::Failed;
+                    }
+                    rec.error = Some(e.to_string());
+                    rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                    emit_target(idx, &rec);
+                    break;
+                }
+            }
+        }
+        if deploy_all_ok && !cancelled {
+            staging_guard.mark_succeeded();
+        }
+    } else if let Some(ref server) = env.server
+        && is_dry
+    {
+        for p in &prepared {
+            let idx = p.idx;
+            let req = &requests[idx];
+            let mut rec = records
+                .lock()
+                .ok()
+                .and_then(|l| l.get(idx).cloned())
+                .unwrap_or_default();
+            emit_log(format!(
+                "[{}] 预演通过 · 目标服务器 {}@{}:{} 上传目录 {} 脚本 {}",
+                req.config.repo_rel,
+                server.user.trim(),
+                server.host.trim(),
+                server.port,
+                server.remote_upload_dir.trim(),
+                req.config
+                    .remote_script_override
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if server.remote_script.trim().is_empty() {
+                            "(未配置)"
+                        } else {
+                            server.remote_script.trim()
+                        }
+                    })
+            ));
+            rec.stage = TargetStage::Passed;
+            emit_target(idx, &rec);
+        }
+    } else {
+        for p in &prepared {
+            let idx = p.idx;
+            let req = &requests[idx];
+            let mut rec = records
+                .lock()
+                .ok()
+                .and_then(|l| l.get(idx).cloned())
+                .unwrap_or_default();
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                rec.stage = TargetStage::Cancelled;
+                rec.error = Some("用户中止".into());
+                emit_target(idx, &rec);
+                continue;
+            }
+            let cmd_template: Option<Vec<String>> = if !req.config.deploy_cmd_override.is_empty() {
+                Some(req.config.deploy_cmd_override.clone())
+            } else if let Some(script) = env
+                .deploy_script
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let mut v = vec![script.to_owned()];
+                v.extend(env.deploy_args.clone());
+                Some(v)
+            } else {
+                None
+            };
+            let Some(tpl) = cmd_template else {
+                if is_dry {
+                    emit_log(format!(
+                        "[{}] 预演通过（未配置发布脚本，仅完成分支/工作树与环境预检）",
+                        req.config.repo_rel
+                    ));
+                    rec.stage = TargetStage::Passed;
+                } else {
+                    emit_log(format!(
+                        "[{}] 未配置发布脚本，已保留构建制品，请在环境或单仓配置中设置发布入口",
+                        req.config.repo_rel
+                    ));
+                    rec.stage = TargetStage::Skipped;
+                    rec.error = Some("未配置发布脚本".into());
+                    deploy_all_ok = false;
+                }
+                emit_target(idx, &rec);
+                continue;
+            };
+            let art_str = p
+                .artifact
+                .as_ref()
+                .map(|a| a.display().to_string())
+                .unwrap_or_else(|| req.config.artifact_path.clone());
+            let extra_str = p
+                .extra_artifact
+                .as_ref()
+                .map(|a| a.display().to_string())
+                .unwrap_or_default();
+            let argv = expand_deploy_args(
+                &tpl,
+                &env.id,
+                &req.config.deploy_target_key,
+                &art_str,
+                &extra_str,
+                &p.work_dir.display().to_string(),
+                &rec.branch,
+                &rec.commit_oid,
+                is_dry,
+            );
+            rec.stage = TargetStage::Deploying;
+            emit_target(idx, &rec);
+            emit_log(format!(
+                "[{}] {} · {}",
+                req.config.repo_rel,
+                if is_dry {
+                    "执行预演命令"
+                } else {
+                    "执行发布命令"
+                },
+                argv.join(" ")
+            ));
+            let started = Instant::now();
+            let target_log = writer.as_ref().map(|w| w.target_log_path(&req.config.id));
+            match run_streaming_cmd(
+                &argv,
+                &p.work_dir,
+                &resources,
+                Some(&req.config),
+                target_log.as_deref(),
+                false,
+                &cancel,
+                &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
+            ) {
+                Ok(()) => {
+                    rec.stage = TargetStage::Passed;
+                    rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                    if let Some(ref w) = writer {
+                        w.write_meta(&DeployMetaLine {
+                            env: env.id.clone(),
+                            mode: mode.key().into(),
+                            target: rec.id.clone(),
+                            repo: rec.repo_rel.clone(),
+                            branch: rec.branch.clone(),
+                            commit: rec.commit_oid.clone(),
+                            base_oid: rec.base_dev_oid.clone(),
+                            release_branch: rec.release_branch.clone(),
+                            included: rec.included_commits.clone(),
+                            dropped: rec.dropped_commits.clone(),
+                            passed: true,
+                        });
+                    }
+                    emit_target(idx, &rec);
+                }
+                Err(e) => {
+                    let is_int = e.kind() == io::ErrorKind::Interrupted;
+                    if is_int {
+                        cancelled = true;
+                        rec.stage = TargetStage::Cancelled;
+                    } else {
+                        deploy_all_ok = false;
+                        rec.stage = TargetStage::Failed;
+                    }
+                    rec.error = Some(e.to_string());
+                    rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                    emit_target(idx, &rec);
+                    emit_log(format!(
+                        "[{}] 发布未通过 · {e}（已停止后续目标）",
+                        req.config.repo_rel
+                    ));
+                    break;
+                }
             }
         }
     }
 
-    // 清理本轮空的临时目录壳子。
-    let _ = fs::remove_dir_all(tmp_root.join(&run_id));
+    cleanup_prepared(prepared);
+    let _ = fs::remove_dir_all(ctx.tmp_root.join(&run_id));
     let passed = build_all_ok && deploy_all_ok && !cancelled;
     emit_log(format!(
         "=== {}结束 · {} ===",
         mode.label(),
-        if passed { "全部通过" } else if cancelled { "已中止" } else { "存在失败或待处理项" }
+        if passed {
+            "全部通过"
+        } else if cancelled {
+            "已中止"
+        } else {
+            "存在失败或待处理项"
+        }
     ));
-    finish(records, passed, cancelled)
+    finish(passed, cancelled)
 }

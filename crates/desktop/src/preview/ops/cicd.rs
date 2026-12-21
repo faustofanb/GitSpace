@@ -5,9 +5,12 @@
 use super::*;
 use gitspace_application::Registry;
 use gitspace_workspace::{
-    CheckoutOption, CicdEvent, CicdResources, CicdRunMode, CicdRunRecord, CicdSource,
-    CicdTargetRequest, CicdWorkspaceConfig, DeployEnv, TargetRunRecord, TargetStage,
-    execute_cicd_run, format_bytes, reconcile_cicd_targets, seed_cicd_targets,
+    CdToolOverrides, CheckoutOption, CicdEvent, CicdResources, CicdRunContext, CicdRunMode,
+    CicdRunRecord, CicdSource, CicdTargetRequest, CicdWorkspaceConfig, DeployEnv,
+    EnvServerCredentials, ParsedBashScript, RemoteOpKind, ServerSshConfig, SshAuthMode,
+    TargetRunRecord, TargetStage, discover_bash_deploy_scripts, execute_cicd_run_with_context,
+    format_bytes, load_env_from_conf, normalize_conf_prefix, read_log_tail_lines,
+    reconcile_cicd_targets, seed_cicd_targets, sync_env_to_conf, validate_server_ssh_config,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
@@ -39,6 +42,16 @@ pub(super) enum CicdTab {
     Remote,
 }
 
+/// 右侧日志区当前激活的视图标签。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum LogViewTab {
+    #[default]
+    Summary,
+    TargetBuild(String),
+    TargetUpload(String),
+    TargetCd(String),
+}
+
 /// 本区本地 CI/CD 运行时状态（严格隔离在单一工作区内）。
 pub(super) struct CicdState {
     pub(super) tab: CicdTab,
@@ -57,6 +70,12 @@ pub(super) struct CicdState {
     pub(super) live_logs: Vec<String>,
     pub(super) active_run: Option<CicdRunRecord>,
     pub(super) runs: Vec<CicdRunRecord>,
+    /// 静态发现的外部独立 Bash CI/CD 脚本列表。
+    pub(super) bash_scripts: Vec<ParsedBashScript>,
+    /// 日志区当前展示的分目标标签。
+    pub(super) log_tab: LogViewTab,
+    /// 当前分目标日志标签读取的日志尾部行。
+    pub(super) tab_log_lines: Vec<String>,
     pub(super) show_history: bool,
     pub(super) running: bool,
     pub(super) cancel: Option<Arc<AtomicBool>>,
@@ -64,13 +83,21 @@ pub(super) struct CicdState {
     pub(super) _sizing: Subscription,
 }
 
+/// `CicdState::scan` 返回的只读扫描结果元组。
+pub(super) type CicdScanOutput = (
+    CicdWorkspaceConfig,
+    BTreeMap<String, RepoSourceChoices>,
+    Vec<CicdRunRecord>,
+    Vec<ParsedBashScript>,
+);
+
 impl CicdState {
-    /// 在后台只读扫描本区已登记仓库的 CI/CD 配置、工作树、本地分支与最近运行记录。
+    /// 在后台只读扫描本区已登记仓库的 CI/CD 配置、工作树、本地分支、运行记录与外部 Bash 脚本。
     pub(super) fn scan(
         db: &LocalRegistry,
         catalog: &gitspace_application::Catalog,
         key: WorkspaceKey,
-    ) -> io::Result<(CicdWorkspaceConfig, BTreeMap<String, RepoSourceChoices>, Vec<CicdRunRecord>)> {
+    ) -> io::Result<CicdScanOutput> {
         let entry = catalog.find(key)?;
         let profile = db.read(entry)?;
         let policy: Option<gitspace_domain::policy::Policy> = db
@@ -110,7 +137,8 @@ impl CicdState {
             reconcile_cicd_targets(raw_cfg, &entry.root.path, &repo_pairs, policy.as_ref())
         };
         let runs = db.load_cicd_runs(key).unwrap_or_default();
-        Ok((cfg, choices, runs))
+        let scripts = discover_bash_deploy_scripts(&entry.root.path, &cfg.external_bash_scripts);
+        Ok((cfg, choices, runs, scripts))
     }
 
     /// 构造新建状态并保留合理的默认选中与源码来源。
@@ -118,6 +146,7 @@ impl CicdState {
         config: CicdWorkspaceConfig,
         choices: BTreeMap<String, RepoSourceChoices>,
         runs: Vec<CicdRunRecord>,
+        bash_scripts: Vec<ParsedBashScript>,
         cx: &mut Context<WorkspacePreview>,
     ) -> Self {
         let mut sources = BTreeMap::new();
@@ -165,6 +194,9 @@ impl CicdState {
             live_logs,
             active_run,
             runs,
+            bash_scripts,
+            log_tab: LogViewTab::Summary,
+            tab_log_lines: Vec::new(),
             show_history: false,
             running: false,
             cancel: None,
@@ -179,9 +211,11 @@ impl CicdState {
         config: CicdWorkspaceConfig,
         choices: BTreeMap<String, RepoSourceChoices>,
         runs: Vec<CicdRunRecord>,
+        bash_scripts: Vec<ParsedBashScript>,
     ) {
         self.config = config;
         self.choices = choices;
+        self.bash_scripts = bash_scripts;
         if self.active_env >= self.config.environments.len() {
             self.active_env = 0;
         }
@@ -208,7 +242,7 @@ impl CicdState {
     }
 
     /// 返回当前活动环境引用。
-    fn current_env(&self) -> Option<&DeployEnv> {
+    pub(super) fn current_env(&self) -> Option<&DeployEnv> {
         self.config.environments.get(self.active_env)
     }
 
@@ -226,16 +260,12 @@ impl CicdState {
             let Some(ch) = self.choices.get(&t.repo_rel) else {
                 continue;
             };
-            let source = self
-                .sources
-                .get(&t.repo_rel)
-                .cloned()
-                .or_else(|| {
-                    ch.checkouts.first().map(|c| CicdSource::CurrentCheckout {
-                        path: c.path.clone(),
-                        label: c.label.clone(),
-                    })
-                });
+            let source = self.sources.get(&t.repo_rel).cloned().or_else(|| {
+                ch.checkouts.first().map(|c| CicdSource::CurrentCheckout {
+                    path: c.path.clone(),
+                    label: c.label.clone(),
+                })
+            });
             let Some(source) = source else { continue };
             let include_extra = self.extras.contains(&t.id) && t.extra_label.is_some();
             reqs.push(CicdTargetRequest {
@@ -243,6 +273,7 @@ impl CicdState {
                 repo_root: ch.repo_root.clone(),
                 source,
                 include_extra,
+                explicit_artifact: None,
             });
         }
         reqs
@@ -254,12 +285,19 @@ fn stage_tone(stage: TargetStage) -> shell::Tone {
     match stage {
         TargetStage::Passed => shell::Tone::Success,
         TargetStage::Failed => shell::Tone::Danger,
-        TargetStage::Building | TargetStage::Deploying | TargetStage::Preflight | TargetStage::Verifying => {
-            shell::Tone::Primary
-        }
+        TargetStage::Building
+        | TargetStage::Uploading
+        | TargetStage::Deploying
+        | TargetStage::Preflight
+        | TargetStage::Verifying => shell::Tone::Primary,
         TargetStage::Cancelled | TargetStage::Skipped => shell::Tone::Warning,
         TargetStage::Pending => shell::Tone::Neutral,
     }
+}
+
+/// 切分空格参数（保留引号内空格的极简实现，不经 shell 执行）。
+pub(super) fn split_argv_pub(raw: &str) -> Vec<String> {
+    split_argv(raw)
 }
 
 /// 切分空格参数（保留引号内空格的极简实现，不经 shell 执行）。
@@ -300,7 +338,7 @@ impl WorkspacePreview {
     }
 
     /// 打开保存当前工作区 CI/CD 配置。
-    fn persist_cicd_config(&mut self, msg: &str, cx: &mut Context<Self>) {
+    pub(super) fn persist_cicd_config(&mut self, msg: &str, cx: &mut Context<Self>) {
         let (Ok(db), Some(ops)) = (self.workspace_db(), &self.ops) else {
             return;
         };
@@ -338,19 +376,27 @@ impl WorkspacePreview {
             .map(|(rel, ch)| (rel.clone(), ch.repo_root.clone()))
             .collect();
         let fresh = seed_cicd_targets(&entry.root.path, &repo_pairs, policy.as_ref());
-        let env_keep = ops.cicd.config.environments.clone();
-        let res_keep = ops.cicd.config.resources.clone();
+        let old_cfg = ops.cicd.config.clone();
         ops.cicd.config = CicdWorkspaceConfig {
             schema_version: 1,
-            environments: if env_keep.is_empty() {
+            environments: if old_cfg.environments.is_empty() {
                 fresh.environments
             } else {
-                env_keep
+                old_cfg.environments
             },
             targets: fresh.targets,
-            resources: res_keep,
+            resources: old_cfg.resources,
+            log_dir: old_cfg.log_dir,
+            artifact_dir: old_cfg.artifact_dir,
+            deploy_repos_root: old_cfg.deploy_repos_root,
+            keep_runs: old_cfg.keep_runs,
+            keep_logs: old_cfg.keep_logs,
+            cache_enabled: old_cfg.cache_enabled,
+            external_bash_scripts: old_cfg.external_bash_scripts,
         };
-        self.persist_cicd_config("已按当前仓库清单重新探测构建目标", cx);
+        ops.cicd.bash_scripts =
+            discover_bash_deploy_scripts(&entry.root.path, &ops.cicd.config.external_bash_scripts);
+        self.persist_cicd_config("已按当前仓库清单重新探测构建目标与外部脚本", cx);
     }
 
     /// 弹出确认对话框，明确列出目标环境、每个仓库的实际源码来源、脏状态与风险。
@@ -376,42 +422,54 @@ impl WorkspacePreview {
             cx.notify();
             return;
         }
-        if mode == CicdRunMode::BuildAndDeploy && ops.manual {
-            self.error = Some("当前处于人工验收保护期，已拦截真实发布（可使用预演或仅构建）".into());
+        let is_real_deploy = matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly);
+        if is_real_deploy && ops.manual {
+            self.error =
+                Some("当前处于人工验收保护期，已拦截真实发布（可使用预演或仅构建）".into());
             cx.notify();
             return;
         }
         let owner = cx.weak_entity();
-        let title = if env.production && mode == CicdRunMode::BuildAndDeploy {
+        let title = if env.production && is_real_deploy {
             format!("确认正式环境{} · {}", mode.label(), env.name)
         } else {
             format!("确认{} · {}", mode.label(), env.name)
         };
-        let desc = if env.production && mode == CicdRunMode::BuildAndDeploy {
-            "即将向正式环境执行打包并发布，任一目标构建失败将阻断全部发布。请逐仓核对源码来源（工作树或本地分支）。"
+        let desc = if env.production && is_real_deploy {
+            "即将向正式环境执行发布，任一目标构建或上传失败将阻断全部发布。请逐仓核对源码来源（工作树或本地分支）。"
         } else if mode == CicdRunMode::DryRun {
             "仅执行配置、0600 权限、分支/工作树与已有制品校验，并透传预演参数，不执行耗时构建或真实上传。"
         } else if mode == CicdRunMode::BuildOnly {
             "按本机并发与堆内存预算在选定工作树或临时隔离分支目录内构建并校验制品，不触发发布。"
+        } else if mode == CicdRunMode::DeployOnly {
+            "跳过编译构建，直接校验既有制品后执行并发上传与串行远端部署。"
         } else {
-            "按五段式流水线顺序执行：预检 → 全部构建 → 制品校验 → 受控发布。"
+            "按五段式流水线顺序执行：预检 → 全部构建 → 制品校验 → 并发上传 → 串行发布。"
         };
         let summary: Vec<(String, String, bool)> = requests
             .iter()
             .map(|r| {
                 let extra = if r.include_extra {
-                    format!(" + {}", r.config.extra_label.as_deref().unwrap_or("附属产物"))
+                    format!(
+                        " + {}",
+                        r.config.extra_label.as_deref().unwrap_or("附属产物")
+                    )
                 } else {
                     String::new()
                 };
                 (
                     format!("{}{extra}", r.config.label),
                     r.source.label(),
-                    matches!(r.source, CicdSource::LocalBranch { .. }),
+                    matches!(
+                        r.source,
+                        CicdSource::LocalBranch { .. }
+                            | CicdSource::DevBranchLatest { .. }
+                            | CicdSource::SelectiveReleaseBranch { .. }
+                    ),
                 )
             })
             .collect();
-        let is_prod_deploy = env.production && mode == CicdRunMode::BuildAndDeploy;
+        let is_prod_deploy = env.production && is_real_deploy;
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let owner = owner.clone();
             let reqs = requests.clone();
@@ -498,15 +556,26 @@ impl WorkspacePreview {
             return;
         }
         let key = ops.key;
-        let lock_path = db.cicd_lock_dir(key);
-        let tmp_root = db.cicd_tmp_root(key);
+        let (log_root, artifact_root, cache_root) = db.resolve_cicd_dirs(key, &ops.cicd.config);
+        let ctx = CicdRunContext {
+            lock_path: db.cicd_lock_dir(key),
+            tmp_root: db.cicd_tmp_root(key),
+            log_root,
+            artifact_root,
+            cache_root,
+            keep_logs: ops.cicd.config.keep_logs,
+            keep_runs: ops.cicd.config.keep_runs,
+            manual_protected: ops.manual,
+            cd_tools: CdToolOverrides::default(),
+        };
         let resources = ops.cicd.config.resources.clone();
-        let manual = ops.manual;
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<CicdEvent>();
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
         ops.cicd.live_logs.clear();
+        ops.cicd.log_tab = LogViewTab::Summary;
+        ops.cicd.tab_log_lines.clear();
         ops.cicd.live_targets = requests
             .iter()
             .map(|r| TargetRunRecord {
@@ -522,14 +591,12 @@ impl WorkspacePreview {
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<CicdRunRecord>();
         std::thread::spawn(move || {
-            let record = execute_cicd_run(
-                lock_path,
-                tmp_root,
+            let record = execute_cicd_run_with_context(
+                ctx,
                 env,
                 mode,
                 resources,
                 requests,
-                manual,
                 cancel,
                 &move |ev| {
                     let _ = tx.send(ev);
@@ -558,9 +625,8 @@ impl WorkspacePreview {
                 {
                     finished = Some(rec);
                 }
-                let has_update = !logs_batch.is_empty()
-                    || !targets_batch.is_empty()
-                    || finished.is_some();
+                let has_update =
+                    !logs_batch.is_empty() || !targets_batch.is_empty() || finished.is_some();
                 if has_update {
                     let fin = finished.clone();
                     let alive = cx
@@ -575,11 +641,8 @@ impl WorkspacePreview {
                                         ops.cicd.live_logs.push(l);
                                     }
                                     for t in targets_batch {
-                                        if let Some(slot) = ops
-                                            .cicd
-                                            .live_targets
-                                            .iter_mut()
-                                            .find(|x| x.id == t.id)
+                                        if let Some(slot) =
+                                            ops.cicd.live_targets.iter_mut().find(|x| x.id == t.id)
                                         {
                                             *slot = t;
                                         } else {
@@ -628,7 +691,12 @@ impl WorkspacePreview {
 
     /// 打开单仓 CI/CD 构建与产物配置弹窗。
     fn edit_cicd_target(&self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.ops.as_ref().and_then(|o| o.cicd.config.targets.get(idx)).cloned() else {
+        let Some(target) = self
+            .ops
+            .as_ref()
+            .and_then(|o| o.cicd.config.targets.get(idx))
+            .cloned()
+        else {
             return;
         };
         let label_in = cx.new(|cx| InputState::new(w, cx).default_value(target.label.clone()));
@@ -667,8 +735,56 @@ impl WorkspacePreview {
                 .default_value(target.deploy_cmd_override.join(" "))
                 .placeholder("留空继承环境默认发布脚本与参数")
         });
+        let dev_br_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.dev_branch.clone().unwrap_or_default())
+                .placeholder("默认开发分支（如 main / develop）")
+        });
+        let remote_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.remote_name.clone())
+                .placeholder("origin")
+        });
+        let reusable_dir_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.reusable_deploy_dir.clone().unwrap_or_default())
+                .placeholder("可选未纳管独立部署克隆目录（节省磁盘空间）")
+        });
+        let req_entry_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.verify_required_entry.clone().unwrap_or_default())
+                .placeholder("如 index.html")
+        });
+        let entry_pat_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.verify_entry_pattern.clone().unwrap_or_default())
+                .placeholder("如 /app/ 资源前缀")
+        });
+        let rdest_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.remote_dest_path.clone().unwrap_or_default())
+                .placeholder("可选服务器最终原子落盘路径，如 /opt/app/svc.jar")
+        });
+        let rscript_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.remote_script_override.clone().unwrap_or_default())
+                .placeholder("留空继承环境默认远端部署脚本")
+        });
+        let rargs_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.remote_script_args_override.join(" "))
+                .placeholder("留空继承环境默认远端参数模板")
+        });
+        let rhealth_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.post_deploy_health_url.clone().unwrap_or_default())
+                .placeholder("留空继承环境健康检查 URL")
+        });
         let verify_state = std::rc::Rc::new(std::cell::Cell::new(target.verify_archive));
         let req_pri_state = std::rc::Rc::new(std::cell::Cell::new(target.extra_requires_primary));
+        let zip_state = std::rc::Rc::new(std::cell::Cell::new(target.package_as_zip));
+        let nosym_state = std::rc::Rc::new(std::cell::Cell::new(target.forbid_symlinks));
+        let cache_state = std::rc::Rc::new(std::cell::Cell::new(target.use_build_cache));
         let owner = cx.weak_entity();
         let repo_rel = target.repo_rel.clone();
         let repo_label = match self.workspace_root_path() {
@@ -676,10 +792,13 @@ impl WorkspacePreview {
             None => repo_rel.clone(),
         };
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (owner, verify_s, req_s) = (
+            let (owner, verify_s, req_s, zip_s, nosym_s, cache_s) = (
                 owner.clone(),
                 verify_state.clone(),
                 req_pri_state.clone(),
+                zip_state.clone(),
+                nosym_state.clone(),
+                cache_state.clone(),
             );
             let (l, b, a, el, ec, ea, k, d) = (
                 label_in.clone(),
@@ -690,6 +809,17 @@ impl WorkspacePreview {
                 extra_art_in.clone(),
                 key_in.clone(),
                 dep_in.clone(),
+            );
+            let (db_i, rm_i, rd_i, re_i, ep_i, rds_i, rsc_i, ra_i, rh_i) = (
+                dev_br_in.clone(),
+                remote_in.clone(),
+                reusable_dir_in.clone(),
+                req_entry_in.clone(),
+                entry_pat_in.clone(),
+                rdest_in.clone(),
+                rscript_in.clone(),
+                rargs_in.clone(),
+                rhealth_in.clone(),
             );
             let field = |name: &'static str, input: &Entity<InputState>| {
                 v_flex()
@@ -704,21 +834,23 @@ impl WorkspacePreview {
             };
             let v_chk = verify_s.clone();
             let r_chk = req_s.clone();
+            let z_chk = zip_s.clone();
+            let ns_chk = nosym_s.clone();
+            let ca_chk = cache_s.clone();
             let body = v_flex()
+                .id("cicd-target-form")
                 .w_full()
+                .max_h(px(460.))
+                .overflow_y_scroll()
+                .pr_2()
                 .gap_2p5()
                 .child(field("显示名称", &label_in))
                 .child(field("主构建命令（空格分隔参数，不经 shell）", &build_in))
                 .child(field("主产物相对路径（支持末段 * 通配）", &art_in))
-                .child(field("发布目标标识 {target}", &key_in))
-                .child(field("单仓发布命令覆写（可选）", &dep_in))
-                .child(field("附属产物名称（可选，留空禁用）", &extra_label_in))
-                .child(field("附属构建命令（可选）", &extra_cmd_in))
-                .child(field("附属产物相对路径（可选）", &extra_art_in))
                 .child(
                     h_flex()
-                        .gap_4()
-                        .pt_1()
+                        .gap_3()
+                        .flex_wrap()
                         .child(
                             Checkbox::new("cicd-t-verify")
                                 .label("校验归档头 / 目录非空")
@@ -726,16 +858,85 @@ impl WorkspacePreview {
                                 .on_click(move |checked, _, _| v_chk.set(*checked)),
                         )
                         .child(
-                            Checkbox::new("cicd-t-req-pri")
-                                .label("勾选附属时联动勾选主产物")
-                                .checked(req_s.get())
-                                .on_click(move |checked, _, _| r_chk.set(*checked)),
+                            Checkbox::new("cicd-t-zip")
+                                .label("目录自动打 ZIP")
+                                .checked(zip_s.get())
+                                .on_click(move |checked, _, _| z_chk.set(*checked)),
+                        )
+                        .child(
+                            Checkbox::new("cicd-t-nosym")
+                                .label("禁止符号链接")
+                                .checked(nosym_s.get())
+                                .on_click(move |checked, _, _| ns_chk.set(*checked)),
+                        )
+                        .child(
+                            Checkbox::new("cicd-t-cache")
+                                .label("内容指纹缓存")
+                                .checked(cache_s.get())
+                                .on_click(move |checked, _, _| ca_chk.set(*checked)),
                         ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(div().flex_1().child(field("必需入口文件（可选）", &req_entry_in)))
+                        .child(div().flex_1().child(field("入口特征文本（可选）", &entry_pat_in))),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("发布分支与独立部署目录"),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(div().flex_1().child(field("默认开发分支", &dev_br_in)))
+                        .child(div().w(px(120.)).child(field("远端名", &remote_in))),
+                )
+                .child(field("独立部署克隆目录（可选，节省工作树空间）", &reusable_dir_in))
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("远端 CD 覆写（留空继承环境配置）"),
+                )
+                .child(field("发布目标标识 {target}", &key_in))
+                .child(field("服务器最终原子落盘路径（可选）", &rdest_in))
+                .child(field("单仓远端部署脚本覆写（可选）", &rscript_in))
+                .child(field("单仓远端参数模板覆写（可选）", &rargs_in))
+                .child(field("单仓健康检查 URL 覆写（可选）", &rhealth_in))
+                .child(field("单仓本地发布命令覆写（可选）", &dep_in))
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("附属产物（可选）"),
+                )
+                .child(field("附属产物名称（可选，留空禁用）", &extra_label_in))
+                .child(field("附属构建命令（可选）", &extra_cmd_in))
+                .child(field("附属产物相对路径（可选）", &extra_art_in))
+                .child(
+                    Checkbox::new("cicd-t-req-pri")
+                        .label("勾选附属时联动勾选主产物")
+                        .checked(req_s.get())
+                        .on_click(move |checked, _, _| r_chk.set(*checked)),
                 );
             dialog
                 .title(format!("单仓 CI/CD 配置 · {repo_label}"))
-                .description("支持占位符 {env} {target} {artifact} {extra_artifact} {worktree} {branch} {commit} {dry_run_flag}。")
-                .width(px(620.))
+                .description("支持占位符 {env} {target} {artifact} {remote_artifact} {remote_staged} {extra_artifact} {worktree} {branch} {commit} {dry_run_flag}。")
+                .width(px(640.))
                 .child(body)
                 .footer(
                     DialogFooter::new()
@@ -761,8 +962,22 @@ impl WorkspacePreview {
                                         k.read(cx).value().trim().to_owned(),
                                         split_argv(&d.read(cx).value()),
                                     );
+                                    let (dev_br, rname, rdir, req_e, epat, rdest, rsc, rargs, rh) = (
+                                        db_i.read(cx).value().trim().to_owned(),
+                                        rm_i.read(cx).value().trim().to_owned(),
+                                        rd_i.read(cx).value().trim().to_owned(),
+                                        re_i.read(cx).value().trim().to_owned(),
+                                        ep_i.read(cx).value().trim().to_owned(),
+                                        rds_i.read(cx).value().trim().to_owned(),
+                                        rsc_i.read(cx).value().trim().to_owned(),
+                                        split_argv(&ra_i.read(cx).value()),
+                                        rh_i.read(cx).value().trim().to_owned(),
+                                    );
                                     let ver = verify_s.get();
                                     let rp = req_s.get();
+                                    let pk_zip = zip_s.get();
+                                    let nosym = nosym_s.get();
+                                    let ucache = cache_s.get();
                                     w.close_dialog(cx);
                                     let _ = owner.update(cx, |v, cx| {
                                         if let Some(ops) = &mut v.ops
@@ -780,6 +995,28 @@ impl WorkspacePreview {
                                             t.deploy_cmd_override = dp;
                                             t.verify_archive = ver;
                                             t.extra_requires_primary = rp;
+                                            t.package_as_zip = pk_zip;
+                                            t.forbid_symlinks = nosym;
+                                            t.use_build_cache = ucache;
+                                            t.dev_branch = (!dev_br.is_empty()).then_some(dev_br);
+                                            t.remote_name = if rname.is_empty() {
+                                                "origin".into()
+                                            } else {
+                                                rname
+                                            };
+                                            t.reusable_deploy_dir =
+                                                (!rdir.is_empty()).then_some(rdir);
+                                            t.verify_required_entry =
+                                                (!req_e.is_empty()).then_some(req_e);
+                                            t.verify_entry_pattern =
+                                                (!epat.is_empty()).then_some(epat);
+                                            t.remote_dest_path =
+                                                (!rdest.is_empty()).then_some(rdest);
+                                            t.remote_script_override =
+                                                (!rsc.is_empty()).then_some(rsc);
+                                            t.remote_script_args_override = rargs;
+                                            t.post_deploy_health_url =
+                                                (!rh.is_empty()).then_some(rh);
                                         }
                                         v.persist_cicd_config("已保存单仓 CI/CD 配置", cx);
                                     });
@@ -789,7 +1026,7 @@ impl WorkspacePreview {
         });
     }
 
-    /// 打开环境配置弹窗（支持修改当前环境发布脚本、参数、外部配置文件 0600 校验）。
+    /// 打开环境配置弹窗（支持修改发布脚本、外部 `.conf` 0600 同步以及服务器 SSH/CD 配置）。
     fn edit_cicd_env(&self, w: &mut Window, cx: &mut Context<Self>) {
         let Some((idx, env)) = self
             .ops
@@ -798,35 +1035,145 @@ impl WorkspacePreview {
         else {
             return;
         };
+        let srv = env.server.clone().unwrap_or_default();
+        let prefix_default = normalize_conf_prefix(&srv.conf_prefix, &env.id);
+
         let name_in = cx.new(|cx| InputState::new(w, cx).default_value(env.name.clone()));
         let cfg_in = cx.new(|cx| {
             InputState::new(w, cx)
                 .default_value(env.config_path.clone().unwrap_or_default())
-                .placeholder("外部配置文件绝对路径（仅校验权限，不读取密码）")
+                .placeholder("外部 0600 .conf 绝对路径（保存时同步非密与新密码）")
+        });
+        let prefix_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(prefix_default)
+                .placeholder("如 TEST 或 PROD")
         });
         let script_in = cx.new(|cx| {
             InputState::new(w, cx)
                 .default_value(env.deploy_script.clone().unwrap_or_default())
-                .placeholder("发布脚本路径，如 /path/to/deploy-local.sh")
+                .placeholder("可选本地发布脚本路径（未配置服务器 SSH 时使用）")
         });
         let args_in = cx.new(|cx| {
             InputState::new(w, cx)
                 .default_value(env.deploy_args.join(" "))
                 .placeholder("{env} {target} {artifact} {dry_run_flag}")
         });
+
+        let host_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(srv.host.clone())
+                .placeholder("留空则不启用原生 SSH/SCP 发布")
+        });
+        let port_in = cx.new(|cx| InputState::new(w, cx).default_value(srv.port.to_string()));
+        let user_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(srv.user.clone())
+                .placeholder("如 deploy")
+        });
+        let key_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(srv.ssh_key_path.clone().unwrap_or_default())
+                .placeholder("留空沿用系统默认私钥或 SSH Agent")
+        });
+        let ssh_pw_in = cx.new(|cx| {
+            InputState::new(w, cx).placeholder("留空保持外部 0600 文件原密码（不写入 json）")
+        });
+        let sudo_pw_in = cx.new(|cx| {
+            InputState::new(w, cx).placeholder("留空保持外部 0600 文件原密码（不写入 json）")
+        });
+        let upload_dir_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(srv.remote_upload_dir.clone())
+                .placeholder("/tmp")
+        });
+        let app_dir_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(srv.remote_app_dir.clone())
+                .placeholder("如 /opt/app")
+        });
+        let rscript_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(srv.remote_script.clone())
+                .placeholder("如 /opt/app/deploy.sh")
+        });
+        let rargs_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(srv.remote_script_args.join(" "))
+                .placeholder("如 deploy {target} {remote_artifact}")
+        });
+        let health_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(srv.health_check_url.clone().unwrap_or_default())
+                .placeholder("可选 http(s)://... 健康探针")
+        });
+
         let is_prod = std::rc::Rc::new(std::cell::Cell::new(env.production));
         let req_600 = std::rc::Rc::new(std::cell::Cell::new(env.require_0600));
+        let use_pw = std::rc::Rc::new(std::cell::Cell::new(srv.auth_mode == SshAuthMode::Password));
+        let use_sudo = std::rc::Rc::new(std::cell::Cell::new(srv.use_sudo));
+        let keep_uploaded = std::rc::Rc::new(std::cell::Cell::new(srv.keep_uploaded_artifact));
+        let existing_ops = srv.remote_ops.clone();
+        let existing_preflight = srv.preflight_cmd.clone();
+        let existing_timeout = srv.health_timeout_secs;
+        let env_id_str = env.id.clone();
+
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (owner, prod_s, mode_s) = (owner.clone(), is_prod.clone(), req_600.clone());
-            let (n, c, s, a) = (
+            let (owner, prod_s, mode_s, pw_mode_s, sudo_s, keep_s) = (
+                owner.clone(),
+                is_prod.clone(),
+                req_600.clone(),
+                use_pw.clone(),
+                use_sudo.clone(),
+                keep_uploaded.clone(),
+            );
+            let (n, c, pf, s, a) = (
                 name_in.clone(),
                 cfg_in.clone(),
+                prefix_in.clone(),
                 script_in.clone(),
                 args_in.clone(),
             );
+            let (hi, pi, ui, ki, spw, sdpw, udi, adi, rsi, rai, hli) = (
+                host_in.clone(),
+                port_in.clone(),
+                user_in.clone(),
+                key_in.clone(),
+                ssh_pw_in.clone(),
+                sudo_pw_in.clone(),
+                upload_dir_in.clone(),
+                app_dir_in.clone(),
+                rscript_in.clone(),
+                rargs_in.clone(),
+                health_in.clone(),
+            );
             let p_c = prod_s.clone();
             let m_c = mode_s.clone();
+            let pm_c = pw_mode_s.clone();
+            let sd_c = sudo_s.clone();
+            let kp_c = keep_s.clone();
+
+            let load_owner = owner.clone();
+            let (lc, lpf, lhi, lpi, lui, lki, ludi, ladi, lrsi, lrai, lhli) = (
+                cfg_in.clone(),
+                prefix_in.clone(),
+                host_in.clone(),
+                port_in.clone(),
+                user_in.clone(),
+                key_in.clone(),
+                upload_dir_in.clone(),
+                app_dir_in.clone(),
+                rscript_in.clone(),
+                rargs_in.clone(),
+                health_in.clone(),
+            );
+            let (l_pm, l_sd, l_kp) = (pw_mode_s.clone(), sudo_s.clone(), keep_s.clone());
+            let env_id_for_load = env_id_str.clone();
+            let env_id_for_save = env_id_str.clone();
+            let ops_for_save = existing_ops.clone();
+            let preflight_for_save = existing_preflight.clone();
+
             let field = |label: &'static str, input: &Entity<InputState>| {
                 v_flex()
                     .gap_1()
@@ -839,21 +1186,22 @@ impl WorkspacePreview {
                     .child(Input::new(input).small())
             };
             dialog
-                .title(format!("环境配置 · {}", env.id))
-                .description("不存储或读取明文凭据；配置外部文件后可开启 0600 权限检查。")
-                .width(px(580.))
+                .title(format!("环境与服务器 CD 配置 · {}", env.id))
+                .description("密码仅同步至外部 0600 .conf，绝不写入 cicd-config.json 或回填到界面。")
+                .width(px(640.))
                 .child(
                     v_flex()
+                        .id("cicd-env-form")
                         .w_full()
+                        .max_h(px(460.))
+                        .overflow_y_scroll()
+                        .pr_2()
                         .gap_2p5()
                         .child(field("环境名称", &name_in))
-                        .child(field("默认发布脚本路径", &script_in))
-                        .child(field("默认参数模板", &args_in))
-                        .child(field("外部配置文件路径（可选）", &cfg_in))
                         .child(
                             h_flex()
-                                .gap_5()
-                                .pt_1()
+                                .gap_4()
+                                .items_center()
                                 .child(
                                     h_flex()
                                         .gap_2()
@@ -876,7 +1224,198 @@ impl WorkspacePreview {
                                         )
                                         .child(div().text_xs().child("校验 0600 权限")),
                                 ),
-                        ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_end()
+                                .child(div().flex_1().child(field("外部 .conf 文件路径", &cfg_in)))
+                                .child(div().w(px(120.)).child(field("变量前缀", &prefix_in)))
+                                .child(
+                                    Button::new("cicd-env-load-conf")
+                                        .small()
+                                        .outline()
+                                        .label("从 .conf 载入")
+                                        .on_click(move |_, w, cx| {
+                                            let path_s = lc.read(cx).value().trim().to_owned();
+                                            let pfx = normalize_conf_prefix(
+                                                lpf.read(cx).value().trim(),
+                                                &env_id_for_load,
+                                            );
+                                            match load_env_from_conf(
+                                                Path::new(&path_s),
+                                                &pfx,
+                                                false,
+                                            ) {
+                                                Ok((loaded, _creds)) => {
+                                                    lhi.update(cx, |s, cx| {
+                                                        s.set_value(loaded.host.clone(), w, cx)
+                                                    });
+                                                    lpi.update(cx, |s, cx| {
+                                                        s.set_value(loaded.port.to_string(), w, cx)
+                                                    });
+                                                    lui.update(cx, |s, cx| {
+                                                        s.set_value(loaded.user.clone(), w, cx)
+                                                    });
+                                                    lki.update(cx, |s, cx| {
+                                                        s.set_value(
+                                                            loaded
+                                                                .ssh_key_path
+                                                                .clone()
+                                                                .unwrap_or_default(),
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    });
+                                                    ludi.update(cx, |s, cx| {
+                                                        s.set_value(
+                                                            loaded.remote_upload_dir.clone(),
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    });
+                                                    ladi.update(cx, |s, cx| {
+                                                        s.set_value(
+                                                            loaded.remote_app_dir.clone(),
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    });
+                                                    lrsi.update(cx, |s, cx| {
+                                                        s.set_value(
+                                                            loaded.remote_script.clone(),
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    });
+                                                    lrai.update(cx, |s, cx| {
+                                                        s.set_value(
+                                                            loaded.remote_script_args.join(" "),
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    });
+                                                    lhli.update(cx, |s, cx| {
+                                                        s.set_value(
+                                                            loaded
+                                                                .health_check_url
+                                                                .clone()
+                                                                .unwrap_or_default(),
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    });
+                                                    l_pm.set(
+                                                        loaded.auth_mode == SshAuthMode::Password,
+                                                    );
+                                                    l_sd.set(loaded.use_sudo);
+                                                    l_kp.set(loaded.keep_uploaded_artifact);
+                                                    let _ = load_owner.update(cx, |v, cx| {
+                                                        v.error = None;
+                                                        v.receipt = Some(
+                                                            "已从 .conf 载入非密配置（密码未回填，留空可保留原密码）"
+                                                                .into(),
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }
+                                                Err(e) => {
+                                                    let _ = load_owner.update(cx, |v, cx| {
+                                                        v.error = Some(format!(
+                                                            "读取 .conf 失败 · {e}"
+                                                        ));
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border.opacity(0.6))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("服务器 SSH 与 CD 配置（填写 Host 即启用原生并发上传与串行远端部署）"),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(div().flex_1().child(field("服务器 Host / IP", &host_in)))
+                                .child(div().w(px(90.)).child(field("端口", &port_in)))
+                                .child(div().w(px(140.)).child(field("用户名", &user_in))),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_5()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Switch::new("cicd-env-auth-pw")
+                                                .checked(req_s_val(&pw_mode_s))
+                                                .on_click(move |checked, _, _| pm_c.set(*checked)),
+                                        )
+                                        .child(div().text_xs().child("使用密码认证（关=SSH 密钥）")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Switch::new("cicd-env-sudo")
+                                                .checked(req_s_val(&sudo_s))
+                                                .on_click(move |checked, _, _| sd_c.set(*checked)),
+                                        )
+                                        .child(div().text_xs().child("远端使用 sudo")),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Switch::new("cicd-env-keep-up")
+                                                .checked(req_s_val(&keep_s))
+                                                .on_click(move |checked, _, _| kp_c.set(*checked)),
+                                        )
+                                        .child(div().text_xs().child("成功后保留暂存")),
+                                ),
+                        )
+                        .child(field("SSH 私钥路径（密钥模式可选）", &key_in))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(div().flex_1().child(field("SSH 密码（仅同步至 .conf）", &ssh_pw_in)))
+                                .child(div().flex_1().child(field("sudo 密码（仅同步至 .conf）", &sudo_pw_in))),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(div().flex_1().child(field("服务器上传暂存目录", &upload_dir_in)))
+                                .child(div().flex_1().child(field("服务器应用目录（可选）", &app_dir_in))),
+                        )
+                        .child(field("服务器部署脚本路径（绝对路径）", &rscript_in))
+                        .child(field("服务器部署脚本参数模板", &rargs_in))
+                        .child(field("部署后 HTTP 健康检查 URL（可选）", &health_in))
+                        .child(
+                            div()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(cx.theme().border.opacity(0.6))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("本地发布脚本回退（可选，未填写服务器 Host 时生效）"),
+                        )
+                        .child(field("默认本地发布脚本路径", &script_in))
+                        .child(field("默认本地参数模板", &args_in)),
                 )
                 .footer(
                     DialogFooter::new()
@@ -894,10 +1433,102 @@ impl WorkspacePreview {
                                 .on_click(move |_, w, cx| {
                                     let name = n.read(cx).value().trim().to_owned();
                                     let cfg_p = c.read(cx).value().trim().to_owned();
+                                    let pfx = normalize_conf_prefix(
+                                        pf.read(cx).value().trim(),
+                                        &env_id_for_save,
+                                    );
                                     let script = s.read(cx).value().trim().to_owned();
                                     let args = split_argv(&a.read(cx).value());
                                     let prod = prod_s.get();
                                     let r600 = mode_s.get();
+
+                                    let host = hi.read(cx).value().trim().to_owned();
+                                    let port = pi
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<u16>()
+                                        .ok()
+                                        .filter(|&v| v > 0)
+                                        .unwrap_or(22);
+                                    let user = ui.read(cx).value().trim().to_owned();
+                                    let kp = ki.read(cx).value().trim().to_owned();
+                                    let ssh_pw = spw.read(cx).value().to_string();
+                                    let sudo_pw = sdpw.read(cx).value().to_string();
+                                    let upload_dir = udi.read(cx).value().trim().to_owned();
+                                    let app_dir = adi.read(cx).value().trim().to_owned();
+                                    let rscript = rsi.read(cx).value().trim().to_owned();
+                                    let rargs = split_argv(&rai.read(cx).value());
+                                    let health_url = hli.read(cx).value().trim().to_owned();
+                                    let auth_mode = if pw_mode_s.get() {
+                                        SshAuthMode::Password
+                                    } else {
+                                        SshAuthMode::Key
+                                    };
+                                    let use_sudo_val = sudo_s.get();
+                                    let keep_val = keep_s.get();
+
+                                    let server_opt = if !host.is_empty() {
+                                        let srv_cfg = ServerSshConfig {
+                                            host,
+                                            port,
+                                            user,
+                                            auth_mode,
+                                            ssh_key_path: (!kp.is_empty()).then_some(kp.clone()),
+                                            use_sudo: use_sudo_val,
+                                            conf_prefix: pfx.clone(),
+                                            remote_app_dir: app_dir,
+                                            remote_upload_dir: if upload_dir.is_empty() {
+                                                "/tmp".into()
+                                            } else {
+                                                upload_dir
+                                            },
+                                            keep_uploaded_artifact: keep_val,
+                                            remote_script: rscript,
+                                            remote_script_args: rargs,
+                                            preflight_cmd: preflight_for_save.clone(),
+                                            health_check_url: (!health_url.is_empty())
+                                                .then_some(health_url),
+                                            health_timeout_secs: existing_timeout,
+                                            remote_ops: ops_for_save.clone(),
+                                        };
+                                        if let Err(e) = validate_server_ssh_config(&srv_cfg) {
+                                            let _ = owner.update(cx, |v, cx| {
+                                                v.error =
+                                                    Some(format!("服务器配置校验失败 · {e}"));
+                                                cx.notify();
+                                            });
+                                            return;
+                                        }
+                                        if !cfg_p.is_empty() {
+                                            let creds = EnvServerCredentials {
+                                                ssh_password: (!ssh_pw.is_empty())
+                                                    .then_some(ssh_pw),
+                                                sudo_password: (!sudo_pw.is_empty())
+                                                    .then_some(sudo_pw),
+                                                ssh_key_path: (!kp.is_empty()).then_some(kp),
+                                            };
+                                            if let Err(e) = sync_env_to_conf(
+                                                Path::new(&cfg_p),
+                                                &pfx,
+                                                &srv_cfg,
+                                                &creds,
+                                                true,
+                                            ) {
+                                                let _ = owner.update(cx, |v, cx| {
+                                                    v.error = Some(format!(
+                                                        "同步外部 0600 .conf 失败 · {e}"
+                                                    ));
+                                                    cx.notify();
+                                                });
+                                                return;
+                                            }
+                                        }
+                                        Some(srv_cfg)
+                                    } else {
+                                        None
+                                    };
+
                                     w.close_dialog(cx);
                                     let _ = owner.update(cx, |v, cx| {
                                         if let Some(ops) = &mut v.ops
@@ -911,8 +1542,9 @@ impl WorkspacePreview {
                                             e.config_path = (!cfg_p.is_empty()).then_some(cfg_p);
                                             e.deploy_script = (!script.is_empty()).then_some(script);
                                             e.deploy_args = args;
+                                            e.server = server_opt;
                                         }
-                                        v.persist_cicd_config("已保存环境配置", cx);
+                                        v.persist_cicd_config("已保存环境与服务器 CD 配置", cx);
                                     });
                                 }),
                         ),
@@ -920,21 +1552,41 @@ impl WorkspacePreview {
         });
     }
 
-    /// 打开本机构建资源预算弹窗。
+    /// 打开本机构建资源预算与日志目录弹窗。
     fn edit_cicd_resources(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(res) = self.ops.as_ref().map(|o| o.cicd.config.resources.clone()) else {
+        let Some((res, log_dir)) = self.ops.as_ref().map(|o| {
+            (
+                o.cicd.config.resources.clone(),
+                o.cicd.config.log_dir.clone(),
+            )
+        }) else {
             return;
         };
+        let jobs_in = cx.new(|cx| InputState::new(w, cx).default_value(res.build_jobs.to_string()));
+        let upload_jobs_in =
+            cx.new(|cx| InputState::new(w, cx).default_value(res.upload_jobs.to_string()));
         let workers_in =
             cx.new(|cx| InputState::new(w, cx).default_value(res.build_workers.to_string()));
         let node_in =
             cx.new(|cx| InputState::new(w, cx).default_value(res.node_heap_mb.to_string()));
         let jvm_in = cx.new(|cx| InputState::new(w, cx).default_value(res.jvm_heap_mb.to_string()));
+        let log_dir_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(log_dir.unwrap_or_default())
+                .placeholder("留空使用工作区默认日志目录（cicd-logs）")
+        });
         let bg_nice = std::rc::Rc::new(std::cell::Cell::new(res.background_nice));
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (owner, bg_s) = (owner.clone(), bg_nice.clone());
-            let (wk, nd, jv) = (workers_in.clone(), node_in.clone(), jvm_in.clone());
+            let (jb, ujb, wk, nd, jv, ld) = (
+                jobs_in.clone(),
+                upload_jobs_in.clone(),
+                workers_in.clone(),
+                node_in.clone(),
+                jvm_in.clone(),
+                log_dir_in.clone(),
+            );
             let b_c = bg_s.clone();
             let field = |label: &'static str, input: &Entity<InputState>| {
                 v_flex()
@@ -948,16 +1600,27 @@ impl WorkspacePreview {
                     .child(Input::new(input).small())
             };
             dialog
-                .title("构建资源预算")
-                .description("按机器内存预算限制 Node / JVM 堆并降低后台构建优先级。")
-                .width(px(460.))
+                .title("构建资源预算与日志目录")
+                .description(
+                    "按机器内存预算控制并发目标数、Node / JVM 堆、后台优先级与日志保存位置。",
+                )
+                .width(px(500.))
                 .child(
                     v_flex()
                         .w_full()
                         .gap_2p5()
+                        .child(field(
+                            "并行目标数 build_jobs（1–8，16GB 建议默认 1）",
+                            &jobs_in,
+                        ))
+                        .child(field(
+                            "并行上传数 upload_jobs（1–6，默认 2）",
+                            &upload_jobs_in,
+                        ))
                         .child(field("工具工作线程数（1–8）", &workers_in))
                         .child(field("Node 堆上限 MiB（建议 ≤ 4096）", &node_in))
                         .child(field("JVM 堆上限 MiB（建议 ≤ 2048）", &jvm_in))
+                        .child(field("构建日志目录（可选绝对路径）", &log_dir_in))
                         .child(
                             h_flex()
                                 .gap_2()
@@ -985,6 +1648,20 @@ impl WorkspacePreview {
                                 .primary()
                                 .label("应用")
                                 .on_click(move |_, w, cx| {
+                                    let jobs = jb
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<usize>()
+                                        .unwrap_or(1)
+                                        .clamp(1, 8);
+                                    let upload_jobs = ujb
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<usize>()
+                                        .unwrap_or(2)
+                                        .clamp(1, 6);
                                     let workers = wk
                                         .read(cx)
                                         .value()
@@ -1006,20 +1683,24 @@ impl WorkspacePreview {
                                         .parse::<usize>()
                                         .unwrap_or(2048)
                                         .clamp(512, 8192);
+                                    let log_dir_val = ld.read(cx).value().trim().to_owned();
                                     let nice = bg_s.get();
                                     w.close_dialog(cx);
                                     let _ = owner.update(cx, |v, cx| {
                                         if let Some(ops) = &mut v.ops {
                                             ops.cicd.config.resources = CicdResources {
-                                                build_jobs: 1,
+                                                build_jobs: jobs,
+                                                upload_jobs,
                                                 build_workers: workers,
                                                 node_heap_mb: node_mb,
                                                 jvm_heap_mb: jvm_mb,
                                                 background_nice: nice,
-                                                use_cache: true,
+                                                use_cache: res.use_cache,
                                             };
+                                            ops.cicd.config.log_dir =
+                                                (!log_dir_val.is_empty()).then_some(log_dir_val);
                                         }
-                                        v.persist_cicd_config("已更新构建资源预算", cx);
+                                        v.persist_cicd_config("已更新构建资源预算与日志目录", cx);
                                     });
                                 }),
                         ),
@@ -1113,7 +1794,8 @@ impl WorkspacePreview {
                     .ghost()
                     .icon(shell::icon("cpu").size(px(12.)))
                     .label(format!(
-                        "Node {}G · JVM {}G",
+                        "并发 {} · Node {}G · JVM {}G",
+                        state.config.resources.build_jobs.clamp(1, 8),
                         state.config.resources.node_heap_mb / 1024,
                         state.config.resources.jvm_heap_mb / 1024
                     ))
@@ -1121,23 +1803,82 @@ impl WorkspacePreview {
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_resources(w, cx))),
             )
+            .child(
+                Button::new("cicd-bash-scripts")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("square-terminal").size(px(12.)))
+                    .label(format!("Bash 脚本 ({})", state.bash_scripts.len()))
+                    .tooltip("查看、解析并受控运行工作区外部独立 Bash 部署脚本")
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, w, cx| v.open_bash_scripts_dialog(w, cx))),
+            )
+            .when(env.is_some_and(|e| e.server.is_some()), |bar| {
+                let ops_owner = cx.weak_entity();
+                let manual_lock = ops.manual;
+                bar.child(
+                    Button::new("cicd-remote-ops")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("globe").size(px(12.)))
+                        .label("服务器运维")
+                        .disabled(busy)
+                        .dropdown_menu(move |menu, _, _| {
+                            let (o1, o2, o3, o4) = (
+                                ops_owner.clone(),
+                                ops_owner.clone(),
+                                ops_owner.clone(),
+                                ops_owner.clone(),
+                            );
+                            menu.item(PopupMenuItem::new("查看服务状态").on_click(
+                                move |_, w, cx| {
+                                    let _ = o1.update(cx, |v, cx| {
+                                        v.run_remote_quick_op(RemoteOpKind::Status, w, cx);
+                                    });
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("列出可回滚备份").on_click(move |_, w, cx| {
+                                    let _ = o2.update(cx, |v, cx| {
+                                        v.run_remote_quick_op(RemoteOpKind::ListBackups, w, cx);
+                                    });
+                                }),
+                            )
+                            .item(PopupMenuItem::new("查看近期服务日志").on_click(
+                                move |_, w, cx| {
+                                    let _ = o3.update(cx, |v, cx| {
+                                        v.run_remote_quick_op(RemoteOpKind::ServiceLogs, w, cx);
+                                    });
+                                },
+                            ))
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("回滚指定版本…")
+                                    .disabled(manual_lock)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o4.update(cx, |v, cx| {
+                                            v.open_rollback_dialog(w, cx);
+                                        });
+                                    }),
+                            )
+                        }),
+                )
+            })
             .child(div().flex_1());
 
         if busy {
             let cancel_flag = state.cancel.clone();
-            action_bar = action_bar
-                .child(Spinner::new().xsmall())
-                .child(
-                    Button::new("cicd-stop")
-                        .small()
-                        .danger()
-                        .label("中止")
-                        .on_click(move |_, _, _| {
-                            if let Some(f) = &cancel_flag {
-                                f.store(true, Ordering::Relaxed);
-                            }
-                        }),
-                );
+            action_bar = action_bar.child(Spinner::new().xsmall()).child(
+                Button::new("cicd-stop")
+                    .small()
+                    .danger()
+                    .label("中止")
+                    .on_click(move |_, _, _| {
+                        if let Some(f) = &cancel_flag {
+                            f.store(true, Ordering::Relaxed);
+                        }
+                    }),
+            );
         } else {
             if !failed_ids.is_empty() {
                 let retry_set = failed_ids.clone();
@@ -1178,12 +1919,32 @@ impl WorkspacePreview {
                         })),
                 )
                 .child(
+                    Button::new("cicd-deploy-only")
+                        .small()
+                        .outline()
+                        .icon(shell::icon("upload").size(px(12.)))
+                        .label("仅发布")
+                        .disabled(ops.manual)
+                        .tooltip(if ops.manual {
+                            "人工验收保护中，已拦截真实发布"
+                        } else {
+                            "跳过构建，直接校验既有产物并上传发布"
+                        })
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.confirm_cicd_run(CicdRunMode::DeployOnly, None, w, cx)
+                        })),
+                )
+                .child(
                     Button::new("cicd-deploy")
                         .small()
                         .when(is_prod, |b| b.danger())
                         .when(!is_prod, |b| b.primary())
                         .icon(shell::icon("rocket").size(px(12.)))
-                        .label(if is_prod { "构建并发布（正式）" } else { "构建并发布" })
+                        .label(if is_prod {
+                            "构建并发布（正式）"
+                        } else {
+                            "构建并发布"
+                        })
                         .disabled(ops.manual)
                         .tooltip(if ops.manual {
                             "人工验收保护中，已拦截真实发布"
@@ -1287,10 +2048,7 @@ impl WorkspacePreview {
                                         .iter()
                                         .find(|(k, ch)| {
                                             *k == repo
-                                                || ch
-                                                    .repo_root
-                                                    .file_name()
-                                                    .and_then(|n| n.to_str())
+                                                || ch.repo_root.file_name().and_then(|n| n.to_str())
                                                     == Some(repo.as_str())
                                         })
                                         .map(|(k, _)| k.clone())
@@ -1344,7 +2102,11 @@ impl WorkspacePreview {
                 .unwrap_or_else(|| "未选择来源".into());
             let is_branch_src = matches!(
                 state.sources.get(&t.repo_rel),
-                Some(CicdSource::LocalBranch { .. })
+                Some(
+                    CicdSource::LocalBranch { .. }
+                        | CicdSource::DevBranchLatest { .. }
+                        | CicdSource::SelectiveReleaseBranch { .. }
+                )
             );
             let choices = state.choices.get(&t.repo_rel).cloned().unwrap_or_default();
             let owner = cx.weak_entity();
@@ -1357,12 +2119,29 @@ impl WorkspacePreview {
                 .xsmall()
                 .outline()
                 .disabled(busy)
-                .icon(shell::icon(if is_branch_src { "git-branch" } else { "folder-git-2" }).size(px(12.)))
+                .icon(
+                    shell::icon(if is_branch_src {
+                        "git-branch"
+                    } else {
+                        "folder-git-2"
+                    })
+                    .size(px(12.)),
+                )
                 .label(source_label)
                 .dropdown_menu(move |mut menu, _, _| {
-                    menu = menu.item(
-                        PopupMenuItem::new("── 当前本地检出 / 工作树 ──").disabled(true),
-                    );
+                    let o_rel = owner.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("发布分支 / 挑提交（对比线上版本）…")
+                                .icon(shell::icon("git-branch"))
+                                .on_click(move |_, w, cx| {
+                                    let _ = o_rel.update(cx, |v, cx| {
+                                        v.open_release_branch_dialog(idx, w, cx);
+                                    });
+                                }),
+                        )
+                        .separator()
+                        .item(PopupMenuItem::new("── 当前本地检出 / 工作树 ──").disabled(true));
                     for co in &choices.checkouts {
                         let (o, rel, path, label) = (
                             owner.clone(),
@@ -1394,8 +2173,7 @@ impl WorkspacePreview {
                             PopupMenuItem::new("── 选取本地分支（隔离构建） ──").disabled(true),
                         );
                         for br in &choices.branches {
-                            let (o, rel, bname) =
-                                (owner.clone(), rel_for_menu.clone(), br.clone());
+                            let (o, rel, bname) = (owner.clone(), rel_for_menu.clone(), br.clone());
                             menu = menu.item(
                                 PopupMenuItem::new(br.clone())
                                     .icon(shell::icon("git-branch"))
@@ -1478,6 +2256,20 @@ impl WorkspacePreview {
                                 })
                                 .when_some(live.filter(|r| r.dirty), |h, _| {
                                     h.child(shell::badge("含未提交改动", shell::Tone::Warning, cx))
+                                })
+                                .when_some(live.filter(|r| r.cache_hit), |h, _| {
+                                    h.child(shell::badge("缓存命中", shell::Tone::Success, cx))
+                                })
+                                .when_some(live.and_then(|r| r.cd_exit_code), |h, code| {
+                                    h.child(shell::badge(
+                                        format!("CD: {code}"),
+                                        if code == 0 {
+                                            shell::Tone::Success
+                                        } else {
+                                            shell::Tone::Danger
+                                        },
+                                        cx,
+                                    ))
                                 }),
                         )
                         .child(
@@ -1542,9 +2334,7 @@ impl WorkspacePreview {
         let left_pane = shell::pane(cx).child(list_header).child(target_list);
 
         // 右区：5 阶段进度条 + 实时日志 + 可折叠历史
-        let stage_summary = |s: TargetStage| {
-            state.live_targets.iter().any(|t| t.stage == s)
-        };
+        let stage_summary = |s: TargetStage| state.live_targets.iter().any(|t| t.stage == s);
         let progress_bar = h_flex()
             .flex_shrink_0()
             .px_3()
@@ -1581,7 +2371,16 @@ impl WorkspacePreview {
                 cx,
             ))
             .child(shell::badge(
-                "4 发布",
+                "4 上传",
+                if stage_summary(TargetStage::Uploading) {
+                    shell::Tone::Primary
+                } else {
+                    shell::Tone::Neutral
+                },
+                cx,
+            ))
+            .child(shell::badge(
+                "5 发布",
                 if stage_summary(TargetStage::Deploying) {
                     shell::Tone::Primary
                 } else {
@@ -1603,7 +2402,12 @@ impl WorkspacePreview {
                     })),
             );
 
-        let copy_logs = state.live_logs.join("\n");
+        let shown_logs = if state.log_tab == LogViewTab::Summary {
+            &state.live_logs
+        } else {
+            &state.tab_log_lines
+        };
+        let copy_logs = shown_logs.join("\n");
         let log_bar = h_flex()
             .flex_shrink_0()
             .px_3()
@@ -1613,29 +2417,26 @@ impl WorkspacePreview {
             .border_b_1()
             .border_color(cx.theme().border.opacity(0.6))
             .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(
-                        state
-                            .active_run
-                            .as_ref()
-                            .map(|r| {
-                                format!(
-                                    "{} · {} · {}",
-                                    r.started_at,
-                                    r.env_name,
-                                    if r.passed {
-                                        "通过"
-                                    } else if r.cancelled {
-                                        "已中止"
-                                    } else {
-                                        "存在失败"
-                                    }
-                                )
-                            })
-                            .unwrap_or_else(|| "执行日志".into()),
-                    ),
+                div().text_xs().font_weight(FontWeight::MEDIUM).child(
+                    state
+                        .active_run
+                        .as_ref()
+                        .map(|r| {
+                            format!(
+                                "{} · {} · {}",
+                                r.started_at,
+                                r.env_name,
+                                if r.passed {
+                                    "通过"
+                                } else if r.cancelled {
+                                    "已中止"
+                                } else {
+                                    "存在失败"
+                                }
+                            )
+                        })
+                        .unwrap_or_else(|| "执行日志".into()),
+                ),
             )
             .child(div().flex_1())
             .child(
@@ -1711,6 +2512,8 @@ impl WorkspacePreview {
                                 o.cicd.active_run = Some(rec_clone.clone());
                                 o.cicd.live_targets = rec_clone.targets.clone();
                                 o.cicd.live_logs = rec_clone.log_tail.clone();
+                                o.cicd.log_tab = LogViewTab::Summary;
+                                o.cicd.tab_log_lines.clear();
                                 cx.notify();
                             }
                         })),
@@ -1743,7 +2546,11 @@ impl WorkspacePreview {
                                 .items_center()
                                 .text_xs()
                                 .child(shell::badge(rec.stage.label(), stage_tone(rec.stage), cx))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(rec.label.clone()))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(rec.label.clone()),
+                                )
                                 .when(!rec.branch.is_empty(), |r| {
                                     r.child(
                                         div()
@@ -1766,6 +2573,93 @@ impl WorkspacePreview {
             right_pane = right_pane.child(sum);
         }
 
+        let mut log_tabs = h_flex()
+            .id("cicd-log-tabs")
+            .flex_shrink_0()
+            .px_3()
+            .py_1()
+            .gap_1()
+            .items_center()
+            .overflow_x_scroll()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.6))
+            .child(
+                Button::new("cicd-log-tab-summary")
+                    .xsmall()
+                    .when(state.log_tab == LogViewTab::Summary, |b| b.primary())
+                    .when(state.log_tab != LogViewTab::Summary, |b| b.ghost())
+                    .label("总日志")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(o) = &mut v.ops {
+                            o.cicd.log_tab = LogViewTab::Summary;
+                            o.cicd.tab_log_lines.clear();
+                            cx.notify();
+                        }
+                    })),
+            );
+        for (tidx, rec) in state.live_targets.iter().enumerate() {
+            if let Some(path) = rec.build_log_path.clone() {
+                let tab_key = LogViewTab::TargetBuild(rec.id.clone());
+                let active = state.log_tab == tab_key;
+                let tlabel = rec.label.clone();
+                log_tabs = log_tabs.child(
+                    Button::new(("cicd-log-tab-b", tidx))
+                        .xsmall()
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.ghost())
+                        .label(format!("{tlabel}·构建"))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                o.cicd.log_tab = tab_key.clone();
+                                o.cicd.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
+                                    .unwrap_or_else(|e| vec![format!("读取构建日志失败 · {e}")]);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            if let Some(path) = rec.upload_log_path.clone() {
+                let tab_key = LogViewTab::TargetUpload(rec.id.clone());
+                let active = state.log_tab == tab_key;
+                let tlabel = rec.label.clone();
+                log_tabs = log_tabs.child(
+                    Button::new(("cicd-log-tab-u", tidx))
+                        .xsmall()
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.ghost())
+                        .label(format!("{tlabel}·上传"))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                o.cicd.log_tab = tab_key.clone();
+                                o.cicd.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
+                                    .unwrap_or_else(|e| vec![format!("读取上传日志失败 · {e}")]);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            if let Some(path) = rec.cd_log_path.clone() {
+                let tab_key = LogViewTab::TargetCd(rec.id.clone());
+                let active = state.log_tab == tab_key;
+                let tlabel = rec.label.clone();
+                log_tabs = log_tabs.child(
+                    Button::new(("cicd-log-tab-c", tidx))
+                        .xsmall()
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.ghost())
+                        .label(format!("{tlabel}·CD"))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(o) = &mut v.ops {
+                                o.cicd.log_tab = tab_key.clone();
+                                o.cicd.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
+                                    .unwrap_or_else(|e| vec![format!("读取 CD 日志失败 · {e}")]);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+        }
+
         let mut log_el = v_flex()
             .id("cicd-log-scroll")
             .flex_1()
@@ -1777,22 +2671,30 @@ impl WorkspacePreview {
             .text_xs()
             .line_height(px(18.))
             .bg(cx.theme().muted.opacity(0.2));
-        if state.live_logs.is_empty() {
+        if shown_logs.is_empty() {
             log_el = log_el.child(
                 div()
                     .text_color(cx.theme().muted_foreground)
-                    .child("选择仓库目标及源码来源（主检出 / 工作树 / 任意本地分支），点击「预演」「仅构建」或「构建并发布」查看实时输出。"),
+                    .child(if state.log_tab == LogViewTab::Summary {
+                        "选择仓库目标及源码来源（主检出 / 工作树 / 发布分支 / 挑提交），点击「预演」「仅构建」「仅发布」或「构建并发布」查看实时输出。"
+                    } else {
+                        "当前标签暂无日志输出。"
+                    }),
             );
         } else {
-            for line in &state.live_logs {
+            for line in shown_logs {
                 log_el = log_el.child(div().whitespace_normal().child(line.clone()));
             }
         }
-        right_pane = right_pane.child(log_bar).child(log_el);
+        right_pane = right_pane.child(log_bar).child(log_tabs).child(log_el);
 
         let group = h_resizable("ops-cicd-columns")
             .with_state(&state.panes)
-            .child(resizable_panel().size_range(px(420.)..Pixels::MAX).child(left_pane))
+            .child(
+                resizable_panel()
+                    .size_range(px(420.)..Pixels::MAX)
+                    .child(left_pane),
+            )
             .child(
                 resizable_panel()
                     .size(px(420.))

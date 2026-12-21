@@ -1,5 +1,6 @@
 //! 运维视图按本区已确认研发需求分组。预览、执行和日志定位都保留原任务树身份。
 mod cicd;
+mod cicd_extra;
 mod remote;
 pub(super) mod repo_ops;
 pub(super) mod services;
@@ -67,9 +68,10 @@ pub(super) enum Reply {
         repos: Vec<repo_ops::RepoOpsEntry>,
         active_repo: usize,
         preferred_mode: Option<Mode>,
-        cicd_cfg: gitspace_workspace::CicdWorkspaceConfig,
+        cicd_cfg: Box<gitspace_workspace::CicdWorkspaceConfig>,
         cicd_choices: std::collections::BTreeMap<String, cicd::RepoSourceChoices>,
         cicd_runs: Vec<gitspace_workspace::CicdRunRecord>,
+        cicd_scripts: Vec<gitspace_workspace::ParsedBashScript>,
     },
     Finished(usize, Report),
     Reload,
@@ -103,7 +105,8 @@ impl Ops {
             preferred_repo.as_deref(),
             preferred_checkout.as_deref(),
         )?;
-        let (cicd_cfg, cicd_choices, cicd_runs) = cicd::CicdState::scan(&db, &catalog, key)?;
+        let (cicd_cfg, cicd_choices, cicd_runs, cicd_scripts) =
+            cicd::CicdState::scan(&db, &catalog, key)?;
         let mut groups = vec![];
         if let VaultStatus::Ready(vault) = db.inspect_vault(catalog.find(key)?)? {
             let port = LocalWorkspace::new(db.clone(), catalog);
@@ -166,9 +169,10 @@ impl Ops {
             repos,
             active_repo,
             preferred_mode,
-            cicd_cfg,
+            cicd_cfg: Box::new(cicd_cfg),
             cicd_choices,
             cicd_runs,
+            cicd_scripts,
         }
         .outcome())
     }
@@ -216,15 +220,20 @@ impl WorkspacePreview {
                 let canon_want = checkout_path.canonicalize().ok();
                 if let Some(co_idx) = ops.repo_ops.repos[idx].checkouts.iter().position(|(_, p)| {
                     p == &checkout_path
-                        || canon_want.is_some()
-                            && p.canonicalize().ok() == canon_want
+                        || canon_want.is_some() && p.canonicalize().ok() == canon_want
                 }) {
                     ops.repo_ops.repos[idx].active_co = co_idx;
                 }
             }
         }
         self.set_active_view(PrimaryView::Ops, cx);
-        self.open_ops_with_mode_opt(Some(Mode::Repos), Some(repo_rel), Some(checkout_path), w, cx);
+        self.open_ops_with_mode_opt(
+            Some(Mode::Repos),
+            Some(repo_rel),
+            Some(checkout_path),
+            w,
+            cx,
+        );
     }
 
     /// 导航和刷新共用同一读取。没有任务时不自动建库、建树或补命令。
@@ -283,7 +292,12 @@ impl WorkspacePreview {
             });
         let preferred_checkout = explicit_checkout.or_else(|| {
             let (g, prof) = (self.git.as_ref()?, self.session.profile.as_ref()?);
-            Some(prof.workspace.root.path.join(&g.query.checkout.relative_path))
+            Some(
+                prof.workspace
+                    .root
+                    .path
+                    .join(&g.query.checkout.relative_path),
+            )
         });
         let catalog = self.session.catalog.clone();
         self.run_read(
@@ -328,6 +342,7 @@ impl WorkspacePreview {
                 cicd_cfg,
                 cicd_choices,
                 cicd_runs,
+                cicd_scripts,
             } => {
                 let (mode, selected, repo_selected, prev_run, panes, sizing, mut cicd_state) =
                     if let Some(old) = self.ops.take().filter(|o| o.key == key) {
@@ -349,7 +364,8 @@ impl WorkspacePreview {
                             Some(old.cicd),
                         )
                     } else {
-                        let panes = cx.new(|_| gpui_kit::component::resizable::ResizableState::default());
+                        let panes =
+                            cx.new(|_| gpui_kit::component::resizable::ResizableState::default());
                         let sizing = cx.observe(&panes, |_, _, cx| cx.notify());
                         let default_mode = preferred_mode.unwrap_or(if groups.is_empty() {
                             Mode::Repos
@@ -359,20 +375,22 @@ impl WorkspacePreview {
                         (default_mode, None, None, None, panes, sizing, None)
                     };
                 let cicd = if let Some(mut st) = cicd_state.take() {
-                    st.merge_refresh(cicd_cfg, cicd_choices, cicd_runs);
+                    st.merge_refresh(*cicd_cfg, cicd_choices, cicd_runs, cicd_scripts);
                     st
                 } else {
-                    cicd::CicdState::new(cicd_cfg, cicd_choices, cicd_runs, cx)
+                    cicd::CicdState::new(*cicd_cfg, cicd_choices, cicd_runs, cicd_scripts, cx)
                 };
-                let selected_key = repo_selected.filter(|k| {
-                    repos
-                        .get(active_repo)
-                        .is_some_and(|r| r.commands.iter().any(|c| &c.key == k))
-                }).or_else(|| {
-                    repos
-                        .get(active_repo)
-                        .and_then(|r| r.commands.first().map(|c| c.key.clone()))
-                });
+                let selected_key = repo_selected
+                    .filter(|k| {
+                        repos
+                            .get(active_repo)
+                            .is_some_and(|r| r.commands.iter().any(|c| &c.key == k))
+                    })
+                    .or_else(|| {
+                        repos
+                            .get(active_repo)
+                            .and_then(|r| r.commands.first().map(|c| c.key.clone()))
+                    });
                 let ops = Ops {
                     live,
                     mode,
@@ -624,9 +642,7 @@ impl WorkspacePreview {
                             .outline()
                             .label("预览本需求")
                             .disabled(busy)
-                            .on_click(
-                                cx.listener(move |v, _, w, cx| v.ask_jobs(i, None, w, cx)),
-                            ),
+                            .on_click(cx.listener(move |v, _, w, cx| v.ask_jobs(i, None, w, cx))),
                     )
                 }),
             );
@@ -701,7 +717,9 @@ impl WorkspacePreview {
                     || status.contains("冲突")
                 {
                     shell::Tone::Danger
-                } else if status.contains("保护") || status.contains("过期") || status.contains("待核")
+                } else if status.contains("保护")
+                    || status.contains("过期")
+                    || status.contains("待核")
                 {
                     shell::Tone::Warning
                 } else {
@@ -838,7 +856,11 @@ impl WorkspacePreview {
                     .size_range(px(260.)..px(560.))
                     .child(self.job_details(ops, cx)),
             );
-        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
+        shell::panel(cx)
+            .flex_1()
+            .w_full()
+            .child(group)
+            .into_any_element()
     }
 
     /// 命令参数只给当前操作人预览，结果只引用本仓的运行标识。

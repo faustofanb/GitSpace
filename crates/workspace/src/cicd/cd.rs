@@ -1,0 +1,1076 @@
+//! 原生服务器 CD 传输引擎：SSH/SCP 密钥直连、临时 `0700` Expect 密码与 `sudo` 交互、
+//! 构建前远端预检、受控并发上传池、RAII 远端暂存清理守卫、串行远端部署、HTTP 健康检查与快捷运维。
+//! 凭据严格经环境变量传入临时 Expect 脚本，绝不出现在命令行参数、持久化配置或日志中。
+
+use super::conf::{
+    EnvServerCredentials, SecretScrubber, ServerSshConfig, SshAuthMode, validate_posix_remote_path,
+    validate_server_ssh_config,
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// 远端 `sudo -S -p` 专用提示符（供 Expect 精确识别，避免误匹配业务日志）。
+pub const SUDO_PROMPT_MARKER: &str = "GITSPACE_SUDO_PROMPT:";
+
+/// CD 底层命令行工具路径覆写（主要用于无网协议桩测试，避免修改进程级 `PATH`）。
+#[derive(Clone, Debug, Default)]
+pub struct CdToolOverrides {
+    /// 自定义 `ssh` 可执行文件路径。
+    pub ssh_bin: Option<PathBuf>,
+    /// 自定义 `scp` 可执行文件路径。
+    pub scp_bin: Option<PathBuf>,
+    /// 自定义 `curl` 可执行文件路径。
+    pub curl_bin: Option<PathBuf>,
+    /// 自定义 `expect` 可执行文件路径。
+    pub expect_bin: Option<PathBuf>,
+}
+
+impl CdToolOverrides {
+    fn ssh(&self) -> PathBuf {
+        self.ssh_bin.clone().unwrap_or_else(|| PathBuf::from("ssh"))
+    }
+
+    fn scp(&self) -> PathBuf {
+        self.scp_bin.clone().unwrap_or_else(|| PathBuf::from("scp"))
+    }
+
+    fn curl(&self) -> PathBuf {
+        self.curl_bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("curl"))
+    }
+
+    fn expect(&self) -> PathBuf {
+        self.expect_bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/expect"))
+    }
+}
+
+/// 安全的 POSIX 单引号转义，防止远端 shell 命令注入。
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 返回用于 Expect 的临时脚本内容（密码仅从环境变量读取，严禁写入脚本正文或 argv）。
+const EXPECT_WRAPPER_SCRIPT: &str = r#"
+set timeout 60
+set ssh_pw ""
+set sudo_pw ""
+if {[info exists env(GITSPACE_SSH_PASSWORD)]} {
+    set ssh_pw $env(GITSPACE_SSH_PASSWORD)
+}
+if {[info exists env(GITSPACE_SUDO_PASSWORD)]} {
+    set sudo_pw $env(GITSPACE_SUDO_PASSWORD)
+}
+set ssh_tries 0
+set sudo_tries 0
+
+spawn -noecho {*}$argv
+
+expect {
+    -re "(?i)are you sure you want to continue connecting.*\\?" {
+        send -- "yes\r"
+        exp_continue
+    }
+    -exact "GITSPACE_SUDO_PROMPT:" {
+        if {$sudo_pw eq "" && $ssh_pw ne ""} {
+            set send_pw $ssh_pw
+        } else {
+            set send_pw $sudo_pw
+        }
+        incr sudo_tries
+        if {$sudo_tries > 3 || $send_pw eq ""} {
+            catch {close}
+            catch {wait}
+            exit 12
+        }
+        send -- "$send_pw\r"
+        exp_continue
+    }
+    -re "(?i)(password|passphrase).*:" {
+        incr ssh_tries
+        if {$ssh_tries > 3 || $ssh_pw eq ""} {
+            catch {close}
+            catch {wait}
+            exit 11
+        }
+        send -- "$ssh_pw\r"
+        exp_continue
+    }
+    -re "(?i)permission denied" {
+        set timeout -1
+        expect eof
+        catch wait result
+        set code [lindex $result 3]
+        if {$code == 0} { exit 255 }
+        exit $code
+    }
+    timeout {
+        set timeout -1
+        exp_continue
+    }
+    eof {
+    }
+}
+
+catch wait result
+set os_err [lindex $result 2]
+set exit_code [lindex $result 3]
+if {$os_err == 0} {
+    exit $exit_code
+}
+exit 1
+"#;
+
+/// 构造 `ssh` 参数列表（不包含可执行文件名）。
+fn build_ssh_args(
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    remote_cmd: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "-o".into(),
+        "ConnectTimeout=10".into(),
+        "-o".into(),
+        "ServerAliveInterval=30".into(),
+        "-o".into(),
+        "ServerAliveCountMax=3".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+    ];
+    match server.auth_mode {
+        SshAuthMode::Key => {
+            args.push("-o".into());
+            args.push("BatchMode=yes".into());
+            if let Some(key) = server
+                .ssh_key_path
+                .as_deref()
+                .or(creds.ssh_key_path.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.push("-i".into());
+                args.push(key.to_owned());
+                args.push("-o".into());
+                args.push("IdentitiesOnly=yes".into());
+            }
+        }
+        SshAuthMode::Password => {
+            args.push("-o".into());
+            args.push("BatchMode=no".into());
+            args.push("-o".into());
+            args.push("PubkeyAuthentication=no".into());
+        }
+    }
+    args.push("-p".into());
+    args.push(server.port.to_string());
+    args.push(format!("{}@{}", server.user.trim(), server.host.trim()));
+    args.push(remote_cmd.to_owned());
+    args
+}
+
+/// 构造 `scp` 参数列表（不包含可执行文件名）。
+fn build_scp_args(
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    local_path: &Path,
+    remote_path: &str,
+    recursive: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-o".into(),
+        "ConnectTimeout=10".into(),
+        "-o".into(),
+        "ServerAliveInterval=30".into(),
+        "-o".into(),
+        "ServerAliveCountMax=3".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+    ];
+    match server.auth_mode {
+        SshAuthMode::Key => {
+            args.push("-o".into());
+            args.push("BatchMode=yes".into());
+            if let Some(key) = server
+                .ssh_key_path
+                .as_deref()
+                .or(creds.ssh_key_path.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args.push("-i".into());
+                args.push(key.to_owned());
+                args.push("-o".into());
+                args.push("IdentitiesOnly=yes".into());
+            }
+        }
+        SshAuthMode::Password => {
+            args.push("-o".into());
+            args.push("BatchMode=no".into());
+            args.push("-o".into());
+            args.push("PubkeyAuthentication=no".into());
+        }
+    }
+    if recursive {
+        args.push("-r".into());
+    }
+    args.push("-P".into());
+    args.push(server.port.to_string());
+    args.push(local_path.display().to_string());
+    args.push(format!(
+        "{}@{}:{}",
+        server.user.trim(),
+        server.host.trim(),
+        remote_path
+    ));
+    args
+}
+
+/// 执行单个 SSH/SCP 传输命令；需要密码或 `sudo` 交互时自动通过临时 `0700` Expect 脚本注入环境变量。
+/// 全部 stdout/stderr 输出经 `scrubber` 脱敏后再写入日志与回调。
+#[allow(clippy::too_many_arguments)]
+fn run_remote_transport_cmd(
+    bin: &Path,
+    args: &[String],
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    tools: &CdToolOverrides,
+    scrubber: &SecretScrubber,
+    target_log: Option<&Path>,
+    use_nice: bool,
+    need_sudo_expect: bool,
+    cancel: &Arc<AtomicBool>,
+    on_line: &dyn Fn(String),
+) -> io::Result<i32> {
+    let need_ssh_expect = server.auth_mode == SshAuthMode::Password;
+    let use_expect = need_ssh_expect
+        || (need_sudo_expect
+            && creds
+                .sudo_password
+                .as_deref()
+                .or(creds.ssh_password.as_deref())
+                .is_some_and(|s| !s.is_empty()));
+
+    let mut _temp_expect_guard = None;
+    let mut cmd = if use_expect {
+        let mut temp = tempfile::Builder::new()
+            .prefix("gitspace-exp-")
+            .suffix(".exp")
+            .tempfile()?;
+        temp.write_all(EXPECT_WRAPPER_SCRIPT.as_bytes())?;
+        temp.flush()?;
+        let temp_path = temp.into_temp_path();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o700))?;
+        }
+        let expect_bin = tools.expect();
+        let mut c = if use_nice && cfg!(target_os = "macos") && Path::new("/usr/bin/nice").is_file()
+        {
+            let mut n = Command::new("/usr/bin/nice");
+            n.arg("-n").arg("10").arg(&expect_bin);
+            n
+        } else {
+            Command::new(&expect_bin)
+        };
+        c.arg(&temp_path).arg(bin).args(args);
+        if let Some(pw) = creds.ssh_password.as_deref().filter(|s| !s.is_empty()) {
+            c.env("GITSPACE_SSH_PASSWORD", pw);
+        }
+        if let Some(spw) = creds
+            .sudo_password
+            .as_deref()
+            .or(creds.ssh_password.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            c.env("GITSPACE_SUDO_PASSWORD", spw);
+        }
+        _temp_expect_guard = Some(temp_path);
+        c
+    } else if use_nice && cfg!(target_os = "macos") && Path::new("/usr/bin/nice").is_file() {
+        let mut c = Command::new("/usr/bin/nice");
+        c.arg("-n").arg("10").arg(bin).args(args);
+        c
+    } else {
+        let mut c = Command::new(bin);
+        c.args(args);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut log_file: Option<File> = target_log.and_then(|p| {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        OpenOptions::new().create(true).append(true).open(p).ok()
+    });
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| io::Error::other(format!("无法启动远端传输命令「{}」· {e}", bin.display())))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let buf = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut handles = Vec::new();
+    if let Some(out) = stdout {
+        let b = Arc::clone(&buf);
+        handles.push(std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let clean = line.trim_end_matches('\r').to_owned();
+                if let Ok(mut guard) = b.lock() {
+                    guard.push(clean);
+                }
+            }
+        }));
+    }
+    if let Some(err) = stderr {
+        let b = Arc::clone(&buf);
+        handles.push(std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let clean = line.trim_end_matches('\r').to_owned();
+                if let Ok(mut guard) = b.lock() {
+                    guard.push(clean);
+                }
+            }
+        }));
+    }
+
+    let mut drained = 0usize;
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            for h in handles {
+                let _ = h.join();
+            }
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+        }
+        if let Ok(guard) = buf.lock() {
+            while drained < guard.len() {
+                let safe = scrubber.scrub(&guard[drained]);
+                if let Some(ref mut f) = log_file {
+                    let _ = writeln!(f, "{safe}");
+                }
+                on_line(safe);
+                drained += 1;
+            }
+        }
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    for h in handles {
+        let _ = h.join();
+    }
+    if let Ok(guard) = buf.lock() {
+        while drained < guard.len() {
+            let safe = scrubber.scrub(&guard[drained]);
+            if let Some(ref mut f) = log_file {
+                let _ = writeln!(f, "{safe}");
+            }
+            on_line(safe);
+            drained += 1;
+        }
+    }
+    if let Some(ref mut f) = log_file {
+        let _ = f.flush();
+    }
+    Ok(status.code().unwrap_or(-1))
+}
+
+/// 构造可选 `sudo` 前缀（密码模式或配置 `sudo_password` 时携带专用提示符）。
+fn sudo_prefix(server: &ServerSshConfig, creds: &EnvServerCredentials) -> String {
+    if !server.use_sudo {
+        return String::new();
+    }
+    let has_pw = creds
+        .sudo_password
+        .as_deref()
+        .or(creds.ssh_password.as_deref())
+        .is_some_and(|s| !s.is_empty());
+    if has_pw {
+        format!("sudo -S -p {SUDO_PROMPT_MARKER} ")
+    } else {
+        "sudo -n ".into()
+    }
+}
+
+/// 构建前远端预检：校验 SSH 配置与连通性、可选 `sudo`、上传目录可写、应用目录与脚本可执行性。
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_remote_server(
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    tools: &CdToolOverrides,
+    scrubber: &SecretScrubber,
+    cancel: &Arc<AtomicBool>,
+    on_line: &dyn Fn(String),
+) -> io::Result<()> {
+    validate_server_ssh_config(server)?;
+    if server.auth_mode == SshAuthMode::Password
+        && creds
+            .ssh_password
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "当前环境启用了 SSH 密码认证，但未从外部 0600 文件读取到 SERVER_PASSWORD",
+        ));
+    }
+
+    let remote_cmd = if let Some(custom) = server
+        .preflight_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        custom.to_owned()
+    } else {
+        let mut checks = vec!["set -e".to_owned()];
+        let upload_q = shell_quote(server.remote_upload_dir.trim());
+        checks.push(format!("test -d {upload_q} && test -w {upload_q}"));
+        if !server.remote_app_dir.trim().is_empty() {
+            let app_q = shell_quote(server.remote_app_dir.trim());
+            checks.push(format!("test -d {app_q}"));
+        }
+        if !server.remote_script.trim().is_empty() {
+            let script_q = shell_quote(server.remote_script.trim());
+            checks.push(format!("test -x {script_q}"));
+        }
+        if server.use_sudo {
+            let sp = sudo_prefix(server, creds);
+            checks.push(format!("{sp}true"));
+        }
+        checks.join("; ")
+    };
+
+    let ssh_args = build_ssh_args(server, creds, &remote_cmd);
+    let code = run_remote_transport_cmd(
+        &tools.ssh(),
+        &ssh_args,
+        server,
+        creds,
+        tools,
+        scrubber,
+        None,
+        false,
+        server.use_sudo,
+        cancel,
+        on_line,
+    )?;
+    if code != 0 {
+        return Err(io::Error::other(format!(
+            "远端服务器预检失败（退出码 {code}）"
+        )));
+    }
+    Ok(())
+}
+
+/// RAII 远端暂存文件清理守卫。未显式标记成功或未开启保留时，析构时自动通过 SSH 执行 `rm -f --`。
+pub struct RemoteStagingGuard {
+    server: ServerSshConfig,
+    creds: EnvServerCredentials,
+    tools: CdToolOverrides,
+    scrubber: Arc<SecretScrubber>,
+    keep_on_success: bool,
+    succeeded: AtomicBool,
+    cleaned: AtomicBool,
+    paths: Mutex<Vec<String>>,
+}
+
+impl RemoteStagingGuard {
+    /// 创建远端暂存清理守卫。
+    pub fn new(
+        server: ServerSshConfig,
+        creds: EnvServerCredentials,
+        tools: CdToolOverrides,
+        scrubber: Arc<SecretScrubber>,
+        keep_on_success: bool,
+    ) -> Self {
+        Self {
+            server,
+            creds,
+            tools,
+            scrubber,
+            keep_on_success,
+            succeeded: AtomicBool::new(false),
+            cleaned: AtomicBool::new(false),
+            paths: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 登记一条远端暂存上传路径（应在启动 `scp` 前调用，保证中断时也可清理半成品）。
+    pub fn register(&self, remote_path: String) {
+        if let Ok(mut list) = self.paths.lock()
+            && !list.contains(&remote_path)
+        {
+            list.push(remote_path);
+        }
+    }
+
+    /// 标记全部部署已成功结束。
+    pub fn mark_succeeded(&self) {
+        self.succeeded.store(true, Ordering::Relaxed);
+    }
+
+    /// 立即清理已登记的全部远端暂存路径。
+    pub fn cleanup_now(&self) {
+        if self.cleaned.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let targets = match self.paths.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => return,
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let quoted: Vec<String> = targets.iter().map(|p| shell_quote(p)).collect();
+        let rm_cmd = format!("rm -f -- {}", quoted.join(" "));
+        let ssh_args = build_ssh_args(&self.server, &self.creds, &rm_cmd);
+        let never_cancel = Arc::new(AtomicBool::new(false));
+        let _ = run_remote_transport_cmd(
+            &self.tools.ssh(),
+            &ssh_args,
+            &self.server,
+            &self.creds,
+            &self.tools,
+            &self.scrubber,
+            None,
+            false,
+            false,
+            &never_cancel,
+            &|_| {},
+        );
+    }
+}
+
+impl Drop for RemoteStagingGuard {
+    fn drop(&mut self) {
+        let should_keep = self.keep_on_success && self.succeeded.load(Ordering::Relaxed);
+        if !should_keep {
+            self.cleanup_now();
+        }
+    }
+}
+
+/// 单个待上传目标描述。
+#[derive(Clone, Debug)]
+pub struct UploadItem {
+    /// 目标在运行时请求数组中的下标。
+    pub idx: usize,
+    /// 目标标识。
+    pub target_id: String,
+    /// 仓库相对路径。
+    pub repo_rel: String,
+    /// 本地产物文件或目录绝对路径。
+    pub local_artifact: PathBuf,
+    /// 远端唯一暂存上传路径。
+    pub remote_staged_path: String,
+    /// 上传独立日志文件路径（可选）。
+    pub upload_log_path: Option<PathBuf>,
+}
+
+/// 使用有界线程池并发执行 `scp` 上传；任一上传失败即快速中止待上传项。
+/// 返回 `(全部成功, 是否取消, 下标 -> 已上传远端暂存路径映射)`。
+#[allow(clippy::too_many_arguments)]
+pub fn upload_artifacts_parallel(
+    items: &[UploadItem],
+    upload_jobs: usize,
+    background_nice: bool,
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    tools: &CdToolOverrides,
+    scrubber: &SecretScrubber,
+    staging_guard: &RemoteStagingGuard,
+    cancel: &Arc<AtomicBool>,
+    on_start: &(dyn Fn(usize, &str) + Send + Sync),
+    on_done: &(dyn Fn(usize, Result<String, String>, u64) + Send + Sync),
+    on_log: &(dyn Fn(String) + Send + Sync),
+) -> (bool, bool, BTreeMap<usize, String>) {
+    if items.is_empty() {
+        return (true, false, BTreeMap::new());
+    }
+    let queue = Mutex::new((0..items.len()).collect::<VecDeque<usize>>());
+    let any_failed = AtomicBool::new(false);
+    let any_cancelled = AtomicBool::new(false);
+    let uploaded: Mutex<BTreeMap<usize, String>> = Mutex::new(BTreeMap::new());
+    let workers = upload_jobs.clamp(1, 6).min(items.len()).max(1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let next = {
+                        let Ok(mut q) = queue.lock() else {
+                            return;
+                        };
+                        q.pop_front()
+                    };
+                    let Some(pos) = next else {
+                        return;
+                    };
+                    let item = &items[pos];
+                    if cancel.load(Ordering::Relaxed) {
+                        any_cancelled.store(true, Ordering::Relaxed);
+                        on_done(item.idx, Err("用户中止".into()), 0);
+                        continue;
+                    }
+                    if any_failed.load(Ordering::Relaxed) {
+                        on_done(item.idx, Err("因其他目标上传失败已跳过".into()), 0);
+                        continue;
+                    }
+                    let started = Instant::now();
+                    staging_guard.register(item.remote_staged_path.clone());
+                    on_start(item.idx, &item.remote_staged_path);
+                    on_log(format!(
+                        "[{}] 开始上传产物 → {}:{}",
+                        item.repo_rel,
+                        server.host.trim(),
+                        item.remote_staged_path
+                    ));
+                    let recursive = item.local_artifact.is_dir();
+                    let scp_args = build_scp_args(
+                        server,
+                        creds,
+                        &item.local_artifact,
+                        &item.remote_staged_path,
+                        recursive,
+                    );
+                    let res = run_remote_transport_cmd(
+                        &tools.scp(),
+                        &scp_args,
+                        server,
+                        creds,
+                        tools,
+                        scrubber,
+                        item.upload_log_path.as_deref(),
+                        background_nice,
+                        false,
+                        cancel,
+                        &|line| on_log(format!("[{}][上传] {line}", item.repo_rel)),
+                    );
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    match res {
+                        Ok(0) => {
+                            if let Ok(mut map) = uploaded.lock() {
+                                map.insert(item.idx, item.remote_staged_path.clone());
+                            }
+                            on_done(item.idx, Ok(item.remote_staged_path.clone()), elapsed);
+                        }
+                        Ok(code) => {
+                            any_failed.store(true, Ordering::Relaxed);
+                            on_done(
+                                item.idx,
+                                Err(format!("上传产物失败（退出码 {code}）")),
+                                elapsed,
+                            );
+                        }
+                        Err(e) => {
+                            if e.kind() == io::ErrorKind::Interrupted {
+                                any_cancelled.store(true, Ordering::Relaxed);
+                            } else {
+                                any_failed.store(true, Ordering::Relaxed);
+                            }
+                            on_done(item.idx, Err(e.to_string()), elapsed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let all_ok = !any_failed.load(Ordering::Relaxed);
+    let cancelled = any_cancelled.load(Ordering::Relaxed);
+    let map = uploaded.into_inner().unwrap_or_default();
+    (all_ok, cancelled, map)
+}
+
+/// 替换远端部署脚本参数占位符并逐项执行 POSIX 单引号转义。
+#[allow(clippy::too_many_arguments)]
+fn expand_remote_args(
+    args: &[String],
+    env_id: &str,
+    target_key: &str,
+    artifact_effective: &str,
+    staged_path: &str,
+    remote_app_dir: &str,
+    branch: &str,
+    commit: &str,
+    dry_run: bool,
+) -> Vec<String> {
+    let flag = if dry_run { "--dry-run" } else { "" };
+    let mut out = Vec::new();
+    for item in args {
+        let replaced = item
+            .replace("{env}", env_id)
+            .replace("{target}", target_key)
+            .replace("{artifact}", artifact_effective)
+            .replace("{remote_artifact}", artifact_effective)
+            .replace("{remote_staged}", staged_path)
+            .replace("{remote_app_dir}", remote_app_dir)
+            .replace("{branch}", branch)
+            .replace("{commit}", commit)
+            .replace("{dry_run_flag}", flag);
+        if item == "{dry_run_flag}" && replaced.is_empty() {
+            continue;
+        }
+        out.push(shell_quote(&replaced));
+    }
+    out
+}
+
+/// 在远端串行执行单个目标的原子落盘与部署脚本调用，返回子进程精确退出码。
+#[allow(clippy::too_many_arguments)]
+pub fn deploy_remote_target(
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    tools: &CdToolOverrides,
+    scrubber: &SecretScrubber,
+    env_id: &str,
+    target_key: &str,
+    staged_path: &str,
+    remote_dest_path: Option<&str>,
+    remote_script_override: Option<&str>,
+    remote_args_override: &[String],
+    branch: &str,
+    commit: &str,
+    cd_log_path: Option<&Path>,
+    cancel: &Arc<AtomicBool>,
+    on_line: &dyn Fn(String),
+) -> io::Result<i32> {
+    validate_server_ssh_config(server)?;
+    let dest = remote_dest_path.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(d) = dest {
+        validate_posix_remote_path(d, "目标远端落盘路径")?;
+    }
+    let script = remote_script_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = server.remote_script.trim();
+            (!s.is_empty()).then_some(s)
+        });
+    if let Some(s) = script {
+        validate_posix_remote_path(s, "目标远端部署脚本")?;
+    }
+    if dest.is_none() && script.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "未配置远端部署脚本或目标落盘路径，无法执行远端发布",
+        ));
+    }
+
+    let sp = sudo_prefix(server, creds);
+    let mut parts: Vec<String> = vec!["set -e".into()];
+    if !server.keep_uploaded_artifact {
+        parts.push(format!("trap 'rm -f -- {}' EXIT", shell_quote(staged_path)));
+    }
+    let effective_artifact = if let Some(d) = dest {
+        let parent = Path::new(d)
+            .parent()
+            .and_then(|p| p.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/");
+        let tmp_dest = format!("{d}.gitspace-tmp");
+        parts.push(format!("{sp}mkdir -p -- {}", shell_quote(parent)));
+        parts.push(format!(
+            "{sp}cp -f -- {} {}",
+            shell_quote(staged_path),
+            shell_quote(&tmp_dest)
+        ));
+        parts.push(format!(
+            "{sp}mv -f -- {} {}",
+            shell_quote(&tmp_dest),
+            shell_quote(d)
+        ));
+        d
+    } else {
+        staged_path
+    };
+
+    if let Some(script_path) = script {
+        let raw_args = if !remote_args_override.is_empty() {
+            remote_args_override
+        } else {
+            &server.remote_script_args
+        };
+        let quoted_args = expand_remote_args(
+            raw_args,
+            env_id,
+            target_key,
+            effective_artifact,
+            staged_path,
+            server.remote_app_dir.trim(),
+            branch,
+            commit,
+            false,
+        );
+        let mut invoke = format!("{sp}{}", shell_quote(script_path));
+        if !quoted_args.is_empty() {
+            invoke.push(' ');
+            invoke.push_str(&quoted_args.join(" "));
+        }
+        parts.push(invoke);
+    }
+
+    let remote_cmd = parts.join("; ");
+    let ssh_args = build_ssh_args(server, creds, &remote_cmd);
+    run_remote_transport_cmd(
+        &tools.ssh(),
+        &ssh_args,
+        server,
+        creds,
+        tools,
+        scrubber,
+        cd_log_path,
+        false,
+        server.use_sudo,
+        cancel,
+        on_line,
+    )
+}
+
+/// 轮询 HTTP 健康检查地址，直至返回 `2xx` 或超时/取消。
+pub fn wait_for_http_health(
+    url: &str,
+    timeout_secs: u64,
+    tools: &CdToolOverrides,
+    cancel: &Arc<AtomicBool>,
+    on_line: &dyn Fn(String),
+) -> io::Result<()> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("健康检查 URL 仅支持 http:// 或 https:// · {trimmed}"),
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let curl = tools.curl();
+    let mut attempt = 0u32;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+        }
+        attempt += 1;
+        let out = Command::new(&curl)
+            .args([
+                "-fsS",
+                "-o",
+                "/dev/null",
+                "-w",
+                "%{http_code}",
+                "--max-time",
+                "5",
+                trimmed,
+            ])
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(o) = out {
+            let code_str = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            if o.status.success()
+                && let Ok(code) = code_str.parse::<u16>()
+                && (200..300).contains(&code)
+            {
+                on_line(format!("健康检查通过 · HTTP {code}（第 {attempt} 次探测）"));
+                return Ok(());
+            }
+            on_line(format!(
+                "健康检查等待中（第 {attempt} 次）· HTTP {}",
+                if code_str.is_empty() {
+                    "连接中".into()
+                } else {
+                    code_str
+                }
+            ));
+        } else {
+            on_line(format!("健康检查等待中（第 {attempt} 次）· 请求失败"));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "健康检查超时（{timeout_secs}s）· {trimmed}"
+            )));
+        }
+        // 分段可取消睡眠，最长等待 3 秒。
+        let wait_end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_end && Instant::now() < deadline {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// 远端快捷运维操作类型。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteOpKind {
+    /// 查看远端服务状态。
+    Status,
+    /// 列出远端可回滚备份版本。
+    ListBackups,
+    /// 回滚到指定或上一备份版本。
+    Rollback {
+        /// 可选备份版本号（仅允许 `[A-Za-z0-9._-]` 且不以 `-` 开头）。
+        version: Option<String>,
+    },
+    /// 查看近期远端服务日志。
+    ServiceLogs,
+}
+
+/// 校验回滚版本号白名单，杜绝参数注入。
+fn validate_rollback_version(ver: &str) -> io::Result<()> {
+    if ver.is_empty()
+        || ver.starts_with('-')
+        || !ver
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("回滚版本号包含非法字符 · {ver}"),
+        ));
+    }
+    Ok(())
+}
+
+/// 在目标服务器上执行只读状态查看、备份列表、版本回滚或服务日志读取，返回 `(退出码, 脱敏输出行)`。
+pub fn execute_remote_op(
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    tools: &CdToolOverrides,
+    scrubber: &SecretScrubber,
+    op: RemoteOpKind,
+    cancel: &Arc<AtomicBool>,
+) -> io::Result<(i32, Vec<String>)> {
+    validate_server_ssh_config(server)?;
+    let sp = sudo_prefix(server, creds);
+    let default_script = server.remote_script.trim();
+
+    let remote_cmd = match op {
+        RemoteOpKind::Status => {
+            if let Some(tpl) = server
+                .remote_ops
+                .status_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("{sp}{tpl}")
+            } else if !default_script.is_empty() {
+                format!("{sp}{} status", shell_quote(default_script))
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "未配置远端部署脚本或状态查询命令模板",
+                ));
+            }
+        }
+        RemoteOpKind::ListBackups => {
+            if let Some(tpl) = server
+                .remote_ops
+                .list_backups_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("{sp}{tpl}")
+            } else if !default_script.is_empty() {
+                format!("{sp}{} list-backups", shell_quote(default_script))
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "未配置远端部署脚本或备份列表命令模板",
+                ));
+            }
+        }
+        RemoteOpKind::Rollback { version } => {
+            if let Some(ref v) = version {
+                validate_rollback_version(v)?;
+            }
+            if let Some(tpl) = server
+                .remote_ops
+                .rollback_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let ver_q = version.as_deref().map(shell_quote).unwrap_or_default();
+                format!("{sp}{}", tpl.replace("{version}", &ver_q))
+            } else if !default_script.is_empty() {
+                if let Some(ref v) = version {
+                    format!(
+                        "{sp}{} rollback {}",
+                        shell_quote(default_script),
+                        shell_quote(v)
+                    )
+                } else {
+                    format!("{sp}{} rollback", shell_quote(default_script))
+                }
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "未配置远端部署脚本或回滚命令模板",
+                ));
+            }
+        }
+        RemoteOpKind::ServiceLogs => {
+            if let Some(tpl) = server
+                .remote_ops
+                .service_logs_cmd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("{sp}{tpl}")
+            } else if !default_script.is_empty() {
+                format!("{sp}{} service logs", shell_quote(default_script))
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "未配置远端部署脚本或服务日志命令模板",
+                ));
+            }
+        }
+    };
+
+    let ssh_args = build_ssh_args(server, creds, &remote_cmd);
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let lines_cb = Arc::clone(&lines);
+    let code = run_remote_transport_cmd(
+        &tools.ssh(),
+        &ssh_args,
+        server,
+        creds,
+        tools,
+        scrubber,
+        None,
+        false,
+        server.use_sudo,
+        cancel,
+        &move |l| {
+            if let Ok(mut g) = lines_cb.lock() {
+                g.push(l);
+            }
+        },
+    )?;
+    let out = lines.lock().map(|g| g.clone()).unwrap_or_default();
+    Ok((code, out))
+}

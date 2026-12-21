@@ -6,6 +6,32 @@ pub mod external;
 mod history;
 pub mod presets;
 mod registry;
+pub use ai_agent::{
+    AiAgentKind, AiAgentProfile, AiAgentsConfig, build_commit_prompt, default_commit_prompt,
+    detect_installed_cli_agents, infer_cli_agent_from_path, invoke_ai_agent, make_agent_id,
+    merge_available_agents, resolve_default_agent,
+};
+pub use cicd::{
+    BashScriptConfigSuggestion, BashScriptFlag, BashScriptRole, BashScriptRunResult,
+    CdToolOverrides, CicdEvent, CicdResources, CicdRunContext, CicdRunMode, CicdRunRecord,
+    CicdSource, CicdTargetConfig, CicdTargetRequest, CicdWorkspaceConfig, DeployEnv,
+    DeployedVersionInfo, EnvServerCredentials, ParsedBashScript, ReleaseCheckoutStrategy,
+    RemoteOpKind, RemoteOpsTemplates, RemoteStagingGuard, RepoLockEntry, SecretScrubber,
+    ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage, UploadItem, check_conf_0600,
+    compare_target_with_deployed, deploy_remote_target, discover_bash_deploy_scripts,
+    execute_cicd_run, execute_cicd_run_with_context, execute_external_bash_script,
+    execute_remote_op, fix_conf_0600, format_bytes, infer_latest_deployed_version,
+    load_env_from_conf, normalize_conf_prefix, parse_bash_deploy_script, parse_repos_lock_file,
+    preflight_remote_server, read_external_conf, read_log_tail_lines, reconcile_cicd_targets,
+    seed_cicd_targets, shell_quote, suggest_config_from_bash_script, sync_env_to_conf,
+    upload_artifacts_parallel, validate_posix_remote_path, validate_server_ssh_config,
+    wait_for_http_health,
+};
+pub use external::{
+    ExternalApp, ExternalAppKind, ExternalAppsConfig, ResolvedOpeners, detect_installed_apps,
+    infer_app_from_path, launch_external_app, make_custom_app_id, merge_available_apps,
+    resolve_repo_openers,
+};
 use gitspace_application::RuleReader;
 use gitspace_application::{Catalog, WorkspaceReader};
 use gitspace_domain::discovery::RuleSource;
@@ -13,23 +39,11 @@ use gitspace_domain::{
     DirectoryIdentity, Observation, Preview, Repository, RepositoryState,
     discovery::{DiscoveryConfig, Evidence, MANIFESTS, NODE_MANAGERS, RULE_FILES},
 };
-pub use ai_agent::{
-    AiAgentKind, AiAgentProfile, AiAgentsConfig, build_commit_prompt, default_commit_prompt,
-    detect_installed_cli_agents, infer_cli_agent_from_path, invoke_ai_agent, make_agent_id,
-    merge_available_agents, resolve_default_agent,
-};
-pub use cicd::{
-    CicdEvent, CicdResources, CicdRunMode, CicdRunRecord, CicdSource, CicdTargetConfig,
-    CicdTargetRequest, CicdWorkspaceConfig, DeployEnv, TargetRunRecord, TargetStage,
-    execute_cicd_run, format_bytes, reconcile_cicd_targets, seed_cicd_targets,
-};
-pub use external::{
-    ExternalApp, ExternalAppKind, ExternalAppsConfig, ResolvedOpeners, detect_installed_apps,
-    infer_app_from_path, launch_external_app, make_custom_app_id, merge_available_apps,
-    resolve_repo_openers,
-};
 pub use gitspace_git::CancelToken;
 pub use gitspace_git::actions::sequence_editor;
+pub use gitspace_git::cicd::{
+    BranchCompareReport, CommitBrief, CommitCompareItem, CommitDeployStatus,
+};
 pub use gitspace_git::history::RepoFilePreview;
 pub use history::CheckoutOption;
 pub use presets::{GeneratedPreset, PresetProfile, generate_workspace_preset};

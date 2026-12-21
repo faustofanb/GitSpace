@@ -478,5 +478,47 @@ fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
 }
 
+/// 零 I/O 的流式 SHA256 哈希工具，供本地制品校验与构建指纹缓存复用。
+pub struct Sha256Hasher(sha2::Sha256);
+
+impl Sha256Hasher {
+    /// 创建空的 SHA256 摘要计算器。
+    pub fn new() -> Self {
+        use sha2::Digest;
+        Self(sha2::Sha256::new())
+    }
+
+    /// 追加一段待摘要字节。
+    pub fn update(&mut self, data: &[u8]) {
+        use sha2::Digest;
+        self.0.update(data);
+    }
+
+    /// 结束计算并返回小写十六进制摘要。
+    pub fn finalize_hex(self) -> String {
+        use sha2::Digest;
+        let digest = self.0.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+}
+
+impl Default for Sha256Hasher {
+    /// 创建空的 SHA256 摘要计算器。
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 计算字节切片的小写十六进制 SHA256 摘要。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize_hex()
+}
+
 #[cfg(test)]
 mod tests;

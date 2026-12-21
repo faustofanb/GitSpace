@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod cancel;
+pub mod cicd;
 pub mod delivery;
 pub mod history;
 pub mod review;
