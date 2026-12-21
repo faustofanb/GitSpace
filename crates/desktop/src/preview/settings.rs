@@ -1977,8 +1977,13 @@ impl WorkspacePreview {
             cx,
         ));
 
+        let ui_default_label = if cfg!(target_os = "macos") {
+            "系统默认 (PingFang SC)"
+        } else {
+            "系统默认"
+        };
         let ui_font_cur = if app_cfg.ui_font_family.is_empty() {
-            "系统默认".to_owned()
+            ui_default_label.to_owned()
         } else {
             app_cfg.ui_font_family.clone()
         };
@@ -2007,6 +2012,22 @@ impl WorkspacePreview {
         .into_iter()
         .filter(|name| installed_fonts.iter().any(|f| f.eq_ignore_ascii_case(name)))
         .collect();
+        let best_mono = ["JetBrains Mono", "SF Mono", "Fira Code", "Menlo"]
+            .into_iter()
+            .find(|name| installed_fonts.iter().any(|f| f.eq_ignore_ascii_case(name)))
+            .unwrap_or("Menlo")
+            .to_owned();
+        let best_ui = if cfg!(target_os = "macos") {
+            "PingFang SC"
+        } else {
+            ""
+        };
+        let display_presets: Vec<(&str, &str, u16, u16, &str, &str)> = vec![
+            ("clarity-balanced", "清晰平衡（推荐）", 14, 13, "crisp", "normal"),
+            ("clarity-external", "外接屏抗发虚", 14, 13, "high", "medium"),
+            ("clarity-compact", "紧凑高密度", 13, 12, "crisp", "normal"),
+            ("clarity-large", "大字护眼", 15, 14, "high", "normal"),
+        ];
         let owner_font = cx.weak_entity();
         let cfg_ui_menu = app_cfg.clone();
         let cfg_code_menu = app_cfg.clone();
@@ -2018,6 +2039,8 @@ impl WorkspacePreview {
         let code_in_apply = code_font_input.clone();
         let ui_sz = app_cfg.ui_font_size;
         let code_sz = app_cfg.code_font_size;
+        let cur_clarity = app_cfg.text_clarity.clone();
+        let cur_weight = app_cfg.ui_font_weight.clone();
         let cfg_ui_dec = app_cfg.clone();
         let cfg_ui_inc = app_cfg.clone();
         let cfg_code_dec = app_cfg.clone();
@@ -2025,7 +2048,7 @@ impl WorkspacePreview {
 
         let font_card = card(
             "字体与字号",
-            Some("全局应用于全部工作区：页面字体同步缩放界面层级，代码字体作用于差异、文件预览、文档代码与终端。"),
+            Some("全局应用于全部工作区：支持清晰显示预设、对比度与字重增强，代码字体同步作用于差异、预览、文档与终端。"),
             Some(
                 Button::new("font-reset-default")
                     .xsmall()
@@ -2044,6 +2067,103 @@ impl WorkspacePreview {
             ),
             cx,
         )
+        .child(card_row(
+            "清晰显示预设",
+            "一键切换字号、字体、文字对比度与字重组合（外接 1080P/2K 屏推荐「外接屏抗发虚」）。",
+            {
+                let mut row = h_flex().gap_1p5().flex_wrap().items_center();
+                for (pid, label, u_sz, c_sz, clarity, weight) in display_presets {
+                    let is_active = app_cfg.ui_font_size == u_sz
+                        && app_cfg.code_font_size == c_sz
+                        && app_cfg.text_clarity == clarity
+                        && app_cfg.ui_font_weight == weight;
+                    let ui_fam = best_ui.to_owned();
+                    let code_fam = best_mono.clone();
+                    let cl = clarity.to_owned();
+                    let wt = weight.to_owned();
+                    row = row.child(
+                        Button::new(pid)
+                            .xsmall()
+                            .when(is_active, |b| b.primary())
+                            .when(!is_active, |b| b.outline())
+                            .label(label)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                let next = gitspace_workspace::AppearanceConfig {
+                                    schema_version: 1,
+                                    ui_font_family: ui_fam.clone(),
+                                    ui_font_size: u_sz,
+                                    code_font_family: code_fam.clone(),
+                                    code_font_size: c_sz,
+                                    text_clarity: cl.clone(),
+                                    ui_font_weight: wt.clone(),
+                                };
+                                v.save_and_apply_appearance(next, true, w, cx);
+                            })),
+                    );
+                }
+                row
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "文字清晰度",
+            "加深正文、次要说明与分割线对比度，改善浅灰字发虚或看不清的问题。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for (val, lbl) in [
+                    ("standard", "标准"),
+                    ("crisp", "清晰锐利"),
+                    ("high", "高对比"),
+                ] {
+                    let c = app_cfg.clone();
+                    let v_str = val.to_owned();
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("clarity-{val}")),
+                            cur_clarity == val,
+                            cx,
+                        )
+                        .child(lbl)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            let mut next = c.clone();
+                            next.text_clarity = v_str.clone();
+                            v.save_and_apply_appearance(next, false, w, cx);
+                        })),
+                    );
+                }
+                seg
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "页面字重",
+            "中等加粗可提升 1080P/2K 非视网膜外接显示器上的笔画锐利度。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for (val, lbl) in [("normal", "标准"), ("medium", "中等加粗")] {
+                    let c = app_cfg.clone();
+                    let v_str = val.to_owned();
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("ui-wt-{val}")),
+                            cur_weight == val,
+                            cx,
+                        )
+                        .child(lbl)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            let mut next = c.clone();
+                            next.ui_font_weight = v_str.clone();
+                            v.save_and_apply_appearance(next, false, w, cx);
+                        })),
+                    );
+                }
+                seg
+            },
+            false,
+            cx,
+        ))
         .child(card_row(
             "页面字体",
             "支持下拉选择本机已安装字体，或在右侧输入自定义字体族名后点击应用。",
@@ -2076,7 +2196,7 @@ impl WorkspacePreview {
                             let o_def = owner_font.clone();
                             let c_def = cfg_ui_menu.clone();
                             menu = menu.item(
-                                PopupMenuItem::new("系统默认")
+                                PopupMenuItem::new(ui_default_label)
                                     .checked(c_def.ui_font_family.is_empty())
                                     .on_click(move |_, w, cx| {
                                         let mut next = c_def.clone();
@@ -2366,11 +2486,24 @@ impl WorkspacePreview {
                 .gap_2()
                 .bg(cx.theme().muted.opacity(0.32))
                 .child(
-                    div()
-                        .font_family(cx.theme().font_family.clone())
-                        .text_size(cx.theme().font_size)
-                        .text_color(cx.theme().foreground)
-                        .child("界面预览：变更文件支持更多文件操作，支持选择复制与全部复制。"),
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_family(cx.theme().font_family.clone())
+                                .text_size(cx.theme().font_size)
+                                .font_weight(WorkspacePreview::current_ui_font_weight())
+                                .text_color(cx.theme().foreground)
+                                .child("界面正文预览：变更文件清晰区分新增与修改，文字边缘锐利易读。"),
+                        )
+                        .child(
+                            div()
+                                .font_family(cx.theme().font_family.clone())
+                                .text_xs()
+                                .font_weight(WorkspacePreview::current_ui_font_weight())
+                                .text_color(cx.theme().muted_foreground)
+                                .child("次要说明预览：当前文字清晰度与对比度会同步作用于分支名、路径、状态栏与卡片元信息。"),
+                        ),
                 )
                 .child(
                     v_flex()

@@ -964,6 +964,8 @@ impl WorkspacePreview {
                         })),
                 )
             })
+            .child(mode_switch)
+            .child(shell::divider_v(cx))
             .child(branch_pill);
         if !p.primary()
             && let Some(primary) = self
@@ -1019,10 +1021,7 @@ impl WorkspacePreview {
                     })),
             );
         }
-        bar = bar
-            .child(div().flex_1().min_w_0())
-            .child(mode_switch)
-            .child(div().flex_1().min_w_0());
+        bar = bar.child(div().flex_1().min_w_0());
 
         let mut git_group = h_flex()
             .flex_shrink_0()

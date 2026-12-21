@@ -9,6 +9,74 @@ use gpui_kit::component::{
 };
 use std::time::Duration;
 
+/// 按 Git 变更状态返回高对比语义色（徽标色、文件名着色、删除线标记），脱离中性主题的近黑主色。
+fn git_change_style(code: char, cx: &App) -> (Hsla, Hsla, bool) {
+    let dark = cx.theme().is_dark();
+    match code {
+        // 暂存新增：翠绿
+        'A' => (
+            if dark {
+                rgb(0x4ade80).into()
+            } else {
+                rgb(0x15803d).into()
+            },
+            if dark {
+                rgb(0x86efac).into()
+            } else {
+                rgb(0x166534).into()
+            },
+            false,
+        ),
+        // 未跟踪新建：青绿
+        '?' => (
+            if dark {
+                rgb(0x2dd4bf).into()
+            } else {
+                rgb(0x0d9488).into()
+            },
+            if dark {
+                rgb(0x5eead4).into()
+            } else {
+                rgb(0x115e59).into()
+            },
+            false,
+        ),
+        // 已修改：鲜明琥珀橙
+        'M' => (
+            if dark {
+                rgb(0xfbbf24).into()
+            } else {
+                rgb(0xd97706).into()
+            },
+            if dark {
+                rgb(0xfcd34d).into()
+            } else {
+                rgb(0xb45309).into()
+            },
+            false,
+        ),
+        // 已删除：危险红 + 删除线
+        'D' => (cx.theme().danger, cx.theme().danger, true),
+        // 重命名/复制：紫罗兰
+        'R' | 'C' => (
+            if dark {
+                rgb(0xc084fc).into()
+            } else {
+                rgb(0x7c3aed).into()
+            },
+            if dark {
+                rgb(0xd8b4fe).into()
+            } else {
+                rgb(0x6d28d9).into()
+            },
+            false,
+        ),
+        // 冲突：加粗危险红
+        'U' => (cx.theme().danger, cx.theme().danger, false),
+        _ => (cx.theme().muted_foreground, cx.theme().foreground, false),
+    }
+}
+
 /// 将 `YYYY-MM-DD...` 转为简洁相对时间；解析失败时回退原日期前 10 位。
 fn format_relative_date(iso: &str) -> String {
     let day = iso.chars().take(10).collect::<String>();
@@ -665,25 +733,17 @@ impl WorkspacePreview {
                             let selected = p.detail.row == Some(i);
                             let is_staged = f.side == Side::Index;
                             let stageable = primary_working && f.side != Side::Conflict;
-                            let color = match f.code {
-                                'A' | '?' => cx.theme().success,
-                                'D' | 'U' => cx.theme().danger,
-                                _ => cx.theme().link,
-                            };
-                            let glyph = match f.code {
-                                'D' => "file-minus",
-                                _ => shell::file_icon(&f.path),
-                            };
+                            let (badge_color, name_color, strike) = git_change_style(f.code, cx);
                             let is_deleted = f.code == 'D';
                             let is_untracked = f.side == Side::New;
                             let owner = cx.weak_entity();
                             Some(
-                                shell::row(("file", i), selected, false, cx)
+                                shell::selectable_row(("file", i), selected, cx)
                                     .h(px(28.))
                                     .pl(px(indent))
-                                    .gap_1()
+                                    .gap_1p5()
                                     .text_size(px(12.))
-                                    .child(shell::icon(glyph).size(px(15.)).text_color(color))
+                                    .child(shell::file_type_icon(&f.path, is_deleted, cx))
                                     .when(p.mode == GitMode::Changes, |e| {
                                         e.child(
                                             div()
@@ -698,6 +758,9 @@ impl WorkspacePreview {
                                             .min_w_0()
                                             .when(!tree_mode, |e| e.max_w(relative(0.64)))
                                             .when(tree_mode, |e| e.flex_1())
+                                            .text_color(name_color)
+                                            .when(selected, |e| e.font_weight(FontWeight::SEMIBOLD))
+                                            .when(strike, |e| e.line_through())
                                             .truncate()
                                             .child(file),
                                     )
@@ -718,13 +781,15 @@ impl WorkspacePreview {
                                             .w(px(18.))
                                             .h(px(18.))
                                             .rounded(px(4.))
-                                            .bg(color.opacity(0.13))
-                                            .text_color(color)
+                                            .bg(badge_color.opacity(0.15))
+                                            .border_1()
+                                            .border_color(badge_color.opacity(0.32))
+                                            .text_color(badge_color)
                                             .text_center()
-                                            .line_height(px(18.))
+                                            .line_height(px(16.))
                                             .font_family(cx.theme().mono_font_family.clone())
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::BOLD)
                                             .child(f.code.to_string()),
                                     )
                                     .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
@@ -992,19 +1057,9 @@ impl WorkspacePreview {
             let batch_unstage = sel_to_unstage.clone();
             let batch_discard = sel_tracked_discard.clone();
             let batch_del = sel_untracked_del.clone();
-            let color = match f.code {
-                'A' | '?' => cx.theme().success,
-                'D' | 'U' => cx.theme().danger,
-                'R' => cx.theme().primary,
-                _ => cx.theme().link,
-            };
-            let icon_name = if f.code == 'D' {
-                "file-minus"
-            } else {
-                shell::file_icon(&f.path)
-            };
+            let (badge_color, name_color, strike) = git_change_style(f.code, cx);
             let owner = cx.weak_entity();
-            shell::row(("chg-file", i), selected, false, cx)
+            shell::selectable_row(("chg-file", i), selected, cx)
                 .flex_shrink_0()
                 .min_w_0()
                 .h(px(28.))
@@ -1012,18 +1067,15 @@ impl WorkspacePreview {
                 .pr_1p5()
                 .gap_1p5()
                 .text_size(px(12.))
-                .child(
-                    shell::icon(icon_name)
-                        .size(px(14.))
-                        .flex_shrink_0()
-                        .text_color(color),
-                )
+                .child(shell::file_type_icon(&f.path, is_deleted, cx))
                 .child(
                     div()
                         .min_w_0()
                         .when(parent.is_empty(), |e| e.flex_1())
                         .when(!parent.is_empty(), |e| e.max_w(relative(0.68)))
-                        .when(selected, |e| e.font_weight(FontWeight::MEDIUM))
+                        .text_color(name_color)
+                        .when(selected, |e| e.font_weight(FontWeight::SEMIBOLD))
+                        .when(strike, |e| e.line_through())
                         .truncate()
                         .child(file),
                 )
@@ -1064,16 +1116,18 @@ impl WorkspacePreview {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .w(px(17.))
-                        .h(px(17.))
+                        .w(px(18.))
+                        .h(px(18.))
                         .rounded(px(4.))
-                        .bg(color.opacity(0.14))
-                        .text_color(color)
+                        .bg(badge_color.opacity(0.15))
+                        .border_1()
+                        .border_color(badge_color.opacity(0.34))
+                        .text_color(badge_color)
                         .text_center()
-                        .line_height(px(17.))
+                        .line_height(px(16.))
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::BOLD)
                         .child(f.code.to_string()),
                 )
                 .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
@@ -2158,17 +2212,22 @@ impl WorkspacePreview {
                                     + if p.file_tree_mode { 16. } else { 0. };
                                 let owner = cx.weak_entity();
                                 Some(
-                                    shell::row(("rfile", *index), selected, false, cx)
+                                    shell::selectable_row(("rfile", *index), selected, cx)
                                         .h(px(26.))
                                         .pl(px(indent))
-                                        .gap_1()
+                                        .gap_1p5()
                                         .text_size(px(12.))
+                                        .child(shell::file_type_icon(&path, false, cx))
                                         .child(
-                                            shell::icon(shell::file_icon(&path))
-                                                .size(px(14.))
-                                                .text_color(cx.theme().muted_foreground),
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .when(selected, |e| {
+                                                    e.font_weight(FontWeight::SEMIBOLD)
+                                                })
+                                                .truncate()
+                                                .child(label),
                                         )
-                                        .child(div().flex_1().min_w_0().truncate().child(label))
                                         .tooltip(move |w, cx| {
                                             Tooltip::new(display.clone()).build(w, cx)
                                         })

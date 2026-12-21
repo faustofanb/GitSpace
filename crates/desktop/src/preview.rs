@@ -1300,34 +1300,72 @@ impl WorkspacePreview {
         self.persist_ui_state(cx);
         cx.notify();
     }
-
-    /// 将页面字体/字号与代码字体/字号应用至全局主题与当前窗口根 `rem`。
-pub(super) fn apply_appearance(
-    cfg: &gitspace_workspace::AppearanceConfig,
-    window: Option<&mut Window>,
-    cx: &mut App,
-) {
-    let clean = cfg.normalized();
-    let theme = Theme::global_mut(cx);
-    theme.font_family = if clean.ui_font_family.is_empty() {
-        ".SystemUIFont".into()
-    } else {
-        clean.ui_font_family.clone().into()
-    };
-    theme.font_size = px(clean.ui_font_size as f32);
-    theme.mono_font_family = if clean.code_font_family.is_empty() {
-        "Menlo".into()
-    } else {
-        clean.code_font_family.clone().into()
-    };
-    theme.mono_font_size = px(clean.code_font_size as f32);
-    Theme::sync_base(cx);
-    if let Some(w) = window {
-        let rem = px(16.0 * (clean.ui_font_size as f32 / 13.0));
-        w.set_rem_size(rem);
-    }
-    cx.refresh_windows();
 }
+
+/// 记录当前生效的页面字重增强开关（`true` 时根视图应用 `FontWeight::MEDIUM`）。
+static ACTIVE_UI_FONT_MEDIUM: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+impl WorkspacePreview {
+    /// 返回当前生效的页面根字重（供 `AppShell::render` 实时读取）。
+    pub(super) fn current_ui_font_weight() -> FontWeight {
+        if ACTIVE_UI_FONT_MEDIUM.load(std::sync::atomic::Ordering::Relaxed) {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        }
+    }
+
+    /// 将页面字体/字号、代码字体/字号、文字清晰度与字重应用至全局主题与当前窗口根 `rem`。
+    pub(super) fn apply_appearance(
+        cfg: &gitspace_workspace::AppearanceConfig,
+        window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        let clean = cfg.normalized();
+        let theme = Theme::global_mut(cx);
+        theme.font_family = if clean.ui_font_family.is_empty() {
+            #[cfg(target_os = "macos")]
+            {
+                "PingFang SC".into()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                ".SystemUIFont".into()
+            }
+        } else {
+            clean.ui_font_family.clone().into()
+        };
+        theme.font_size = px(clean.ui_font_size as f32);
+        theme.mono_font_family = if clean.code_font_family.is_empty() {
+            "Menlo".into()
+        } else {
+            clean.code_font_family.clone().into()
+        };
+        theme.mono_font_size = px(clean.code_font_size as f32);
+        let dark = theme.is_dark();
+        let (fg, muted_fg, border) = match (dark, clean.text_clarity.as_str()) {
+            (false, "standard") => (rgb(0x18181b), rgb(0x71717a), rgb(0xe4e4e7)),
+            (false, "high") => (rgb(0x09090b), rgb(0x3f3f46), rgb(0xb4b4bc)),
+            (false, _) => (rgb(0x0f172a), rgb(0x52525b), rgb(0xd4d4d8)),
+            (true, "standard") => (rgb(0xfafafa), rgb(0xa1a1aa), rgb(0x27272a)),
+            (true, "high") => (rgb(0xffffff), rgb(0xd4d4d8), rgb(0x44444c)),
+            (true, _) => (rgb(0xf8fafc), rgb(0xb4b4be), rgb(0x323238)),
+        };
+        theme.foreground = fg.into();
+        theme.muted_foreground = muted_fg.into();
+        theme.border = border.into();
+        ACTIVE_UI_FONT_MEDIUM.store(
+            clean.ui_font_weight == "medium",
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Theme::sync_base(cx);
+        if let Some(w) = window {
+            let rem = px(16.0 * (clean.ui_font_size as f32 / 13.0));
+            w.set_rem_size(rem);
+        }
+        cx.refresh_windows();
+    }
 
 /// 读取已持久化的全局字体配置并重新应用（用于启动与主题模式切换后防止被默认值覆盖）。
 pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut App) {

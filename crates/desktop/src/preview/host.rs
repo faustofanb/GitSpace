@@ -1709,6 +1709,7 @@ impl Render for AppShell {
             .text_color(cx.theme().foreground)
             .font_family(cx.theme().font_family.clone())
             .text_size(cx.theme().font_size)
+            .font_weight(WorkspacePreview::current_ui_font_weight())
             .on_action(cx.listener(|this, _: &ChooseRoot, w, cx| this.choose_root(w, cx)))
             .on_action(cx.listener(|this, _: &NewWorkspaceTab, w, cx| this.open_launcher(w, cx)))
             .on_action(cx.listener(|this, _: &CloseWorkspaceTab, w, cx| match this.active {
