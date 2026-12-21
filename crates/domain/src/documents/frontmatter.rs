@@ -162,9 +162,10 @@ pub(super) fn update_value(source: &str, key: &str, value: Value) -> Result<Stri
     Err("没有独立的顶层属性".into())
 }
 
-/// 仅采集正文文本节点。围栏、行内代码与示例中的双链不参与业务关系。
+/// 仅采集正文文本节点与站内相对 Markdown 链接。围栏、行内代码与示例中的双链不参与业务关系。
 fn wiki_links(
     body: &str,
+    path: &Path,
     workspace: WorkspaceKey,
     refs: &mut BTreeSet<Reference>,
 ) -> Result<(), String> {
@@ -204,6 +205,14 @@ fn wiki_links(
                     });
                 }
             }
+            Node::Link(link) => {
+                if let Some(target) = normalize_internal_href(path, &link.url) {
+                    refs.insert(Reference {
+                        kind: Relation::Wiki,
+                        target,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -211,6 +220,270 @@ fn wiki_links(
         return Err("正文须有且仅有一个一级标题".into());
     }
     Ok(())
+}
+
+/// 轻度 URL 百分号解码（仅处理合法 UTF-8 字节序列，无效则回退原串）。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 提取站内相对 Markdown 链接目标，过滤外部协议与纯锚点，并基于当前文档路径安全归一化。
+pub(super) fn normalize_internal_href(from_path: &Path, raw_url: &str) -> Option<String> {
+    let url = raw_url.trim();
+    if url.is_empty() || url.starts_with('#') || url.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("file:")
+        || lower.starts_with("data:")
+    {
+        return None;
+    }
+    let without_frag = url.split(['#', '?']).next().unwrap_or_default().trim();
+    if without_frag.is_empty() || without_frag.starts_with('/') {
+        return None;
+    }
+    let decoded = percent_decode(without_frag).replace('\\', "/");
+    // 识别虚拟根前缀（如 `@project/...` / `@extra/...`）与普通相对路径。
+    let (prefix, base_segs): (Option<String>, Vec<String>) =
+        if let Some(rel) = super::strip_project_prefix(from_path) {
+            let segs = rel
+                .parent()
+                .map(|p| {
+                    p.components()
+                        .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (Some(super::PROJECT_PREFIX.into()), segs)
+        } else if let Some((extra_id, rel)) = super::parse_extra_path(from_path) {
+            let segs = rel
+                .parent()
+                .map(|p| {
+                    p.components()
+                        .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (Some(format!("{}/{extra_id}", super::EXTRA_PREFIX)), segs)
+        } else {
+            let segs = from_path
+                .parent()
+                .map(|p| {
+                    p.components()
+                        .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (None, segs)
+        };
+    let mut stack = base_segs;
+    for part in decoded.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if stack.is_empty() {
+                    return None;
+                }
+                stack.pop();
+            }
+            seg if super::safe_name(seg) => stack.push(seg.to_owned()),
+            _ => return None,
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    let joined = stack.join("/");
+    let combined = match prefix {
+        Some(p) => format!("{p}/{joined}"),
+        None => joined,
+    };
+    Some(combined.strip_suffix(".md").unwrap_or(&combined).to_owned())
+}
+
+/// 从 YAML Frontmatter 读取 `aliases` 字段（支持数组或逗号分隔字符串）。
+fn parse_aliases(props: &Map<String, Value>) -> Vec<String> {
+    let Some(val) = props.get("aliases").or_else(|| props.get("alias")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+        Value::String(s) => {
+            for part in s.split([',', '，']) {
+                let p = part.trim();
+                if !p.is_empty() {
+                    out.push(p.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    out.truncate(32);
+    out
+}
+
+/// 扫描脚本文本中的 `[[...]]` 双链引用（允许 SQL/Shell 注释中关联需求或文档，忽略非法路径）。
+fn scan_script_wiki_links(
+    source: &str,
+    workspace: WorkspaceKey,
+    refs: &mut BTreeSet<Reference>,
+) -> Result<(), String> {
+    // 限制扫描字节数防止大脚本阻塞索引。
+    let slice = if source.len() > 256 * 1024 {
+        let mut end = 256 * 1024;
+        while end > 0 && !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        &source[..end]
+    } else {
+        source
+    };
+    for tail in slice.split("[[").skip(1) {
+        let Some((link, _)) = tail.split_once("]]") else {
+            continue;
+        };
+        if link.contains('\n') || link.len() > 240 {
+            continue;
+        }
+        let dest = link.split(['|', '#']).next().unwrap_or_default().trim();
+        if dest.is_empty() {
+            continue;
+        }
+        let dest = if let Some((scope, id)) = dest.split_once("::") {
+            if Uuid::parse_str(scope).ok() != Some(workspace.0) {
+                return Err("禁止跨工作区双链".into());
+            }
+            id
+        } else {
+            dest
+        };
+        if dest.split('/').any(|part| !super::safe_name(part)) {
+            continue;
+        }
+        refs.insert(Reference {
+            kind: Relation::Wiki,
+            target: dest.strip_suffix(".md").unwrap_or(dest).to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// 从脚本文档完整相对路径（含扩展名）生成稳定、唯一且满足 `valid_id` 的文档 ID。
+fn derive_script_id(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let prefix = if super::is_project_path(path) {
+        "proj-"
+    } else if super::is_extra_path(path) {
+        "extra-"
+    } else {
+        "scr-"
+    };
+    let body = super::strip_project_prefix(path)
+        .or_else(|| path.strip_prefix(super::EXTRA_PREFIX).ok())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let sanitized: String = body
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '.' {
+                '-'
+            } else if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let digest = fnv1a_hex8(&raw);
+    let mut head = String::new();
+    let max_head = 80usize.saturating_sub(prefix.len() + 1 + digest.len());
+    for ch in sanitized.chars() {
+        if head.len() + ch.len_utf8() > max_head {
+            break;
+        }
+        head.push(ch);
+    }
+    let head = head.trim_end_matches(['-', '_']);
+    if head.is_empty() {
+        format!("{prefix}{digest}")
+    } else {
+        format!("{prefix}{head}-{digest}")
+    }
+}
+
+/// 从额外目录文档相对路径生成带 `extra-` 前缀且严格满足 `valid_id` 的确定性 ID。
+fn derive_extra_id(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let rel = path.strip_prefix(super::EXTRA_PREFIX).unwrap_or(path);
+    let no_ext = rel.with_extension("").to_string_lossy().replace('\\', "/");
+    let sanitized: String = no_ext
+        .chars()
+        .map(|c| {
+            if c == '/' {
+                '-'
+            } else if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let candidate = format!("extra-{sanitized}");
+    if candidate.len() <= 80 && valid_id(&candidate) {
+        return candidate;
+    }
+    let digest = fnv1a_hex8(&raw);
+    let mut head = String::new();
+    for ch in sanitized.chars() {
+        if head.len() + ch.len_utf8() > 60 {
+            break;
+        }
+        head.push(ch);
+    }
+    let head = head.trim_end_matches(['-', '_']);
+    if head.is_empty() {
+        format!("extra-{digest}")
+    } else {
+        format!("extra-{head}-{digest}")
+    }
 }
 
 /// 对稳定字符串计算 32 位 FNV-1a 短哈希，用于超长/重名路径的确定性去重。
@@ -296,11 +569,9 @@ fn derive_project_id(path: &Path) -> String {
 }
 
 /// 从 `a__b` 形态的文件名或目录名提取 `(疑似 ID, 疑似标题)`。
-fn split_double_underscore(name: &str) -> Option<(String, String)> {
+pub(super) fn split_double_underscore(name: &str) -> Option<(String, String)> {
     let (left, right) = name.split_once("__")?;
-    let is_req_id = |s: &str| {
-        valid_id(s) && s.is_ascii() && s.bytes().any(|b| b.is_ascii_digit())
-    };
+    let is_req_id = |s: &str| valid_id(s) && s.is_ascii() && s.bytes().any(|b| b.is_ascii_digit());
     if is_req_id(right) {
         Some((right.to_owned(), left.to_owned()))
     } else if is_req_id(left) {
@@ -332,9 +603,10 @@ fn first_heading(body: &str) -> Option<String> {
     None
 }
 
-/// 宽松双链采集：保留跨工作区 UUID 拦截，但忽略不规则双链与非唯一 H1。
+/// 宽松双链采集：保留跨工作区 UUID 拦截，同时提取相对 Markdown 链接，忽略不规则双链与非唯一 H1。
 fn wiki_links_relaxed(
     body: &str,
+    path: &Path,
     workspace: WorkspaceKey,
     refs: &mut BTreeSet<Reference>,
 ) -> Result<(), String> {
@@ -346,31 +618,42 @@ fn wiki_links_relaxed(
         if let Some(children) = node.children() {
             nodes.extend(children);
         }
-        if let Node::Text(text) = node {
-            for tail in text.value.split("[[").skip(1) {
-                let Some((link, _)) = tail.split_once("]]") else {
-                    continue;
-                };
-                let dest = link.split(['|', '#']).next().unwrap_or_default().trim();
-                if dest.is_empty() {
-                    continue;
-                }
-                let dest = if let Some((scope, id)) = dest.split_once("::") {
-                    if Uuid::parse_str(scope).ok() != Some(workspace.0) {
-                        return Err("禁止跨工作区双链".into());
+        match node {
+            Node::Text(text) => {
+                for tail in text.value.split("[[").skip(1) {
+                    let Some((link, _)) = tail.split_once("]]") else {
+                        continue;
+                    };
+                    let dest = link.split(['|', '#']).next().unwrap_or_default().trim();
+                    if dest.is_empty() {
+                        continue;
                     }
-                    id
-                } else {
-                    dest
-                };
-                if dest.split('/').any(|part| !super::safe_name(part)) {
-                    continue;
+                    let dest = if let Some((scope, id)) = dest.split_once("::") {
+                        if Uuid::parse_str(scope).ok() != Some(workspace.0) {
+                            return Err("禁止跨工作区双链".into());
+                        }
+                        id
+                    } else {
+                        dest
+                    };
+                    if dest.split('/').any(|part| !super::safe_name(part)) {
+                        continue;
+                    }
+                    refs.insert(Reference {
+                        kind: Relation::Wiki,
+                        target: dest.trim_end_matches(".md").to_owned(),
+                    });
                 }
-                refs.insert(Reference {
-                    kind: Relation::Wiki,
-                    target: dest.trim_end_matches(".md").to_owned(),
-                });
             }
+            Node::Link(link) => {
+                if let Some(target) = normalize_internal_href(path, &link.url) {
+                    refs.insert(Reference {
+                        kind: Relation::Wiki,
+                        target,
+                    });
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -404,7 +687,7 @@ impl Document {
         }
     }
 
-    /// 精确校验 GitSpace 原生主记录；对普通 Obsidian/Markdown 文档执行无损兼容解析。
+    /// 精确校验 GitSpace 原生主记录；对普通 Obsidian/Markdown 文档与脚本文档执行无损兼容解析。
     pub fn parse(
         workspace: WorkspaceKey,
         layout: &Layout,
@@ -413,18 +696,51 @@ impl Document {
     ) -> Result<Self, String> {
         layout.validate()?;
         let kind = layout.kind(path).ok_or("文档路径不符合本区布局")?;
-        let parsed_fm = if kind != Kind::Project {
+        let format = layout.doc_format(path).ok_or("不支持的文档格式")?;
+        let owner_requirement = layout.owner_requirement_id(path);
+        // 脚本文档（如 .sql/.sh/.json）：不解析 YAML、不要求 H1，仅轻量扫描注释中的双链。
+        if let super::DocFormat::Script(_) = format {
+            let id = derive_script_id(path);
+            let title = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("script")
+                .to_owned();
+            let mut references = BTreeSet::new();
+            scan_script_wiki_links(source, workspace, &mut references)?;
+            references.remove(&Reference {
+                kind: Relation::Wiki,
+                target: id.clone(),
+            });
+            return Ok(Self {
+                project: None,
+                key: DocKey { workspace, id },
+                kind,
+                title,
+                slug: None,
+                state: None,
+                acceptance: None,
+                round: None,
+                references,
+                body_start: 0,
+                format,
+                owner_requirement,
+                aliases: Vec::new(),
+            });
+        }
+        let is_extra = super::is_extra_path(path);
+        let parsed_fm = if kind != Kind::Project && !is_extra {
             match split(source) {
                 Ok((yaml, body_start)) => Ok((properties(yaml)?, body_start)),
                 Err(e) => Err(e),
             }
         } else {
-            split(source).and_then(|(yaml, body_start)| {
-                properties(yaml).map(|props| (props, body_start))
-            })
+            split(source)
+                .and_then(|(yaml, body_start)| properties(yaml).map(|props| (props, body_start)))
         };
 
         if kind != Kind::Project
+            && !is_extra
             && let Ok((ref props, body_start)) = parsed_fm
         {
             let field = |key: &str| props.get(layout.field(key));
@@ -481,7 +797,7 @@ impl Document {
                         });
                     }
                 }
-                wiki_links(&source[body_start..], workspace, &mut references)?;
+                wiki_links(&source[body_start..], path, workspace, &mut references)?;
                 if references.iter().any(|r| r.target == id) {
                     return Err("文档不能关联自身".into());
                 }
@@ -501,6 +817,9 @@ impl Document {
                     round,
                     references,
                     body_start,
+                    format,
+                    owner_requirement,
+                    aliases: parse_aliases(props),
                 });
             }
         }
@@ -553,16 +872,16 @@ impl Document {
             None
         };
         let pair_from_parent = if kind == Kind::Requirement {
-            parent_name
-                .as_deref()
-                .and_then(split_double_underscore)
+            parent_name.as_deref().and_then(split_double_underscore)
         } else {
             None
         };
         let pair = pair_from_file.or(pair_from_parent);
 
-        let id = if kind == Kind::Project {
+        let id = if kind == Kind::Project && !is_extra {
             derive_project_id(path)
+        } else if is_extra {
+            derive_extra_id(path)
         } else {
             str_prop(&[layout.field("id"), "id", "需求编号"])
                 .filter(|s| valid_id(s))
@@ -572,7 +891,11 @@ impl Document {
 
         let title = str_prop(&[layout.field("title"), "title", "需求简称", "标题"])
             .or_else(|| first_heading(&source[body_start..]))
-            .or_else(|| pair.as_ref().map(|(_, t)| t.clone()).filter(|t| !t.is_empty()))
+            .or_else(|| {
+                pair.as_ref()
+                    .map(|(_, t)| t.clone())
+                    .filter(|t| !t.is_empty())
+            })
             .unwrap_or_else(|| match (kind, parent_name.as_deref()) {
                 (Kind::Project, Some(p))
                     if !p.is_empty()
@@ -601,7 +924,7 @@ impl Document {
         };
 
         let mut references = BTreeSet::new();
-        wiki_links_relaxed(&source[body_start..], workspace, &mut references)?;
+        wiki_links_relaxed(&source[body_start..], path, workspace, &mut references)?;
         references.remove(&Reference {
             kind: Relation::Wiki,
             target: id.clone(),
@@ -618,6 +941,9 @@ impl Document {
             round,
             references,
             body_start,
+            format,
+            owner_requirement,
+            aliases: props.as_ref().map(parse_aliases).unwrap_or_default(),
         })
     }
 }

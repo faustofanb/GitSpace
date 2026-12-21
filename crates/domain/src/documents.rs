@@ -18,6 +18,268 @@ use std::{
 /// 工作区自动识别项目文档使用的内部虚拟前缀。
 pub const PROJECT_PREFIX: &str = "@project";
 
+/// 工作区手动加入的额外文档目录使用的内部虚拟前缀。
+pub const EXTRA_PREFIX: &str = "@extra";
+
+/// 默认支持作为一等文档保存、检索与高亮预览的脚本/文本扩展名（小写、无点）。
+pub const DEFAULT_SCRIPT_EXTENSIONS: &[&str] = &[
+    "sql",
+    "sh",
+    "bash",
+    "zsh",
+    "py",
+    "js",
+    "ts",
+    "json",
+    "yaml",
+    "yml",
+    "toml",
+    "xml",
+    "txt",
+    "http",
+    "groovy",
+    "properties",
+];
+
+/// 判断逻辑路径是否属于工作区手动加入的额外文档目录（以 `@extra/` 开头）。
+pub fn is_extra_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Normal(name)) if name == EXTRA_PREFIX
+    )
+}
+
+/// 剥离 `@extra/<id>/` 虚拟前缀，返回 `(目录配置ID, 相对路径)`。
+pub fn parse_extra_path(path: &Path) -> Option<(&str, &Path)> {
+    let rest = path.strip_prefix(EXTRA_PREFIX).ok()?;
+    let mut comps = rest.components();
+    let id = match comps.next()? {
+        Component::Normal(name) => name.to_str()?,
+        _ => return None,
+    };
+    let rel = comps.as_path();
+    if id.is_empty() || rel.as_os_str().is_empty() {
+        return None;
+    }
+    Some((id, rel))
+}
+
+/// 拦截常见凭据与私钥文件名，避免脚本/额外目录索引泄露敏感内容。
+pub fn is_sensitive_doc_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.ends_with(".secret")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ed25519")
+}
+
+/// 解析文件名开头的数字编号前缀（如 `01-设计.md` → `Some(1)`、`03_清理.sql` → `Some(3)`）。
+pub fn parse_numeric_prefix(filename: &str) -> Option<u32> {
+    let bytes = filename.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 6 {
+        return None;
+    }
+    // 后面必须紧跟常见分隔符或结束（排除 `2026年总结.md` 之类无分隔纯年份标题误判）。
+    if let Some(&sep) = bytes.get(digits)
+        && !matches!(sep, b'-' | b'_' | b'.' | b' ')
+    {
+        return None;
+    }
+    filename[..digits].parse::<u32>().ok()
+}
+
+/// 会话/需求目录内的预设文档槽位定义。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionDocSlot {
+    /// 槽位稳定键名（如 `design`、`sql_fix`）。
+    pub key: String,
+    /// 默认文件名主体（如 `调研分析`、`存量清理`）。
+    pub name: String,
+    /// 扩展名（小写、无点，如 `md`、`sql`、`sh`）。
+    pub extension: String,
+    /// 可选固定序号（留空按当前目录自动递增）。
+    pub seq: Option<u16>,
+    /// 创建新需求时是否自动生成该槽位文件。
+    pub auto_create: bool,
+    /// 自动生成时的默认正文模板（脚本原样写入）。
+    pub template: String,
+}
+
+/// 需求/会话目录化与数字编号前缀配置。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionDocsConfig {
+    /// 是否启用需求目录编号子文档约定。
+    pub enabled: bool,
+    /// 数字编号前缀零填充位数（1..=4，默认 2 → `01`）。
+    pub number_width: u8,
+    /// 自动递增的起始编号（0..=100，默认 1）。
+    pub start_index: u16,
+    /// 编号与名称之间的分隔符（默认 `-`）。
+    pub separator: String,
+    /// 需求目录即便只有单篇主记录时也常显目录节点，方便一键添加子文档与脚本。
+    pub always_show_folder: bool,
+    /// 可选预设子文档/脚本槽位清单。
+    pub slots: Vec<SessionDocSlot>,
+}
+
+impl Default for SessionDocsConfig {
+    /// 通用默认：启用数字编号（两位零填充，从 `01-` 开始），目录常显。
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            number_width: 2,
+            start_index: 1,
+            separator: "-".into(),
+            always_show_folder: true,
+            slots: Vec::new(),
+        }
+    }
+}
+
+impl SessionDocsConfig {
+    /// 按配置格式化数字编号前缀（如 `01-`）。
+    pub fn format_prefix(&self, seq: u16) -> String {
+        let width = usize::from(self.number_width.clamp(1, 4));
+        format!("{seq:0width$}{}", self.separator)
+    }
+
+    /// 按数字编号、名称与扩展名生成安全文件名；若 `name` 已带数字前缀则不重复添加。
+    pub fn format_filename(&self, seq: u16, name: &str, ext: &str) -> Result<String, String> {
+        let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !valid_extension(&clean_ext) {
+            return Err(format!("不支持的文件扩展名：{ext}"));
+        }
+        let raw_name = name.trim();
+        let without_ext = raw_name
+            .strip_suffix(&format!(".{clean_ext}"))
+            .unwrap_or(raw_name)
+            .trim();
+        let sanitized: String = without_ext
+            .chars()
+            .filter(|c| !c.is_control() && !"/\\:*?\"<>|#[]^".contains(*c))
+            .collect::<String>()
+            .trim()
+            .trim_end_matches('.')
+            .to_owned();
+        if sanitized.is_empty() {
+            return Err("文档名称不能为空或仅含非法字符".into());
+        }
+        let filename = if !self.enabled || parse_numeric_prefix(&sanitized).is_some() {
+            format!("{sanitized}.{clean_ext}")
+        } else {
+            format!("{}{sanitized}.{clean_ext}", self.format_prefix(seq))
+        };
+        if !safe_name(&filename) {
+            return Err(format!("生成的文件名不合法：{filename}"));
+        }
+        Ok(filename)
+    }
+}
+
+/// 手动加入文档库的额外目录（工作区相对路径或本机绝对路径）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtraDocDir {
+    /// 稳定配置 ID（仅允许 ASCII 字母、数字、`-`、`_`）。
+    pub id: String,
+    /// 左侧目录树展示名。
+    pub label: String,
+    /// 目录路径（相对工作区根或绝对路径）。
+    pub path: String,
+    /// 是否允许通过文档库/MCP 在此目录下新建与编辑文件（默认只读）。
+    pub writable: bool,
+    /// 是否在文档库中扫描并显示该目录（默认显示）。
+    pub visible: bool,
+    /// 可选自定义扩展名白名单（留空时沿用 Markdown + 全局脚本扩展名）。
+    pub extensions: Vec<String>,
+}
+
+/// 文档内容格式：区分 Markdown 与各类脚本/配置文本。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocFormat {
+    /// 标准 Markdown 文档。
+    #[default]
+    Markdown,
+    /// 脚本或结构化文本文件（携带小写无点扩展名，如 `sql`、`sh`）。
+    Script(String),
+}
+
+impl DocFormat {
+    /// 是否为 Markdown 格式。
+    pub fn is_markdown(&self) -> bool {
+        matches!(self, Self::Markdown)
+    }
+
+    /// 返回脚本文档的小写扩展名。
+    pub fn script_ext(&self) -> Option<&str> {
+        match self {
+            Self::Markdown => None,
+            Self::Script(ext) => Some(ext.as_str()),
+        }
+    }
+
+    /// 返回文件对应的展示短标签（如 `SQL`、`SH`、`JSON`）。
+    pub fn badge_label(&self) -> String {
+        match self {
+            Self::Markdown => "MD".into(),
+            Self::Script(ext) => ext.to_ascii_uppercase(),
+        }
+    }
+}
+
+/// 校验单个文件扩展名（1..=16 位 ASCII 字母或数字）。
+pub fn valid_extension(ext: &str) -> bool {
+    !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// 校验相对路径每一段均满足 `safe_name`。
+fn safe_relative_path(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('/');
+    !trimmed.is_empty()
+        && trimmed.len() <= 240
+        && !trimmed.starts_with('/')
+        && !trimmed.contains('\\')
+        && trimmed.split('/').all(safe_name)
+}
+
+/// 校验隐藏目录匹配规则（允许单段名、相对路径或 `@root:` / `@project/` / `@extra/` 虚拟键）。
+fn safe_hidden_rule(raw: &str) -> bool {
+    let s = raw.trim().trim_matches('/');
+    if s.is_empty() || s.len() > 240 || s.contains('\\') || s.chars().any(char::is_control) {
+        return false;
+    }
+    if matches!(s, "@root:project" | "@root:vault") {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("@root:extra:") {
+        return valid_id(rest);
+    }
+    if let Some(rest) = s.strip_prefix("@project/") {
+        return safe_relative_path(rest);
+    }
+    if let Some(rest) = s.strip_prefix("@extra/") {
+        return safe_relative_path(rest);
+    }
+    safe_relative_path(s)
+}
+
+/// 默认返回 `true`，供 serde 字段默认值使用。
+const fn default_true() -> bool {
+    true
+}
+
 /// 工作区与仓库内默认识别为项目/架构文档的常见目录名（不区分 ASCII 大小写）。
 pub const DEFAULT_PROJECT_DOC_DIRS: &[&str] = &[
     "docs",
@@ -141,6 +403,24 @@ pub struct Layout {
     /// 新建需求是否按 `YYYY/MM/<id>__<slug>/需求.md` 按月归档（默认 `false` 保持兼容）。
     #[serde(default)]
     pub group_by_month: bool,
+    /// 是否自动发现并显示工作区/仓库项目文档（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub show_project_docs: bool,
+    /// 视图默认隐藏的目录名或相对路径（可通过界面眼睛按钮一键切换显示）。
+    #[serde(default)]
+    pub hidden_dirs: Vec<String>,
+    /// 手动加入文档库的额外目录列表（支持工作区相对路径或外部目录）。
+    #[serde(default)]
+    pub extra_dirs: Vec<ExtraDocDir>,
+    /// 是否启用 SQL/Shell/JSON 等脚本作为一等文档保存、检索与高亮预览（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub enable_script_docs: bool,
+    /// 自定义脚本扩展名列表（留空时沿用 `DEFAULT_SCRIPT_EXTENSIONS`）。
+    #[serde(default)]
+    pub script_extensions: Vec<String>,
+    /// 需求/会话目录化与数字编号前缀配置。
+    #[serde(default)]
+    pub session_docs: SessionDocsConfig,
 }
 
 impl Default for Layout {
@@ -160,6 +440,12 @@ impl Default for Layout {
             project_dirs: Vec::new(),
             exclude_dirs: Vec::new(),
             group_by_month: false,
+            show_project_docs: true,
+            hidden_dirs: Vec::new(),
+            extra_dirs: Vec::new(),
+            enable_script_docs: true,
+            script_extensions: Vec::new(),
+            session_docs: SessionDocsConfig::default(),
         }
     }
 }
@@ -217,7 +503,152 @@ impl Layout {
     pub fn is_excluded_dir(&self, name: &str) -> bool {
         self.exclude_dirs
             .iter()
-            .any(|d| d.eq_ignore_ascii_case(name))
+            .any(|d| !d.contains('/') && d.eq_ignore_ascii_case(name))
+    }
+
+    /// 判断相对路径或其任一目录段是否命中 `exclude_dirs`（大小写不敏感）。
+    pub fn is_excluded_path(&self, rel: &Path) -> bool {
+        if self.exclude_dirs.is_empty() {
+            return false;
+        }
+        let rel_norm = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let joined = rel_norm.join("/").to_lowercase();
+        for raw in &self.exclude_dirs {
+            let rule = raw.trim().trim_matches('/').to_lowercase();
+            if rule.is_empty() {
+                continue;
+            }
+            if rule.contains('/') {
+                if joined == rule || joined.starts_with(&format!("{rule}/")) {
+                    return true;
+                }
+            } else if rel_norm.iter().any(|seg| seg.eq_ignore_ascii_case(&rule)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 判断目录节点键或相对路径是否命中 `hidden_dirs`（大小写不敏感）。
+    pub fn is_hidden_path(&self, key_or_rel: &str) -> bool {
+        if self.hidden_dirs.is_empty() {
+            return false;
+        }
+        let candidate = key_or_rel.trim().trim_matches('/').to_lowercase();
+        if candidate.is_empty() {
+            return false;
+        }
+        let stripped = candidate
+            .strip_prefix("@root:project/")
+            .or_else(|| candidate.strip_prefix("@root:vault/"))
+            .unwrap_or(&candidate);
+        let segs: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+        for raw in &self.hidden_dirs {
+            let rule = raw.trim().trim_matches('/').to_lowercase();
+            if rule.is_empty() {
+                continue;
+            }
+            if rule.starts_with("@root:") {
+                if candidate == rule || candidate.starts_with(&format!("{rule}/")) {
+                    return true;
+                }
+                continue;
+            }
+            if rule.contains('/') {
+                let norm_rule = rule
+                    .strip_prefix("@project/")
+                    .or_else(|| rule.strip_prefix("@root:project/"))
+                    .or_else(|| rule.strip_prefix("@root:vault/"))
+                    .unwrap_or(&rule);
+                if stripped == norm_rule || stripped.starts_with(&format!("{norm_rule}/")) {
+                    return true;
+                }
+            } else if segs.iter().any(|seg| *seg == rule) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 返回当前生效的脚本扩展名列表（全部小写、去重、无点）。
+    pub fn effective_script_extensions(&self) -> Vec<String> {
+        let source: Vec<String> = if self.script_extensions.is_empty() {
+            DEFAULT_SCRIPT_EXTENSIONS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        } else {
+            self.script_extensions
+                .iter()
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty() && !matches!(s.as_str(), "md" | "markdown"))
+                .collect()
+        };
+        let mut uniq = BTreeSet::new();
+        for ext in source {
+            uniq.insert(ext);
+        }
+        uniq.into_iter().collect()
+    }
+
+    /// 按配置ID查找已登记的额外文档目录。
+    pub fn extra_dir(&self, id: &str) -> Option<&ExtraDocDir> {
+        self.extra_dirs.iter().find(|d| d.id == id)
+    }
+
+    /// 根据逻辑路径判断文档格式（Markdown 或启用的脚本），敏感文件名始终返回 `None`。
+    pub fn doc_format(&self, path: &Path) -> Option<DocFormat> {
+        if is_sensitive_doc_name(path) {
+            return None;
+        }
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        if matches!(ext.as_str(), "md" | "markdown") {
+            return Some(DocFormat::Markdown);
+        }
+        if is_project_path(path) {
+            return None;
+        }
+        if let Some((extra_id, _)) = parse_extra_path(path) {
+            let dir = self.extra_dir(extra_id)?;
+            if !dir.extensions.is_empty() {
+                let allowed = dir
+                    .extensions
+                    .iter()
+                    .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&ext));
+                return allowed.then_some(DocFormat::Script(ext));
+            }
+        }
+        if self.enable_script_docs && self.effective_script_extensions().iter().any(|e| e == &ext) {
+            Some(DocFormat::Script(ext))
+        } else {
+            None
+        }
+    }
+
+    /// 若路径位于需求目录（含 `__`）内部，返回所属需求 ID。
+    pub fn owner_requirement_id(&self, path: &Path) -> Option<String> {
+        let parts = path
+            .components()
+            .map(|c| match c {
+                Component::Normal(n) => n.to_str(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if parts.first().copied() != Some(self.requirements.as_str()) || parts.len() < 3 {
+            return None;
+        }
+        for dir in parts[1..parts.len() - 1].iter().rev() {
+            if let Some((id, _)) = frontmatter::split_double_underscore(dir) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     /// 展开目录或文件主干名称，默认 `{id}__{slug}`。
@@ -273,12 +704,82 @@ impl Layout {
             || self
                 .project_dirs
                 .iter()
-                .any(|dir| !safe_name(dir) || dir == PROJECT_PREFIX)
+                .any(|dir| !safe_name(dir) || dir == PROJECT_PREFIX || dir == EXTRA_PREFIX)
         {
             return Err("自定义项目文档目录列表不合法".into());
         }
-        if self.exclude_dirs.len() > 64 || self.exclude_dirs.iter().any(|dir| !safe_name(dir)) {
+        if self.exclude_dirs.len() > 64
+            || self.exclude_dirs.iter().any(|dir| !safe_relative_path(dir))
+        {
             return Err("文档排除目录列表不合法".into());
+        }
+        if self.hidden_dirs.len() > 128 || self.hidden_dirs.iter().any(|dir| !safe_hidden_rule(dir))
+        {
+            return Err("隐藏目录规则列表不合法".into());
+        }
+        if self.extra_dirs.len() > 32 {
+            return Err("额外加入的文档目录数量超过上限（32）".into());
+        }
+        let mut extra_ids = BTreeSet::new();
+        for dir in &self.extra_dirs {
+            if !valid_id(&dir.id) || !extra_ids.insert(dir.id.as_str()) {
+                return Err(format!("额外文档目录 ID 非法或重复：{}", dir.id));
+            }
+            if dir.label.trim().is_empty()
+                || dir.label.len() > 80
+                || dir.label.chars().any(char::is_control)
+            {
+                return Err(format!("额外文档目录显示名不合法：{}", dir.id));
+            }
+            let p = dir.path.trim();
+            if p.is_empty()
+                || p.chars().any(char::is_control)
+                || Path::new(p)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(format!("额外文档目录路径不合法：{p}"));
+            }
+            if dir.extensions.len() > 64
+                || dir
+                    .extensions
+                    .iter()
+                    .any(|e| !valid_extension(e.trim().trim_start_matches('.')))
+            {
+                return Err(format!("额外文档目录扩展名不合法：{}", dir.id));
+            }
+        }
+        if self.script_extensions.len() > 64
+            || self
+                .script_extensions
+                .iter()
+                .any(|e| !valid_extension(e.trim().trim_start_matches('.')))
+        {
+            return Err("脚本文档扩展名列表不合法".into());
+        }
+        let sd = &self.session_docs;
+        if !(1..=4).contains(&sd.number_width)
+            || sd.start_index > 100
+            || sd.separator.is_empty()
+            || sd.separator.len() > 3
+            || !sd
+                .separator
+                .chars()
+                .all(|c| matches!(c, '-' | '_' | '.' | ' '))
+            || sd.slots.len() > 16
+        {
+            return Err("会话目录编号配置不合法".into());
+        }
+        let mut slot_keys = BTreeSet::new();
+        for slot in &sd.slots {
+            if !valid_id(&slot.key)
+                || !slot_keys.insert(slot.key.as_str())
+                || slot.name.trim().is_empty()
+                || !valid_extension(slot.extension.trim().trim_start_matches('.'))
+                || slot.template.len() > 16_384
+            {
+                return Err(format!("会话预设文档槽位不合法：{}", slot.key));
+            }
         }
         if (!self.id_prefix.is_empty() && !valid_id(&self.id_prefix))
             || (!self.folder_pattern.is_empty()
@@ -293,11 +794,13 @@ impl Layout {
         Ok(())
     }
 
-    /// 认可 GitSpace 原生布局与常见 Obsidian/Markdown 目录结构，排除隐藏项与批注文件。
+    /// 认可 GitSpace 原生布局、额外目录、脚本文件与常见 Obsidian/Markdown 目录结构，排除隐藏项与批注文件。
     pub fn kind(&self, path: &Path) -> Option<Kind> {
-        if path.to_str()?.split('/').any(|s| !safe_name(s)) || path.extension()? != "md" {
+        let s = path.to_str()?;
+        if s.split('/').any(|seg| !safe_name(seg)) {
             return None;
         }
+        let format = self.doc_format(path)?;
         let parts = path
             .components()
             .map(|c| match c {
@@ -310,11 +813,20 @@ impl Layout {
             return None;
         }
         if parts.first().copied() == Some(PROJECT_PREFIX) {
-            return (parts.len() >= 2).then_some(Kind::Project);
+            return (parts.len() >= 2 && format.is_markdown()).then_some(Kind::Project);
+        }
+        if let Some((extra_id, _)) = parse_extra_path(path) {
+            let dir = self.extra_dir(extra_id)?;
+            return Some(if dir.writable {
+                Kind::Knowledge
+            } else {
+                Kind::Project
+            });
         }
         if parts.first().copied() == Some(self.requirements.as_str()) {
             // 原生标准布局：[需求, YYYY, id__slug, 需求.md]
-            if let [_, year, folder, f] = parts.as_slice()
+            if format.is_markdown()
+                && let [_, year, folder, f] = parts.as_slice()
                 && year.len() == 4
                 && year.bytes().all(|c| c.is_ascii_digit())
                 && folder.contains("__")
@@ -322,26 +834,36 @@ impl Layout {
             {
                 return Some(Kind::Requirement);
             }
-            // 目录型需求（父目录含 "__"，如 需求/2026/11/REQ-xxx__标题/00-需求总览.md）：
-            // 仅把主入口识别为 Requirement，其余子文档归入 Knowledge，避免需求列表刷屏。
+            // 目录型需求（父级路径含 "__"，如 需求/2026/11/REQ-xxx__标题/00-需求总览.md 或其子目录脚本）：
+            // 仅把需求目录直接子级的主入口 Markdown 识别为 Requirement，其余子文档/子目录/脚本归入 Knowledge。
             if parts.len() >= 3
-                && let Some(parent) = parts.get(parts.len() - 2)
-                && parent.contains("__")
+                && let Some(req_idx) = parts[1..parts.len() - 1]
+                    .iter()
+                    .rposition(|p| p.contains("__"))
+                    .map(|rel| rel + 1)
             {
-                let is_overview = file == self.primary
-                    || file == "00-需求总览.md"
-                    || file.eq_ignore_ascii_case("README.md")
-                    || file.eq_ignore_ascii_case("index.md");
-                return Some(if is_overview {
+                let is_direct_child = req_idx == parts.len() - 2;
+                let is_overview = format.is_markdown()
+                    && (file == self.primary
+                        || file == "需求.md"
+                        || file == "00-需求.md"
+                        || file == "00-需求总览.md"
+                        || file.eq_ignore_ascii_case("README.md")
+                        || file.eq_ignore_ascii_case("index.md"));
+                return Some(if is_direct_child && is_overview {
                     Kind::Requirement
                 } else {
                     Kind::Knowledge
                 });
             }
-            // 单文件型需求（如 需求/2026/标题__REQ-xxx.md）
-            return Some(Kind::Requirement);
+            // 单文件型需求 Markdown（如 需求/2026/标题__REQ-xxx.md）；脚本归入 Knowledge。
+            return Some(if format.is_markdown() {
+                Kind::Requirement
+            } else {
+                Kind::Knowledge
+            });
         }
-        // 其余位于文档根或子目录下的 Markdown 统一作为知识文档。
+        // 其余位于文档根或子目录下的 Markdown 与脚本统一作为知识文档。
         Some(Kind::Knowledge)
     }
 }
@@ -401,6 +923,12 @@ pub struct Document {
     pub references: BTreeSet<Reference>,
     /// 正文的原始 UTF-8 字节偏移。
     pub body_start: usize,
+    /// 文档内容格式（Markdown 或脚本扩展名）。
+    pub format: DocFormat,
+    /// 若该文档位于某个需求目录内，记录所属需求 ID。
+    pub owner_requirement: Option<String>,
+    /// Frontmatter 中声明的别名列表（用于双链解析）。
+    pub aliases: Vec<String>,
 }
 
 /// 新建文档只接受初始内容。状态与验收声明不由编辑器提供。
@@ -453,7 +981,12 @@ impl Draft {
         month: Option<u8>,
     ) -> Result<(PathBuf, String), String> {
         layout.validate()?;
-        let slug: String = match self.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let slug: String = match self
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(raw) => raw
                 .chars()
                 .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
@@ -558,7 +1091,14 @@ impl Document {
         let Ok(a) = props(original) else {
             // 原文无 YAML frontmatter：若编辑后新增了 YAML，禁止写入受管字段。
             if let Ok(b) = props(local) {
-                for field in ["schema_version", "workspace", "opened_by", "workflow", "delivery", "closure"] {
+                for field in [
+                    "schema_version",
+                    "workspace",
+                    "opened_by",
+                    "workflow",
+                    "delivery",
+                    "closure",
+                ] {
                     let k = layout.field(field);
                     if b.contains_key(k) {
                         return Err(format!("属性 {k} 由应用管理，请用对应业务入口"));
@@ -624,6 +1164,48 @@ impl Document {
             let (bom, rest) = source.split_at(bom_len);
             Ok(format!("{bom}---{eol}{key}: {value}{eol}---{eol}{rest}"))
         }
+    }
+
+    /// 按文档路径与格式校验编辑权限；脚本文档无 YAML 头，仅拦截未解决冲突标记。
+    pub fn check_edit_for(
+        path: &Path,
+        original: &str,
+        local: &str,
+        layout: &Layout,
+    ) -> Result<(), String> {
+        if let Some(DocFormat::Script(_)) = layout.doc_format(path) {
+            if crate::editor::unresolved(local) {
+                return Err("尚有未处理的合并标记".into());
+            }
+            return Ok(());
+        }
+        Self::check_edit(original, local, layout)
+    }
+
+    /// 按文档路径与格式应用局部编辑；脚本文档仅替换全文并保持原换行风格。
+    pub fn edit_for(
+        path: &Path,
+        source: &str,
+        layout: &Layout,
+        changes: &Changes,
+    ) -> Result<String, String> {
+        if let Some(DocFormat::Script(_)) = layout.doc_format(path) {
+            if let Some(body) = &changes.body {
+                let normalized = body.replace("\r\n", "\n");
+                if normalized != source.replace("\r\n", "\n") {
+                    if source.contains("\r\n") && source.replace("\r\n", "").contains('\n') {
+                        return Err("脚本含混合换行，请先在外部编辑器核对".into());
+                    }
+                    return Ok(if source.contains("\r\n") {
+                        normalized.replace('\n', "\r\n")
+                    } else {
+                        normalized
+                    });
+                }
+            }
+            return Ok(source.to_owned());
+        }
+        Self::edit(source, layout, changes)
     }
 
     /// 编辑正文时沿用原文的换行格式，混合换行的全文编辑交回编辑器处理。

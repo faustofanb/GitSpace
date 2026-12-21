@@ -47,7 +47,9 @@ impl DocumentWatch {
                 .map_err(|_| io::Error::other("监听队列不可读"))?,
         );
         let paths = (!full && !changes.rescan).then_some(&changes.paths);
-        let result = self.vault.update_cancellable(Some(old), paths, false, cancel);
+        let result = self
+            .vault
+            .update_cancellable(Some(old), paths, false, cancel);
         if result.is_err()
             && let Ok(mut pending) = self.pending.lock()
         {
@@ -58,7 +60,7 @@ impl DocumentWatch {
 }
 
 impl LocalVault {
-    /// 监听已确认文档根，并尽力监听工作区顶层 Markdown 与通用项目文档目录（失败不降级主监听）。
+    /// 监听已确认文档根，并尽力监听工作区项目文档目录与已启用的额外目录（失败不降级主监听）。
     pub fn watch(&self) -> io::Result<DocumentWatch> {
         self.check()?;
         let pending = Arc::new(Mutex::new(Changes::default()));
@@ -67,6 +69,16 @@ impl LocalVault {
         let ws_root = self.workspace_root().to_path_buf();
         let ws_root_for_cb = ws_root.clone();
         let layout = self.layout().clone();
+        let show_project_docs = layout.show_project_docs;
+        let mut extra_roots: Vec<(String, PathBuf)> = Vec::new();
+        for extra in &layout.extra_dirs {
+            if extra.visible
+                && let Ok((abs, _)) = self.resolve_extra_dir(&extra.id)
+            {
+                extra_roots.push((extra.id.clone(), abs));
+            }
+        }
+        let extra_roots_for_cb = extra_roots.clone();
         let callback = move |event: notify::Result<Event>| {
             let Ok(mut changes) = events.lock() else {
                 return;
@@ -98,7 +110,28 @@ impl LocalVault {
                         // 目录的删除或改名会同时影响后代，必须重新核对 ID。
                         changes.rescan = true;
                     }
+                } else if let Some((id, extra_rel)) = extra_roots_for_cb
+                    .iter()
+                    .find_map(|(id, abs)| path.strip_prefix(abs).ok().map(|r| (id, r)))
+                {
+                    if extra_rel
+                        .components()
+                        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+                    {
+                        continue;
+                    }
+                    let virt = PathBuf::from(gitspace_domain::documents::EXTRA_PREFIX)
+                        .join(id)
+                        .join(extra_rel);
+                    if layout.kind(&virt).is_some() && changes.paths.len() < 1024 {
+                        changes.paths.insert(virt);
+                    } else {
+                        changes.rescan = true;
+                    }
                 } else if let Ok(ws_rel) = path.strip_prefix(&ws_root_for_cb) {
+                    if !layout.show_project_docs {
+                        continue;
+                    }
                     if ws_rel
                         .components()
                         .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
@@ -121,27 +154,32 @@ impl LocalVault {
         watcher
             .watch(self.root(), RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
-        let _ = watcher.watch(&ws_root, RecursiveMode::NonRecursive);
-        if let Ok(rd) = fs::read_dir(&ws_root) {
-            for entry in rd.flatten() {
-                let os_name = entry.file_name();
-                if os_name.as_encoded_bytes().starts_with(b".") {
-                    continue;
-                }
-                let Some(name) = os_name.to_str() else {
-                    continue;
-                };
-                if let Ok(ty) = entry.file_type()
-                    && !ty.is_symlink()
-                    && ty.is_dir()
-                    && self.layout().is_project_doc_dir(name)
-                {
-                    let dir = entry.path();
-                    if !dir.starts_with(self.root()) {
-                        let _ = watcher.watch(&dir, RecursiveMode::Recursive);
+        if show_project_docs {
+            let _ = watcher.watch(&ws_root, RecursiveMode::NonRecursive);
+            if let Ok(rd) = fs::read_dir(&ws_root) {
+                for entry in rd.flatten() {
+                    let os_name = entry.file_name();
+                    if os_name.as_encoded_bytes().starts_with(b".") {
+                        continue;
+                    }
+                    let Some(name) = os_name.to_str() else {
+                        continue;
+                    };
+                    if let Ok(ty) = entry.file_type()
+                        && !ty.is_symlink()
+                        && ty.is_dir()
+                        && self.layout().is_project_doc_dir(name)
+                    {
+                        let dir = entry.path();
+                        if !dir.starts_with(self.root()) {
+                            let _ = watcher.watch(&dir, RecursiveMode::Recursive);
+                        }
                     }
                 }
             }
+        }
+        for (_, abs) in extra_roots {
+            let _ = watcher.watch(&abs, RecursiveMode::Recursive);
         }
         Ok(DocumentWatch {
             _watcher: watcher,

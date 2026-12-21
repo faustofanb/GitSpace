@@ -4,11 +4,64 @@
 
 use crate::preview::git::syntax::{Lang, highlight_line};
 use gpui_kit::{
-    component::{ActiveTheme, h_flex, v_flex},
+    component::{ActiveTheme, clipboard::Clipboard, h_flex, tooltip::Tooltip, v_flex},
     prelude::FluentBuilder,
     *,
 };
-use std::{ops::Range, path::Path};
+use std::{ops::Range, path::Path, rc::Rc};
+
+/// Markdown 正文解析出的可点击链接目标。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::preview) enum MarkdownLink {
+    /// Obsidian 双链 `[[target#anchor|alias]]` 或 `![[target]]`。
+    Wiki {
+        target: String,
+        anchor: Option<String>,
+    },
+    /// 标准 Markdown 链接 `[label](href)`。
+    Href(String),
+}
+
+impl MarkdownLink {
+    /// 悬停提示文本。
+    fn hint(&self) -> String {
+        match self {
+            Self::Wiki {
+                target,
+                anchor: Some(sec),
+            } => format!("跳转 · {target}#{sec}"),
+            Self::Wiki {
+                target,
+                anchor: None,
+            } => format!("跳转 · {target}"),
+            Self::Href(url) => {
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    format!("在浏览器打开 · {url}")
+                } else {
+                    format!("跳转 · {url}")
+                }
+            }
+        }
+    }
+}
+
+/// 链接点击回调句柄。
+pub(in crate::preview) type LinkHandler = Rc<dyn Fn(MarkdownLink, &mut Window, &mut App)>;
+
+/// 单次渲染上下文（保存唯一 ID 计数与可选链接点击回调）。
+struct RenderCtx<'a> {
+    id_prefix: &'a str,
+    next_id: usize,
+    on_link: Option<&'a LinkHandler>,
+}
+
+impl<'a> RenderCtx<'a> {
+    fn next_elem_id(&mut self, tag: &str) -> SharedString {
+        let idx = self.next_id;
+        self.next_id += 1;
+        SharedString::from(format!("{}-{tag}-{idx}", self.id_prefix))
+    }
+}
 
 /// 表格列对齐方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,7 +242,7 @@ fn try_parse_table(lines: &[&str], start: usize) -> Option<(MarkdownTable, usize
 
 /// 估算可见显示宽度（CJK 宽字符计 1.8，ASCII 计 1.0）。
 fn visual_width(text: &str) -> f32 {
-    let (plain, _) = parse_inline_spans(text);
+    let (plain, _, _) = parse_inline_spans(text);
     plain
         .chars()
         .map(|c| if c.is_ascii() { 1.0 } else { 1.8 })
@@ -245,10 +298,18 @@ fn find_closing(src: &str, from: usize, needle: &str) -> Option<usize> {
     None
 }
 
-/// 将 Markdown 行内文本解析为纯显示文本与严格 UTF-8 边界、不重叠的样式区间列表。
-fn parse_inline_spans(input: &str) -> (String, Vec<(Range<usize>, InlineKind)>) {
+/// 行内解析结果：纯显示文本、样式区间与可点击链接区间。
+type ParsedInline = (
+    String,
+    Vec<(Range<usize>, InlineKind)>,
+    Vec<(Range<usize>, MarkdownLink)>,
+);
+
+/// 将 Markdown 行内文本解析为纯显示文本、样式区间与可点击链接区间（严格 UTF-8 边界、不重叠）。
+fn parse_inline_spans(input: &str) -> ParsedInline {
     let mut plain = String::with_capacity(input.len());
     let mut spans = Vec::new();
+    let mut links = Vec::new();
     let mut pos = 0usize;
     let len = input.len();
     while pos < len {
@@ -280,22 +341,51 @@ fn parse_inline_spans(input: &str) -> (String, Vec<(Range<usize>, InlineKind)>) 
                 continue;
             }
         }
-        // Obsidian 双链 `[[target#sec|alias]]` 或 `[[target]]`
-        if rest.starts_with("[[")
-            && let Some(rel) = rest[2..].find("]]")
+        // Obsidian 双链 `[[target#sec|alias]]` 或嵌入 `![[target]]`
+        let wiki_prefix_len = if rest.starts_with("![[") {
+            Some(3usize)
+        } else if rest.starts_with("[[") {
+            Some(2usize)
+        } else {
+            None
+        };
+        if let Some(pfx) = wiki_prefix_len
+            && let Some(rel) = rest[pfx..].find("]]")
         {
-            let inner = &rest[2..2 + rel];
-            let label = inner
+            let inner = &rest[pfx..pfx + rel];
+            let (dest_part, alias_part) = inner
                 .split_once('|')
-                .map(|(_, alias)| alias.trim())
+                .map(|(d, a)| (d.trim(), Some(a.trim())))
+                .unwrap_or((inner.trim(), None));
+            let (target_raw, anchor) = dest_part
+                .split_once('#')
+                .map(|(t, a)| {
+                    (
+                        t.trim(),
+                        (!a.trim().is_empty()).then(|| a.trim().to_owned()),
+                    )
+                })
+                .unwrap_or((dest_part, None));
+            let label = alias_part
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| inner.split('#').next().unwrap_or(inner).trim());
-            if !label.is_empty() {
+                .unwrap_or(if !target_raw.is_empty() {
+                    target_raw
+                } else {
+                    anchor.as_deref().unwrap_or("")
+                });
+            if !label.is_empty() && !target_raw.is_empty() {
                 let out_start = plain.len();
                 plain.push_str(label);
                 let out_end = plain.len();
                 spans.push((out_start..out_end, InlineKind::Link));
-                pos += 2 + rel + 2;
+                links.push((
+                    out_start..out_end,
+                    MarkdownLink::Wiki {
+                        target: target_raw.to_owned(),
+                        anchor,
+                    },
+                ));
+                pos += pfx + rel + 2;
                 continue;
             }
         }
@@ -306,11 +396,15 @@ fn parse_inline_spans(input: &str) -> (String, Vec<(Range<usize>, InlineKind)>) 
             && let Some(close_paren) = find_closing(input, close_bracket + 2, ")")
         {
             let label = &input[pos + 1..close_bracket];
+            let url = input[close_bracket + 2..close_paren].trim();
             let out_start = plain.len();
             plain.push_str(label);
             let out_end = plain.len();
             if out_end > out_start {
                 spans.push((out_start..out_end, InlineKind::Link));
+                if !url.is_empty() {
+                    links.push((out_start..out_end, MarkdownLink::Href(url.to_owned())));
+                }
             }
             pos = close_paren + 1;
             continue;
@@ -378,12 +472,12 @@ fn parse_inline_spans(input: &str) -> (String, Vec<(Range<usize>, InlineKind)>) 
             break;
         }
     }
-    (plain, spans)
+    (plain, spans, links)
 }
 
-/// 将行内解析结果渲染为带样式区间的 GPUI `StyledText`。
-fn render_inline(text: &str, cx: &App) -> AnyElement {
-    let (plain, spans) = parse_inline_spans(text);
+/// 将行内解析结果渲染为 GPUI `StyledText` 或带点击/悬停提示的 `InteractiveText`。
+fn render_inline(text: &str, rctx: &mut RenderCtx<'_>, cx: &App) -> AnyElement {
+    let (plain, spans, links) = parse_inline_spans(text);
     if spans.is_empty() {
         return plain.into_any_element();
     }
@@ -420,7 +514,7 @@ fn render_inline(text: &str, cx: &App) -> AnyElement {
                 color: Some(t.link),
                 underline: Some(UnderlineStyle {
                     thickness: px(1.),
-                    color: Some(t.link.opacity(0.6)),
+                    color: Some(t.link.opacity(0.65)),
                     wavy: false,
                 }),
                 ..Default::default()
@@ -428,9 +522,33 @@ fn render_inline(text: &str, cx: &App) -> AnyElement {
         };
         (range, style)
     });
-    StyledText::new(plain)
-        .with_highlights(runs)
-        .into_any_element()
+    let styled = StyledText::new(plain).with_highlights(runs);
+    if let Some(handler) = rctx.on_link
+        && !links.is_empty()
+    {
+        let elem_id = rctx.next_elem_id("md-link");
+        let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+        let targets: Vec<MarkdownLink> = links.iter().map(|(_, l)| l.clone()).collect();
+        let click_targets = targets.clone();
+        let tip_ranges = ranges.clone();
+        let tip_targets = targets;
+        let handler = Rc::clone(handler);
+        return InteractiveText::new(elem_id, styled)
+            .on_click(ranges, move |idx, window, cx| {
+                if let Some(link) = click_targets.get(idx) {
+                    handler(link.clone(), window, cx);
+                }
+            })
+            .tooltip(move |char_idx, window, cx| {
+                let hit = tip_ranges
+                    .iter()
+                    .position(|r| r.contains(&char_idx))
+                    .and_then(|i| tip_targets.get(i))?;
+                Some(Tooltip::new(hit.hint()).build(window, cx))
+            })
+            .into_any_element();
+    }
+    styled.into_any_element()
 }
 
 /// 将单个表格单元格按列宽权重、对齐方式与行内样式渲染。
@@ -440,6 +558,7 @@ fn table_cell(
     align: Alignment,
     header: bool,
     last_col: bool,
+    rctx: &mut RenderCtx<'_>,
     cx: &App,
 ) -> Div {
     let base = div()
@@ -451,7 +570,8 @@ fn table_cell(
         .line_height(px(19.))
         .whitespace_normal()
         .when(!last_col, |el| {
-            el.border_r_1().border_color(cx.theme().border.opacity(0.65))
+            el.border_r_1()
+                .border_color(cx.theme().border.opacity(0.65))
         })
         .when(header, |el| {
             el.font_weight(FontWeight::SEMIBOLD)
@@ -462,11 +582,16 @@ fn table_cell(
         Alignment::Center => base.text_center(),
         Alignment::Right => base.text_right(),
     };
-    aligned.child(render_inline(cell, cx))
+    aligned.child(render_inline(cell, rctx, cx))
 }
 
 /// 渲染完整 GFM 管道表格；列数 `>= 5` 时启用平滑横向滚动以免过度挤压。
-fn render_table(table_idx: usize, table: &MarkdownTable, cx: &App) -> AnyElement {
+fn render_table(
+    table_idx: usize,
+    table: &MarkdownTable,
+    rctx: &mut RenderCtx<'_>,
+    cx: &App,
+) -> AnyElement {
     let weights = compute_column_weights(table);
     let cols = table.headers.len();
     let mut head_row = h_flex()
@@ -478,7 +603,15 @@ fn render_table(table_idx: usize, table: &MarkdownTable, cx: &App) -> AnyElement
     for (c, head) in table.headers.iter().enumerate() {
         let weight = weights.get(c).copied().unwrap_or(1.0 / cols.max(1) as f32);
         let align = table.alignments.get(c).copied().unwrap_or(Alignment::Left);
-        head_row = head_row.child(table_cell(head, weight, align, true, c + 1 == cols, cx));
+        head_row = head_row.child(table_cell(
+            head,
+            weight,
+            align,
+            true,
+            c + 1 == cols,
+            rctx,
+            cx,
+        ));
     }
     let mut body = v_flex().w_full().child(head_row);
     for (r_idx, row) in table.rows.iter().enumerate() {
@@ -488,12 +621,21 @@ fn render_table(table_idx: usize, table: &MarkdownTable, cx: &App) -> AnyElement
             .items_stretch()
             .when(r_idx % 2 == 1, |el| el.bg(cx.theme().muted.opacity(0.22)))
             .when(!last_row, |el| {
-                el.border_b_1().border_color(cx.theme().border.opacity(0.65))
+                el.border_b_1()
+                    .border_color(cx.theme().border.opacity(0.65))
             });
         for (c, cell) in row.iter().enumerate() {
             let weight = weights.get(c).copied().unwrap_or(1.0 / cols.max(1) as f32);
             let align = table.alignments.get(c).copied().unwrap_or(Alignment::Left);
-            tr = tr.child(table_cell(cell, weight, align, false, c + 1 == cols, cx));
+            tr = tr.child(table_cell(
+                cell,
+                weight,
+                align,
+                false,
+                c + 1 == cols,
+                rctx,
+                cx,
+            ));
         }
         body = body.child(tr);
     }
@@ -507,7 +649,7 @@ fn render_table(table_idx: usize, table: &MarkdownTable, cx: &App) -> AnyElement
         .child(body);
     if cols >= 5 {
         div()
-            .id(("md-table-scroll", table_idx))
+            .id(rctx.next_elem_id(&format!("md-tbl-{table_idx}")))
             .w_full()
             .overflow_x_scroll()
             .child(box_el.min_w(px(680.)))
@@ -558,26 +700,42 @@ enum CalloutTone {
     Danger,
 }
 
-/// 渲染围栏代码块（附可选语言标签与词法高亮）。
-fn flush_code(lang_tag: &str, lang: Lang, buf: &mut Vec<String>, dark: bool, cx: &App) -> Div {
-    let mut blk = v_flex()
+/// 渲染围栏代码块（附语言标签、复制按钮与词法高亮）。
+fn flush_code(
+    lang_tag: &str,
+    lang: Lang,
+    buf: &mut Vec<String>,
+    dark: bool,
+    rctx: &mut RenderCtx<'_>,
+    cx: &App,
+) -> Div {
+    let raw_code = SharedString::from(buf.join("\n"));
+    let copy_id = rctx.next_elem_id("md-code-copy");
+    let blk = v_flex()
         .w_full()
         .p_2p5()
         .gap_1()
         .rounded(px(6.))
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().muted.opacity(0.45));
-    if !lang_tag.is_empty() {
-        blk = blk.child(
-            h_flex().w_full().justify_end().child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(lang_tag.to_owned()),
-            ),
+        .bg(cx.theme().muted.opacity(0.45))
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if lang_tag.is_empty() {
+                            "text".to_owned()
+                        } else {
+                            lang_tag.to_owned()
+                        }),
+                )
+                .child(Clipboard::new(copy_id).value(raw_code).tooltip("复制代码")),
         );
-    }
     let mut code_lines = v_flex()
         .w_full()
         .font_family(cx.theme().mono_font_family.clone())
@@ -598,11 +756,36 @@ fn flush_code(lang_tag: &str, lang: Lang, buf: &mut Vec<String>, dark: bool, cx:
     blk.child(code_lines)
 }
 
-/// 轻量原生 Markdown 块级渲染：标题、表格、Callout、引用、列表、分隔线与语法高亮代码块。
+/// 静态只读 Markdown 块级渲染（用于编辑分屏实时预览）。
 pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
+    render_markdown_inner("md-preview", text, None, cx)
+}
+
+/// 支持正文双链、相对链接与外部 URL 点击跳转的 Markdown 块级渲染。
+pub(in crate::preview) fn render_markdown_interactive(
+    id_prefix: &str,
+    text: &str,
+    on_link: LinkHandler,
+    cx: &App,
+) -> Div {
+    render_markdown_inner(id_prefix, text, Some(&on_link), cx)
+}
+
+/// 轻量原生 Markdown 块级渲染：标题、表格、Callout、引用、列表、分隔线与语法高亮代码块。
+fn render_markdown_inner(
+    id_prefix: &str,
+    text: &str,
+    on_link: Option<&LinkHandler>,
+    cx: &App,
+) -> Div {
     let dark = cx.theme().is_dark();
     let lines: Vec<&str> = text.lines().collect();
     let mut out = v_flex().w_full().gap_1p5();
+    let mut rctx = RenderCtx {
+        id_prefix,
+        next_id: 0,
+        on_link,
+    };
     let mut i = 0usize;
     let mut table_idx = 0usize;
     while i < lines.len() {
@@ -633,13 +816,13 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
                 buf.push(lines[i].to_owned());
                 i += 1;
             }
-            out = out.child(flush_code(tag, lang, &mut buf, dark, cx));
+            out = out.child(flush_code(tag, lang, &mut buf, dark, &mut rctx, cx));
             continue;
         }
 
         // GFM 管道表格
         if let Some((table, next_i)) = try_parse_table(&lines, i) {
-            out = out.child(render_table(table_idx, &table, cx));
+            out = out.child(render_table(table_idx, &table, &mut rctx, cx));
             table_idx += 1;
             i = next_i;
             continue;
@@ -678,7 +861,7 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
                     })
                     .text_size(px(sz))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(render_inline(content, cx)),
+                    .child(render_inline(content, &mut rctx, cx)),
             );
             i += 1;
             continue;
@@ -734,7 +917,7 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
                             .text_sm()
                             .line_height(px(21.))
                             .whitespace_normal()
-                            .child(render_inline(ql, cx)),
+                            .child(render_inline(ql, &mut rctx, cx)),
                     );
                 }
                 out = out.child(callout);
@@ -755,7 +938,7 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
                             .line_height(px(21.))
                             .text_color(cx.theme().muted_foreground)
                             .whitespace_normal()
-                            .child(render_inline(ql, cx)),
+                            .child(render_inline(ql, &mut rctx, cx)),
                     );
                 }
                 out = out.child(quote);
@@ -783,7 +966,7 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
                                 .flex_1()
                                 .min_w_0()
                                 .whitespace_normal()
-                                .child(render_inline(task, cx)),
+                                .child(render_inline(task, &mut rctx, cx)),
                         ),
                 );
             } else if let Some(task) = item
@@ -804,7 +987,7 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
                                 .min_w_0()
                                 .text_color(cx.theme().muted_foreground)
                                 .whitespace_normal()
-                                .child(render_inline(task, cx)),
+                                .child(render_inline(task, &mut rctx, cx)),
                         ),
                 );
             } else {
@@ -821,7 +1004,7 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
                                 .flex_1()
                                 .min_w_0()
                                 .whitespace_normal()
-                                .child(render_inline(item, cx)),
+                                .child(render_inline(item, &mut rctx, cx)),
                         ),
                 );
             }
@@ -850,7 +1033,7 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
                             .flex_1()
                             .min_w_0()
                             .whitespace_normal()
-                            .child(render_inline(item, cx)),
+                            .child(render_inline(item, &mut rctx, cx)),
                     ),
             );
             i += 1;
@@ -863,7 +1046,7 @@ pub(in crate::preview) fn render_markdown_preview(text: &str, cx: &App) -> Div {
                 .text_sm()
                 .line_height(px(22.))
                 .whitespace_normal()
-                .child(render_inline(line, cx)),
+                .child(render_inline(line, &mut rctx, cx)),
         );
         i += 1;
     }
@@ -912,15 +1095,12 @@ mod tests {
         assert!(try_parse_table(&mismatched, 0).is_none());
     }
 
-    /// 行内样式解析应生成严格有效 UTF-8 边界且不重叠的区间。
+    /// 行内样式解析应生成严格有效 UTF-8 边界且不重叠的区间，并准确提取双链与标准链接目标。
     #[::core::prelude::v1::test]
     fn parses_inline_styles_and_wiki_links() {
-        let input = "使用 `gitspace-domain`、**粗体**、*斜体*、~~废弃~~、[[docs/02-架构与交互设计|架构]]、[入口](README.md)";
-        let (plain, spans) = parse_inline_spans(input);
-        assert_eq!(
-            plain,
-            "使用 gitspace-domain、粗体、斜体、废弃、架构、入口"
-        );
+        let input = "使用 `gitspace-domain`、**粗体**、*斜体*、~~废弃~~、[[docs/02-架构与交互设计#节|架构]]、[入口](README.md)";
+        let (plain, spans, links) = parse_inline_spans(input);
+        assert_eq!(plain, "使用 gitspace-domain、粗体、斜体、废弃、架构、入口");
         let mut last_end = 0usize;
         for (range, kind) in spans {
             assert!(range.start >= last_end);
@@ -937,5 +1117,14 @@ mod tests {
                     | InlineKind::Link
             ));
         }
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            links[0].1,
+            MarkdownLink::Wiki {
+                target: "docs/02-架构与交互设计".into(),
+                anchor: Some("节".into()),
+            }
+        );
+        assert_eq!(links[1].1, MarkdownLink::Href("README.md".into()));
     }
 }

@@ -13,7 +13,10 @@ use gitspace_application::{
         prepare_work, project_policy,
     },
 };
-use gitspace_domain::{CheckoutIdentity, documents::{Kind, Workflow}};
+use gitspace_domain::{
+    CheckoutIdentity,
+    documents::{Kind, Workflow},
+};
 use gitspace_workspace::{LocalVault, Shelf, VaultPlan, VaultStatus};
 use gpui_kit::component::{
     input::{InputEvent, InputState, TextareaState},
@@ -587,6 +590,11 @@ impl Board {
         &self.data.vault
     }
 
+    /// 只读访问当前快照的文档库（用于链接解析与会话目录文档查询）。
+    pub(super) fn library(&self) -> &gitspace_application::documents::Library {
+        &self.data.shelf.library
+    }
+
     /// 当前列表高亮焦点（统一映射文档/草稿与工作树聚合需求）。
     fn active_focus(&self) -> Option<ItemFocus> {
         if let Some(id) = &self.selected_worktree {
@@ -815,9 +823,10 @@ impl Board {
     fn locate(&self) {
         let cur = self.active_focus();
         if let Some(pos) = self.tree_rows.iter().position(|row| match row {
-            WorkTreeRow::Item { entry_idx, .. } => {
-                self.entries.get(*entry_idx).is_some_and(|r| Some(&r.focus) == cur.as_ref())
-            }
+            WorkTreeRow::Item { entry_idx, .. } => self
+                .entries
+                .get(*entry_idx)
+                .is_some_and(|r| Some(&r.focus) == cur.as_ref()),
             WorkTreeRow::Dir { .. } => false,
         }) {
             self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
@@ -914,12 +923,7 @@ impl WorkspacePreview {
     }
 
     /// 在需求文档库已加载的前提下执行跨视图定位与子页跳转。
-    fn apply_work_jump(
-        &mut self,
-        jump: WorkJump,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_work_jump(&mut self, jump: WorkJump, window: &mut Window, cx: &mut Context<Self>) {
         let Some(req_id) = jump.req_id else {
             self.focus_if_active(window, cx);
             return;
@@ -1248,7 +1252,11 @@ impl WorkspacePreview {
         }
         let Some(b) = &self.board else { return };
         let cur = b.active_focus();
-        let Some(pos) = b.entries.iter().position(|r| Some(&r.focus) == cur.as_ref()) else {
+        let Some(pos) = b
+            .entries
+            .iter()
+            .position(|r| Some(&r.focus) == cur.as_ref())
+        else {
             return;
         };
         let next = match key {

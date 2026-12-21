@@ -375,7 +375,12 @@ impl LocalRegistry {
     }
 
     /// 读取指定工作区配置文件原文（缺失时返回默认模板）。
-    fn read_optional_config(&self, key: WorkspaceKey, path: PathBuf, fallback: &str) -> io::Result<String> {
+    fn read_optional_config(
+        &self,
+        key: WorkspaceKey,
+        path: PathBuf,
+        fallback: &str,
+    ) -> io::Result<String> {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
@@ -407,8 +412,12 @@ impl LocalRegistry {
         let config: DiscoveryConfig = if trimmed.is_empty() {
             DiscoveryConfig::default()
         } else {
-            serde_json::from_str(trimmed)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("发现配置格式错误 · {e}")))?
+            serde_json::from_str(trimmed).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("发现配置格式错误 · {e}"),
+                )
+            })?
         };
         config.validate().map_err(io::Error::other)?;
         write_json(&self.settings_path(key), &config, true)
@@ -427,10 +436,17 @@ impl LocalRegistry {
         }
         let dir = self.folder(key);
         require_directory(&dir)?;
-        let value: serde_json::Value = serde_json::from_str(raw.trim())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("策略草稿格式错误 · {e}")))?;
+        let value: serde_json::Value = serde_json::from_str(raw.trim()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("策略草稿格式错误 · {e}"),
+            )
+        })?;
         if !value.is_object() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "策略草稿必须是 JSON 对象"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "策略草稿必须是 JSON 对象",
+            ));
         }
         write_json(&self.policy_path(key), &value, true)
     }
@@ -441,19 +457,9 @@ impl LocalRegistry {
         self.read_optional_config(key, self.document_settings(key), fallback)
     }
 
-    /// 校验并原子保存本区文档库设置（`documents.json`）。
+    /// 校验并原子保存本区文档库设置（`documents.json`），若已绑定 `vault.json` 则同步更新其 `layout` 并失效旧索引。
     pub fn save_documents_settings_text(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
-        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
-            return Err(io::Error::other("超出授权工作区"));
-        }
-        let dir = self.folder(key);
-        require_directory(&dir)?;
-        let settings: documents::Settings = serde_json::from_str(raw.trim())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("文档设置格式错误 · {e}")))?;
-        if settings.schema_version != 1 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "不支持的文档设置结构"));
-        }
-        write_json(&self.document_settings(key), &settings, true)
+        self.apply_documents_settings(key, raw)
     }
 
     /// 供桌面端设置表单使用的发现配置解析与校验。
@@ -1120,18 +1126,25 @@ mod tests {
         assert_eq!(db_a.read(&a.workspace)?, a);
         assert!(db_a.read(&b.workspace).is_err());
         assert!(db_a.publish(&catalog, &catalog, None).is_err());
-        assert!(db_a.save_window_tabs(&WindowTabs {
-            schema_version: 1,
-            tabs: vec![a.workspace.key],
-            active: Some(a.workspace.key),
-        }).is_err());
+        assert!(
+            db_a.save_window_tabs(&WindowTabs {
+                schema_version: 1,
+                tabs: vec![a.workspace.key],
+                active: Some(a.workspace.key),
+            })
+            .is_err()
+        );
 
         // 重登记甲至新版本后，旧受限句柄必须失效。
         let mut a_v2 = a.clone();
         a_v2.workspace.version = Uuid::new_v4();
         let before = catalog.clone();
         catalog.active = Some(a.workspace.key);
-        if let Some(entry) = catalog.workspaces.iter_mut().find(|w| w.key == a.workspace.key) {
+        if let Some(entry) = catalog
+            .workspaces
+            .iter_mut()
+            .find(|w| w.key == a.workspace.key)
+        {
             *entry = a_v2.workspace.clone();
         }
         db.publish(&before, &catalog, Some(&a_v2))?;
@@ -1172,8 +1185,15 @@ mod tests {
         };
         db.save_ui_state(a.workspace.key, &ui_a)?;
         assert_eq!(db.load_ui_state(a.workspace.key)?, ui_a);
-        assert_eq!(db.load_ui_state(b.workspace.key)?, WorkspaceUiState::default());
-        assert!(db.scoped(a.workspace.clone()).save_ui_state(b.workspace.key, &ui_a).is_err());
+        assert_eq!(
+            db.load_ui_state(b.workspace.key)?,
+            WorkspaceUiState::default()
+        );
+        assert!(
+            db.scoped(a.workspace.clone())
+                .save_ui_state(b.workspace.key, &ui_a)
+                .is_err()
+        );
         Ok(())
     }
 

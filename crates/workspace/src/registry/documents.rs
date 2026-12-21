@@ -17,7 +17,10 @@ use gitspace_application::{
 };
 use gitspace_domain::{
     DirectoryIdentity, WorkspaceKey,
-    documents::{Document, Kind, Layout, PROJECT_PREFIX, is_project_path, strip_project_prefix},
+    documents::{
+        Document, ExtraDocDir, Kind, Layout, PROJECT_PREFIX, is_extra_path, is_project_path,
+        is_sensitive_doc_name, parse_extra_path, strip_project_prefix,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -34,9 +37,11 @@ pub use watch::DocumentWatch;
 /// 单文件输入上限。超出时保留原文和上次可用索引。
 const LIMIT: u64 = 4 * 1024 * 1024;
 
-/// 项目/架构文档自动识别上限与跳过目录，防止误扫超大构建产物。
+/// 项目/架构文档与额外目录自动识别上限与跳过目录，防止误扫超大构建产物。
 const MAX_PROJECT_DOCS: usize = 512;
 const MAX_PROJECT_DEPTH: usize = 10;
+const MAX_EXTRA_DOCS: usize = 2048;
+const MAX_EXTRA_DEPTH: usize = 12;
 const PROJECT_SKIP_DIRS: &[&str] = &[
     "target",
     "node_modules",
@@ -180,6 +185,150 @@ impl LocalRegistry {
             return Err(io::Error::other("工作区、挂载卷或登记版本变化，请重新载入"));
         }
         require_directory(&self.folder(entry.key))
+    }
+
+    /// 校验并保存 `document-settings.json`；若本区已存在 `vault.json`，同步更新其 `layout` 并清理旧索引以便立即生效。
+    pub(super) fn apply_documents_settings(&self, key: WorkspaceKey, raw: &str) -> io::Result<()> {
+        let _guard = self.lock_registry()?;
+        self.check_scope(key)?;
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        let settings: Settings = serde_json::from_str(raw.trim()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("文档设置格式错误 · {e}"),
+            )
+        })?;
+        if settings.schema_version != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "不支持的文档设置结构",
+            ));
+        }
+        settings
+            .layout
+            .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let catalog = self.load()?;
+        let entry = catalog.find(key)?;
+        self.check_extra_dirs_scope(entry, &settings.layout.extra_dirs)?;
+        let settings_path = self.document_settings(key);
+        write_json(&settings_path, &settings, settings_path.exists())?;
+        let vault_path = dir.join("vault.json");
+        if vault_path.exists() {
+            let mut binding: Binding = read_json(&vault_path)?;
+            if binding.workspace == key && binding.schema_version == 1 {
+                binding.layout = settings.layout;
+                write_json(&vault_path, &binding, true)?;
+                let idx = dir.join("documents-index.sqlite3");
+                match fs::remove_file(&idx) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 原子修改本区文档库布局（供界面一键隐藏/恢复目录、一键加入目录复用），同步持久化至设置与绑定。
+    pub fn mutate_document_layout(
+        &self,
+        key: WorkspaceKey,
+        mutate: impl FnOnce(&mut Layout) -> Result<(), String>,
+    ) -> io::Result<Layout> {
+        let _guard = self.lock_registry()?;
+        self.check_scope(key)?;
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        let catalog = self.load()?;
+        let entry = catalog.find(key)?;
+        let (mut settings, _) = Settings::read(&self.document_settings(key))?;
+        let vault_path = dir.join("vault.json");
+        let existing_binding = if vault_path.exists() {
+            let b: Binding = read_json(&vault_path)?;
+            if b.workspace == key && b.schema_version == 1 {
+                settings.layout = b.layout.clone();
+                if settings.root.is_none() {
+                    settings.root = Some(b.location.path.clone());
+                }
+                Some(b)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        mutate(&mut settings.layout).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        settings
+            .layout
+            .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.check_extra_dirs_scope(entry, &settings.layout.extra_dirs)?;
+        let settings_path = self.document_settings(key);
+        write_json(&settings_path, &settings, settings_path.exists())?;
+        if let Some(mut binding) = existing_binding {
+            binding.layout = settings.layout.clone();
+            write_json(&vault_path, &binding, true)?;
+            let idx = dir.join("documents-index.sqlite3");
+            match fs::remove_file(&idx) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(settings.layout)
+    }
+
+    /// 校验额外加入目录不越界进入应用登记目录或其他工作区目录。
+    fn check_extra_dirs_scope(
+        &self,
+        entry: &WorkspaceRef,
+        extra_dirs: &[ExtraDocDir],
+    ) -> io::Result<()> {
+        if extra_dirs.is_empty() {
+            return Ok(());
+        }
+        let others = self.load()?.workspaces;
+        for extra in extra_dirs {
+            let raw = PathBuf::from(extra.path.trim());
+            let candidate = if raw.is_absolute() {
+                raw
+            } else {
+                entry.root.path.join(raw)
+            };
+            if candidate
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("额外目录不得包含 .. ：{}", extra.path),
+                ));
+            }
+            let check_path = candidate.canonicalize().unwrap_or(candidate);
+            if check_path.starts_with(self.directory()) || self.directory().starts_with(&check_path)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("额外目录不得指向或包含登记数据目录：{}", extra.label),
+                ));
+            }
+            for other in &others {
+                if other.key == entry.key {
+                    continue;
+                }
+                if check_path.starts_with(&other.root.path)
+                    || other.root.path.starts_with(&check_path)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("额外目录不得与其他工作区重叠：{}", extra.label),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 只对照注册表中的目录预留信息，绝不遍历其他工作区的文档或挂载卷。
@@ -332,7 +481,8 @@ impl LocalRegistry {
         {
             let mut layout = settings.layout.clone();
             if let Ok(_guard) = self.lock_registry()
-                && let Ok(vault) = self.bind_existing_vault_locked(entry, custom.clone(), &mut layout)
+                && let Ok(vault) =
+                    self.bind_existing_vault_locked(entry, custom.clone(), &mut layout)
             {
                 return Ok(VaultStatus::Ready(vault));
             }
@@ -535,13 +685,61 @@ impl LocalVault {
         &self.entry.root.path
     }
 
-    /// 返回文档在磁盘上的真实路径（兼容文档库文档与 `@project/` 只读项目文档）。
+    /// 返回文档在磁盘上的真实路径（兼容文档库文档、`@project/` 与 `@extra/<id>/`）。
     pub fn disk_path(&self, page: &Page) -> PathBuf {
         if let Some(rel) = strip_project_prefix(&page.path) {
             self.entry.root.path.join(rel)
+        } else if let Some((extra_id, rel)) = parse_extra_path(&page.path)
+            && let Ok((base, _)) = self.resolve_extra_dir(extra_id)
+        {
+            base.join(rel)
         } else {
             self.root().join(&page.path)
         }
+    }
+
+    /// 解析并核验额外加入目录的真实磁盘路径（拒绝软链、登记目录与跨工作区越界）。
+    pub fn resolve_extra_dir(&self, id: &str) -> io::Result<(PathBuf, &ExtraDocDir)> {
+        let cfg = self
+            .layout()
+            .extra_dir(id)
+            .ok_or_else(|| io::Error::other(format!("未配置额外目录：{id}")))?;
+        let raw = PathBuf::from(cfg.path.trim());
+        let candidate = if raw.is_absolute() {
+            raw
+        } else {
+            self.entry.root.path.join(raw)
+        };
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(io::Error::other("额外目录路径包含越界组件"));
+        }
+        require_directory(&candidate)?;
+        let canon = candidate.canonicalize()?;
+        if canon != candidate {
+            return Err(io::Error::other("额外目录含符号链接，已拒绝访问"));
+        }
+        if canon.starts_with(self.registry.directory())
+            || self.registry.directory().starts_with(&canon)
+        {
+            return Err(io::Error::other("额外目录不能与登记数据目录重叠"));
+        }
+        if canon.starts_with(self.root()) || self.root().starts_with(&canon) {
+            return Err(io::Error::other("额外目录不能与文档库目录相同或嵌套"));
+        }
+        if let Ok(cat) = self.registry.load() {
+            for other in cat.workspaces {
+                if other.key == self.entry.key {
+                    continue;
+                }
+                if canon.starts_with(&other.root.path) || other.root.path.starts_with(&canon) {
+                    return Err(io::Error::other("额外目录不能与其他客户工作区重叠"));
+                }
+            }
+        }
+        Ok((canon, cfg))
     }
 
     /// 本地投影所在的独立命名空间。
@@ -593,9 +791,41 @@ impl LocalVault {
             }
             let full = ws_root.join(repo_rel);
             if full.starts_with(self.root()) {
-                return Err(io::Error::other("文档库目录内的文件不应作为项目文档重复读取"));
+                return Err(io::Error::other(
+                    "文档库目录内的文件不应作为项目文档重复读取",
+                ));
             }
             return Ok(full);
+        }
+        if let Some((extra_id, extra_rel)) = parse_extra_path(relative) {
+            let (extra_root, cfg) = self.resolve_extra_dir(extra_id)?;
+            if create && !cfg.writable {
+                return Err(io::Error::other("该额外目录为只读挂载，禁止写入"));
+            }
+            if self.layout().kind(relative).is_none() || is_sensitive_doc_name(relative) {
+                return Err(io::Error::other("额外目录文件路径不合法或为敏感文件"));
+            }
+            let parent = extra_rel
+                .parent()
+                .ok_or_else(|| io::Error::other("无父目录"))?;
+            let mut current = extra_root.clone();
+            for part in parent.components() {
+                let Component::Normal(name) = part else {
+                    return Err(io::Error::other("额外目录路径越界"));
+                };
+                current.push(name);
+                match require_directory(&current) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && create && cfg.writable => {
+                        private_directory(&current)?
+                    }
+                    result => result?,
+                }
+            }
+            let canonical = current.canonicalize()?;
+            if canonical != current || !canonical.starts_with(&extra_root) {
+                return Err(io::Error::other("额外目录父目录已改变或越界"));
+            }
+            return Ok(extra_root.join(extra_rel));
         }
         if self.layout().kind(relative).is_none() {
             return Err(io::Error::other("路径不属于文档布局"));
@@ -623,7 +853,11 @@ impl LocalVault {
     }
 
     /// 安全校验文件路径与硬链接边界，并按需跳过超大/二进制文件（供大库按需索引复用）。
-    fn raw_checked(&self, path: &Path, skip_large_or_binary: bool) -> io::Result<(RawRead, FileStamp)> {
+    fn raw_checked(
+        &self,
+        path: &Path,
+        skip_large_or_binary: bool,
+    ) -> io::Result<(RawRead, FileStamp)> {
         let file = self.location(path, false)?;
         let meta = file.symlink_metadata()?;
         #[cfg(unix)]
@@ -692,6 +926,9 @@ impl LocalVault {
     /// 自动发现工作区根及已登记仓库下的顶层 Markdown 与通用项目/架构文档目录（严格只读与有界）。
     fn project_paths(&self) -> BTreeSet<PathBuf> {
         let mut paths = BTreeSet::new();
+        if !self.layout().show_project_docs {
+            return paths;
+        }
         let ws_root = &self.entry.root.path;
         let vault_root = self.root();
         if require_directory(ws_root).is_err()
@@ -714,7 +951,9 @@ impl LocalVault {
         }
         let skip_dir = |name: &str, full: &Path| {
             name.starts_with('.')
-                || PROJECT_SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(name))
+                || PROJECT_SKIP_DIRS
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(name))
                 || full.starts_with(vault_root)
         };
         let mut stack: Vec<(PathBuf, usize)> = Vec::new();
@@ -766,6 +1005,7 @@ impl LocalVault {
                     }
                 } else if ty.is_dir()
                     && !skip_dir(name, &full)
+                    && !self.layout().is_excluded_path(&rel)
                     && self.layout().is_project_doc_dir(name)
                 {
                     stack.push((rel, 1));
@@ -809,7 +1049,10 @@ impl LocalVault {
                     continue;
                 }
                 if ty.is_dir() {
-                    if !skip_dir(name, &full) && depth < MAX_PROJECT_DEPTH {
+                    if !skip_dir(name, &full)
+                        && !self.layout().is_excluded_path(&rel)
+                        && depth < MAX_PROJECT_DEPTH
+                    {
                         stack.push((rel, depth + 1));
                     }
                 } else if ty.is_file() {
@@ -823,7 +1066,79 @@ impl LocalVault {
         paths
     }
 
-    /// 从文档库根目录遍历全部非隐藏 Markdown 文件，并合并工作区自动识别的项目文档。
+    /// 有界遍历所有 `visible` 的额外加入文档目录，跳过软链、隐藏项、排除目录与敏感文件。
+    fn extra_paths(&self) -> BTreeSet<PathBuf> {
+        let mut paths = BTreeSet::new();
+        for extra in &self.layout().extra_dirs {
+            if !extra.visible {
+                continue;
+            }
+            let Ok((extra_root, _)) = self.resolve_extra_dir(&extra.id) else {
+                continue;
+            };
+            let mut stack = vec![(PathBuf::new(), 0usize)];
+            while let Some((rel_dir, depth)) = stack.pop() {
+                if depth > MAX_EXTRA_DEPTH || paths.len() >= MAX_EXTRA_DOCS {
+                    break;
+                }
+                let full_dir = if rel_dir.as_os_str().is_empty() {
+                    extra_root.clone()
+                } else {
+                    extra_root.join(&rel_dir)
+                };
+                if require_directory(&full_dir).is_err()
+                    || full_dir.canonicalize().ok().as_deref() != Some(full_dir.as_path())
+                {
+                    continue;
+                }
+                let Ok(rd) = fs::read_dir(&full_dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    if paths.len() >= MAX_EXTRA_DOCS {
+                        return paths;
+                    }
+                    let os_name = entry.file_name();
+                    if os_name.as_encoded_bytes().starts_with(b".") {
+                        continue;
+                    }
+                    let Some(name) = os_name.to_str() else {
+                        continue;
+                    };
+                    let Ok(ty) = entry.file_type() else {
+                        continue;
+                    };
+                    if ty.is_symlink() {
+                        continue;
+                    }
+                    let rel = if rel_dir.as_os_str().is_empty() {
+                        PathBuf::from(name)
+                    } else {
+                        rel_dir.join(name)
+                    };
+                    if ty.is_dir() {
+                        let skip = PROJECT_SKIP_DIRS
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(name))
+                            || self.layout().is_excluded_path(&rel);
+                        if !skip && depth < MAX_EXTRA_DEPTH {
+                            stack.push((rel, depth + 1));
+                        }
+                    } else if ty.is_file() {
+                        let virt = PathBuf::from(gitspace_domain::documents::EXTRA_PREFIX)
+                            .join(&extra.id)
+                            .join(&rel);
+                        if !is_sensitive_doc_name(&virt) && self.layout().kind(&virt).is_some() {
+                            paths.insert(virt);
+                        }
+                    }
+                }
+            }
+        }
+        paths
+    }
+
+    /// 从文档库根目录遍历全部非隐藏 Markdown 与启用的脚本文档，并合并项目文档与额外目录。
     fn paths(&self) -> io::Result<BTreeSet<PathBuf>> {
         let mut dirs = vec![PathBuf::new()];
         let mut paths = BTreeSet::new();
@@ -836,7 +1151,9 @@ impl LocalVault {
             if require_directory(&dir).is_err()
                 || dir.canonicalize().ok().as_deref() != Some(dir.as_path())
             {
-                return Err(io::Error::other("文档库内目录已改变或存在符号链接，已停止索引"));
+                return Err(io::Error::other(
+                    "文档库内目录已改变或存在符号链接，已停止索引",
+                ));
             }
             let Ok(rd) = fs::read_dir(&dir) else {
                 continue;
@@ -853,7 +1170,7 @@ impl LocalVault {
                 } else {
                     relative.join(entry.file_name())
                 };
-                if is_project_path(&path) {
+                if is_project_path(&path) || is_extra_path(&path) {
                     continue;
                 }
                 let Ok(ty) = entry.file_type() else {
@@ -865,7 +1182,7 @@ impl LocalVault {
                 if ty.is_dir() {
                     let name = entry.file_name();
                     let excluded = name.to_str().is_some_and(|n| {
-                        self.layout().is_excluded_dir(n)
+                        self.layout().is_excluded_path(&path)
                             || PROJECT_SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(n))
                     });
                     if !excluded && path.components().count() <= 32 {
@@ -877,6 +1194,7 @@ impl LocalVault {
             }
         }
         paths.extend(self.project_paths());
+        paths.extend(self.extra_paths());
         Ok(paths)
     }
 
@@ -917,7 +1235,10 @@ impl LocalVault {
             if idx.is_multiple_of(64) && cancel.is_cancelled() {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
             }
-            let project = is_project_path(&path);
+            let project = is_project_path(&path)
+                || parse_extra_path(&path)
+                    .and_then(|(id, _)| self.layout().extra_dir(id))
+                    .is_some_and(|d| !d.writable);
             let located = self.location(&path, false);
             let meta = located.and_then(|f| f.symlink_metadata());
             let stamp = match meta {
@@ -940,7 +1261,10 @@ impl LocalVault {
                                 sources.remove(&path);
                                 stamps.remove(&path);
                             } else {
-                                sources.insert(path.clone(), Err("文档有额外硬链接，已停止读取".into()));
+                                sources.insert(
+                                    path.clone(),
+                                    Err("文档有额外硬链接，已停止读取".into()),
+                                );
                                 stamps.remove(&path);
                             }
                             continue;
@@ -1146,7 +1470,13 @@ impl LocalVault {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => require_directory(&history)?,
                 result => result?,
             }
-            let name = format!("{}-{}.md", old.document.key.id, Uuid::new_v4());
+            let ext = old
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| gitspace_domain::documents::valid_extension(s))
+                .unwrap_or("md");
+            let name = format!("{}-{}.{ext}", old.document.key.id, Uuid::new_v4());
             let mut backup = tempfile::NamedTempFile::new_in(&history)?;
             backup.write_all(old.raw.as_bytes())?;
             backup.as_file().sync_all()?;

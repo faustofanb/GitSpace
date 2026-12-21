@@ -112,7 +112,11 @@ fn resolves_project_wiki_links_and_blocks_writes() -> Result<(), String> {
         PathBuf::from("@project/web/README.md"),
         "# web\n".into(),
     )?);
-    let note = page(key, "NOTE", "[[02-架构与交互设计]] [[docs/02-架构与交互设计]] [[README]]")?;
+    let note = page(
+        key,
+        "NOTE",
+        "[[02-架构与交互设计]] [[docs/02-架构与交互设计]] [[README]]",
+    )?;
 
     let sources = Sources::from([
         (arch.path.clone(), Ok(arch.clone())),
@@ -188,8 +192,8 @@ fn updates_lightweight_requirement_state_and_guards_managed() -> Result<(), Stri
         saved: Mutex::new(None),
     };
 
-    let updated = set_requirement_state(&store, req.clone(), "done")
-        .map_err(|e| format!("{e:?}"))?;
+    let updated =
+        set_requirement_state(&store, req.clone(), "done").map_err(|e| format!("{e:?}"))?;
     assert_eq!(updated.document.state.as_deref(), Some("done"));
     assert!(matches!(
         set_requirement_state(&store, req.clone(), "invalid"),
@@ -197,7 +201,8 @@ fn updates_lightweight_requirement_state_and_guards_managed() -> Result<(), Stri
     ));
 
     // 缺少 state 属性的旧/通用 Markdown 需求文档也应支持无损补写状态
-    let raw_without_state = "---\ntitle: 旧格式需求示例\n---\n# 旧格式需求示例\n\n## 目标\n\n无 state 字段。\n";
+    let raw_without_state =
+        "---\ntitle: 旧格式需求示例\n---\n# 旧格式需求示例\n\n## 目标\n\n无 state 字段。\n";
     let no_state_req = Arc::new(Page::parse(
         key,
         &layout,
@@ -205,8 +210,8 @@ fn updates_lightweight_requirement_state_and_guards_managed() -> Result<(), Stri
         raw_without_state.into(),
     )?);
     assert!(!no_state_req.raw.contains("state:"));
-    let upserted = set_requirement_state(&store, no_state_req, "review")
-        .map_err(|e| format!("{e:?}"))?;
+    let upserted =
+        set_requirement_state(&store, no_state_req, "review").map_err(|e| format!("{e:?}"))?;
     assert_eq!(upserted.document.state.as_deref(), Some("review"));
     assert!(upserted.raw.contains("state:"));
 
@@ -231,6 +236,139 @@ fn updates_lightweight_requirement_state_and_guards_managed() -> Result<(), Stri
     });
     assert!(matches!(
         set_requirement_state(&store, Arc::new(managed), "done"),
+        Err(SaveError::Refused(_))
+    ));
+    Ok(())
+}
+
+/// 需求目录子文档排序、数字序号递增、相对/标题/别名/脚本链接解析及脚本写入用例。
+#[test]
+fn resolves_extended_links_and_orders_session_docs() -> Result<(), String> {
+    use std::sync::Mutex;
+
+    struct MemStore {
+        key: WorkspaceKey,
+        layout: Layout,
+        saved: Mutex<Option<PathBuf>>,
+    }
+    impl DocumentStore for MemStore {
+        fn workspace(&self) -> WorkspaceKey {
+            self.key
+        }
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn year(&self) -> i16 {
+            2026
+        }
+        fn publish_document(&self, plan: WritePlan) -> Result<(), SaveError> {
+            if let Ok(mut g) = self.saved.lock() {
+                *g = Some(plan.after.path.clone());
+            }
+            Ok(())
+        }
+    }
+
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let req_raw = format!(
+        "---\nschema_version: 1\nid: REQ-20261221-002\nworkspace: \"{}\"\ntitle: 知识库增强\nslug: 增强\nstate: active\nround: 1\nacceptance: pending\naliases: [kb-upgrade]\n---\n# 知识库增强\n\n见 [方案](./01-技术方案.md)、[[02-存量清理.sql]] 和 [[不存在的目标]]\n",
+        key.0
+    );
+    let req = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("需求/2026/REQ-20261221-002__增强/需求.md"),
+        req_raw.into(),
+    )?);
+    let sub1 = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("需求/2026/REQ-20261221-002__增强/01-技术方案.md"),
+        "# 技术方案\n\n返回 [[kb-upgrade]]\n".into(),
+    )?);
+    let sub2 = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("需求/2026/REQ-20261221-002__增强/02-存量清理.sql"),
+        "-- 关联 [[REQ-20261221-002__增强]]\nSELECT 1;\n".into(),
+    )?);
+    let sub10 = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("需求/2026/REQ-20261221-002__增强/10-验收SQL.sql"),
+        "SELECT 2;\n".into(),
+    )?);
+    let sources = Sources::from([
+        (req.path.clone(), Ok(req.clone())),
+        (sub1.path.clone(), Ok(sub1.clone())),
+        (sub2.path.clone(), Ok(sub2.clone())),
+        (sub10.path.clone(), Ok(sub10.clone())),
+    ]);
+    let lib = Library::assemble(key, &sources);
+    assert!(lib.issues.is_empty(), "{:?}", lib.issues);
+
+    // 相对路径、脚本名、alias、需求目录名均可解析
+    assert_eq!(
+        lib.resolve_link(Some(&req.path), "./01-技术方案.md"),
+        Some(sub1.document.key.id.clone())
+    );
+    assert_eq!(
+        lib.resolve_link(Some(&req.path), "02-存量清理.sql"),
+        Some(sub2.document.key.id.clone())
+    );
+    assert_eq!(
+        lib.resolve_link(None, "kb-upgrade"),
+        Some("REQ-20261221-002".into())
+    );
+    assert_eq!(
+        lib.resolve_link(None, "REQ-20261221-002__增强"),
+        Some("REQ-20261221-002".into())
+    );
+    assert_eq!(
+        lib.resolve_link(None, "技术方案"),
+        Some(sub1.document.key.id.clone())
+    );
+    assert_eq!(
+        lib.unresolved_links(&req.document.key),
+        vec!["不存在的目标".to_owned()]
+    );
+
+    // 需求目录文件排序：主文档置顶，其余按数字前缀自然升序（01 → 02 → 10）
+    let ordered = lib.requirement_docs("REQ-20261221-002");
+    let names: Vec<&str> = ordered
+        .iter()
+        .filter_map(|p| p.path.file_name().and_then(|s| s.to_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "需求.md",
+            "01-技术方案.md",
+            "02-存量清理.sql",
+            "10-验收SQL.sql"
+        ]
+    );
+    assert_eq!(lib.next_session_seq("REQ-20261221-002", &layout), 11);
+
+    // 新建脚本文档与拒绝敏感文件名
+    let store = MemStore {
+        key,
+        layout,
+        saved: Mutex::new(None),
+    };
+    let created = create_file_document(
+        &store,
+        PathBuf::from("需求/2026/REQ-20261221-002__增强/11-验证.sh"),
+        "echo ok\n".into(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        created.wiki(),
+        "[[需求/2026/REQ-20261221-002__增强/11-验证.sh|11-验证.sh]]"
+    );
+    assert!(matches!(
+        create_file_document(&store, PathBuf::from("知识/.env"), "SECRET=1".into()),
         Err(SaveError::Refused(_))
     ));
     Ok(())

@@ -5,8 +5,8 @@ mod documents;
 mod git;
 mod host;
 mod mcp;
-mod ops;
 mod openers;
+mod ops;
 mod policy;
 mod settings;
 mod tasks;
@@ -304,6 +304,7 @@ pub(super) struct WorkspacePreview {
     board: Option<work::Board>,
     pending_work_jump: Option<WorkJump>,
     pending_doc_id: Option<String>,
+    pending_new_doc: Option<(documents::EditorMode, String, PathBuf, &'static str)>,
     ops: Option<ops::Ops>,
     ops_panes: Entity<ResizableState>,
     mcp: Option<mcp::Panel>,
@@ -380,7 +381,11 @@ impl WorkspacePreview {
             .profile
             .as_ref()
             .map(|p| p.workspace.root.path.as_path())
-            .or_else(|| self.selection.as_ref().map(|s| s.snapshot.root.path.as_path()))
+            .or_else(|| {
+                self.selection
+                    .as_ref()
+                    .map(|s| s.snapshot.root.path.as_path())
+            })
     }
 
     /// 仓库相对路径的界面显示名称（根仓库 `.` 显示为工作区目录名）。
@@ -447,6 +452,7 @@ impl WorkspacePreview {
             board: None,
             pending_work_jump: None,
             pending_doc_id: None,
+            pending_new_doc: None,
             ops: None,
             ops_panes,
             mcp: None,
@@ -509,6 +515,7 @@ impl WorkspacePreview {
             board: None,
             pending_work_jump: None,
             pending_doc_id: None,
+            pending_new_doc: None,
             ops: None,
             ops_panes,
             mcp: None,
@@ -605,8 +612,7 @@ impl WorkspacePreview {
 
     /// 是否允许顶栏显示「取消扫描 / 取消预览」动作。
     pub(super) fn can_cancel_overlay(&self) -> bool {
-        self.is_scanning()
-            || ((self.selection.is_some() || self.policy.is_some()) && !self.busy())
+        self.is_scanning() || ((self.selection.is_some() || self.policy.is_some()) && !self.busy())
     }
 
     /// 是否存在详情面板停靠开关。
@@ -647,11 +653,7 @@ impl WorkspacePreview {
                     .count()
             })
             .unwrap_or(0);
-        let owned_services = self
-            .ops
-            .as_ref()
-            .map(|o| o.owned_count())
-            .unwrap_or(0);
+        let owned_services = self.ops.as_ref().map(|o| o.owned_count()).unwrap_or(0);
         CloseGuards {
             writing: self.tasks.write_label(),
             running_job: self.ops.as_ref().is_some_and(|o| o.running.is_some()),
@@ -959,12 +961,7 @@ impl WorkspacePreview {
                         dialog
                             .w(px(690.))
                             .title("规则原文 · 只读")
-                            .child(shell::field(
-                                0,
-                                "来源",
-                                path.display().to_string(),
-                                cx,
-                            ))
+                            .child(shell::field(0, "来源", path.display().to_string(), cx))
                             .child(
                                 div()
                                     .id("rule-text")
@@ -1082,10 +1079,7 @@ impl WorkspacePreview {
         let target = plan.proposed();
         let root = target.workspace.root.path.display().to_string();
         let paths = target.paths();
-        let added: Vec<String> = paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
+        let added: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
         let removed: Vec<String> = selection
             .previous
             .difference(&paths)
@@ -1644,18 +1638,16 @@ impl Render for WorkspacePreview {
                         shell::panel(cx)
                             .flex_1()
                             .child(
-                                shell::toolbar(cx)
-                                    .child(shell::title("Git"))
-                                    .child(
-                                        Button::new("git-open-picker")
-                                            .small()
-                                            .primary()
-                                            .icon(shell::icon("folder-git-2"))
-                                            .label("选择仓库或工作树")
-                                            .on_click(cx.listener(|v, _, w, cx| {
-                                                v.pick_checkout(w, cx)
-                                            })),
-                                    ),
+                                shell::toolbar(cx).child(shell::title("Git")).child(
+                                    Button::new("git-open-picker")
+                                        .small()
+                                        .primary()
+                                        .icon(shell::icon("folder-git-2"))
+                                        .label("选择仓库或工作树")
+                                        .on_click(
+                                            cx.listener(|v, _, w, cx| v.pick_checkout(w, cx)),
+                                        ),
+                                ),
                             )
                             .child(shell::empty(
                                 "git-branch",

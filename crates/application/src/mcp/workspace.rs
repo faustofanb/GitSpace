@@ -1,5 +1,5 @@
 //! 工作区级常驻 MCP 协议层（纯逻辑、零 I/O）。
-//! 提供工作区发现、需求建档/状态流转、文档检索/读写、隔离工作树管理、仓库只读状态查询及运维命令管理/受控执行共 16 项工具。
+//! 提供工作区发现、需求建档/状态流转/会话目录子文档管理、文档配置与检索/读写、隔离工作树管理、仓库只读状态查询及运维命令管理/受控执行共 19 项工具。
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -19,6 +19,7 @@ enum ParamKind {
     Str,
     StrArray,
     Body,
+    Bool,
     IntRange(i64, i64),
 }
 
@@ -55,6 +56,15 @@ const fn p_str_array(name: &'static str, description: &'static str, required: bo
         description,
         kind: ParamKind::StrArray,
         required,
+    }
+}
+
+const fn p_bool(name: &'static str, description: &'static str) -> ParamSpec {
+    ParamSpec {
+        name,
+        description,
+        kind: ParamKind::Bool,
+        required: false,
     }
 }
 
@@ -178,8 +188,75 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         ],
     },
     WsTool {
+        name: "doc_config_get",
+        description: "查看工作区文档库生效配置（文档根、需求目录与数字编号规则 session_docs、显示/隐藏目录、排除目录、额外加入目录 extra_dirs 及脚本扩展名）。",
+        write: false,
+        params: &[p_str(
+            "workspace",
+            "工作区 UUID、根路径或唯一目录名（可省略）",
+            false,
+        )],
+    },
+    WsTool {
+        name: "requirement_doc_list",
+        description: "列出指定需求（会话）目录下的全部主文档、编号子文档与脚本文档，并返回下一个可用数字编号（next_seq / next_prefix）及 session_docs 规则。",
+        write: false,
+        params: &[
+            p_str("req_id", "需求编号（如 REQ-20261221-002）", true),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "requirement_doc_upsert",
+        description: "在指定需求（会话）目录下按数字编号前缀创建或更新有价值的文档与脚本（如 01-调研分析.md、02-存量清理.sql）；脚本原样写入，不注入 YAML 或 Markdown 标题。",
+        write: true,
+        params: &[
+            p_str("req_id", "所属需求编号（如 REQ-20261221-002）", true),
+            p_str(
+                "name",
+                "文件短名（如 调研分析 / 存量清理；留空编号前缀时自动按配置递增添加，如 01-调研分析.md）",
+                true,
+            ),
+            p_body("content", "文件完整正文内容（Markdown 或脚本源码）", true),
+            p_str(
+                "extension",
+                "可选文件扩展名（小写无点，默认 md；支持 sql / sh / py / json / yaml 等已启用脚本扩展名）",
+                false,
+            ),
+            p_int_range(
+                "seq",
+                "可选指定数字编号（0..=9999；留空自动顺延递增）",
+                0,
+                9999,
+            ),
+            p_str(
+                "title",
+                "可选 Markdown 文档标题（仅 md 补齐 H1 时使用）",
+                false,
+            ),
+            p_str(
+                "subdir",
+                "可选需求目录内子目录相对路径（如 sql / scripts，禁止 .. 或隐藏目录）",
+                false,
+            ),
+            p_bool(
+                "link_from_primary",
+                "是否在需求主文档末尾自动补齐指向本文件的双链（默认 false）",
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
         name: "doc_search",
-        description: "检索工作区文档库及自动识别的 @project 项目架构文档。",
+        description: "检索工作区文档库、额外加入目录及自动识别的 @project 项目架构文档（含脚本文档）。",
         write: false,
         params: &[
             p_str("query", "检索关键词", true),
@@ -188,6 +265,8 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选类型过滤：requirement / knowledge / project",
                 false,
             ),
+            p_str("format", "可选格式过滤：markdown / script", false),
+            p_str("req_id", "可选限定某需求（会话）目录内检索", false),
             p_limit("limit", "返回条数上限（1..=50，默认 20）"),
             p_str(
                 "workspace",
@@ -198,7 +277,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "doc_read",
-        description: "读取单篇文档或 @project 项目文档正文与元数据（项目文件受敏感过滤保护）。",
+        description: "读取单篇文档、脚本文档、额外目录文件或 @project 项目文档正文与关系元数据（受敏感过滤保护）。",
         write: false,
         params: &[
             p_str("id_or_path", "文档 ID 或相对路径", true),
@@ -211,15 +290,26 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "doc_upsert",
-        description: "创建或更新文档库中的知识/需求文档（拒绝写入 @project 只读项目文档）。",
+        description: "创建或更新文档库中的知识/需求文档或脚本文档（传 req_id 时归入需求目录并自动编号；拒绝写入只读 @project 或只读额外目录）。",
         write: true,
         params: &[
-            p_str("id", "文档稳定 ID", true),
+            p_str("id", "文档稳定 ID（或脚本短名/相对路径）", true),
             p_str("title", "文档标题", true),
-            p_body("body", "Markdown 正文", true),
+            p_body("body", "Markdown 正文或脚本源码", true),
             p_str(
                 "kind",
                 "新建时的文档类型：knowledge（默认）或 requirement",
+                false,
+            ),
+            p_str(
+                "extension",
+                "可选文件扩展名（默认 md；支持 sql / sh / py / json / yaml 等已启用脚本扩展名）",
+                false,
+            ),
+            p_str("dir", "可选目标子目录（如 知识/sql 或 @extra/<id>）", false),
+            p_str(
+                "req_id",
+                "可选所属需求编号（传入时自动归入该需求目录并按数字前缀递增保存）",
                 false,
             ),
             p_str(
@@ -411,6 +501,10 @@ impl WsTool {
                     "description": p.description,
                     "maxLength": MAX_BODY_LEN,
                 }),
+                ParamKind::Bool => json!({
+                    "type": "boolean",
+                    "description": p.description,
+                }),
                 ParamKind::IntRange(min, max) => json!({
                     "type": "integer",
                     "description": p.description,
@@ -503,6 +597,11 @@ impl WsTool {
                     }
                     if spec.required && s.trim().is_empty() {
                         return Err(format!("参数 {} 不能为空", spec.name));
+                    }
+                }
+                ParamKind::Bool => {
+                    if !val.is_boolean() {
+                        return Err(format!("参数 {} 必须是布尔值", spec.name));
                     }
                 }
                 ParamKind::IntRange(min, max) => {
@@ -621,7 +720,7 @@ impl WorkspaceSession {
                         "name": "gitspace",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "GitSpace 工作区级 MCP：先调用 workspace_list 确认已登记工作区，再通过 requirement_*、doc_*、worktree_*、repo_status 与 ops_command_*（运维命令查看、新增/编辑、禁用/恢复与受控执行）协同研发。不提供自动提交、推送或合并。",
+                    "instructions": "GitSpace 工作区级 MCP：先调用 workspace_list 与 doc_config_get 确认工作区与文档规范。每个需求（会话）对应一个目录，请通过 requirement_doc_upsert 将会话中产生的调研、方案、SQL 等有价值文档/脚本按数字编号前缀存入对应需求目录（并用 requirement_doc_list 查询已有文档与 next_seq）。同时支持 requirement_*、doc_*、worktree_*、repo_status 与 ops_command_*，不提供自动提交、推送或合并。",
                 })
             }
             _ if !self.initialized => return err_reply(-32002, "Server not initialized"),
@@ -729,7 +828,7 @@ mod tests {
                 .is_none()
         );
 
-        // tools/list 完整导出 16 项工具
+        // tools/list 完整导出 19 项工具
         let listed = session.handle(
             &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
             &handler,
@@ -738,8 +837,36 @@ mod tests {
             .as_ref()
             .and_then(|v| v["result"]["tools"].as_array())
             .map(Vec::len);
-        assert_eq!(count, Some(16));
-        assert_eq!(tool_names().len(), 16);
+        assert_eq!(count, Some(19));
+        assert_eq!(tool_names().len(), 19);
+
+        // 校验 Bool 与 IntRange 参数约束
+        let bad_bool = session.handle(
+            &json!({
+                "jsonrpc":"2.0","id":30,"method":"tools/call",
+                "params":{"name":"requirement_doc_upsert","arguments":{"req_id":"REQ-1","name":"方案","content":"ok","link_from_primary":"yes"}}
+            }),
+            &handler,
+        );
+        assert_eq!(
+            bad_bool
+                .as_ref()
+                .and_then(|v| v["result"]["isError"].as_bool()),
+            Some(true)
+        );
+        let bad_seq = session.handle(
+            &json!({
+                "jsonrpc":"2.0","id":31,"method":"tools/call",
+                "params":{"name":"requirement_doc_upsert","arguments":{"req_id":"REQ-1","name":"方案","content":"ok","seq":10000}}
+            }),
+            &handler,
+        );
+        assert_eq!(
+            bad_seq
+                .as_ref()
+                .and_then(|v| v["result"]["isError"].as_bool()),
+            Some(true)
+        );
 
         // 拒绝未知参数
         let bad_key = session.handle(

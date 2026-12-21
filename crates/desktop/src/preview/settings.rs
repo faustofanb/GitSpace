@@ -6,6 +6,7 @@ use crate::preview::git::DEFAULT_REF_GROUPS;
 use gitspace_application::{documents::DocumentStore, policy::preview_policy};
 use gitspace_domain::{
     discovery::{DiscoveryConfig, Layer, Override, Provider},
+    documents::{DEFAULT_SCRIPT_EXTENSIONS, ExtraDocDir, SessionDocSlot},
     history::GitAction,
     policy::{Operation, Pack, Policy},
 };
@@ -74,8 +75,12 @@ impl SettingsSection {
         match self {
             Self::Appearance => "主题、启动默认视图与本机性能预算，修改后即时生效。",
             Self::GitPrefs => "差异展示、提交历史列、引用栏分组与排序偏好。",
-            Self::ExternalApps => "配置全局默认终端与编辑器、自定义第三方软件，并按仓库覆盖打开方式。",
-            Self::AiAgents => "配置本机 CLI Agent（Claude/Codex/Gemini 等）或 OpenAI 兼容接口，供 AI 生成提交说明等能力调用。",
+            Self::ExternalApps => {
+                "配置全局默认终端与编辑器、自定义第三方软件，并按仓库覆盖打开方式。"
+            }
+            Self::AiAgents => {
+                "配置本机 CLI Agent（Claude/Codex/Gemini 等）或 OpenAI 兼容接口，供 AI 生成提交说明等能力调用。"
+            }
             Self::Shortcuts => "窗口、工作区标签与 Git 操作常用快捷键。",
             Self::Workspace => "仓库扫描排除目录与自定义自动装配提供方。",
             Self::Worktrees => "预设包、模板挂载方式、任务分支与工作树命名规则。",
@@ -88,11 +93,7 @@ impl SettingsSection {
     fn has_raw(self) -> bool {
         matches!(
             self,
-            Self::Workspace
-                | Self::Worktrees
-                | Self::Documents
-                | Self::Mcp
-                | Self::Automation
+            Self::Workspace | Self::Worktrees | Self::Documents | Self::Mcp | Self::Automation
         )
     }
 
@@ -118,6 +119,17 @@ struct FormInputs {
     doc_prefix: Entity<InputState>,
     doc_folder: Entity<InputState>,
     doc_archive: Entity<InputState>,
+    doc_session_width: Entity<InputState>,
+    doc_session_start: Entity<InputState>,
+    doc_session_sep: Entity<InputState>,
+    doc_slot_name: Entity<InputState>,
+    doc_slot_ext: Entity<InputState>,
+    doc_project_dirs: Entity<InputState>,
+    doc_exclude_dirs: Entity<InputState>,
+    doc_hidden_dirs: Entity<InputState>,
+    doc_extra_label: Entity<InputState>,
+    doc_extra_path: Entity<InputState>,
+    doc_script_exts: Entity<InputState>,
     auto_id: Entity<InputState>,
     auto_args: Entity<InputState>,
     app_args: Entity<InputState>,
@@ -138,7 +150,8 @@ impl FormInputs {
             prov_field: cx.new(|cx| InputState::new(w, cx).placeholder("字段，如 tool.node")),
             prov_req: cx.new(|cx| InputState::new(w, cx).placeholder("条件文件，逗号分隔")),
             prov_val: cx.new(|cx| InputState::new(w, cx).placeholder("取值，逗号分隔")),
-            field_text: cx.new(|cx| InputState::new(w, cx).placeholder("输入取值（列表用逗号分隔）")),
+            field_text: cx
+                .new(|cx| InputState::new(w, cx).placeholder("输入取值（列表用逗号分隔）")),
             active_key: String::new(),
             doc_root: cx
                 .new(|cx| InputState::new(w, cx).placeholder("留空默认 <工作区>/.gitspace-vault")),
@@ -149,19 +162,39 @@ impl FormInputs {
             doc_prefix: cx.new(|cx| InputState::new(w, cx).placeholder("如 REQ")),
             doc_folder: cx.new(|cx| InputState::new(w, cx).placeholder("默认 {id}__{slug}")),
             doc_archive: cx.new(|cx| InputState::new(w, cx).placeholder("默认 归档")),
+            doc_session_width: cx.new(|cx| InputState::new(w, cx).default_value("2")),
+            doc_session_start: cx.new(|cx| InputState::new(w, cx).default_value("1")),
+            doc_session_sep: cx.new(|cx| InputState::new(w, cx).default_value("-")),
+            doc_slot_name: cx.new(|cx| InputState::new(w, cx).placeholder("名称，如 调研分析")),
+            doc_slot_ext: cx.new(|cx| InputState::new(w, cx).placeholder("md/sql")),
+            doc_project_dirs: cx
+                .new(|cx| InputState::new(w, cx).placeholder("如 docs, architecture")),
+            doc_exclude_dirs: cx.new(|cx| InputState::new(w, cx).placeholder("如 .obsidian, tmp")),
+            doc_hidden_dirs: cx
+                .new(|cx| InputState::new(w, cx).placeholder("默认隐藏目录，逗号分隔")),
+            doc_extra_label: cx.new(|cx| InputState::new(w, cx).placeholder("显示名，如 SQL 脚本")),
+            doc_extra_path: cx.new(|cx| InputState::new(w, cx).placeholder("相对路径或绝对路径")),
+            doc_script_exts: cx.new(|cx| {
+                InputState::new(w, cx).placeholder("留空使用默认：sql, sh, py, json, yaml...")
+            }),
             auto_id: cx.new(|cx| InputState::new(w, cx).placeholder("标识，如 build 或 ci")),
-            auto_args: cx
-                .new(|cx| InputState::new(w, cx).placeholder("参数，空格分隔（如 test cargo test）")),
-            app_args: cx
-                .new(|cx| InputState::new(w, cx).placeholder("可选参数模板（支持 {dir} {repo} {branch}）")),
-            ai_cli_args: cx
-                .new(|cx| InputState::new(w, cx).placeholder("可选参数模板（支持 {prompt}，留空自动推断）")),
+            auto_args: cx.new(|cx| {
+                InputState::new(w, cx).placeholder("参数，空格分隔（如 test cargo test）")
+            }),
+            app_args: cx.new(|cx| {
+                InputState::new(w, cx).placeholder("可选参数模板（支持 {dir} {repo} {branch}）")
+            }),
+            ai_cli_args: cx.new(|cx| {
+                InputState::new(w, cx).placeholder("可选参数模板（支持 {prompt}，留空自动推断）")
+            }),
             ai_api_name: cx.new(|cx| InputState::new(w, cx).placeholder("名称，如 DeepSeek")),
-            ai_api_url: cx
-                .new(|cx| InputState::new(w, cx).placeholder("Base URL，如 https://api.openai.com/v1")),
+            ai_api_url: cx.new(|cx| {
+                InputState::new(w, cx).placeholder("Base URL，如 https://api.openai.com/v1")
+            }),
             ai_api_model: cx.new(|cx| InputState::new(w, cx).placeholder("模型名，如 gpt-4o-mini")),
-            ai_api_key_env: cx
-                .new(|cx| InputState::new(w, cx).placeholder("推荐：环境变量名，如 OPENAI_API_KEY")),
+            ai_api_key_env: cx.new(|cx| {
+                InputState::new(w, cx).placeholder("推荐：环境变量名，如 OPENAI_API_KEY")
+            }),
             ai_api_key_raw: cx
                 .new(|cx| InputState::new(w, cx).placeholder("或直接填入 API Key（0600 落盘）")),
             ai_commit_prompt: cx.new(|cx| {
@@ -175,8 +208,9 @@ impl FormInputs {
     fn sync_docs(&self, d: &DocSettingsDraft, w: &mut Window, cx: &mut Context<WorkspacePreview>) {
         let root = d.root.clone().unwrap_or_default();
         self.doc_root.update(cx, |s, cx| s.set_value(root, w, cx));
-        self.doc_req
-            .update(cx, |s, cx| s.set_value(d.layout.requirements.clone(), w, cx));
+        self.doc_req.update(cx, |s, cx| {
+            s.set_value(d.layout.requirements.clone(), w, cx)
+        });
         self.doc_know
             .update(cx, |s, cx| s.set_value(d.layout.knowledge.clone(), w, cx));
         self.doc_primary
@@ -185,10 +219,32 @@ impl FormInputs {
             .update(cx, |s, cx| s.set_value(d.layout.review.clone(), w, cx));
         self.doc_prefix
             .update(cx, |s, cx| s.set_value(d.layout.id_prefix.clone(), w, cx));
-        self.doc_folder
-            .update(cx, |s, cx| s.set_value(d.layout.folder_pattern.clone(), w, cx));
+        self.doc_folder.update(cx, |s, cx| {
+            s.set_value(d.layout.folder_pattern.clone(), w, cx)
+        });
         self.doc_archive
             .update(cx, |s, cx| s.set_value(d.layout.archive_dir.clone(), w, cx));
+        self.doc_session_width.update(cx, |s, cx| {
+            s.set_value(d.layout.session_docs.number_width.to_string(), w, cx)
+        });
+        self.doc_session_start.update(cx, |s, cx| {
+            s.set_value(d.layout.session_docs.start_index.to_string(), w, cx)
+        });
+        self.doc_session_sep.update(cx, |s, cx| {
+            s.set_value(d.layout.session_docs.separator.clone(), w, cx)
+        });
+        self.doc_project_dirs.update(cx, |s, cx| {
+            s.set_value(d.layout.project_dirs.join(", "), w, cx)
+        });
+        self.doc_exclude_dirs.update(cx, |s, cx| {
+            s.set_value(d.layout.exclude_dirs.join(", "), w, cx)
+        });
+        self.doc_hidden_dirs.update(cx, |s, cx| {
+            s.set_value(d.layout.hidden_dirs.join(", "), w, cx)
+        });
+        self.doc_script_exts.update(cx, |s, cx| {
+            s.set_value(d.layout.script_extensions.join(", "), w, cx)
+        });
     }
 }
 
@@ -578,7 +634,13 @@ fn card_row(
                         .child(desc.into()),
                 ),
         )
-        .child(h_flex().flex_shrink_0().gap_1().items_center().child(control))
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .child(control),
+        )
 }
 
 /// 构建居中内容容器（内部使用，返回外层滚动槽和内层容器）。
@@ -719,11 +781,7 @@ impl WorkspacePreview {
     }
 
     /// 将当前结构化配置同步回 JSON 编辑器，保持双模式单一真源。
-    fn sync_editors_from_models(
-        page: &SettingsPage,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn sync_editors_from_models(page: &SettingsPage, w: &mut Window, cx: &mut Context<Self>) {
         let d = LocalRegistry::format_discovery(&page.discovery);
         let p = LocalRegistry::format_policy(&page.policy);
         let doc = LocalRegistry::format_documents_settings(&page.docs);
@@ -735,11 +793,7 @@ impl WorkspacePreview {
     }
 
     /// 在 JSON 原文切回表单时重新解析，解析失败则停留在原文模式并报错提示。
-    fn parse_editors_into_models(
-        &mut self,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn parse_editors_into_models(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(page) = &mut self.settings else {
             return true;
         };
@@ -867,14 +921,54 @@ impl WorkspacePreview {
                     page.inputs.doc_know.read(cx).value().trim().to_owned();
                 page.docs.layout.primary =
                     page.inputs.doc_primary.read(cx).value().trim().to_owned();
-                page.docs.layout.review =
-                    page.inputs.doc_review.read(cx).value().trim().to_owned();
+                page.docs.layout.review = page.inputs.doc_review.read(cx).value().trim().to_owned();
                 page.docs.layout.id_prefix =
                     page.inputs.doc_prefix.read(cx).value().trim().to_owned();
                 page.docs.layout.folder_pattern =
                     page.inputs.doc_folder.read(cx).value().trim().to_owned();
                 page.docs.layout.archive_dir =
                     page.inputs.doc_archive.read(cx).value().trim().to_owned();
+                let split_csv = |s: &str| -> Vec<String> {
+                    s.split([',', '，'])
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                };
+                if let Ok(width) = page
+                    .inputs
+                    .doc_session_width
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u8>()
+                {
+                    page.docs.layout.session_docs.number_width = width;
+                }
+                if let Ok(start) = page
+                    .inputs
+                    .doc_session_start
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u16>()
+                {
+                    page.docs.layout.session_docs.start_index = start;
+                }
+                page.docs.layout.session_docs.separator =
+                    page.inputs.doc_session_sep.read(cx).value().to_string();
+                page.docs.layout.project_dirs =
+                    split_csv(&page.inputs.doc_project_dirs.read(cx).value());
+                page.docs.layout.exclude_dirs =
+                    split_csv(&page.inputs.doc_exclude_dirs.read(cx).value());
+                page.docs.layout.hidden_dirs =
+                    split_csv(&page.inputs.doc_hidden_dirs.read(cx).value());
+                page.docs.layout.script_extensions =
+                    split_csv(&page.inputs.doc_script_exts.read(cx).value())
+                        .into_iter()
+                        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+                        .filter(|e| !e.is_empty())
+                        .collect();
                 if let Err(e) = page.docs.layout.validate() {
                     page.notice = Some((format!("文档布局校验失败 · {e}"), true));
                     cx.notify();
@@ -913,6 +1007,10 @@ impl WorkspacePreview {
                 let _ = owner.update(cx, |v, cx| {
                     match result {
                         Ok(msg) => {
+                            if target == "documents" {
+                                v.desk = None;
+                                v.board = None;
+                            }
                             if let Some(page) = &mut v.settings {
                                 page.notice = Some((msg.to_owned(), false));
                             }
@@ -948,8 +1046,7 @@ impl WorkspacePreview {
         f(&mut page.policy, &page.scope_repo);
         page.policy.repositories.retain(|_, l| !l.is_empty());
         let p = LocalRegistry::format_policy(&page.policy);
-        page.policy_editor
-            .update(cx, |s, cx| s.set_value(p, w, cx));
+        page.policy_editor.update(cx, |s, cx| s.set_value(p, w, cx));
         page.notice = None;
         cx.notify();
     }
@@ -1076,15 +1173,11 @@ impl WorkspacePreview {
                 nav_list = nav_list.child(
                     shell::row(("set-nav", section as usize), active, false, cx)
                         .h(px(32.))
-                        .child(
-                            shell::icon(glyph)
-                                .size(px(14.))
-                                .text_color(if active {
-                                    cx.theme().foreground
-                                } else {
-                                    cx.theme().muted_foreground
-                                }),
-                        )
+                        .child(shell::icon(glyph).size(px(14.)).text_color(if active {
+                            cx.theme().foreground
+                        } else {
+                            cx.theme().muted_foreground
+                        }))
                         .child(
                             div()
                                 .flex_1()
@@ -1094,9 +1187,7 @@ impl WorkspacePreview {
                                 .when(active, |e| e.font_weight(FontWeight::MEDIUM))
                                 .child(label),
                         )
-                        .when(ov_count > 0, |r| {
-                            r.child(shell::count_badge(ov_count, cx))
-                        })
+                        .when(ov_count > 0, |r| r.child(shell::count_badge(ov_count, cx)))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(s) = &mut v.settings {
                                 s.section = section;
@@ -1117,33 +1208,32 @@ impl WorkspacePreview {
             .child(shell::toolbar(cx).child(shell::title("设置")))
             .child(nav_list);
 
-        let show_inspector =
-            page.section.shows_inspector() && page.show_inspector && !page.raw_mode && w.viewport_size().width >= px(1080.);
+        let show_inspector = page.section.shows_inspector()
+            && page.show_inspector
+            && !page.raw_mode
+            && w.viewport_size().width >= px(1080.);
 
-        let mut header = shell::toolbar(cx)
-            .px_4()
-            .gap_2()
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .items_baseline()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(page.section.title()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(page.section.subtitle()),
-                    ),
-            );
+        let mut header = shell::toolbar(cx).px_4().gap_2().child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .items_baseline()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(page.section.title()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(page.section.subtitle()),
+                ),
+        );
         if page.section.has_raw() {
             let raw = page.raw_mode;
             header = header
@@ -1151,7 +1241,10 @@ impl WorkspacePreview {
                     Button::new("settings-mode-toggle")
                         .xsmall()
                         .outline()
-                        .icon(shell::icon(if raw { "sliders-horizontal" } else { "braces" }).size(px(13.)))
+                        .icon(
+                            shell::icon(if raw { "sliders-horizontal" } else { "braces" })
+                                .size(px(13.)),
+                        )
                         .label(if raw { "表单" } else { "JSON" })
                         .on_click(cx.listener(move |v, _, w, cx| {
                             if raw {
@@ -1229,9 +1322,7 @@ impl WorkspacePreview {
                 SettingsSection::ExternalApps => {
                     self.settings_external_apps(page, cx).into_any_element()
                 }
-                SettingsSection::AiAgents => {
-                    self.settings_ai_agents(page, cx).into_any_element()
-                }
+                SettingsSection::AiAgents => self.settings_ai_agents(page, cx).into_any_element(),
                 SettingsSection::Shortcuts => self.settings_shortcuts(cx).into_any_element(),
                 SettingsSection::Workspace => self.settings_workspace(page, cx).into_any_element(),
                 SettingsSection::Worktrees => self.settings_worktrees(page, cx).into_any_element(),
@@ -1301,7 +1392,11 @@ impl WorkspacePreview {
                     .child(self.settings_inspector(page, cx)),
             );
 
-        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
+        shell::panel(cx)
+            .flex_1()
+            .w_full()
+            .child(group)
+            .into_any_element()
     }
 
     /// 右侧实时「生效预览与来源追溯」面板（对齐架构设计文档 §7.2）。
@@ -1330,13 +1425,14 @@ impl WorkspacePreview {
             })
             .unwrap_or("app");
 
-        let preview_slug = if resolve_effective_raw(&page.policy, &page.scope_repo, "task.slug_style")
-            == "zh_short"
-        {
-            "中文简述"
-        } else {
-            "demo"
-        };
+        let preview_slug =
+            if resolve_effective_raw(&page.policy, &page.scope_repo, "task.slug_style")
+                == "zh_short"
+            {
+                "中文简述"
+            } else {
+                "demo"
+            };
         let sub_tpl = |tpl: &str| {
             tpl.replace("{repo}", sample_repo)
                 .replace("{id}", "REQ-001")
@@ -1414,13 +1510,21 @@ impl WorkspacePreview {
                 .child(
                     h_flex()
                         .justify_between()
-                        .child(div().text_color(cx.theme().muted_foreground).child("1. 基础预设包"))
+                        .child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("1. 基础预设包"),
+                        )
                         .child(shell::badge(pack_label, shell::Tone::Primary, cx)),
                 )
                 .child(
                     h_flex()
                         .justify_between()
-                        .child(div().text_color(cx.theme().muted_foreground).child("2. 仓特征自动装配"))
+                        .child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("2. 仓特征自动装配"),
+                        )
                         .child(shell::badge(
                             format!("{} 个自定义提供方", page.discovery.providers.len()),
                             shell::Tone::Neutral,
@@ -1430,7 +1534,11 @@ impl WorkspacePreview {
                 .child(
                     h_flex()
                         .justify_between()
-                        .child(div().text_color(cx.theme().muted_foreground).child("3. 工作区覆盖层"))
+                        .child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("3. 工作区覆盖层"),
+                        )
                         .child(shell::badge(
                             format!("{ws_ov} 项"),
                             if ws_ov > 0 {
@@ -1444,7 +1552,11 @@ impl WorkspacePreview {
                 .child(
                     h_flex()
                         .justify_between()
-                        .child(div().text_color(cx.theme().muted_foreground).child("4. 当前单仓覆写"))
+                        .child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("4. 当前单仓覆写"),
+                        )
                         .child(shell::badge(
                             if page.scope_repo.is_some() {
                                 format!("{repo_ov} 项")
@@ -1461,21 +1573,27 @@ impl WorkspacePreview {
                 ),
         );
 
-        let preview_card = card("路径与命名实时试算", Some("基于示例 REQ-001 · 第 1 轮"), None, cx)
-            .child(
-                v_flex()
-                    .py_1p5()
-                    .child(kv_item("任务工作树", sub_tpl(&task_path_tpl), true))
-                    .child(kv_item("任务分支", sub_tpl(&task_branch_tpl), true))
-                    .when(page.policy.pack == Pack::Fixed || !tpl_path.starts_with('（'), |v| {
-                        v.child(kv_item("固定模板树", sub_tpl(&tpl_path), true))
-                    })
-                    .child(kv_item(
-                        "需求文档",
-                        format!("{doc_req}/{}/{doc_primary}", sub_tpl(&doc_folder)),
-                        true,
-                    )),
-            );
+        let preview_card = card(
+            "路径与命名实时试算",
+            Some("基于示例 REQ-001 · 第 1 轮"),
+            None,
+            cx,
+        )
+        .child(
+            v_flex()
+                .py_1p5()
+                .child(kv_item("任务工作树", sub_tpl(&task_path_tpl), true))
+                .child(kv_item("任务分支", sub_tpl(&task_branch_tpl), true))
+                .when(
+                    page.policy.pack == Pack::Fixed || !tpl_path.starts_with('（'),
+                    |v| v.child(kv_item("固定模板树", sub_tpl(&tpl_path), true)),
+                )
+                .child(kv_item(
+                    "需求文档",
+                    format!("{doc_req}/{}/{doc_primary}", sub_tpl(&doc_folder)),
+                    true,
+                )),
+        );
 
         let mut repos_card = card(
             "仓库生效状态",
@@ -1527,7 +1645,13 @@ impl WorkspacePreview {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(name))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate()
+                                        .child(name),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(10.))
@@ -1702,11 +1826,13 @@ impl WorkspacePreview {
                                 cx,
                             )
                             .child(label)
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.ui_state.default_view = key.clone();
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    v.ui_state.default_view = key.clone();
+                                    v.persist_ui_state(cx);
+                                    cx.notify();
+                                },
+                            )),
                         );
                     }
                     seg
@@ -1715,57 +1841,62 @@ impl WorkspacePreview {
                 cx,
             ));
 
-        let perf_card = card("本机性能预算", Some("适配当前机器内存与磁盘 I/O，立即生效。"), None, cx)
-            .child(card_row(
-                "补丁缓存上限",
-                "单个工作区只读差异内存缓存额度，超出自动 LRU 淘汰。",
-                {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for mb in [8usize, 12, 24, 48] {
-                        seg = seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("cb-{mb}")),
-                                cur_mb == mb,
-                                cx,
-                            )
-                            .child(format!("{mb} MB"))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.ui_state.cache_budget_mb = mb;
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
-                        );
-                    }
-                    seg
-                },
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "后台读取并发",
-                "限制同时执行的只读 Git 与文件读取任务槽位。",
-                {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for c in [2usize, 3, 4] {
-                        seg = seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("cc-{c}")),
-                                cur_c == c,
-                                cx,
-                            )
-                            .child(format!("{c} 路"))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.ui_state.read_concurrency = c;
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
-                        );
-                    }
-                    seg
-                },
-                true,
-                cx,
-            ));
+        let perf_card = card(
+            "本机性能预算",
+            Some("适配当前机器内存与磁盘 I/O，立即生效。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "补丁缓存上限",
+            "单个工作区只读差异内存缓存额度，超出自动 LRU 淘汰。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for mb in [8usize, 12, 24, 48] {
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("cb-{mb}")),
+                            cur_mb == mb,
+                            cx,
+                        )
+                        .child(format!("{mb} MB"))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.ui_state.cache_budget_mb = mb;
+                            v.persist_ui_state(cx);
+                            cx.notify();
+                        })),
+                    );
+                }
+                seg
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "后台读取并发",
+            "限制同时执行的只读 Git 与文件读取任务槽位。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for c in [2usize, 3, 4] {
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("cc-{c}")),
+                            cur_c == c,
+                            cx,
+                        )
+                        .child(format!("{c} 路"))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.ui_state.read_concurrency = c;
+                            v.persist_ui_state(cx);
+                            cx.notify();
+                        })),
+                    );
+                }
+                seg
+            },
+            true,
+            cx,
+        ));
 
         scroll_column(
             "settings-appearance",
@@ -1900,11 +2031,13 @@ impl WorkspacePreview {
                                 cx,
                             )
                             .child(format!("{n} 空格"))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.ui_state.git_tab_width = n;
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    v.ui_state.git_tab_width = n;
+                                    v.persist_ui_state(cx);
+                                    cx.notify();
+                                },
+                            )),
                         );
                     }
                     seg
@@ -1928,32 +2061,32 @@ impl WorkspacePreview {
             .child(card_row(
                 "差异自动换行",
                 "关闭后改为水平滚动保持长代码单行对齐。",
-                Switch::new("sw-wrap")
-                    .checked(wrap)
-                    .on_change(cx.listener(|v, on: &bool, _, cx| {
+                Switch::new("sw-wrap").checked(wrap).on_change(cx.listener(
+                    |v, on: &bool, _, cx| {
                         v.ui_state.git_wrap = Some(*on);
                         if let Some(p) = &mut v.git {
                             p.layout.wrap = *on;
                         }
                         v.persist_ui_state(cx);
                         cx.notify();
-                    })),
+                    },
+                )),
                 false,
                 cx,
             ))
             .child(card_row(
                 "默认展开全部上下文",
                 "关闭时自动折叠未修改行，聚焦实际变更块。",
-                Switch::new("sw-full")
-                    .checked(full)
-                    .on_change(cx.listener(|v, on: &bool, _, cx| {
+                Switch::new("sw-full").checked(full).on_change(cx.listener(
+                    |v, on: &bool, _, cx| {
                         v.ui_state.git_full = Some(*on);
                         if let Some(p) = &mut v.git {
                             p.layout.full = *on;
                         }
                         v.persist_ui_state(cx);
                         cx.notify();
-                    })),
+                    },
+                )),
                 true,
                 cx,
             ));
@@ -1972,11 +2105,13 @@ impl WorkspacePreview {
                                 cx,
                             )
                             .child(format!("{n} 条"))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.ui_state.git_page_size = n;
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                move |v, _, _, cx| {
+                                    v.ui_state.git_page_size = n;
+                                    v.persist_ui_state(cx);
+                                    cx.notify();
+                                },
+                            )),
                         );
                     }
                     seg
@@ -2203,12 +2338,7 @@ impl WorkspacePreview {
                             h_flex()
                                 .gap_1p5()
                                 .items_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(title),
-                                )
+                                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                                 .child(badge),
                         )
                         .child(
@@ -2306,7 +2436,11 @@ impl WorkspacePreview {
                     .pb_3()
                     .gap_2()
                     .bg(cx.theme().muted.opacity(0.22))
-                    .child(div().flex_1().child(Input::new(&page.inputs.field_text).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&page.inputs.field_text).small()),
+                    )
                     .child(
                         Button::new(SharedString::from(format!("clr-{key}")))
                             .xsmall()
@@ -2425,7 +2559,10 @@ impl WorkspacePreview {
             return;
         };
         if let Some(s) = &mut self.settings {
-            s.notice = Some((format!("正在按当前仓库自动生成「{}」…", kind.title()), false));
+            s.notice = Some((
+                format!("正在按当前仓库自动生成「{}」…", kind.title()),
+                false,
+            ));
             cx.notify();
         }
         let task = cx.background_spawn(async move {
@@ -2442,8 +2579,11 @@ impl WorkspacePreview {
                 let branches = port.repo_local_branches(co).unwrap_or_default();
                 repos.push((rel, abs, head_branch, branches));
             }
-            let generated =
-                gitspace_workspace::generate_workspace_preset(kind, &prof.workspace.root.path, &repos);
+            let generated = gitspace_workspace::generate_workspace_preset(
+                kind,
+                &prof.workspace.root.path,
+                &repos,
+            );
             let disc_text = LocalRegistry::format_discovery(&generated.discovery);
             let pol_text = LocalRegistry::format_policy(&generated.policy);
             db.save_discovery_text(key, &disc_text)?;
@@ -2628,7 +2768,11 @@ impl WorkspacePreview {
                 .px_4()
                 .pb_3()
                 .gap_2()
-                .child(div().flex_1().child(Input::new(&page.inputs.exclude_dir).small()))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&page.inputs.exclude_dir).small()),
+                )
                 .child(
                     Button::new("add-excl")
                         .small()
@@ -2636,8 +2780,7 @@ impl WorkspacePreview {
                         .label("添加目录")
                         .on_click(cx.listener(|v, _, w, cx| {
                             if let Some(s) = &mut v.settings {
-                                let name =
-                                    s.inputs.exclude_dir.read(cx).value().trim().to_owned();
+                                let name = s.inputs.exclude_dir.read(cx).value().trim().to_owned();
                                 if !name.is_empty() {
                                     let mut list = match s.discovery.workspace.get("scan.exclude") {
                                         Some(Override::Set(l)) => l.clone(),
@@ -2723,14 +2866,30 @@ impl WorkspacePreview {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&page.inputs.prov_id).small()))
-                        .child(div().flex_1().child(Input::new(&page.inputs.prov_field).small())),
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&page.inputs.prov_id).small()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&page.inputs.prov_field).small()),
+                        ),
                 )
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&page.inputs.prov_req).small()))
-                        .child(div().flex_1().child(Input::new(&page.inputs.prov_val).small()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&page.inputs.prov_req).small()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&page.inputs.prov_val).small()),
+                        )
                         .child(
                             Button::new("add-prov")
                                 .small()
@@ -2738,7 +2897,8 @@ impl WorkspacePreview {
                                 .label("新增")
                                 .on_click(cx.listener(|v, _, w, cx| {
                                     if let Some(s) = &mut v.settings {
-                                        let id = s.inputs.prov_id.read(cx).value().trim().to_owned();
+                                        let id =
+                                            s.inputs.prov_id.read(cx).value().trim().to_owned();
                                         let field =
                                             s.inputs.prov_field.read(cx).value().trim().to_owned();
                                         let requires =
@@ -2828,19 +2988,16 @@ impl WorkspacePreview {
                                 .child(pk.desc()),
                         )
                         .child(
-                            h_flex()
-                                .justify_end()
-                                .pt_1()
-                                .child(
-                                    Button::new(("apply-preset", pk as usize))
-                                        .xsmall()
-                                        .when(is_rec, |b| b.primary())
-                                        .when(!is_rec, |b| b.outline())
-                                        .label("一键套用")
-                                        .on_click(cx.listener(move |v, _, w, cx| {
-                                            v.apply_preset_profile(pk, w, cx);
-                                        })),
-                                ),
+                            h_flex().justify_end().pt_1().child(
+                                Button::new(("apply-preset", pk as usize))
+                                    .xsmall()
+                                    .when(is_rec, |b| b.primary())
+                                    .when(!is_rec, |b| b.outline())
+                                    .label("一键套用")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.apply_preset_profile(pk, w, cx);
+                                    })),
+                            ),
                         ),
                 );
             }
@@ -3163,10 +3320,39 @@ impl WorkspacePreview {
         .child(self.policy_field_row(page, "init.link", "建树软链白名单", "逗号分隔的相对路径。", true, false, cx))
         .child(self.policy_field_row(page, "installer", "依赖安装命令", "逗号分隔程序与参数，如 pnpm, install。", true, true, cx));
 
-        let pattern_card = card("分支角色匹配模式", Some("供分支识别与工作流辅助判断。"), None, cx)
-            .child(self.policy_field_row(page, "branch.pattern.feature", "特性分支", "如 feature/* 或 feat/*", false, false, cx))
-            .child(self.policy_field_row(page, "branch.pattern.release", "发布分支", "如 release/*", false, false, cx))
-            .child(self.policy_field_row(page, "branch.pattern.hotfix", "热修分支", "如 hotfix/*", false, true, cx));
+        let pattern_card = card(
+            "分支角色匹配模式",
+            Some("供分支识别与工作流辅助判断。"),
+            None,
+            cx,
+        )
+        .child(self.policy_field_row(
+            page,
+            "branch.pattern.feature",
+            "特性分支",
+            "如 feature/* 或 feat/*",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "branch.pattern.release",
+            "发布分支",
+            "如 release/*",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "branch.pattern.hotfix",
+            "热修分支",
+            "如 hotfix/*",
+            false,
+            true,
+            cx,
+        ));
 
         v_flex()
             .flex_1()
@@ -3224,7 +3410,11 @@ impl WorkspacePreview {
             h_flex()
                 .gap_1p5()
                 .items_center()
-                .child(div().w(px(230.)).child(Input::new(&page.inputs.doc_root).small()))
+                .child(
+                    div()
+                        .w(px(230.))
+                        .child(Input::new(&page.inputs.doc_root).small()),
+                )
                 .child(
                     Button::new("pick-existing-vault")
                         .xsmall()
@@ -3238,24 +3428,617 @@ impl WorkspacePreview {
             false,
             cx,
         ))
-        .child(card_row("需求子目录", "存放需求主文档。", div().w(px(190.)).child(Input::new(&page.inputs.doc_req).small()), false, cx))
-        .child(card_row("知识子目录", "存放沉淀知识库。", div().w(px(190.)).child(Input::new(&page.inputs.doc_know).small()), false, cx))
-        .child(card_row("需求主文件名", "须以 .md 结尾。", div().w(px(190.)).child(Input::new(&page.inputs.doc_primary).small()), false, cx))
-        .child(card_row("批注文件名", "须以 .md 结尾。", div().w(px(190.)).child(Input::new(&page.inputs.doc_review).small()), false, cx))
-        .child(card_row("需求编号前缀", "如 REQ 生成 REQ-xxxxxxxx。", div().w(px(190.)).child(Input::new(&page.inputs.doc_prefix).small()), false, cx))
-        .child(card_row("目录命名模板", "支持 {id} {slug} {year}，须含 {id}。", div().w(px(230.)).child(Input::new(&page.inputs.doc_folder).small()), false, cx))
-        .child(card_row("归档子目录", "默认「归档」。", div().w(px(190.)).child(Input::new(&page.inputs.doc_archive).small()), true, cx));
+        .child(card_row(
+            "需求子目录",
+            "存放需求主文档。",
+            div()
+                .w(px(190.))
+                .child(Input::new(&page.inputs.doc_req).small()),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "知识子目录",
+            "存放沉淀知识库。",
+            div()
+                .w(px(190.))
+                .child(Input::new(&page.inputs.doc_know).small()),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "需求主文件名",
+            "须以 .md 结尾。",
+            div()
+                .w(px(190.))
+                .child(Input::new(&page.inputs.doc_primary).small()),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "批注文件名",
+            "须以 .md 结尾。",
+            div()
+                .w(px(190.))
+                .child(Input::new(&page.inputs.doc_review).small()),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "需求编号前缀",
+            "如 REQ 生成 REQ-xxxxxxxx。",
+            div()
+                .w(px(190.))
+                .child(Input::new(&page.inputs.doc_prefix).small()),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "目录命名模板",
+            "支持 {id} {slug} {year}，须含 {id}。",
+            div()
+                .w(px(230.))
+                .child(Input::new(&page.inputs.doc_folder).small()),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "归档子目录",
+            "默认「归档」。",
+            div()
+                .w(px(190.))
+                .child(Input::new(&page.inputs.doc_archive).small()),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "按月份分目录",
+            "开启后新建需求放入 <年份>/<月份>/<需求目录>。",
+            Switch::new("sw-doc-month")
+                .checked(page.docs.layout.group_by_month)
+                .on_change(cx.listener(|v, on: &bool, w, cx| {
+                    if let Some(page) = &mut v.settings {
+                        page.docs.layout.group_by_month = *on;
+                        Self::sync_editors_from_models(page, w, cx);
+                    }
+                    cx.notify();
+                })),
+            true,
+            cx,
+        ));
 
-        let delivery_card = card("分轨提交与交付规则", Some("隶属策略草稿，保存后核对生效。"), None, cx)
-            .child(self.policy_field_row(page, "workflow.mode", "研发工作流模式", "standard / lite / strict。", false, false, cx))
-            .child(self.policy_field_row(page, "delivery.targets", "发布目标分支", "逗号分隔的默认目标分支短名。", true, false, cx))
-            .child(self.policy_field_row(page, "delivery.business", "业务提交消息模板", "如 {id} {summary}。", false, false, cx))
-            .child(self.policy_field_row(page, "delivery.test_type", "测试提交类别", "默认 test。", false, false, cx))
-            .child(self.policy_field_row(page, "delivery.test_body", "测试提交说明标识", "默认「测试代码」。", false, false, cx))
-            .child(self.policy_field_row(page, "delivery.tests", "测试文件路径匹配", "用于区分测试轨与业务轨。", true, false, cx))
-            .child(self.policy_field_row(page, "delivery.private", "禁止提交的私有文件", "命中时拦截提交。", true, false, cx))
-            .child(self.policy_field_row(page, "delivery.validation", "验收门禁模式", "both / tests / human。", false, false, cx))
-            .child(self.policy_field_row(page, "delivery.cleanup", "结案后工作树处置", "默认 retain_or_remove。", false, true, cx));
+        let session_cfg = &page.docs.layout.session_docs;
+        let mut session_card = card(
+            "会话目录与编号文档",
+            Some("将每个需求/会话收敛为目录，有价值文档与脚本按数字编号前缀存放。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "启用数字编号约定",
+            "通过新建菜单或 MCP 新增会话文档时自动递增编号前缀。",
+            Switch::new("sw-session-enabled")
+                .checked(session_cfg.enabled)
+                .on_change(cx.listener(|v, on: &bool, w, cx| {
+                    if let Some(page) = &mut v.settings {
+                        page.docs.layout.session_docs.enabled = *on;
+                        Self::sync_editors_from_models(page, w, cx);
+                    }
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "始终显示需求目录",
+            "开启后即使只有单篇主记录也保留目录节点，便于一键加子文档。",
+            Switch::new("sw-session-always-dir")
+                .checked(session_cfg.always_show_folder)
+                .on_change(cx.listener(|v, on: &bool, w, cx| {
+                    if let Some(page) = &mut v.settings {
+                        page.docs.layout.session_docs.always_show_folder = *on;
+                        Self::sync_editors_from_models(page, w, cx);
+                    }
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "编号格式",
+            "零填充位数（1–4）、起始序号（0–100）及分隔符（如 01-）。",
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(64.))
+                        .child(Input::new(&page.inputs.doc_session_width).small()),
+                )
+                .child(
+                    div()
+                        .w(px(64.))
+                        .child(Input::new(&page.inputs.doc_session_start).small()),
+                )
+                .child(
+                    div()
+                        .w(px(64.))
+                        .child(Input::new(&page.inputs.doc_session_sep).small()),
+                ),
+            false,
+            cx,
+        ));
+        for (idx, slot) in session_cfg.slots.iter().enumerate() {
+            let auto_on = slot.auto_create;
+            let desc = format!(
+                "{} · .{} · {}",
+                slot.key,
+                slot.extension,
+                if auto_on {
+                    "新建需求时自动创建"
+                } else {
+                    "按需创建"
+                }
+            );
+            session_card = session_card.child(card_row(
+                slot.name.clone(),
+                desc,
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Switch::new(("sw-slot-auto", idx))
+                            .checked(auto_on)
+                            .on_change(cx.listener(move |v, on: &bool, w, cx| {
+                                if let Some(page) = &mut v.settings
+                                    && let Some(s) =
+                                        page.docs.layout.session_docs.slots.get_mut(idx)
+                                {
+                                    s.auto_create = *on;
+                                    Self::sync_editors_from_models(page, w, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(("del-doc-slot", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("trash").size(px(12.)))
+                            .tooltip("移除预设槽位")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                if let Some(page) = &mut v.settings
+                                    && idx < page.docs.layout.session_docs.slots.len()
+                                {
+                                    page.docs.layout.session_docs.slots.remove(idx);
+                                    Self::sync_editors_from_models(page, w, cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                false,
+                cx,
+            ));
+        }
+        session_card = session_card.child(card_row(
+            "添加预设槽位",
+            "如「调研分析 / md」或「存量清理 / sql」。",
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(160.))
+                        .child(Input::new(&page.inputs.doc_slot_name).small()),
+                )
+                .child(
+                    div()
+                        .w(px(76.))
+                        .child(Input::new(&page.inputs.doc_slot_ext).small()),
+                )
+                .child(
+                    Button::new("add-doc-slot")
+                        .xsmall()
+                        .outline()
+                        .icon(shell::icon("plus").size(px(12.)))
+                        .label("添加")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            if let Some(page) = &mut v.settings {
+                                let name =
+                                    page.inputs.doc_slot_name.read(cx).value().trim().to_owned();
+                                let ext_raw = page
+                                    .inputs
+                                    .doc_slot_ext
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .trim_start_matches('.')
+                                    .to_ascii_lowercase();
+                                let ext = if ext_raw.is_empty() {
+                                    "md".to_owned()
+                                } else {
+                                    ext_raw
+                                };
+                                if name.is_empty() {
+                                    page.notice = Some(("槽位名称不能为空。".into(), true));
+                                } else {
+                                    let mut idx = page.docs.layout.session_docs.slots.len() + 1;
+                                    let mut key = format!("slot_{idx}");
+                                    while page
+                                        .docs
+                                        .layout
+                                        .session_docs
+                                        .slots
+                                        .iter()
+                                        .any(|s| s.key == key)
+                                    {
+                                        idx += 1;
+                                        key = format!("slot_{idx}");
+                                    }
+                                    page.docs.layout.session_docs.slots.push(SessionDocSlot {
+                                        key,
+                                        name,
+                                        extension: ext,
+                                        seq: None,
+                                        auto_create: false,
+                                        template: String::new(),
+                                    });
+                                    page.inputs
+                                        .doc_slot_name
+                                        .update(cx, |s, cx| s.set_value("", w, cx));
+                                    page.inputs
+                                        .doc_slot_ext
+                                        .update(cx, |s, cx| s.set_value("", w, cx));
+                                    Self::sync_editors_from_models(page, w, cx);
+                                    page.notice = None;
+                                }
+                            }
+                            cx.notify();
+                        })),
+                ),
+            true,
+            cx,
+        ));
+
+        let mut dirs_card = card(
+            "目录显示、隐藏与额外目录",
+            Some("灵活控制项目文档、默认隐藏与完全排除目录，以及额外挂载的文档/脚本目录。"),
+            Some(
+                Button::new("pick-extra-doc-dir")
+                    .xsmall()
+                    .outline()
+                    .icon(shell::icon("folder-plus").size(px(12.)))
+                    .label("选择目录加入…")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.pick_extra_doc_dir(w, cx);
+                    }))
+                    .into_any_element(),
+            ),
+            cx,
+        )
+        .child(card_row(
+            "显示项目文档",
+            "自动扫描工作区根与配置的 docs 等目录（只读）。",
+            Switch::new("sw-show-project-docs")
+                .checked(page.docs.layout.show_project_docs)
+                .on_change(cx.listener(|v, on: &bool, w, cx| {
+                    if let Some(page) = &mut v.settings {
+                        page.docs.layout.show_project_docs = *on;
+                        Self::sync_editors_from_models(page, w, cx);
+                    }
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "项目只读目录",
+            "逗号分隔相对工作区根的目录名。",
+            div()
+                .w(px(230.))
+                .child(Input::new(&page.inputs.doc_project_dirs).small()),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "完全排除目录",
+            "不扫描、不建索引，支持逗号分隔相对路径。",
+            div()
+                .w(px(230.))
+                .child(Input::new(&page.inputs.doc_exclude_dirs).small()),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "默认隐藏目录",
+            "仍参与索引与搜索，可在文档侧栏点击「眼睛」临时显示。",
+            div()
+                .w(px(230.))
+                .child(Input::new(&page.inputs.doc_hidden_dirs).small()),
+            false,
+            cx,
+        ));
+        for (idx, extra) in page.docs.layout.extra_dirs.iter().enumerate() {
+            let desc = format!(
+                "{} · {} · {}",
+                extra.id,
+                extra.path,
+                if extra.writable {
+                    "可编辑"
+                } else {
+                    "只读"
+                }
+            );
+            dirs_card = dirs_card.child(card_row(
+                extra.label.clone(),
+                desc,
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("显示"),
+                    )
+                    .child(
+                        Switch::new(("sw-extra-vis", idx))
+                            .checked(extra.visible)
+                            .on_change(cx.listener(move |v, on: &bool, w, cx| {
+                                if let Some(page) = &mut v.settings
+                                    && let Some(e) = page.docs.layout.extra_dirs.get_mut(idx)
+                                {
+                                    e.visible = *on;
+                                    Self::sync_editors_from_models(page, w, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("可写"),
+                    )
+                    .child(
+                        Switch::new(("sw-extra-rw", idx))
+                            .checked(extra.writable)
+                            .on_change(cx.listener(move |v, on: &bool, w, cx| {
+                                if let Some(page) = &mut v.settings
+                                    && let Some(e) = page.docs.layout.extra_dirs.get_mut(idx)
+                                {
+                                    e.writable = *on;
+                                    Self::sync_editors_from_models(page, w, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(("del-extra-dir", idx))
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("trash").size(px(12.)))
+                            .tooltip("移除额外目录")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                if let Some(page) = &mut v.settings
+                                    && idx < page.docs.layout.extra_dirs.len()
+                                {
+                                    page.docs.layout.extra_dirs.remove(idx);
+                                    Self::sync_editors_from_models(page, w, cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                false,
+                cx,
+            ));
+        }
+        dirs_card = dirs_card.child(card_row(
+            "手动加入额外目录",
+            "填写显示名与路径（支持相对工作区根或绝对路径）。",
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(110.))
+                        .child(Input::new(&page.inputs.doc_extra_label).small()),
+                )
+                .child(
+                    div()
+                        .w(px(190.))
+                        .child(Input::new(&page.inputs.doc_extra_path).small()),
+                )
+                .child(
+                    Button::new("add-extra-dir")
+                        .xsmall()
+                        .outline()
+                        .icon(shell::icon("plus").size(px(12.)))
+                        .label("添加")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            if let Some(page) = &mut v.settings {
+                                let label = page
+                                    .inputs
+                                    .doc_extra_label
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_owned();
+                                let path = page
+                                    .inputs
+                                    .doc_extra_path
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_owned();
+                                if path.is_empty() {
+                                    page.notice = Some(("额外目录路径不能为空。".into(), true));
+                                } else {
+                                    let mut idx = page.docs.layout.extra_dirs.len() + 1;
+                                    let mut slug_id = format!("dir_{idx}");
+                                    while page
+                                        .docs
+                                        .layout
+                                        .extra_dirs
+                                        .iter()
+                                        .any(|e| e.id == slug_id)
+                                    {
+                                        idx += 1;
+                                        slug_id = format!("dir_{idx}");
+                                    }
+                                    let display_label = if label.is_empty() {
+                                        Path::new(&path)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("额外目录")
+                                            .to_owned()
+                                    } else {
+                                        label
+                                    };
+                                    page.docs.layout.extra_dirs.push(ExtraDocDir {
+                                        id: slug_id,
+                                        label: display_label,
+                                        path,
+                                        writable: false,
+                                        visible: true,
+                                        extensions: Vec::new(),
+                                    });
+                                    page.inputs
+                                        .doc_extra_label
+                                        .update(cx, |s, cx| s.set_value("", w, cx));
+                                    page.inputs
+                                        .doc_extra_path
+                                        .update(cx, |s, cx| s.set_value("", w, cx));
+                                    Self::sync_editors_from_models(page, w, cx);
+                                    page.notice = None;
+                                }
+                            }
+                            cx.notify();
+                        })),
+                ),
+            true,
+            cx,
+        ));
+
+        let script_hint = format!("默认支持 {}。", DEFAULT_SCRIPT_EXTENSIONS.join(", "));
+        let script_card = card(
+            "脚本文档支持",
+            Some("将 SQL、Shell、Python 与配置文本作为文档索引、高亮预览并支持双链关联。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "启用脚本文档",
+            "关闭后仅索引和展示 Markdown 文档。",
+            Switch::new("sw-script-docs")
+                .checked(page.docs.layout.enable_script_docs)
+                .on_change(cx.listener(|v, on: &bool, w, cx| {
+                    if let Some(page) = &mut v.settings {
+                        page.docs.layout.enable_script_docs = *on;
+                        Self::sync_editors_from_models(page, w, cx);
+                    }
+                    cx.notify();
+                })),
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "允许的扩展名",
+            script_hint,
+            div()
+                .w(px(260.))
+                .child(Input::new(&page.inputs.doc_script_exts).small()),
+            true,
+            cx,
+        ));
+
+        let delivery_card = card(
+            "分轨提交与交付规则",
+            Some("隶属策略草稿，保存后核对生效。"),
+            None,
+            cx,
+        )
+        .child(self.policy_field_row(
+            page,
+            "workflow.mode",
+            "研发工作流模式",
+            "standard / lite / strict。",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "delivery.targets",
+            "发布目标分支",
+            "逗号分隔的默认目标分支短名。",
+            true,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "delivery.business",
+            "业务提交消息模板",
+            "如 {id} {summary}。",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "delivery.test_type",
+            "测试提交类别",
+            "默认 test。",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "delivery.test_body",
+            "测试提交说明标识",
+            "默认「测试代码」。",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "delivery.tests",
+            "测试文件路径匹配",
+            "用于区分测试轨与业务轨。",
+            true,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "delivery.private",
+            "禁止提交的私有文件",
+            "命中时拦截提交。",
+            true,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "delivery.validation",
+            "验收门禁模式",
+            "both / tests / human。",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "delivery.cleanup",
+            "结案后工作树处置",
+            "默认 retain_or_remove。",
+            false,
+            true,
+            cx,
+        ));
 
         v_flex()
             .flex_1()
@@ -3264,6 +4047,9 @@ impl WorkspacePreview {
                 "settings-doc-scroll",
                 vec![
                     doc_card.into_any_element(),
+                    session_card.into_any_element(),
+                    dirs_card.into_any_element(),
+                    script_card.into_any_element(),
                     self.scope_bar(page, cx).into_any_element(),
                     delivery_card.into_any_element(),
                 ],
@@ -3351,10 +4137,7 @@ impl WorkspacePreview {
                             } else {
                                 set.remove(&k);
                             }
-                            l.insert(
-                                "mcp.tools".into(),
-                                Override::Set(set.into_iter().collect()),
-                            );
+                            l.insert("mcp.tools".into(), Override::Set(set.into_iter().collect()));
                         });
                     }))
                     .into_any_element()
@@ -3376,7 +4159,10 @@ impl WorkspacePreview {
                                     policy_layer_mut(pol, scope).insert(
                                         "mcp.tools".into(),
                                         Override::Set(
-                                            MCP_TOOLS.iter().map(|(x, _)| (*x).to_owned()).collect(),
+                                            MCP_TOOLS
+                                                .iter()
+                                                .map(|(x, _)| (*x).to_owned())
+                                                .collect(),
                                         ),
                                     );
                                 });
@@ -3518,10 +4304,9 @@ impl WorkspacePreview {
                                 let mut set: BTreeSet<String> = match l.get("git.actions") {
                                     Some(Override::Set(list)) => list.iter().cloned().collect(),
                                     Some(Override::Clear | Override::Disable) => BTreeSet::new(),
-                                    _ => GitAction::ALL
-                                        .iter()
-                                        .map(|a| a.key().to_owned())
-                                        .collect(),
+                                    _ => {
+                                        GitAction::ALL.iter().map(|a| a.key().to_owned()).collect()
+                                    }
                                 };
                                 if want {
                                     set.insert(k.clone());
@@ -3676,42 +4461,122 @@ impl WorkspacePreview {
                 h_flex()
                     .gap_1()
                     .flex_wrap()
-                    .child(Button::new("tpl-rust").xsmall().outline().label("Rust").on_click(
-                        cx.listener(|v, _, w, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                let l = policy_layer_mut(pol, scope);
-                                l.insert("job.build".into(), Override::Set(["compile", "cargo", "check"].into_iter().map(str::to_owned).collect()));
-                                l.insert("job.test".into(), Override::Set(["test", "cargo", "test"].into_iter().map(str::to_owned).collect()));
-                            });
-                        }),
-                    ))
-                    .child(Button::new("tpl-mvn").xsmall().outline().label("Maven").on_click(
-                        cx.listener(|v, _, w, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                let l = policy_layer_mut(pol, scope);
-                                l.insert("job.compile".into(), Override::Set(["compile", "mvn", "-DskipTests", "compile"].into_iter().map(str::to_owned).collect()));
-                                l.insert("job.test".into(), Override::Set(["test", "mvn", "test"].into_iter().map(str::to_owned).collect()));
-                            });
-                        }),
-                    ))
-                    .child(Button::new("tpl-pnpm").xsmall().outline().label("pnpm").on_click(
-                        cx.listener(|v, _, w, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                let l = policy_layer_mut(pol, scope);
-                                l.insert("job.build".into(), Override::Set(["compile", "pnpm", "build"].into_iter().map(str::to_owned).collect()));
-                                l.insert("job.lint".into(), Override::Set(["check", "pnpm", "lint"].into_iter().map(str::to_owned).collect()));
-                            });
-                        }),
-                    ))
-                    .child(Button::new("tpl-go").xsmall().outline().label("Go").on_click(
-                        cx.listener(|v, _, w, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                let l = policy_layer_mut(pol, scope);
-                                l.insert("job.build".into(), Override::Set(["compile", "go", "build", "./..."].into_iter().map(str::to_owned).collect()));
-                                l.insert("job.test".into(), Override::Set(["test", "go", "test", "./..."].into_iter().map(str::to_owned).collect()));
-                            });
-                        }),
-                    )),
+                    .child(
+                        Button::new("tpl-rust")
+                            .xsmall()
+                            .outline()
+                            .label("Rust")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    let l = policy_layer_mut(pol, scope);
+                                    l.insert(
+                                        "job.build".into(),
+                                        Override::Set(
+                                            ["compile", "cargo", "check"]
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect(),
+                                        ),
+                                    );
+                                    l.insert(
+                                        "job.test".into(),
+                                        Override::Set(
+                                            ["test", "cargo", "test"]
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect(),
+                                        ),
+                                    );
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("tpl-mvn")
+                            .xsmall()
+                            .outline()
+                            .label("Maven")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    let l = policy_layer_mut(pol, scope);
+                                    l.insert(
+                                        "job.compile".into(),
+                                        Override::Set(
+                                            ["compile", "mvn", "-DskipTests", "compile"]
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect(),
+                                        ),
+                                    );
+                                    l.insert(
+                                        "job.test".into(),
+                                        Override::Set(
+                                            ["test", "mvn", "test"]
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect(),
+                                        ),
+                                    );
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("tpl-pnpm")
+                            .xsmall()
+                            .outline()
+                            .label("pnpm")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    let l = policy_layer_mut(pol, scope);
+                                    l.insert(
+                                        "job.build".into(),
+                                        Override::Set(
+                                            ["compile", "pnpm", "build"]
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect(),
+                                        ),
+                                    );
+                                    l.insert(
+                                        "job.lint".into(),
+                                        Override::Set(
+                                            ["check", "pnpm", "lint"]
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect(),
+                                        ),
+                                    );
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("tpl-go")
+                            .xsmall()
+                            .outline()
+                            .label("Go")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    let l = policy_layer_mut(pol, scope);
+                                    l.insert(
+                                        "job.build".into(),
+                                        Override::Set(
+                                            ["compile", "go", "build", "./..."]
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect(),
+                                        ),
+                                    );
+                                    l.insert(
+                                        "job.test".into(),
+                                        Override::Set(
+                                            ["test", "go", "test", "./..."]
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect(),
+                                        ),
+                                    );
+                                });
+                            })),
+                    ),
                 false,
                 cx,
             ))
@@ -3721,36 +4586,73 @@ impl WorkspacePreview {
                 h_flex()
                     .gap_1()
                     .flex_wrap()
-                    .child(Button::new("ci-gh").xsmall().outline().label("GitHub").on_click(
-                        cx.listener(|v, _, w, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                policy_layer_mut(pol, scope).insert(
-                                    "pipeline.github".into(),
-                                    Override::Set(["gh-gitspace-adapter", "owner/repo", "ci.yml", "read"].into_iter().map(str::to_owned).collect()),
-                                );
-                            });
-                        }),
-                    ))
-                    .child(Button::new("ci-gl").xsmall().outline().label("GitLab").on_click(
-                        cx.listener(|v, _, w, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                policy_layer_mut(pol, scope).insert(
-                                    "pipeline.gitlab".into(),
-                                    Override::Set(["gl-gitspace-adapter", "group/project", "main", "read"].into_iter().map(str::to_owned).collect()),
-                                );
-                            });
-                        }),
-                    ))
-                    .child(Button::new("ci-yx").xsmall().outline().label("阿里云效").on_click(
-                        cx.listener(|v, _, w, cx| {
-                            v.mutate_policy(w, cx, |pol, scope| {
-                                policy_layer_mut(pol, scope).insert(
-                                    "pipeline.yunxiao".into(),
-                                    Override::Set(["yx-gitspace-adapter", "project-id", "pipeline-id", "read"].into_iter().map(str::to_owned).collect()),
-                                );
-                            });
-                        }),
-                    )),
+                    .child(
+                        Button::new("ci-gh")
+                            .xsmall()
+                            .outline()
+                            .label("GitHub")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    policy_layer_mut(pol, scope).insert(
+                                        "pipeline.github".into(),
+                                        Override::Set(
+                                            ["gh-gitspace-adapter", "owner/repo", "ci.yml", "read"]
+                                                .into_iter()
+                                                .map(str::to_owned)
+                                                .collect(),
+                                        ),
+                                    );
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("ci-gl")
+                            .xsmall()
+                            .outline()
+                            .label("GitLab")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    policy_layer_mut(pol, scope).insert(
+                                        "pipeline.gitlab".into(),
+                                        Override::Set(
+                                            [
+                                                "gl-gitspace-adapter",
+                                                "group/project",
+                                                "main",
+                                                "read",
+                                            ]
+                                            .into_iter()
+                                            .map(str::to_owned)
+                                            .collect(),
+                                        ),
+                                    );
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("ci-yx")
+                            .xsmall()
+                            .outline()
+                            .label("阿里云效")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    policy_layer_mut(pol, scope).insert(
+                                        "pipeline.yunxiao".into(),
+                                        Override::Set(
+                                            [
+                                                "yx-gitspace-adapter",
+                                                "project-id",
+                                                "pipeline-id",
+                                                "read",
+                                            ]
+                                            .into_iter()
+                                            .map(str::to_owned)
+                                            .collect(),
+                                        ),
+                                    );
+                                });
+                            })),
+                    ),
                 false,
                 cx,
             ))
@@ -3760,7 +4662,11 @@ impl WorkspacePreview {
                     .py_3()
                     .gap_2()
                     .flex_wrap()
-                    .child(div().w(px(140.)).child(Input::new(&page.inputs.auto_id).small()))
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .child(Input::new(&page.inputs.auto_id).small()),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -3772,21 +4678,29 @@ impl WorkspacePreview {
                             .small()
                             .outline()
                             .label("+ 任务")
-                            .on_click(cx.listener(|v, _, w, cx| v.add_automation_item("job.", w, cx))),
+                            .on_click(
+                                cx.listener(|v, _, w, cx| v.add_automation_item("job.", w, cx)),
+                            ),
                     )
                     .child(
                         Button::new("add-auto-svc")
                             .small()
                             .outline()
                             .label("+ 服务")
-                            .on_click(cx.listener(|v, _, w, cx| v.add_automation_item("service.", w, cx))),
+                            .on_click(
+                                cx.listener(|v, _, w, cx| v.add_automation_item("service.", w, cx)),
+                            ),
                     )
                     .child(
                         Button::new("add-auto-pipe")
                             .small()
                             .outline()
                             .label("+ 流水线")
-                            .on_click(cx.listener(|v, _, w, cx| v.add_automation_item("pipeline.", w, cx))),
+                            .on_click(
+                                cx.listener(|v, _, w, cx| {
+                                    v.add_automation_item("pipeline.", w, cx)
+                                }),
+                            ),
                     ),
             );
 
@@ -3857,7 +4771,9 @@ impl WorkspacePreview {
         });
         if let Some(s) = &mut self.settings {
             s.inputs.auto_id.update(cx, |i, cx| i.set_value("", w, cx));
-            s.inputs.auto_args.update(cx, |i, cx| i.set_value("", w, cx));
+            s.inputs
+                .auto_args
+                .update(cx, |i, cx| i.set_value("", w, cx));
         }
     }
 
@@ -4019,7 +4935,9 @@ impl WorkspacePreview {
         // 2. 已识别与自定义软件卡片
         let mut apps_card = card(
             "已识别与自定义软件",
-            Some("只读探测系统 /Applications 中已安装软件；可添加任意第三方终端、IDE 或自定义可执行命令（结构化传参，不拼接 shell）。"),
+            Some(
+                "只读探测系统 /Applications 中已安装软件；可添加任意第三方终端、IDE 或自定义可执行命令（结构化传参，不拼接 shell）。",
+            ),
             None,
             cx,
         );
@@ -4044,7 +4962,11 @@ impl WorkspacePreview {
                 },
                 cx,
             );
-            let mut right = h_flex().gap_1p5().items_center().child(kind_badge).child(origin_badge);
+            let mut right = h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(kind_badge)
+                .child(origin_badge);
             if app.custom {
                 let del_id = app.id.clone();
                 right = right.child(
@@ -4098,10 +5020,7 @@ impl WorkspacePreview {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(
-                            Input::new(&page.inputs.app_args)
-                                .small(),
-                        ),
+                        .child(Input::new(&page.inputs.app_args).small()),
                 )
                 .child(
                     div()
@@ -4115,7 +5034,9 @@ impl WorkspacePreview {
         // 3. 各仓库打开方式自动装配与单仓覆写卡片
         let mut repos_card = card(
             "各仓库打开方式覆盖",
-            Some("按仓库写入 policy.json 的 open.editor / open.terminal，点击底部「保存并预览」后生效。"),
+            Some(
+                "按仓库写入 policy.json 的 open.editor / open.terminal，点击底部「保存并预览」后生效。",
+            ),
             None,
             cx,
         );
@@ -4126,12 +5047,8 @@ impl WorkspacePreview {
             for (idx, repo) in prof.repositories.iter().enumerate() {
                 let rel = repo.relative_path.display().to_string();
                 let features = self.detected_features_for(&rel);
-                let resolved = resolve_repo_openers(
-                    &page.external_apps,
-                    Some(&page.policy),
-                    &rel,
-                    &features,
-                );
+                let resolved =
+                    resolve_repo_openers(&page.external_apps, Some(&page.policy), &rel, &features);
                 let ed_name = resolved
                     .editor
                     .as_ref()
@@ -4153,8 +5070,8 @@ impl WorkspacePreview {
                     .dropdown_menu(move |mut menu, _, _| {
                         let o_inh = owner.clone();
                         let r_inh = rel_ed.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new("恢复自动装配 / 继承").on_click(move |_, w, cx| {
+                        menu = menu.item(PopupMenuItem::new("恢复自动装配 / 继承").on_click(
+                            move |_, w, cx| {
                                 let _ = o_inh.update(cx, |v, cx| {
                                     v.mutate_policy(w, cx, |pol, _| {
                                         if let Some(layer) = pol.repositories.get_mut(&r_inh) {
@@ -4162,26 +5079,23 @@ impl WorkspacePreview {
                                         }
                                     });
                                 });
-                            }),
-                        );
+                            },
+                        ));
                         menu = menu.separator();
                         for app in &ed_list {
                             let (o, r, aid) = (owner.clone(), rel_ed.clone(), app.id.clone());
-                            menu = menu.item(
-                                PopupMenuItem::new(app.name.clone()).on_click(move |_, w, cx| {
+                            menu = menu.item(PopupMenuItem::new(app.name.clone()).on_click(
+                                move |_, w, cx| {
                                     let _ = o.update(cx, |v, cx| {
                                         v.mutate_policy(w, cx, |pol, _| {
-                                            pol.repositories
-                                                .entry(r.clone())
-                                                .or_default()
-                                                .insert(
-                                                    "open.editor".into(),
-                                                    Override::Set(vec![aid.clone()]),
-                                                );
+                                            pol.repositories.entry(r.clone()).or_default().insert(
+                                                "open.editor".into(),
+                                                Override::Set(vec![aid.clone()]),
+                                            );
                                         });
                                     });
-                                }),
-                            );
+                                },
+                            ));
                         }
                         menu
                     });
@@ -4196,8 +5110,8 @@ impl WorkspacePreview {
                     .dropdown_menu(move |mut menu, _, _| {
                         let o_inh = owner_t.clone();
                         let r_inh = rel_t.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new("恢复继承全局默认").on_click(move |_, w, cx| {
+                        menu = menu.item(PopupMenuItem::new("恢复继承全局默认").on_click(
+                            move |_, w, cx| {
                                 let _ = o_inh.update(cx, |v, cx| {
                                     v.mutate_policy(w, cx, |pol, _| {
                                         if let Some(layer) = pol.repositories.get_mut(&r_inh) {
@@ -4205,26 +5119,23 @@ impl WorkspacePreview {
                                         }
                                     });
                                 });
-                            }),
-                        );
+                            },
+                        ));
                         menu = menu.separator();
                         for app in &tm_list {
                             let (o, r, aid) = (owner_t.clone(), rel_t.clone(), app.id.clone());
-                            menu = menu.item(
-                                PopupMenuItem::new(app.name.clone()).on_click(move |_, w, cx| {
+                            menu = menu.item(PopupMenuItem::new(app.name.clone()).on_click(
+                                move |_, w, cx| {
                                     let _ = o.update(cx, |v, cx| {
                                         v.mutate_policy(w, cx, |pol, _| {
-                                            pol.repositories
-                                                .entry(r.clone())
-                                                .or_default()
-                                                .insert(
-                                                    "open.terminal".into(),
-                                                    Override::Set(vec![aid.clone()]),
-                                                );
+                                            pol.repositories.entry(r.clone()).or_default().insert(
+                                                "open.terminal".into(),
+                                                Override::Set(vec![aid.clone()]),
+                                            );
                                         });
                                     });
-                                }),
-                            );
+                                },
+                            ));
                         }
                         menu
                     });
@@ -4238,7 +5149,11 @@ impl WorkspacePreview {
                         "编辑器来源：{} · 终端来源：{}",
                         resolved.editor_source, resolved.terminal_source
                     ),
-                    h_flex().gap_1p5().items_center().child(ed_btn).child(tm_btn),
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(ed_btn)
+                        .child(tm_btn),
                     idx + 1 == total,
                     cx,
                 ));
@@ -4350,9 +5265,14 @@ impl WorkspacePreview {
                         };
                         let display = path.display().to_string();
                         let task = cx.background_spawn(async move {
-                            let vault = db.bind_existing_vault(&prof.workspace, path, layout_seed)?;
+                            let vault =
+                                db.bind_existing_vault(&prof.workspace, path, layout_seed)?;
                             let doc_text = db.read_documents_settings_text(key).ok();
-                            Ok::<_, io::Error>((vault.root().to_path_buf(), vault.layout().clone(), doc_text))
+                            Ok::<_, io::Error>((
+                                vault.root().to_path_buf(),
+                                vault.layout().clone(),
+                                doc_text,
+                            ))
                         });
                         cx.spawn_in(w, async move |owner, cx| {
                             let res = task.await;
@@ -4371,8 +5291,9 @@ impl WorkspacePreview {
                                                 };
                                                 page.inputs.sync_docs(&page.docs, w, cx);
                                                 if let Some(raw) = doc_text {
-                                                    page.documents_editor
-                                                        .update(cx, |s, cx| s.set_value(raw, w, cx));
+                                                    page.documents_editor.update(cx, |s, cx| {
+                                                        s.set_value(raw, w, cx)
+                                                    });
                                                 }
                                                 page.notice = Some((
                                                     format!("已绑定文档库 · {path_str}"),
@@ -4393,6 +5314,78 @@ impl WorkspacePreview {
                             });
                         })
                         .detach();
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        if let Some(s) = &mut v.settings {
+                            s.notice = Some((format!("无法打开目录选择框 · {e}"), true));
+                            cx.notify();
+                        }
+                    }
+                    Err(_) => {}
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 弹出原生目录选择器将本地目录加入 `extra_dirs`（工作区子目录自动转为相对路径）。
+    fn pick_extra_doc_dir(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(ws_root) = self
+            .session
+            .profile
+            .as_ref()
+            .map(|p| p.workspace.root.path.clone())
+        else {
+            return;
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择要纳入文档库的目录".into()),
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let picked = rx.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| match picked {
+                    Ok(Ok(Some(paths))) => {
+                        let Some(path) = paths.into_iter().next() else {
+                            return;
+                        };
+                        let rel_or_abs = path
+                            .strip_prefix(&ws_root)
+                            .ok()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|| path.display().to_string());
+                        let label = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("额外目录")
+                            .to_owned();
+                        if let Some(page) = &mut v.settings {
+                            let mut n = page.docs.layout.extra_dirs.len() + 1;
+                            let mut id = format!("extra_{n}");
+                            while page.docs.layout.extra_dirs.iter().any(|e| e.id == id) {
+                                n += 1;
+                                id = format!("extra_{n}");
+                            }
+                            page.docs.layout.extra_dirs.push(ExtraDocDir {
+                                id,
+                                label: label.clone(),
+                                path: rel_or_abs.clone(),
+                                writable: false,
+                                visible: true,
+                                extensions: Vec::new(),
+                            });
+                            Self::sync_editors_from_models(page, w, cx);
+                            page.notice = Some((
+                                format!("已加入额外目录「{label}」（{rel_or_abs}），请点击「保存文档设置」生效。"),
+                                false,
+                            ));
+                        }
+                        cx.notify();
                     }
                     Ok(Ok(None)) => {}
                     Ok(Err(e)) => {
@@ -4467,10 +5460,7 @@ impl WorkspacePreview {
                             s.inputs
                                 .ai_cli_args
                                 .update(cx, |i, cx| i.set_value("", w, cx));
-                            v.save_ai_agents_cfg(
-                                &format!("已添加 CLI Agent · {added_name}"),
-                                cx,
-                            );
+                            v.save_ai_agents_cfg(&format!("已添加 CLI Agent · {added_name}"), cx);
                         }
                     }
                     Ok(Ok(None)) => {}
@@ -4524,8 +5514,13 @@ impl WorkspacePreview {
                         s.ai_testing = false;
                         match res {
                             Ok((name, reply, ms)) => {
-                                let preview: String =
-                                    reply.lines().next().unwrap_or("OK").chars().take(40).collect();
+                                let preview: String = reply
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("OK")
+                                    .chars()
+                                    .take(40)
+                                    .collect();
                                 s.notice = Some((
                                     format!("「{name}」连通正常（{ms}ms）· 回复：{preview}"),
                                     false,
@@ -4614,7 +5609,9 @@ impl WorkspacePreview {
         // 2. 已识别与自定义 Agent 列表 + 添加入口
         let mut list_card = card(
             "已识别与自定义 Agent",
-            Some("CLI 模式采用结构化传参且不经过 shell；API 模式密钥优先读取环境变量，本机保存强制 0600 权限且绝不回显。"),
+            Some(
+                "CLI 模式采用结构化传参且不经过 shell；API 模式密钥优先读取环境变量，本机保存强制 0600 权限且绝不回显。",
+            ),
             None,
             cx,
         );
@@ -4692,7 +5689,11 @@ impl WorkspacePreview {
                 .border_b_1()
                 .border_color(cx.theme().border.opacity(0.55))
                 .bg(cx.theme().muted.opacity(0.18))
-                .child(div().flex_1().child(Input::new(&page.inputs.ai_cli_args).small()))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&page.inputs.ai_cli_args).small()),
+                )
                 .child(
                     Button::new("ai-pick-cli")
                         .small()
@@ -4721,15 +5722,35 @@ impl WorkspacePreview {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().w(px(140.)).child(Input::new(&page.inputs.ai_api_name).small()))
-                        .child(div().flex_1().child(Input::new(&page.inputs.ai_api_url).small()))
-                        .child(div().w(px(160.)).child(Input::new(&page.inputs.ai_api_model).small())),
+                        .child(
+                            div()
+                                .w(px(140.))
+                                .child(Input::new(&page.inputs.ai_api_name).small()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&page.inputs.ai_api_url).small()),
+                        )
+                        .child(
+                            div()
+                                .w(px(160.))
+                                .child(Input::new(&page.inputs.ai_api_model).small()),
+                        ),
                 )
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().flex_1().child(Input::new(&page.inputs.ai_api_key_env).small()))
-                        .child(div().flex_1().child(Input::new(&page.inputs.ai_api_key_raw).small()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&page.inputs.ai_api_key_env).small()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&page.inputs.ai_api_key_raw).small()),
+                        )
                         .child(
                             Button::new("ai-add-api")
                                 .small()
@@ -4738,18 +5759,46 @@ impl WorkspacePreview {
                                 .label("添加 API")
                                 .on_click(cx.listener(|v, _, w, cx| {
                                     if let Some(s) = &mut v.settings {
-                                        let name = s.inputs.ai_api_name.read(cx).value().trim().to_owned();
-                                        let url = s.inputs.ai_api_url.read(cx).value().trim().to_owned();
-                                        let model = s.inputs.ai_api_model.read(cx).value().trim().to_owned();
-                                        let key_env = s.inputs.ai_api_key_env.read(cx).value().trim().to_owned();
-                                        let key_raw = s.inputs.ai_api_key_raw.read(cx).value().trim().to_owned();
+                                        let name =
+                                            s.inputs.ai_api_name.read(cx).value().trim().to_owned();
+                                        let url =
+                                            s.inputs.ai_api_url.read(cx).value().trim().to_owned();
+                                        let model = s
+                                            .inputs
+                                            .ai_api_model
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_owned();
+                                        let key_env = s
+                                            .inputs
+                                            .ai_api_key_env
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_owned();
+                                        let key_raw = s
+                                            .inputs
+                                            .ai_api_key_raw
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_owned();
                                         if name.is_empty() || url.is_empty() || model.is_empty() {
-                                            s.notice = Some(("请填写 API 名称、Base URL 与模型名。".into(), true));
+                                            s.notice = Some((
+                                                "请填写 API 名称、Base URL 与模型名。".into(),
+                                                true,
+                                            ));
                                             cx.notify();
                                             return;
                                         }
-                                        if !(url.starts_with("http://") || url.starts_with("https://")) {
-                                            s.notice = Some(("Base URL 须以 http:// 或 https:// 开头。".into(), true));
+                                        if !(url.starts_with("http://")
+                                            || url.starts_with("https://"))
+                                        {
+                                            s.notice = Some((
+                                                "Base URL 须以 http:// 或 https:// 开头。".into(),
+                                                true,
+                                            ));
                                             cx.notify();
                                             return;
                                         }
@@ -4768,7 +5817,9 @@ impl WorkspacePreview {
                                             custom: true,
                                         };
                                         let id = profile.id.clone();
-                                        if let Some(pos) = s.ai_agents.agents.iter().position(|a| a.id == id) {
+                                        if let Some(pos) =
+                                            s.ai_agents.agents.iter().position(|a| a.id == id)
+                                        {
                                             s.ai_agents.agents[pos] = profile;
                                         } else {
                                             s.ai_agents.agents.push(profile);
@@ -4783,7 +5834,10 @@ impl WorkspacePreview {
                                         ] {
                                             inp.update(cx, |i, cx| i.set_value("", w, cx));
                                         }
-                                        v.save_ai_agents_cfg(&format!("已添加 API Agent · {name}"), cx);
+                                        v.save_ai_agents_cfg(
+                                            &format!("已添加 API Agent · {name}"),
+                                            cx,
+                                        );
                                     }
                                 })),
                         ),
