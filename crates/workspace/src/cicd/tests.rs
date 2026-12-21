@@ -83,6 +83,7 @@ fn test_ctx(root: &Path) -> CicdRunContext {
         manual_protected: false,
         cd_tools: CdToolOverrides::default(),
         toolchain: CicdToolchainConfig::default(),
+        pull_before_primary_build: false,
     }
 }
 
@@ -2166,7 +2167,10 @@ fn toolchain_env_for_dir_honors_overrides_and_skips_missing_dir() -> io::Result<
         env_overrides: BTreeMap::from([("JAVA_HOME".into(), "/custom/jdk".into())]),
     };
     let (_, env_map) = build_effective_toolchain_env_for_dir(&cfg, &[], Some(tmp.path()));
-    assert_eq!(env_map.get("JAVA_HOME").map(String::as_str), Some("/custom/jdk"));
+    assert_eq!(
+        env_map.get("JAVA_HOME").map(String::as_str),
+        Some("/custom/jdk")
+    );
     let (_, missing_env) =
         build_effective_toolchain_env_for_dir(&cfg, &[], Some(&tmp.path().join("nope")));
     assert_eq!(
@@ -2191,4 +2195,337 @@ fn parse_shell_env_output_uses_last_marker_and_allowlist() {
     );
     assert!(!parsed.contains_key("SECRET_TOKEN"));
     assert!(!parsed.contains_key("EMPTY"));
+}
+
+#[test]
+#[cfg(unix)]
+fn summarize_command_failure_extracts_pnpm_maven_and_missing_hints() {
+    use std::os::unix::process::ExitStatusExt;
+    let make_status = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+
+    let pnpm_lines = vec![
+        "undefined".to_owned(),
+        "\u{1b}[31mERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL\u{1b}[0m Command \"cross-env\" not found"
+            .to_owned(),
+        "Exit status 254".to_owned(),
+        "WARN  Local package.json exists, but node_modules missing, did you mean to install?"
+            .to_owned(),
+    ];
+    let pnpm_msg = summarize_command_failure("pnpm", make_status(254), &[], &pnpm_lines);
+    assert!(pnpm_msg.contains("退出码 254"));
+    assert!(pnpm_msg.contains("cross-env"));
+    assert!(pnpm_msg.contains("node_modules missing"));
+    assert!(pnpm_msg.contains("缺少依赖"));
+    assert!(!pnpm_msg.contains("\u{1b}["));
+
+    let mvn_lines = vec![
+        "[INFO] Building demo-api".to_owned(),
+        "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin".to_owned(),
+    ];
+    let mvn_msg = summarize_command_failure("mvn", make_status(1), &mvn_lines, &mvn_lines);
+    assert!(mvn_msg.contains("[ERROR]"));
+
+    let remote_msg = describe_remote_failure("远端服务器预检", 11, &[]);
+    assert!(remote_msg.contains("SSH 密码认证失败"));
+    let remote_24 = describe_remote_failure("远端服务器预检", 24, &[]);
+    assert!(remote_24.contains("可执行权限"));
+}
+
+#[test]
+fn cicd_missing_executable_reports_clear_error_without_nice_127() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    run_git(&repo, &["init", "-b", "main"])?;
+    commit_file(&repo, "a.txt", "1\n", "init")?;
+
+    let req = CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "missing-tool".into(),
+            label: "missing-tool".into(),
+            repo_rel: "missing-tool".into(),
+            enabled: true,
+            build_cmd: vec!["definitely_nonexistent_gitspace_tool_xyz".into()],
+            artifact_path: "out".into(),
+            verify_archive: false,
+            ..base_target_config("missing-tool", "missing-tool".into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+    let mut ctx = test_ctx(temp.path());
+    ctx.toolchain.inherit_login_shell_env = false;
+    ctx.toolchain.use_mise = false;
+    let rec = execute_cicd_run_with_context(
+        ctx,
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![req],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!rec.passed);
+    let err = rec.targets[0].error.clone().unwrap_or_default();
+    assert!(err.contains("未找到可执行命令"));
+    assert!(err.contains("definitely_nonexistent_gitspace_tool_xyz"));
+    assert!(!err.contains("nice:"));
+    assert!(
+        rec.log_tail
+            .iter()
+            .any(|l| l.contains("=== 失败诊断汇总 ==="))
+    );
+    Ok(())
+}
+
+#[test]
+fn cicd_primary_pull_setting_honors_default_override_dry_run_and_dirty_block() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_bare, dev_repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&dev_repo, "ver.txt", "v1\n", "v1")?;
+    run_git(&dev_repo, &["push", "-u", "origin", "main"])?;
+
+    let other_repo = temp.path().join("other");
+    run_git(
+        temp.path(),
+        &[
+            "clone",
+            &temp.path().join("origin.git").display().to_string(),
+            "other",
+        ],
+    )?;
+    let oid2 = commit_file(&other_repo, "ver.txt", "v2\n", "v2")?;
+    run_git(&other_repo, &["push", "origin", "main"])?;
+
+    let build_sh = temp.path().join("build.sh");
+    write_exec_script(&build_sh, "#!/bin/sh\ncp ver.txt built.txt\n")?;
+    let make_req = |pull_override: Option<bool>| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "app".into(),
+            label: "app".into(),
+            repo_rel: "app".into(),
+            enabled: true,
+            build_cmd: vec![build_sh.display().to_string()],
+            artifact_path: "built.txt".into(),
+            verify_archive: false,
+            pull_before_primary_build: pull_override,
+            ..base_target_config("app", "app".into())
+        },
+        repo_root: dev_repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: dev_repo.clone(),
+            label: "主检出 · main".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    // 1. DryRun 不改写主检出
+    let mut ctx = test_ctx(temp.path());
+    ctx.pull_before_primary_build = true;
+    let dry = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::DryRun,
+        CicdResources::default(),
+        vec![make_req(None)],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(dry.passed);
+    assert_eq!(fs::read_to_string(dev_repo.join("ver.txt"))?, "v1\n");
+
+    // 2. 单仓覆写 Some(false) 跳过拉取，仍构建 v1
+    let skip_rec = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req(Some(false))],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(skip_rec.passed);
+    assert_eq!(fs::read_to_string(dev_repo.join("built.txt"))?, "v1\n");
+    fs::remove_file(dev_repo.join("built.txt"))?;
+
+    // 3. 脏工作区安全拦截
+    fs::write(dev_repo.join("ver.txt"), "dirty\n")?;
+    let dirty_rec = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req(None)],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!dirty_rec.passed);
+    assert!(
+        dirty_rec.targets[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("未提交变更"))
+    );
+    run_git(&dev_repo, &["checkout", "--", "ver.txt"])?;
+
+    // 4. 开启默认拉取后自动快进至 v2 并构建 v2
+    let ok_rec = execute_cicd_run_with_context(
+        ctx,
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req(None)],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(ok_rec.passed);
+    assert_eq!(ok_rec.targets[0].commit_oid, oid2);
+    assert_eq!(fs::read_to_string(dev_repo.join("built.txt"))?, "v2\n");
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cicd_relative_script_path_resolves_against_cwd_and_checks_exec_bit() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(repo.join("scripts"))?;
+    run_git(&repo, &["init", "-b", "main"])?;
+    commit_file(&repo, "a.txt", "1\n", "init")?;
+
+    let ok_script = repo.join("scripts/build.sh");
+    write_exec_script(&ok_script, "#!/bin/sh\necho ok > rel.out\n")?;
+    let noexec_script = repo.join("scripts/noexec.sh");
+    fs::write(&noexec_script, "#!/bin/sh\necho nope\n")?;
+    fs::set_permissions(&noexec_script, fs::Permissions::from_mode(0o644))?;
+
+    let make_req = |id: &str, prog: &str| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: id.into(),
+            label: id.into(),
+            repo_rel: id.into(),
+            enabled: true,
+            build_cmd: vec![prog.into()],
+            artifact_path: "rel.out".into(),
+            verify_archive: false,
+            ..base_target_config(id, id.into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let mut ctx = test_ctx(temp.path());
+    ctx.toolchain.inherit_login_shell_env = false;
+    ctx.toolchain.use_mise = false;
+
+    let ok_rec = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req("rel-ok", "./scripts/build.sh")],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(ok_rec.passed);
+    assert_eq!(fs::read_to_string(repo.join("rel.out"))?, "ok\n");
+
+    let noexec_rec = execute_cicd_run_with_context(
+        ctx,
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req("rel-noexec", "./scripts/noexec.sh")],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!noexec_rec.passed);
+    let err = noexec_rec.targets[0].error.clone().unwrap_or_default();
+    assert!(err.contains("可执行权限"), "unexpected err: {err}");
+    Ok(())
+}
+
+#[test]
+fn module_command_validates_tokens_and_strips_ansi_output() -> io::Result<()> {
+    use crate::cicd::cd::validate_remote_token;
+    assert!(validate_remote_token("jar", "模块名").is_ok());
+    assert!(validate_remote_token("web-shell_01.prod", "目标参数").is_ok());
+    assert!(validate_remote_token("", "模块名").is_err());
+    assert!(validate_remote_token("-rf", "目标参数").is_err());
+    assert!(validate_remote_token("jar;id", "模块名").is_err());
+    assert!(validate_remote_token("app/$(whoami)", "目标参数").is_err());
+
+    let temp = tempfile::tempdir()?;
+    let ssh_stub = temp.path().join("ssh");
+    write_exec_script(
+        &ssh_stub,
+        "#!/bin/sh\nprintf '\\033[32mOK\\033[0m %s\\n' \"$*\"\n",
+    )?;
+    let server = ServerSshConfig {
+        host: "127.0.0.1".into(),
+        port: 22,
+        user: "deploy".into(),
+        auth_mode: SshAuthMode::Key,
+        remote_script: "/opt/app/deploy.sh".into(),
+        ..ServerSshConfig::default()
+    };
+    let creds = EnvServerCredentials::default();
+    let tools = CdToolOverrides {
+        ssh_bin: Some(ssh_stub),
+        ..CdToolOverrides::default()
+    };
+    let scrubber = SecretScrubber::from_credentials(&creds);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let bad = execute_remote_op(
+        &server,
+        &creds,
+        &tools,
+        &scrubber,
+        RemoteOpKind::ModuleCommand {
+            module: "jar;rm".into(),
+            action: "status".into(),
+            target: None,
+            extra: None,
+        },
+        &cancel,
+    );
+    assert!(bad.is_err());
+
+    let (code, lines) = execute_remote_op(
+        &server,
+        &creds,
+        &tools,
+        &scrubber,
+        RemoteOpKind::ModuleCommand {
+            module: "frontend".into(),
+            action: "list-backups".into(),
+            target: Some("web-app".into()),
+            extra: None,
+        },
+        &cancel,
+    )?;
+    assert_eq!(code, 0);
+    let joined = lines.join("\n");
+    assert!(!joined.contains('\x1b'), "ANSI escape leaked: {joined:?}");
+    assert!(joined.contains("OK"), "missing expected stdout: {joined:?}");
+    assert!(joined.contains("frontend"), "missing module arg: {joined:?}");
+    assert!(
+        joined.contains("list-backups"),
+        "missing action arg: {joined:?}"
+    );
+    assert!(joined.contains("web-app"), "missing target arg: {joined:?}");
+    Ok(())
 }

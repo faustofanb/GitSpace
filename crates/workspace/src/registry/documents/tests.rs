@@ -670,3 +670,137 @@ fn save_documents_settings_syncs_vault_binding_and_extra_dirs() -> io::Result<()
     );
     Ok(())
 }
+
+#[test]
+fn handoff_compacts_under_120_lines_and_overwrites() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let _page = create_document(&vault, &draft("R10", Kind::Requirement, "甲区")).map_err(failed)?;
+    let many: Vec<String> = (1..=60).map(|i| format!("完成项 {i}")).collect();
+    let digest = HandoffDigest {
+        req_id: "R10".into(),
+        updated_at: "2026-12-21 21:00:00 +0800".into(),
+        goal: "验证滚动交接压缩上限".into(),
+        completed: many.clone(),
+        decisions: many.clone(),
+        blockers_or_risks: many.clone(),
+        next_actions: many.clone(),
+        evidence_refs: many,
+    };
+    let path = vault.compact_requirement_handoff("R10", &digest)?;
+    let first = fs::read_to_string(&path)?;
+    assert!(first.lines().count() <= MAX_HANDOFF_LINES);
+    assert!(first.contains("## 1. 目标"));
+    assert!(first.contains("## 5. 下一步"));
+
+    let digest2 = HandoffDigest {
+        req_id: "R10".into(),
+        updated_at: "2026-12-21 21:30:00 +0800".into(),
+        goal: "第二次覆盖压缩".into(),
+        completed: vec!["完成项 B".into()],
+        decisions: vec![],
+        blockers_or_risks: vec![],
+        next_actions: vec!["收尾验证".into()],
+        evidence_refs: vec![],
+    };
+    let path2 = vault.compact_requirement_handoff("R10", &digest2)?;
+    assert_eq!(path, path2);
+    let second = vault.read_requirement_handoff("R10")?.unwrap_or_default();
+    assert!(second.contains("第二次覆盖压缩"));
+    assert!(!second.contains("完成项 60"));
+    assert!(second.lines().count() <= MAX_HANDOFF_LINES);
+    let art = vault.inspect_requirement_artifacts("R10")?;
+    assert!(art.has_handoff);
+    assert!(art.handoff_lines <= MAX_HANDOFF_LINES);
+    let shelf = vault.refresh(None, false)?;
+    assert!(
+        shelf.library.issues.is_empty(),
+        "unexpected vault issues after handoff.md: {:?}",
+        shelf.library.issues
+    );
+    assert!(
+        shelf
+            .library
+            .requirement_docs("R10")
+            .iter()
+            .any(|p| p.path.file_name().and_then(|s| s.to_str()) == Some("handoff.md"))
+    );
+    Ok(())
+}
+
+#[test]
+fn append_original_requirement_copies_images_and_rejects_bad_inputs() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let _page = create_document(&vault, &draft("R11", Kind::Requirement, "甲区")).map_err(failed)?;
+    let img_src = temp.path().join("screen shot.png");
+    fs::write(&img_src, b"\x89PNG\r\n\x1a\nfake")?;
+    let bad_ext = temp.path().join("payload.sh");
+    fs::write(&bad_ext, b"echo no")?;
+
+    assert!(
+        vault
+            .append_original_requirement("R11", Some("bad"), &[bad_ext])
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let sym = temp.path().join("link.png");
+        std::os::unix::fs::symlink(&img_src, &sym)?;
+        assert!(
+            vault
+                .append_original_requirement("R11", Some("sym"), &[sym])
+                .is_err()
+        );
+    }
+
+    let (orig_path, saved) =
+        vault.append_original_requirement("R11", Some("原始用户需求正文"), &[img_src])?;
+    assert_eq!(saved.len(), 1);
+    let text = fs::read_to_string(&orig_path)?;
+    assert!(text.contains("原始用户需求正文"));
+    assert!(text.contains(&format!("assets/{}", saved[0])));
+    let art = vault.inspect_requirement_artifacts("R11")?;
+    assert!(art.has_original);
+    assert_eq!(art.assets.len(), 1);
+    let shelf = vault.refresh(None, false)?;
+    assert!(
+        shelf.library.issues.is_empty(),
+        "unexpected vault issues after 原始需求.md: {:?}",
+        shelf.library.issues
+    );
+    assert!(
+        shelf
+            .library
+            .requirement_docs("R11")
+            .iter()
+            .any(|p| p.path.file_name().and_then(|s| s.to_str()) == Some("原始需求.md"))
+    );
+    Ok(())
+}
+
+#[test]
+fn promote_requirement_knowledge_creates_linked_doc() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let _page = create_document(&vault, &draft("R12", Kind::Requirement, "甲区")).map_err(failed)?;
+    let path = vault.promote_requirement_knowledge(
+        "R12",
+        "Handoff 规范",
+        "交接规范",
+        "统一使用五段覆盖式摘要避免文档膨胀。",
+    )?;
+    assert!(path.is_file());
+    let raw = fs::read_to_string(&path)?;
+    assert!(raw.contains("[[R12]]"));
+    assert!(raw.contains("统一使用五段覆盖式摘要"));
+    let shelf = vault.refresh(None, false)?;
+    assert!(
+        shelf
+            .library
+            .pages
+            .values()
+            .any(|p| p.document.kind == Kind::Knowledge && p.document.title == "Handoff 规范")
+    );
+    Ok(())
+}

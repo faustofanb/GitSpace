@@ -29,8 +29,8 @@ pub(super) use refs::DEFAULT_REF_GROUPS;
 use refs::{Navigator, TreeRow, tree_with_prefs};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use view::{FileEntry, Layout, build_file_tree};
 pub(super) use view::change_text;
+use view::{FileEntry, Layout, build_file_tree};
 
 const MAX_CACHED_REPO_TABS: usize = 6;
 
@@ -83,6 +83,10 @@ pub(super) struct Anchor {
 pub(super) struct Query {
     pub(super) checkout: CheckoutIdentity,
     anchors: Vec<Anchor>,
+    /// 刷新或重开仓库时待按当前引用重新解析 OID 的引用名列表（白名单模式）。
+    pub(super) pending_anchor_names: Vec<String>,
+    /// 隐藏的引用全名集合（黑名单模式，与白名单互斥；新分支默认可见）。
+    pub(super) excluded_ref_names: BTreeSet<String>,
     limit: usize,
 }
 
@@ -92,7 +96,71 @@ impl Query {
         Self {
             checkout,
             anchors: vec![],
+            pending_anchor_names: vec![],
+            excluded_ref_names: BTreeSet::new(),
             limit: 200,
+        }
+    }
+
+    /// 刷新或执行写操作后构造新查询：保留当前显隐筛选模式与页大小，丢弃旧 OID 待后台重新解析。
+    pub(super) fn for_refresh(&self) -> Self {
+        if !self.excluded_ref_names.is_empty() {
+            return Self {
+                checkout: self.checkout.clone(),
+                anchors: vec![],
+                pending_anchor_names: vec![],
+                excluded_ref_names: self.excluded_ref_names.clone(),
+                limit: self.limit,
+            };
+        }
+        let names = if !self.pending_anchor_names.is_empty() {
+            self.pending_anchor_names.clone()
+        } else {
+            self.anchors.iter().map(|a| a.name.clone()).collect()
+        };
+        Self {
+            checkout: self.checkout.clone(),
+            anchors: vec![],
+            pending_anchor_names: names,
+            excluded_ref_names: BTreeSet::new(),
+            limit: self.limit,
+        }
+    }
+
+    /// 当前筛选身份（`(是否为黑名单模式, 引用名集合)`，不随提交 OID 移动而变化）。
+    fn filter_identity(&self) -> (bool, BTreeSet<&str>) {
+        if !self.excluded_ref_names.is_empty() {
+            (
+                true,
+                self.excluded_ref_names.iter().map(String::as_str).collect(),
+            )
+        } else if !self.pending_anchor_names.is_empty() {
+            (
+                false,
+                self.pending_anchor_names
+                    .iter()
+                    .map(String::as_str)
+                    .collect(),
+            )
+        } else {
+            (false, self.anchors.iter().map(|a| a.name.as_str()).collect())
+        }
+    }
+
+    /// 读取去重键：区分黑名单、待解析白名单与已解析锚点。
+    fn dedup_anchor_key(&self) -> String {
+        if !self.excluded_ref_names.is_empty() {
+            let joined = self
+                .excluded_ref_names
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("exclude:{joined}")
+        } else if !self.pending_anchor_names.is_empty() {
+            self.pending_anchor_names.join(",")
+        } else {
+            anchors_key(&self.anchors)
         }
     }
 
@@ -662,12 +730,13 @@ impl WorkspacePreview {
             return;
         }
         let target = match index {
-            0 => PrimaryView::Work,
-            1 => PrimaryView::Git,
-            2 => PrimaryView::Ops,
-            3 => PrimaryView::Documents,
-            4 => PrimaryView::Mcp,
-            5 => PrimaryView::Settings,
+            0 => PrimaryView::Overview,
+            1 => PrimaryView::Work,
+            2 => PrimaryView::Git,
+            3 => PrimaryView::Ops,
+            4 => PrimaryView::Documents,
+            5 => PrimaryView::Mcp,
+            6 => PrimaryView::Settings,
             _ => return,
         };
         if target == self.active_view && self.selection.is_none() && self.policy.is_none() {
@@ -678,6 +747,9 @@ impl WorkspacePreview {
         self.error = None;
         self.set_active_view(target, cx);
         match target {
+            PrimaryView::Overview => {
+                self.focus_if_active(w, cx);
+            }
             PrimaryView::Work => {
                 if self.board.is_none() {
                     self.read_work(false, w, cx);
@@ -720,6 +792,52 @@ impl WorkspacePreview {
         cx.notify();
     }
 
+    /// 构造带持久化分支显隐筛选状态的初始查询（优先恢复黑名单隐藏配置，其次白名单）。
+    pub(super) fn query_for_checkout(&self, checkout: CheckoutIdentity) -> Query {
+        let mut q = Query::new(checkout);
+        if let Some(key) = q.checkout.relative_path.to_str() {
+            if let Some(hidden) = self
+                .ui_state
+                .git_ref_hidden_refs
+                .get(key)
+                .filter(|v| !v.is_empty())
+            {
+                q.excluded_ref_names = hidden.iter().cloned().collect();
+            } else if let Some(names) = self.ui_state.git_ref_anchors.get(key) {
+                q.pending_anchor_names = names.clone();
+            }
+        }
+        q
+    }
+
+    /// 持久化指定检出的分支显隐筛选状态（白名单与黑名单互斥；均为空表示恢复全部引用）。
+    pub(super) fn save_git_ref_filter(
+        &mut self,
+        checkout: &CheckoutIdentity,
+        included: Vec<String>,
+        excluded: BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = checkout.relative_path.to_str() else {
+            return;
+        };
+        if !excluded.is_empty() {
+            self.ui_state.git_ref_anchors.remove(key);
+            self.ui_state
+                .git_ref_hidden_refs
+                .insert(key.to_owned(), excluded.into_iter().collect());
+        } else if !included.is_empty() {
+            self.ui_state.git_ref_hidden_refs.remove(key);
+            self.ui_state
+                .git_ref_anchors
+                .insert(key.to_owned(), included);
+        } else {
+            self.ui_state.git_ref_anchors.remove(key);
+            self.ui_state.git_ref_hidden_refs.remove(key);
+        }
+        self.persist_ui_state(cx);
+    }
+
     /// 首次进入 Git 视图时优先恢复本区上次聚焦且仍登记的检出，否则弹出选仓列表。
     pub(super) fn restore_or_pick_git(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(target_rel) = self.ui_state.git_active.clone()
@@ -730,7 +848,7 @@ impl WorkspacePreview {
                 .find(|r| r.relative_path.to_str() == Some(target_rel.as_str()))
                 .cloned()
         {
-            self.open_git(Query::new(co), w, cx);
+            self.open_git(self.query_for_checkout(co), w, cx);
             return;
         }
         self.pick_checkout(w, cx);
@@ -771,7 +889,7 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         if let [only] = checkouts.as_slice() {
-            self.open_or_switch_git(Query::new(only.clone()), w, cx);
+            self.open_or_switch_git(self.query_for_checkout(only.clone()), w, cx);
             return;
         }
         let owner = cx.weak_entity();
@@ -797,7 +915,8 @@ impl WorkspacePreview {
                             w.close_dialog(cx);
                             let _ = owner.update(cx, |view, cx| {
                                 if ticket == view.ticket && view.may_switch_view() {
-                                    view.open_or_switch_git(Query::new(chosen.clone()), w, cx)
+                                    let q = view.query_for_checkout(chosen.clone());
+                                    view.open_or_switch_git(q, w, cx)
                                 }
                             });
                         }),
@@ -960,12 +1079,14 @@ impl WorkspacePreview {
                     annotations_scope_all: false,
                 };
                 next.filter(cx);
+                let snap_for_bus = next.snapshot.clone();
                 self.git = Some(next);
+                self.publish_git_projection(&snap_for_bus);
                 self.persist_ui_state(cx);
                 cx.notify();
             }
         }
-        self.open_git(query, w, cx);
+        self.open_git(query.for_refresh(), w, cx);
     }
 
     /// 订阅变更文件过滤框。
@@ -1195,7 +1316,7 @@ impl WorkspacePreview {
                     .iter()
                     .find(|t| Self::same_checkout(&t.query.checkout, &existing))
                     .map(|t| t.query.clone())
-                    .unwrap_or_else(|| Query::new(existing));
+                    .unwrap_or_else(|| self.query_for_checkout(existing));
                 self.switch_git_tab(target_q, w, cx);
                 return;
             }
@@ -1209,16 +1330,17 @@ impl WorkspacePreview {
             return;
         }
         let catalog = self.session.catalog.clone();
+        let query_id = query.filter_identity();
         let prev = self.git.as_ref().and_then(|p| {
             if p.query.checkout == query.checkout {
-                (p.query.anchors == query.anchors
-                    || p.mode == GitMode::Changes && query.anchors.is_empty())
+                (p.query.filter_identity() == query_id
+                    || p.mode == GitMode::Changes && query_id.1.is_empty())
                 .then(|| p.location())
             } else {
                 p.inactive
                     .iter()
                     .find(|t| {
-                        t.query.checkout == query.checkout && t.query.anchors == query.anchors
+                        t.query.checkout == query.checkout && t.query.filter_identity() == query_id
                     })
                     .map(|t| t.location.clone())
             }
@@ -1226,7 +1348,7 @@ impl WorkspacePreview {
         let dedup = Some(format!(
             "{}:{}:{}",
             query.checkout.git_dir.display(),
-            anchors_key(&query.anchors),
+            query.dedup_anchor_key(),
             query.limit
         ));
         self.tasks.cancel_lane(Lane::GitPageMore);
@@ -1243,7 +1365,29 @@ impl WorkspacePreview {
             w,
             cx,
             move |db, cancel| {
+                let mut query = query;
                 let reader = LocalWorkspace::with_cancel(db.clone(), catalog, cancel);
+                if !query.excluded_ref_names.is_empty() {
+                    let (kept, actually_excluded) = reader
+                        .resolve_all_refs_excluding(&query.checkout, &query.excluded_ref_names)?;
+                    query.pending_anchor_names.clear();
+                    if actually_excluded && !kept.is_empty() {
+                        query.anchors = kept
+                            .into_iter()
+                            .map(|(name, oid)| Anchor { name, oid })
+                            .collect();
+                    } else {
+                        query.anchors.clear();
+                    }
+                } else if !query.pending_anchor_names.is_empty() {
+                    let resolved =
+                        reader.resolve_ref_anchors(&query.checkout, &query.pending_anchor_names)?;
+                    query.anchors = resolved
+                        .into_iter()
+                        .map(|(name, oid)| Anchor { name, oid })
+                        .collect();
+                    query.pending_anchor_names.clear();
+                }
                 let h = reader.history_tips(&query.checkout, &query.tips(), query.limit)?;
                 query.validate(&h)?;
                 let graph = lanes(&h.commits);
@@ -1394,7 +1538,7 @@ impl WorkspacePreview {
                     .map(|i| inactive.remove(i));
                 let ui = self.ui_state.clone();
                 let (search, scroll, mut nav, layout, author, compare_base) = if let Some(p) = old {
-                    let scroll = if p.query.anchors == query.anchors {
+                    let scroll = if p.query.filter_identity() == query.filter_identity() {
                         p.scroll
                     } else {
                         UniformListScrollHandle::new()
@@ -1547,7 +1691,9 @@ impl WorkspacePreview {
                     annotations_scope_all: false,
                 };
                 page.filter(cx);
+                let snap_for_bus = page.snapshot.clone();
                 self.git = Some(page);
+                self.publish_git_projection(&snap_for_bus);
                 self.set_active_view(PrimaryView::Git, cx);
                 self.focus_if_active(w, cx);
                 match mode {
@@ -1582,6 +1728,8 @@ impl WorkspacePreview {
                     p.max_lane = max_lane;
                     p.page_error = None;
                     p.filter(cx);
+                    let snap_for_bus = p.snapshot.clone();
+                    self.publish_git_projection(&snap_for_bus);
                 }
             }
             Response::MoreError {
@@ -1816,7 +1964,8 @@ impl WorkspacePreview {
                 self.copy_with_receipt(text, receipt, cx);
             }
             Response::WorktreeResolved(checkout) => {
-                self.open_or_switch_git(Query::new(checkout), w, cx);
+                let q = self.query_for_checkout(checkout);
+                self.open_or_switch_git(q, w, cx);
             }
             Response::Impact(plan) => self.impact(*plan, w, cx),
             Response::StatusRefreshed {
@@ -1888,7 +2037,7 @@ impl WorkspacePreview {
             }
             Response::Executed(result) => {
                 if let Some(page) = &self.git {
-                    let query = Query::new(page.query.checkout.clone());
+                    let query = page.query.for_refresh();
                     self.git_cache.clear_checkout(&query.checkout);
                     self.open_git(query, w, cx);
                 }
@@ -2205,7 +2354,8 @@ impl WorkspacePreview {
             if existing == p.query.checkout {
                 return;
             }
-            self.switch_git_tab(Query::new(existing), w, cx);
+            let q = self.query_for_checkout(existing);
+            self.switch_git_tab(q, w, cx);
             return;
         }
         let catalog = self.session.catalog.clone();
@@ -2447,17 +2597,17 @@ impl WorkspacePreview {
                         return;
                     }
                     if let Some((line_no, text)) = self.git.as_ref().and_then(|p| {
-                        p.detail
-                            .patch
-                            .selected_line
-                            .as_ref()
-                            .map(|s| (s.line_no, p.detail.patch.line_raw_text(s.index).unwrap_or_else(|| s.snippet.clone())))
+                        p.detail.patch.selected_line.as_ref().map(|s| {
+                            (
+                                s.line_no,
+                                p.detail
+                                    .patch
+                                    .line_raw_text(s.index)
+                                    .unwrap_or_else(|| s.snippet.clone()),
+                            )
+                        })
                     }) {
-                        self.copy_with_receipt(
-                            text,
-                            format!("已复制当前行 (L{line_no})"),
-                            cx,
-                        );
+                        self.copy_with_receipt(text, format!("已复制当前行 (L{line_no})"), cx);
                         cx.stop_propagation();
                     }
                     return;
@@ -2758,6 +2908,27 @@ impl WorkspacePreview {
                 Err(e) => Ok(Response::Executed(Err(e.to_string())).outcome()),
             }
         })
+    }
+
+    /// 先丢弃当前检出全部未提交变更（保留 `.gitignore` 忽略项），再沿完整审计链路执行拉取。
+    pub(super) fn discard_all_and_pull(
+        &mut self,
+        remote: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &self.git else { return };
+        let co = p.query.checkout.clone();
+        let tips = p.query.tips();
+        let limit = p.query.limit;
+        let catalog = self.session.catalog.clone();
+        self.run("丢弃未提交变更并拉取", None, w, cx, move |db| {
+            let reader = LocalWorkspace::new(db, catalog);
+            match reader.discard_all_and_pull(&co, &remote, &tips, limit) {
+                Ok(msg) => Ok(Response::Executed(Ok(msg)).outcome()),
+                Err(e) => Ok(Response::Executed(Err(e.to_string())).outcome()),
+            }
+        });
     }
 
     /// 采用冲突文件的当前侧或对方侧并标记已解决。

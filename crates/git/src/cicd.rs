@@ -195,15 +195,221 @@ fn cicd_git(dir: &Path, args: &[&str]) -> Command {
     git
 }
 
-/// 提取脱敏后的 Git 失败消息，避免暴露过多底层噪声。
+/// 构造 CI/CD 专用的联网 Git 命令，保留用户全局配置（凭据助手、SSH 与代理设置），仍关闭钩子与交互提示。
+fn cicd_net_git(dir: &Path, args: &[&str]) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C")
+        .args([
+            "--no-pager",
+            "--no-replace-objects",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            if cfg!(windows) {
+                "core.hooksPath=NUL"
+            } else {
+                "core.hooksPath=/dev/null"
+            },
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "merge.autoStash=false",
+            "-c",
+            "http.lowSpeedLimit=1",
+            "-c",
+            "http.lowSpeedTime=30",
+        ])
+        .args(args)
+        .stdin(Stdio::null());
+    git
+}
+
+/// 提取脱敏后的 Git 失败消息，并给出可读的中文错误分类。
 fn git_err(prefix: &str, out: &Output) -> io::Error {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let detail = stderr.trim();
-    if detail.is_empty() {
-        io::Error::other(prefix.to_owned())
-    } else {
-        io::Error::other(format!("{prefix} · {detail}"))
+    io::Error::other(crate::format_git_failure(
+        prefix,
+        out.status,
+        &out.stderr,
+        &out.stdout,
+    ))
+}
+
+/// 主检出构建前自动拉取远程代码的结果摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryPullResult {
+    /// 当前检出的本地分支短名。
+    pub branch: String,
+    /// 实际使用的远端名。
+    pub remote: String,
+    /// 实际拉取的远端分支短名。
+    pub remote_branch: String,
+    /// 拉取前的 HEAD 完整提交 OID。
+    pub before_oid: String,
+    /// 拉取后的 HEAD 完整提交 OID。
+    pub after_oid: String,
+    /// 是否实际快进更新了本地提交。
+    pub updated: bool,
+    /// 未更新时本地相对远端领先的提交数（仅领先且未分叉时大于 0）。
+    pub ahead_count: usize,
+}
+
+/// 只读探测主检出构建前拉取将使用的目标分支、远端与脏状态，绝不触网或改写磁盘。
+pub fn inspect_primary_pull_target(
+    repo_dir: &Path,
+    fallback_remote: &str,
+) -> io::Result<(String, String, String, bool)> {
+    let branch = current_branch_short(repo_dir).ok_or_else(|| {
+        io::Error::other(
+            "主检出当前处于游离 HEAD 状态，无法自动拉取远程代码；请先切换至本地分支或关闭「主检出构建前拉取」",
+        )
+    })?;
+    let dirty = !is_worktree_clean(repo_dir)?;
+    let (remote, remote_branch) = resolve_pull_remote_target(repo_dir, &branch, fallback_remote)?;
+    Ok((branch, remote, remote_branch, dirty))
+}
+
+/// 解析当前分支对应的 `(远端名, 远端分支名)`，优先使用上游跟踪配置，其次回退 `fallback_remote`。
+fn resolve_pull_remote_target(
+    repo_dir: &Path,
+    branch: &str,
+    fallback_remote: &str,
+) -> io::Result<(String, String)> {
+    let up_out = cicd_git(
+        repo_dir,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )
+    .output()?;
+    if up_out.status.success() {
+        let up = String::from_utf8_lossy(&up_out.stdout).trim().to_owned();
+        if let Some((rem, rem_br)) = up.split_once('/')
+            && is_valid_remote_name(rem)
+            && branch_name(rem_br)
+        {
+            return Ok((rem.to_owned(), rem_br.to_owned()));
+        }
     }
+    let fallback = fallback_remote.trim();
+    if !fallback.is_empty() && is_valid_remote_name(fallback) {
+        let check = cicd_git(repo_dir, &["remote", "get-url", "--", fallback]).output()?;
+        if check.status.success() {
+            return Ok((fallback.to_owned(), branch.to_owned()));
+        }
+    }
+    Err(io::Error::other(format!(
+        "分支「{branch}」未配置上游远端且远端「{fallback}」不可用，无法自动拉取"
+    )))
+}
+
+/// 在主检出分支上安全执行快进拉取远程最新代码（游离 HEAD、脏工作区或分叉时明确拦截）。
+pub fn pull_primary_checkout(
+    repo_dir: &Path,
+    fallback_remote: &str,
+) -> io::Result<PrimaryPullResult> {
+    let branch = current_branch_short(repo_dir).ok_or_else(|| {
+        io::Error::other(
+            "主检出当前处于游离 HEAD 状态，无法自动拉取远程代码；请先切换至本地分支或关闭「主检出构建前拉取」",
+        )
+    })?;
+    if !is_worktree_clean(repo_dir)? {
+        return Err(io::Error::other(
+            "主检出存在未提交变更，为保护本地代码已阻止自动拉取；请先提交、储藏或丢弃变更，或关闭「主检出构建前拉取」",
+        ));
+    }
+    let (remote, remote_branch) = resolve_pull_remote_target(repo_dir, &branch, fallback_remote)?;
+    let before_oid = resolve_commit_oid(repo_dir, "HEAD")?;
+    let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
+    let fetch_out = cicd_net_git(
+        repo_dir,
+        &[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--",
+            &remote,
+            &refspec,
+        ],
+    )
+    .output()?;
+    if !fetch_out.status.success() {
+        return Err(git_err(
+            &format!("拉取远端分支 {remote}/{remote_branch}"),
+            &fetch_out,
+        ));
+    }
+    let tracking = format!("refs/remotes/{remote}/{remote_branch}");
+    let fetched_oid = resolve_commit_oid(repo_dir, &tracking)?;
+    if fetched_oid == before_oid {
+        return Ok(PrimaryPullResult {
+            branch,
+            remote,
+            remote_branch,
+            before_oid: before_oid.clone(),
+            after_oid: before_oid,
+            updated: false,
+            ahead_count: 0,
+        });
+    }
+    let merge_out = cicd_git(
+        repo_dir,
+        &["merge", "--ff-only", "--no-overwrite-ignore", &fetched_oid],
+    )
+    .output()?;
+    if !merge_out.status.success() {
+        let range = format!("HEAD...{fetched_oid}");
+        if let Ok(lr_out) =
+            cicd_git(repo_dir, &["rev-list", "--left-right", "--count", &range]).output()
+            && lr_out.status.success()
+        {
+            let text = String::from_utf8_lossy(&lr_out.stdout);
+            let mut parts = text.split_whitespace();
+            if let (Some(a_str), Some(b_str)) = (parts.next(), parts.next())
+                && let (Ok(ahead), Ok(behind)) = (a_str.parse::<usize>(), b_str.parse::<usize>())
+                && ahead > 0
+                && behind > 0
+            {
+                return Err(io::Error::other(format!(
+                    "主检出分支「{branch}」与远端「{remote}/{remote_branch}」已分叉（本地领先 {ahead} 笔、落后 {behind} 笔），无法安全快进拉取；请先在 Git 页面手动拉取合并后再构建"
+                )));
+            }
+        }
+        return Err(git_err("快进合并主检出分支", &merge_out));
+    }
+    let after_oid = resolve_commit_oid(repo_dir, "HEAD")?;
+    let updated = after_oid != before_oid;
+    let ahead_count = if !updated {
+        let range = format!("{fetched_oid}..HEAD");
+        cicd_git(repo_dir, &["rev-list", "--count", &range])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(PrimaryPullResult {
+        branch,
+        remote,
+        remote_branch,
+        before_oid,
+        after_oid,
+        updated,
+        ahead_count,
+    })
 }
 
 /// 从远端抓取指定分支到本地跟踪引用，并返回远端最新完整提交 OID。
@@ -228,7 +434,7 @@ pub fn fetch_remote_branch(repo_dir: &Path, remote: &str, branch: &str) -> io::R
         ));
     }
     let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    let out = cicd_git(
+    let out = cicd_net_git(
         repo_dir,
         &["fetch", "--no-tags", "--prune", "--", remote, &refspec],
     )
@@ -949,5 +1155,92 @@ mod tests {
         assert!(is_valid_rev("refs/remotes/origin/main"));
         assert!(is_valid_rev("refs/heads/release/2026"));
         assert!(!is_valid_rev("HEAD~1"));
+    }
+
+    #[test]
+    fn pull_primary_checkout_handles_ff_up_to_date_dirty_and_diverged() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "gitspace-primary-pull-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |dir: &Path, args: &[&str]| -> io::Result<String> {
+                let out = Command::new("git")
+                    .current_dir(dir)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            let bare = root.join("origin.git");
+            std::fs::create_dir_all(&bare)?;
+            run_git(&bare, &["init", "--bare", "-b", "main"])?;
+            run_git(&root, &["clone", &bare.display().to_string(), "dev"])?;
+            run_git(&root, &["clone", &bare.display().to_string(), "other"])?;
+            let dev = root.join("dev");
+            let other = root.join("other");
+
+            std::fs::write(dev.join("f.txt"), "v1\n")?;
+            run_git(&dev, &["add", "f.txt"])?;
+            run_git(&dev, &["commit", "-m", "v1"])?;
+            run_git(&dev, &["push", "-u", "origin", "main"])?;
+            run_git(&other, &["pull", "origin", "main"])?;
+
+            // 1. 已是最新
+            let same = pull_primary_checkout(&dev, "origin")?;
+            assert!(!same.updated);
+            assert_eq!(same.before_oid, same.after_oid);
+
+            // 2. 远端推进后快进拉取成功
+            std::fs::write(other.join("f.txt"), "v2\n")?;
+            run_git(&other, &["add", "f.txt"])?;
+            run_git(&other, &["commit", "-m", "v2"])?;
+            run_git(&other, &["push", "origin", "main"])?;
+            let ff = pull_primary_checkout(&dev, "origin")?;
+            assert!(ff.updated);
+            assert_eq!(std::fs::read_to_string(dev.join("f.txt"))?, "v2\n");
+
+            // 3. 脏工作区拒绝拉取
+            std::fs::write(dev.join("f.txt"), "dirty\n")?;
+            let dirty_err = pull_primary_checkout(&dev, "origin")
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(dirty_err.contains("未提交变更"));
+            run_git(&dev, &["checkout", "--", "f.txt"])?;
+
+            // 4. 仅本地领先（未分叉）应报告 ahead_count 且不改写提交
+            std::fs::write(dev.join("local.txt"), "local\n")?;
+            run_git(&dev, &["add", "local.txt"])?;
+            run_git(&dev, &["commit", "-m", "local"])?;
+            let ahead_only = pull_primary_checkout(&dev, "origin")?;
+            assert!(!ahead_only.updated);
+            assert_eq!(ahead_only.ahead_count, 1);
+
+            // 5. 分叉拒绝快进拉取
+            std::fs::write(other.join("remote.txt"), "remote\n")?;
+            run_git(&other, &["add", "remote.txt"])?;
+            run_git(&other, &["commit", "-m", "remote"])?;
+            run_git(&other, &["push", "origin", "main"])?;
+            let div_err = pull_primary_checkout(&dev, "origin")
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(div_err.contains("已分叉"));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
     }
 }

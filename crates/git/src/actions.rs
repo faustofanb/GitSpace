@@ -11,9 +11,9 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// 不把仓配置、远端或钩子输出回显到日志。
-fn denied() -> io::Error {
-    io::Error::other("目标、权限或批准的 Git 参数失效")
+/// 构造带明确上下文信息的 Git 动作错误（不回显仓配置、远端或凭据）。
+fn action_err(msg: impl Into<String>) -> io::Error {
+    io::Error::other(msg.into())
 }
 
 /// 校验单仓远端地址安全（支持 `https://`、`http://`、`ssh://` 与 SCP 风格 `user@host:path`，拒绝危险选项/外部协议）。
@@ -50,12 +50,16 @@ pub fn endpoint(root: &Path, remote: &str, push: bool) -> io::Result<String> {
         ],
     )?;
     if flags.status.code() != Some(1) {
-        return Err(denied());
+        return Err(io::Error::other(
+            "仓库存在受限远端传输配置（uploadpack/vcs/mirror/pushoption），已安全拦截",
+        ));
     }
     if push {
         let value = query(root, &["remote", "get-url", "--push", "--all", remote])?;
         if !value.status.success() || super::output_line(&value.stdout)? != endpoint {
-            return Err(denied());
+            return Err(io::Error::other(format!(
+                "远端「{remote}」的推送地址与拉取地址不一致，已暂停推送以防误推"
+            )));
         }
     }
     Ok(endpoint)
@@ -94,7 +98,9 @@ fn is_safe_remote_url(url: &str) -> bool {
 /// 限定当前分支与唯一跟踪引用，不隐式拉取同名以外的分支。
 pub fn remote_branch(h: &History, i: &Intent) -> io::Result<String> {
     let Head::Branch(current) = &h.head else {
-        return Err(denied());
+        return Err(io::Error::other(
+            "当前处于游离 HEAD 状态，请先切换到本地分支后再操作",
+        ));
     };
     let branch = if matches!(i.action, GitAction::Fetch | GitAction::Pull) {
         let upstream = h
@@ -103,7 +109,12 @@ pub fn remote_branch(h: &History, i: &Intent) -> io::Result<String> {
             .as_deref()
             .and_then(|s| s.strip_prefix(&format!("{}/", i.parameter)));
         if i.action == GitAction::Pull {
-            upstream.ok_or_else(denied)?
+            upstream.ok_or_else(|| {
+                io::Error::other(format!(
+                    "当前分支未关联远端「{}」的上游跟踪分支，无法拉取",
+                    i.parameter
+                ))
+            })?
         } else {
             upstream.unwrap_or(current)
         }
@@ -111,7 +122,7 @@ pub fn remote_branch(h: &History, i: &Intent) -> io::Result<String> {
         current
     };
     if !branch_name(branch) {
-        return Err(denied());
+        return Err(io::Error::other(format!("分支名称无效：{branch}")));
     }
     Ok(branch.into())
 }
@@ -126,7 +137,9 @@ fn transmit(
     let remote = i.parameter.as_str();
     let push = i.action == GitAction::Push;
     if endpoint(root, remote, push)? != address {
-        return Err(denied());
+        return Err(io::Error::other(format!(
+            "远端「{remote}」地址在预览后发生变化，请刷新后重新核对"
+        )));
     }
     let branch = remote_branch(h, i)?;
     let net_args = ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30"];
@@ -171,11 +184,17 @@ fn transmit(
             || now.oid.as_deref() != h.oid.as_ref().map(Oid::as_str)
             || super::history::read_status(root, &h.checkout.git_dir)? != h.status
         {
-            return Err(denied());
+            return Err(io::Error::other(
+                "拉取过程中本地分支或工作区状态发生变化，已中止合并并保留现场",
+            ));
         }
         return merge_fetched_oid(root, oid.as_str(), extra_path);
     }
-    let oid = h.oid.as_ref().ok_or_else(denied)?.as_str();
+    let oid = h
+        .oid
+        .as_ref()
+        .ok_or_else(|| io::Error::other("当前分支尚无提交记录，无法推送"))?
+        .as_str();
     let target = format!("refs/heads/{branch}");
     let mut cmd = checked_command_with_path(root, true, true, extra_path)?;
     cmd.env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
@@ -215,7 +234,7 @@ pub(crate) fn merge_fetched_oid(
 /// 只接受完整排列，禁止通过指令、消息或省略变相执行脚本和删除提交。
 pub fn permutation(input: &str, ids: &[Oid]) -> io::Result<Vec<Oid>> {
     if !(2..=32).contains(&ids.len()) {
-        return Err(denied());
+        return Err(action_err("重排提交数量需在 2 至 32 笔之间"));
     }
     let mut order = vec![];
     for token in input.split_whitespace() {
@@ -224,14 +243,14 @@ pub fn permutation(input: &str, ids: &[Oid]) -> io::Result<Vec<Oid>> {
             .ok()
             .and_then(|i| i.checked_sub(1))
             .and_then(|i| ids.get(i))
-            .ok_or_else(denied)?;
+            .ok_or_else(|| action_err(format!("变基重排序号无效：{token}")))?;
         if order.contains(id) {
-            return Err(denied());
+            return Err(action_err(format!("变基重排包含重复序号：{token}")));
         }
         order.push(id.clone());
     }
     if order.len() != ids.len() || order == ids {
-        return Err(denied());
+        return Err(action_err("变基重排必须覆盖全部提交且顺序须发生变化"));
     }
     Ok(order)
 }
@@ -242,18 +261,34 @@ pub fn parse_rebase_plan(input: &str, ids: &[Oid]) -> io::Result<Vec<(String, Oi
         let mut plan = vec![];
         let mut seen = std::collections::BTreeSet::new();
         for token in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let (op, raw_id) = token.split_once(':').ok_or_else(denied)?;
+            let (op, raw_id) = token
+                .split_once(':')
+                .ok_or_else(|| action_err(format!("变基计划项格式无效（应为 op:oid）：{token}")))?;
             if !matches!(op, "pick" | "squash" | "fixup" | "drop") {
-                return Err(denied());
+                return Err(action_err(format!(
+                    "不支持的变基动作「{op}」（仅允许 pick/squash/fixup/drop）"
+                )));
             }
-            let oid = Oid::parse(raw_id).ok_or_else(denied)?;
-            if !ids.contains(&oid) || !seen.insert(oid.clone()) {
-                return Err(denied());
+            let oid = Oid::parse(raw_id)
+                .ok_or_else(|| action_err(format!("变基计划提交号无效：{raw_id}")))?;
+            if !ids.contains(&oid) {
+                return Err(action_err(format!(
+                    "变基计划包含范围外提交：{}",
+                    oid.short()
+                )));
+            }
+            if !seen.insert(oid.clone()) {
+                return Err(action_err(format!(
+                    "变基计划包含重复提交：{}",
+                    oid.short()
+                )));
             }
             plan.push((op.to_owned(), oid));
         }
         if plan.len() != ids.len() || !(1..=32).contains(&plan.len()) {
-            return Err(denied());
+            return Err(action_err(
+                "变基计划必须覆盖全部待处理提交（1 至 32 笔）",
+            ));
         }
         let first_kept = plan.iter().find(|(op, _)| op != "drop");
         if first_kept.is_none()
@@ -288,21 +323,32 @@ fn todo_plan(raw: &str, plan: &[(String, Oid)]) -> io::Result<String> {
     let expected: Vec<&Oid> = plan.iter().map(|(_, id)| id).collect();
     for line in raw.lines().filter(|s| !s.is_empty() && !s.starts_with('#')) {
         let mut parts = line.split_whitespace();
-        if parts.next() != Some("pick") {
-            return Err(denied());
+        let kind = parts.next();
+        if kind != Some("pick") {
+            return Err(action_err(format!(
+                "变基清单包含非 pick 指令（{}），已安全拒绝",
+                kind.unwrap_or("空")
+            )));
         }
-        let prefix = parts.next().filter(|s| s.len() >= 7).ok_or_else(denied)?;
+        let prefix = parts
+            .next()
+            .filter(|s| s.len() >= 7)
+            .ok_or_else(|| action_err("变基清单中的提交号过短或缺失"))?;
         let mut matches = expected
             .iter()
             .copied()
             .filter(|id| id.as_str().starts_with(prefix));
-        let id = matches.next().ok_or_else(denied)?;
+        let id = matches
+            .next()
+            .ok_or_else(|| action_err(format!("变基清单中的提交 {prefix} 不在已批准计划内")))?;
         if matches.next().is_some() || !seen.insert(id) {
-            return Err(denied());
+            return Err(action_err(format!(
+                "变基清单中的提交 {prefix} 存在歧义或重复"
+            )));
         }
     }
     if seen.len() != plan.len() || !(1..=32).contains(&seen.len()) {
-        return Err(denied());
+        return Err(action_err("变基清单条目数量与已批准计划不一致"));
     }
     Ok(plan
         .iter()
@@ -324,19 +370,19 @@ pub fn resolve_git_dir(root: &Path) -> io::Result<PathBuf> {
     let dot = root.join(".git");
     let meta = dot.symlink_metadata()?;
     if meta.file_type().is_symlink() {
-        return Err(denied());
+        return Err(action_err("拒绝解析符号链接形式的 .git 路径"));
     }
     if meta.is_dir() {
         return dot.canonicalize();
     }
     if !meta.is_file() || meta.len() > 4096 {
-        return Err(denied());
+        return Err(action_err(".git 控制文件格式异常或超过 4 KiB"));
     }
     let raw = std::fs::read_to_string(&dot)?;
     let first = raw.lines().next().unwrap_or("").trim_end_matches('\r');
     let target = first.strip_prefix("gitdir:").map(str::trim).unwrap_or("");
     if target.is_empty() || target.chars().any(char::is_control) {
-        return Err(denied());
+        return Err(action_err(".git 文件缺少有效的 gitdir 指向"));
     }
     let candidate = Path::new(target);
     let resolved = if candidate.is_absolute() {
@@ -346,7 +392,7 @@ pub fn resolve_git_dir(root: &Path) -> io::Result<PathBuf> {
     };
     let canonical = resolved.canonicalize()?;
     if !canonical.is_dir() {
-        return Err(denied());
+        return Err(action_err("gitdir 指向的控制目录不存在或不是目录"));
     }
     Ok(canonical)
 }
@@ -361,17 +407,22 @@ pub fn sequence_editor(path: &Path) -> io::Result<()> {
         || !allowed.symlink_metadata()?.is_file()
         || !git_dir.join("rebase-merge/orig-head").is_file()
     {
-        return Err(denied());
+        return Err(action_err(
+            "交互式变基清单路径或现场校验未通过，已拒绝改写",
+        ));
     }
     let plan = std::env::var("GITSPACE_SEQUENCE")
-        .map_err(|_| denied())?
+        .map_err(|_| action_err("缺少已批准的交互式变基计划环境变量"))?
         .split(',')
         .map(|s| {
             let (op, raw) = s.split_once(':').unwrap_or(("pick", s));
             if !matches!(op, "pick" | "squash" | "fixup" | "drop") {
-                return Err(denied());
+                return Err(action_err(format!("不支持的变基动作：{op}")));
             }
-            Ok((op.to_owned(), Oid::parse(raw).ok_or_else(denied)?))
+            Ok((
+                op.to_owned(),
+                Oid::parse(raw).ok_or_else(|| action_err(format!("变基提交号无效：{raw}")))?,
+            ))
         })
         .collect::<io::Result<Vec<_>>>()?;
     let mut f = std::fs::OpenOptions::new()
@@ -385,7 +436,9 @@ pub fn sequence_editor(path: &Path) -> io::Result<()> {
         || allowed.canonicalize()? != allowed
         || allowed.metadata()?.ino() != meta.ino()
     {
-        return Err(denied());
+        return Err(action_err(
+            "交互式变基清单文件存在硬链接、重定向或超出 1 MiB 上限",
+        ));
     }
     let mut text = String::new();
     f.read_to_string(&mut text)?;
@@ -399,11 +452,12 @@ pub fn sequence_editor(path: &Path) -> io::Result<()> {
 fn perform(cmd: &mut Command) -> io::Result<()> {
     let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
     if !out.status.success() {
-        let reason = super::scrub_git_stderr(&out.stderr, &out.stdout);
-        return Err(io::Error::other(match reason {
-            Some(msg) => format!("Git 未完成 · {} · {msg}", out.status),
-            None => "Git 未完成，请核对本地身份、钩子、冲突与实际引用。不会自动回滚或重试".into(),
-        }));
+        return Err(io::Error::other(super::format_git_failure(
+            "Git 执行",
+            out.status,
+            &out.stderr,
+            &out.stdout,
+        )));
     }
     Ok(())
 }
@@ -445,11 +499,25 @@ pub fn execute_with_options(
     let dot_git = root.join(".git");
     let valid_checkout =
         dot_git == h.checkout.git_dir || (dot_git.is_file() && h.checkout.git_dir.is_dir());
-    if !blockers(h, i).is_empty() || !valid_checkout {
-        return Err(denied());
+    let reasons = blockers(h, i);
+    if !reasons.is_empty() {
+        return Err(io::Error::other(format!(
+            "操作前校验未通过：{}",
+            reasons.join("；")
+        )));
+    }
+    if !valid_checkout {
+        return Err(io::Error::other(
+            "检出目录与已登记的 Git 控制目录不符，请刷新后核对",
+        ));
     }
     let name = i.parameter.as_str();
-    let selected = || i.commit.as_ref().map(Oid::as_str).ok_or_else(denied);
+    let selected = || {
+        i.commit
+            .as_ref()
+            .map(Oid::as_str)
+            .ok_or_else(|| action_err("当前操作缺少目标提交号"))
+    };
     let enable_hooks = matches!(i.action, Merge | Pick | Revert | Rebase | DropCommit);
     let allow_global = matches!(
         i.action,
@@ -467,19 +535,19 @@ pub fn execute_with_options(
     let mut cmd = checked_command_with_path(root, enable_hooks, allow_global, extra_path)?;
     let args = match i.action {
         // 暂存必须通过索引锁下的候选发布入口执行。
-        Stage | Unstage => return Err(denied()),
+        Stage | Unstage => return Err(action_err("单文件暂存或取消暂存请通过索引锁入口执行")),
         StageAll => vec!["add", "-A"],
         UnstageAll => {
             if h.oid.is_some() {
                 vec!["reset", "-q", "HEAD", "--"]
             } else {
-                vec!["rm", "-r", "--cached", "--", "."]
+                vec!["rm", "-r", "--cached", "--ignore-unmatch", "--", "."]
             }
         }
         DiscardFile => {
             let rel = Path::new(name);
             if !gitspace_domain::history::work_path(rel) {
-                return Err(denied());
+                return Err(action_err(format!("文件路径越界或非法：{name}")));
             }
             let has_working = h
                 .status
@@ -495,14 +563,16 @@ pub fn execute_with_options(
                     .iter()
                     .any(|c| c.path == rel && c.side == gitspace_domain::history::Side::New);
                 if !is_new {
-                    return Err(denied());
+                    return Err(action_err(format!(
+                        "目标文件当前没有可丢弃的工作区修改：{name}"
+                    )));
                 }
                 let root_canon = root.canonicalize()?;
                 let target = root.join(rel);
                 if let Some(parent) = target.parent() {
                     let parent_canon = parent.canonicalize()?;
                     if !parent_canon.starts_with(&root_canon) {
-                        return Err(denied());
+                        return Err(action_err(format!("目标父目录超出仓库根目录：{name}")));
                     }
                 }
                 let meta = std::fs::symlink_metadata(&target)?;
@@ -511,7 +581,9 @@ pub fn execute_with_options(
                 } else if meta.file_type().is_dir() {
                     std::fs::remove_dir_all(&target)?;
                 } else {
-                    return Err(denied());
+                    return Err(action_err(format!(
+                        "目标不是普通文件、目录或符号链接：{name}"
+                    )));
                 }
                 return Ok(());
             }
@@ -519,7 +591,13 @@ pub fn execute_with_options(
         CommitIndex => return super::delivery::commit_index_with_path(root, name, extra_path),
         AmendCommit => return super::delivery::amend_commit_with_path(root, name, extra_path),
         Fetch | Push | Pull => {
-            return transmit(root, h, i, address.ok_or_else(denied)?, extra_path);
+            return transmit(
+                root,
+                h,
+                i,
+                address.ok_or_else(|| action_err("缺少已核对的远端传输地址"))?,
+                extra_path,
+            );
         }
         NewBranch => vec!["branch", "--no-track", "--", name, selected()?],
         DeleteBranch => vec!["branch", "-d", "--", name],
@@ -538,9 +616,9 @@ pub fn execute_with_options(
                 .commits
                 .iter()
                 .find(|c| c.oid.as_str() == target_str)
-                .ok_or_else(denied)?;
+                .ok_or_else(|| action_err("当前历史快照中未找到待删除提交"))?;
             let [parent] = commit.parents.as_slice() else {
-                return Err(denied());
+                return Err(action_err("仅支持删除单父普通提交（合并或根提交不支持）"));
             };
             vec![
                 "rebase",
@@ -559,7 +637,9 @@ pub fn execute_with_options(
         PopStash => vec!["stash", "pop", name],
         DropStash => vec!["stash", "drop", name],
         WorktreeAdd => {
-            let (rel, branch) = name.split_once('|').ok_or_else(denied)?;
+            let (rel, branch) = name
+                .split_once('|')
+                .ok_or_else(|| action_err("新建工作树参数格式无效（应为 路径|分支）"))?;
             let target = root.join(rel.trim());
             let mut wt_cmd = checked_command_with_path(root, false, false, extra_path)?;
             return perform(wt_cmd.args([
@@ -568,7 +648,9 @@ pub fn execute_with_options(
                 "-b",
                 branch.trim(),
                 "--",
-                target.to_str().ok_or_else(denied)?,
+                target
+                    .to_str()
+                    .ok_or_else(|| action_err("工作树目标路径不是有效的 UTF-8"))?,
             ]));
         }
         WorktreeRemove => {
@@ -584,7 +666,7 @@ pub fn execute_with_options(
                 i.parameter.trim().to_owned()
             } else {
                 if !(2..=32).contains(&order.len()) {
-                    return Err(denied());
+                    return Err(action_err("交互式变基重排数量需在 2 至 32 笔之间"));
                 }
                 order.iter().map(Oid::as_str).collect::<Vec<_>>().join(",")
             };
@@ -615,7 +697,9 @@ pub fn execute_with_options(
 
 /// 单文件受控冲突处置：`ours` / `theirs` 检出对应侧并暂存，`mark` 仅在无冲突标记后暂存。
 pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> {
-    let rel = path.to_str().ok_or_else(denied)?;
+    let rel = path
+        .to_str()
+        .ok_or_else(|| action_err("冲突文件路径不是有效的 UTF-8"))?;
     match mode {
         "ours" | "theirs" => {
             let flag = if mode == "ours" { "--ours" } else { "--theirs" };
@@ -642,7 +726,7 @@ pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> 
             }
             perform(checked_command_with_path(root, false, false, None)?.args(["add", "--", rel]))
         }
-        _ => Err(denied()),
+        _ => Err(action_err(format!("不支持的冲突解决方式：{mode}"))),
     }
 }
 
@@ -663,26 +747,26 @@ pub fn quick_index(
     let mut cmd = checked_command_with_path(root, false, false, None)?;
     match action {
         Stage => {
-            let c = change.ok_or_else(denied)?;
+            let c = change.ok_or_else(|| action_err("暂存操作缺少目标变更项"))?;
             if !gitspace_domain::history::work_path(&c.path)
                 || c.previous
                     .as_ref()
                     .is_some_and(|p| !gitspace_domain::history::work_path(p))
             {
-                return Err(denied());
+                return Err(action_err("暂存文件路径越界或非法"));
             }
             cmd.args(["add", "--all", "--"])
                 .args(c.previous.iter())
                 .arg(&c.path);
         }
         Unstage => {
-            let c = change.ok_or_else(denied)?;
+            let c = change.ok_or_else(|| action_err("取消暂存操作缺少目标变更项"))?;
             if !gitspace_domain::history::work_path(&c.path)
                 || c.previous
                     .as_ref()
                     .is_some_and(|p| !gitspace_domain::history::work_path(p))
             {
-                return Err(denied());
+                return Err(action_err("取消暂存文件路径越界或非法"));
             }
             if has_head {
                 cmd.args(["reset", "-q", "HEAD", "--"]);
@@ -698,10 +782,10 @@ pub fn quick_index(
             if has_head {
                 cmd.args(["reset", "-q", "HEAD", "--"]);
             } else {
-                cmd.args(["rm", "-r", "--cached", "--", "."]);
+                cmd.args(["rm", "-r", "--cached", "--ignore-unmatch", "--", "."]);
             }
         }
-        _ => return Err(denied()),
+        _ => return Err(action_err("当前操作不支持快速索引通道")),
     }
     perform(&mut cmd)?;
     super::history::read_status_after_filter_check(root, git_dir, None)
@@ -726,7 +810,7 @@ pub fn quick_index_paths(
     }
     for p in paths {
         if !gitspace_domain::history::work_path(p) {
-            return Err(denied());
+            return Err(action_err(format!("文件路径越界或非法：{}", p.display())));
         }
     }
     let mut cmd = checked_command_with_path(root, false, false, None)?;
@@ -745,7 +829,7 @@ pub fn quick_index_paths(
         DiscardFile => {
             cmd.args(["checkout", "--"]).args(paths);
         }
-        _ => return Err(denied()),
+        _ => return Err(action_err("当前操作不支持批量索引通道")),
     }
     perform(&mut cmd)?;
     super::history::read_status_after_filter_check(root, git_dir, None)
@@ -774,19 +858,34 @@ pub fn delete_untracked_paths(
         .map(|c| c.path.as_path())
         .collect();
     for rel in paths {
-        if !gitspace_domain::history::work_path(rel) || !untracked.contains(rel.as_path()) {
-            return Err(denied());
+        if !gitspace_domain::history::work_path(rel) {
+            return Err(io::Error::other(format!(
+                "路径越界或非法，拒绝删除：{}",
+                rel.display()
+            )));
+        }
+        if !untracked.contains(rel.as_path()) {
+            return Err(io::Error::other(format!(
+                "目标并非未跟踪文件，拒绝删除：{}",
+                rel.display()
+            )));
         }
         let target = root.join(rel);
         if let Some(parent) = target.parent() {
             let parent_canon = parent.canonicalize()?;
             if !parent_canon.starts_with(&root_canon) {
-                return Err(denied());
+                return Err(io::Error::other(format!(
+                    "父目录超出仓库根目录，拒绝删除：{}",
+                    rel.display()
+                )));
             }
         }
         let meta = std::fs::symlink_metadata(&target)?;
         if !(meta.file_type().is_file() || meta.file_type().is_symlink()) {
-            return Err(denied());
+            return Err(io::Error::other(format!(
+                "目标不是普通文件或符号链接，拒绝删除：{}",
+                rel.display()
+            )));
         }
     }
     for rel in paths {
@@ -809,23 +908,28 @@ pub fn append_gitignore(
         )));
     }
     if !gitspace_domain::history::work_path(rel_path) || rel_path == Path::new(".gitignore") {
-        return Err(denied());
+        return Err(action_err(format!(
+            "不能将该路径加入 .gitignore：{}",
+            rel_path.display()
+        )));
     }
     let mut parts = Vec::new();
     for comp in rel_path.components() {
         match comp {
             Component::Normal(s) => {
-                let seg = s.to_str().ok_or_else(denied)?;
+                let seg = s
+                    .to_str()
+                    .ok_or_else(|| action_err("待忽略路径包含非 UTF-8 字符"))?;
                 if seg.contains('\n') || seg.contains('\r') {
-                    return Err(denied());
+                    return Err(action_err("待忽略路径包含换行符，已安全拒绝"));
                 }
                 parts.push(seg);
             }
-            _ => return Err(denied()),
+            _ => return Err(action_err("待忽略路径仅支持相对普通路径")),
         }
     }
     if parts.is_empty() {
-        return Err(denied());
+        return Err(action_err("待忽略路径为空"));
     }
     let pattern = parts.join("/");
     let root_canon = root.canonicalize()?;
@@ -835,25 +939,23 @@ pub fn append_gitignore(
             if meta.file_type().is_symlink() {
                 let target_canon = ignore_path.canonicalize()?;
                 if !target_canon.starts_with(&root_canon) || !target_canon.is_file() {
-                    return Err(denied());
+                    return Err(action_err(".gitignore 符号链接超出仓库范围或不是普通文件"));
                 }
                 std::fs::read_to_string(&target_canon)?
             } else if meta.file_type().is_file() {
                 std::fs::read_to_string(&ignore_path)?
             } else {
-                return Err(denied());
+                return Err(action_err(".gitignore 不是普通文件"));
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
     let rooted = format!("/{pattern}");
-    let exists = content
-        .lines()
-        .any(|line| {
-            let trimmed = line.trim();
-            trimmed == pattern || trimmed == rooted
-        });
+    let exists = content.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == pattern || trimmed == rooted
+    });
     if !exists {
         if !content.is_empty() && !content.ends_with('\n') {
             content.push('\n');
@@ -865,6 +967,65 @@ pub fn append_gitignore(
     super::history::read_status_after_filter_check(root, git_dir, None)
 }
 
+/// 安全丢弃工作区与索引中的全部未提交变更（已暂存、未暂存与未跟踪文件），
+/// 严格保留 `.gitignore` 忽略目录与文件（绝不使用 `git clean -x`）。
+pub fn discard_all_uncommitted(
+    root: &Path,
+    git_dir: &Path,
+    has_head: bool,
+) -> io::Result<gitspace_domain::history::Status> {
+    if let Some(op) = super::history::active_operation(git_dir)? {
+        return Err(io::Error::other(format!(
+            "仓库正处于 {op} 中，拒绝自动丢弃变更，请先处理当前操作"
+        )));
+    }
+    let current = super::history::read_status(root, git_dir)?;
+    if current
+        .changes
+        .iter()
+        .any(|c| c.side == gitspace_domain::history::Side::Conflict)
+    {
+        return Err(io::Error::other(
+            "仓库存在未解决的代码冲突，拒绝自动丢弃变更，请前往「工作区变更」逐个解决",
+        ));
+    }
+    let mut reset_cmd = checked_command_with_path(root, false, false, None)?;
+    if has_head {
+        reset_cmd.args(["reset", "--hard", "HEAD"]);
+    } else {
+        reset_cmd.args(["rm", "-r", "--cached", "--ignore-unmatch", "--", "."]);
+    }
+    perform(&mut reset_cmd)?;
+
+    let after_reset = super::history::read_status(root, git_dir)?;
+    let untracked: Vec<PathBuf> = after_reset
+        .changes
+        .iter()
+        .filter(|c| c.side == gitspace_domain::history::Side::New)
+        .map(|c| c.path.clone())
+        .collect();
+    if !untracked.is_empty() {
+        let root_canon = root.canonicalize()?;
+        let _ = delete_untracked_paths(root, git_dir, &untracked)?;
+        for rel in &untracked {
+            let mut dir_opt = root.join(rel).parent().map(Path::to_path_buf);
+            while let Some(dir) = dir_opt {
+                let Ok(dir_canon) = dir.canonicalize() else {
+                    break;
+                };
+                if dir_canon == root_canon || !dir_canon.starts_with(&root_canon) {
+                    break;
+                }
+                if std::fs::remove_dir(&dir_canon).is_err() {
+                    break;
+                }
+                dir_opt = dir.parent().map(Path::to_path_buf);
+            }
+        }
+    }
+    super::history::read_status(root, git_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,7 +1033,7 @@ mod tests {
     #[test]
     fn sequence_is_only_a_permutation() -> io::Result<()> {
         let ids = ["a", "b"]
-            .map(|c| Oid::parse(&c.repeat(40)).ok_or_else(denied))
+            .map(|c| Oid::parse(&c.repeat(40)).ok_or_else(|| action_err("测试提交号无效")))
             .into_iter()
             .collect::<io::Result<Vec<_>>>()?;
         for invalid in ["1 1", "1", "2 exec 1", "1 2", "0 2", "3 1"] {
@@ -1334,6 +1495,109 @@ mod tests {
                 std::fs::read_to_string(canon.join(".gitignore"))?,
                 "logs/dev.log\ntmp.out\n"
             );
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn discard_all_uncommitted_clears_all_changes_and_preserves_ignored() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-discard-all-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<()> {
+                let out = Command::new("git")
+                    .current_dir(&base)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(())
+            };
+            run_git(&["init", "-b", "main"])?;
+            std::fs::write(base.join(".gitignore"), "node_modules/\nlocal.secret\n")?;
+            std::fs::write(base.join("tracked.txt"), "base\n")?;
+            std::fs::write(base.join("staged.txt"), "base\n")?;
+            run_git(&["add", "-A"])?;
+            run_git(&["commit", "-m", "init"])?;
+
+            // 创建忽略目录和文件（必须完整保留）
+            std::fs::create_dir_all(base.join("node_modules/pkg"))?;
+            std::fs::write(base.join("node_modules/pkg/index.js"), "keep")?;
+            std::fs::write(base.join("local.secret"), "keep-secret")?;
+
+            // 创建各类未提交改动
+            std::fs::write(base.join("tracked.txt"), "modified-working\n")?;
+            std::fs::write(base.join("staged.txt"), "modified-staged\n")?;
+            run_git(&["add", "staged.txt"])?;
+            std::fs::write(base.join("staged-new.txt"), "staged-new\n")?;
+            run_git(&["add", "staged-new.txt"])?;
+            std::fs::create_dir_all(base.join("tmp-new/sub"))?;
+            std::fs::write(base.join("tmp-new/sub/untracked.txt"), "bye\n")?;
+
+            let canon = base.canonicalize()?;
+            let git_dir = canon.join(".git");
+            let status = discard_all_uncommitted(&canon, &git_dir, true)?;
+            assert!(status.changes.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(canon.join("tracked.txt"))?,
+                "base\n"
+            );
+            assert_eq!(std::fs::read_to_string(canon.join("staged.txt"))?, "base\n");
+            assert!(!canon.join("staged-new.txt").exists());
+            assert!(!canon.join("tmp-new").exists());
+            assert_eq!(
+                std::fs::read_to_string(canon.join("node_modules/pkg/index.js"))?,
+                "keep"
+            );
+            assert_eq!(
+                std::fs::read_to_string(canon.join("local.secret"))?,
+                "keep-secret"
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn discard_all_uncommitted_handles_unborn_repo_with_only_untracked() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-discard-unborn-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let out = Command::new("git")
+                .current_dir(&base)
+                .args(["init", "-b", "main"])
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+            }
+            std::fs::write(base.join("temp.txt"), "untracked\n")?;
+            let canon = base.canonicalize()?;
+            let git_dir = canon.join(".git");
+            let status = discard_all_uncommitted(&canon, &git_dir, false)?;
+            assert!(status.changes.is_empty());
+            assert!(!canon.join("temp.txt").exists());
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&base);

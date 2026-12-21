@@ -7,6 +7,7 @@ mod history;
 pub mod presets;
 mod registry;
 pub mod repo_ops;
+pub mod watcher;
 pub use ai_agent::{
     AiAgentKind, AiAgentProfile, AiAgentsConfig, build_commit_prompt, default_commit_prompt,
     detect_installed_cli_agents, import_agents_from_local_cli_configs, infer_cli_agent_from_path,
@@ -22,8 +23,9 @@ pub use cicd::{
     ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage, ToolchainStatus, UploadItem,
     build_effective_toolchain_env, build_effective_toolchain_env_for_dir, check_conf_0600,
     compare_target_with_deployed, create_bash_script_from_template, deploy_remote_target,
-    detect_toolchains, discover_bash_deploy_scripts, execute_cicd_run,
-    execute_cicd_run_with_context, execute_external_bash_script, execute_remote_op,
+    deploy_remote_target_with_tail, describe_remote_failure, detect_toolchains,
+    discover_bash_deploy_scripts, execute_cicd_run, execute_cicd_run_with_context,
+    execute_external_bash_script, execute_external_bash_script_with_toolchain, execute_remote_op,
     extract_cicd_config_from_deploy_dir, fix_conf_0600, format_bytes,
     infer_latest_deployed_version, install_tool_with_mise, load_env_from_conf,
     normalize_conf_prefix, parse_bash_deploy_script, parse_repos_lock_file,
@@ -55,7 +57,10 @@ pub use gitspace_git::history::RepoFilePreview;
 pub use history::CheckoutOption;
 pub use presets::{GeneratedPreset, PresetProfile, generate_workspace_preset};
 pub use registry::actions::{ActionPlan, ActionRecord, QuickIndexOp, QuickIndexResult};
-pub use registry::documents::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
+pub use registry::documents::{
+    DocumentWatch, HandoffDigest, LocalVault, RequirementArtifacts, Shelf, VaultPlan, VaultStatus,
+    format_handoff_markdown, inspect_requirement_dir_artifacts,
+};
 pub use registry::mcp;
 pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
@@ -63,6 +68,7 @@ pub use registry::{
     AppearanceConfig, DocSettingsDraft, GitLineAnnotation, LocalRegistry, WindowTabs,
     WorkspaceUiState,
 };
+pub use watcher::{DirtySignals, WorkspaceAnchorWatcher};
 pub use repo_ops::{
     CommandOrigin, CommandOrigins, LiveLogBuffer, LiveStdinHandle, RepoCommand, RepoCommandOutput,
     apply_command_origins, apply_repo_command_order, assemble_repo_commands,

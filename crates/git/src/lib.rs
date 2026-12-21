@@ -220,7 +220,88 @@ pub(crate) fn apply_safe_path(cmd: &mut Command, root: &Path, extra_path: Option
     }
 }
 
-/// 脱敏提取 Git 失败输出中的前 2 条有效错误行（隐去 URL 凭据并有界截断）。
+/// 将 Git 非零退出状态与脱敏输出格式化为可读、可操作的中文错误摘要。
+pub(crate) fn format_git_failure(
+    action: &str,
+    status: std::process::ExitStatus,
+    stderr: &[u8],
+    stdout: &[u8],
+) -> String {
+    let detail = scrub_git_stderr(stderr, stdout);
+    let exit_desc = if let Some(code) = status.code() {
+        format!("退出码 {code}")
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(sig) = status.signal() {
+                format!("被信号 {sig} 终止")
+            } else {
+                "异常终止".to_owned()
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            "异常终止".to_owned()
+        }
+    };
+    let Some(msg) = detail else {
+        return format!("{action}失败（{exit_desc}，无附加输出）");
+    };
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("authentication failed")
+        || lower.contains("permission denied (publickey)")
+        || lower.contains("could not read username")
+        || lower.contains("invalid username or token")
+        || lower.contains("invalid username or password")
+    {
+        return format!("{action}失败：远端认证未通过（请检查 SSH 密钥或 HTTPS 凭据）· {msg}");
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("failed to connect")
+        || lower.contains("connection timed out")
+        || lower.contains("connection refused")
+        || lower.contains("unable to access")
+    {
+        return format!("{action}失败：无法连接远端服务器（请检查网络、代理或远端地址）· {msg}");
+    }
+    if lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || lower.contains("rejected")
+    {
+        return format!(
+            "{action}失败：远端存在本地未包含的新提交，请先执行「拉取」合入后再推送 · {msg}"
+        );
+    }
+    if lower.contains("conflict")
+        || lower.contains("automatic merge failed")
+        || lower.contains("could not apply")
+    {
+        return format!(
+            "{action}失败：发生代码冲突并已保留现场，请前往「工作区变更」解决冲突 · {msg}"
+        );
+    }
+    if lower.contains("index.lock")
+        || (lower.contains("unable to create") && lower.contains(".lock"))
+    {
+        return format!(
+            "{action}失败：仓库存在锁文件（index.lock），请确认没有其他 Git 进程在运行 · {msg}"
+        );
+    }
+    if lower.contains("would be overwritten") {
+        return format!("{action}失败：本地未提交或未跟踪文件将被覆盖，请先处理本地改动 · {msg}");
+    }
+    if lower.contains("hook declined")
+        || lower.contains("husky")
+        || lower.contains("lint-staged")
+        || lower.contains("commitlint")
+    {
+        return format!("{action}失败：仓库 Git 钩子校验未通过 · {msg}");
+    }
+    format!("{action}失败（{exit_desc}）：{msg}")
+}
+
+/// 脱敏提取 Git 失败输出中的前 2 条有效错误行（去除 ANSI 转义、隐去 URL 凭据并有界截断）。
 pub(crate) fn scrub_git_stderr(stderr: &[u8], stdout: &[u8]) -> Option<String> {
     let src = if stderr.iter().any(|b| !b.is_ascii_whitespace()) {
         stderr
@@ -230,7 +311,7 @@ pub(crate) fn scrub_git_stderr(stderr: &[u8], stdout: &[u8]) -> Option<String> {
         return None;
     };
     let limit = src.len().min(8 * 1024);
-    let raw = String::from_utf8_lossy(&src[..limit]);
+    let raw = gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&src[..limit]));
     let mut non_hint = Vec::new();
     let mut all_lines = Vec::new();
     for line in raw.lines() {
@@ -621,5 +702,60 @@ mod tests {
             scrub_git_stderr(hints_only, b"").as_deref(),
             Some("hint: line one | hint: line two")
         );
+    }
+
+    #[test]
+    fn format_git_failure_classifies_common_errors_and_strips_ansi() {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(128 << 8)
+        };
+        #[cfg(not(unix))]
+        let status = match std::process::Command::new("sh")
+            .args(["-c", "exit 128"])
+            .status()
+        {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+
+        let auth = format_git_failure(
+            "拉取",
+            status,
+            b"\x1b[31mfatal: Authentication failed for 'https://u:pw@example.invalid/r.git/'\x1b[0m\n",
+            b"",
+        );
+        assert!(auth.contains("远端认证未通过"));
+        assert!(!auth.contains("pw@"));
+        assert!(!auth.contains("\x1b["));
+
+        let conflict = format_git_failure(
+            "合并",
+            status,
+            b"CONFLICT (content): Merge conflict in src/app.rs\n",
+            b"",
+        );
+        assert!(conflict.contains("发生代码冲突"));
+
+        let rejected = format_git_failure(
+            "推送",
+            status,
+            b"! [rejected] main -> main (non-fast-forward)\n",
+            b"",
+        );
+        assert!(rejected.contains("远端存在本地未包含的新提交"));
+
+        let lock = format_git_failure(
+            "暂存",
+            status,
+            b"fatal: Unable to create '/tmp/r/.git/index.lock': File exists.\n",
+            b"",
+        );
+        assert!(lock.contains("锁文件"));
+
+        let empty = format_git_failure("操作", status, b"   \n", b"");
+        assert_eq!(empty, "操作失败（退出码 128，无附加输出）");
+        assert!(!empty.contains("exit status:"));
     }
 }

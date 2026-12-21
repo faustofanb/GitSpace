@@ -46,7 +46,10 @@ impl LocalWorkspace {
     }
 
     /// 核验当前登记快照未变，且目标工作区为活动区或被 `scoped` 明确固定的工作区。
-    pub(crate) fn workspace_authorized(&self, key: gitspace_domain::WorkspaceKey) -> io::Result<bool> {
+    pub(crate) fn workspace_authorized(
+        &self,
+        key: gitspace_domain::WorkspaceKey,
+    ) -> io::Result<bool> {
         if self.registry.load()? != self.catalog {
             return Ok(false);
         }
@@ -125,10 +128,7 @@ impl LocalWorkspace {
     }
 
     /// 列出指定仓库的主检出及全部有效关联工作树（带分支名和主检出标记）。
-    pub fn repo_checkout_options(
-        &self,
-        co: &CheckoutIdentity,
-    ) -> io::Result<Vec<CheckoutOption>> {
+    pub fn repo_checkout_options(&self, co: &CheckoutIdentity) -> io::Result<Vec<CheckoutOption>> {
         let root = self.checkout_root(co)?;
         let branch_name = |h: &gitspace_domain::Head| match h {
             gitspace_domain::Head::Branch(name) => name.clone(),
@@ -172,6 +172,54 @@ impl LocalWorkspace {
     pub fn repo_local_branches(&self, co: &CheckoutIdentity) -> io::Result<Vec<String>> {
         let root = self.checkout_root(co)?;
         gitspace_git::local_branches(&root)
+    }
+
+    /// 将保存的引用全名列表解析为当前最新的 `(引用全名, OID)` 列表（自动忽略已删除引用）。
+    pub fn resolve_ref_anchors(
+        &self,
+        co: &CheckoutIdentity,
+        names: &[String],
+    ) -> io::Result<Vec<(String, Oid)>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_checkout(co, |root| {
+            let map = history::current_ref_oids(root, &co.git_dir)?;
+            let mut out = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for name in names {
+                if seen.insert(name.clone())
+                    && let Some(oid) = map.get(name)
+                {
+                    out.push((name.clone(), oid.clone()));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// 读取当前全部 `refs/*` 引用并排除黑名单集合，返回 `(保留引用, 是否实际排除了至少一条现有引用)`。
+    pub fn resolve_all_refs_excluding(
+        &self,
+        co: &CheckoutIdentity,
+        excluded: &std::collections::BTreeSet<String>,
+    ) -> io::Result<(Vec<(String, Oid)>, bool)> {
+        self.with_checkout(co, |root| {
+            let map = history::current_ref_oids(root, &co.git_dir)?;
+            let mut kept = Vec::new();
+            let mut actually_excluded = false;
+            for (name, oid) in map {
+                if !name.starts_with("refs/") {
+                    continue;
+                }
+                if excluded.contains(&name) {
+                    actually_excluded = true;
+                } else {
+                    kept.push((name, oid));
+                }
+            }
+            Ok((kept, actually_excluded))
+        })
     }
 
     /// 按已载入的完整对象分批查询，避免超出命令行长度，切区和文件身份变化会使结果失效。

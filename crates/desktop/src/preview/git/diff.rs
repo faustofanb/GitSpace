@@ -1582,7 +1582,7 @@ impl Patch {
                     }
                     menu.item(
                         PopupMenuItem::new("全部复制")
-                            .icon(shell::icon("clipboard-copy"))
+                            .icon(shell::menu_icon("clipboard-copy"))
                             .on_click(move |_, _, cx| {
                                 let _ = o_copy_all.update(cx, |v, cx| {
                                     v.copy_diff_all(cx);
@@ -1591,7 +1591,7 @@ impl Patch {
                     )
                     .item(
                         PopupMenuItem::new("复制全部差异（含 +/-）")
-                            .icon(shell::icon("file-diff"))
+                            .icon(shell::menu_icon("file-diff"))
                             .on_click(move |_, _, cx| {
                                 let _ = o_copy_diff.update(cx, |v, cx| {
                                     v.copy_diff_unified_all(cx);
@@ -1600,7 +1600,7 @@ impl Patch {
                     )
                     .item(
                         PopupMenuItem::new("全选   ⌘A")
-                            .icon(shell::icon("check"))
+                            .icon(shell::menu_icon("check"))
                             .on_click(move |_, _, cx| {
                                 let _ = o_sel_all.update(cx, |v, cx| {
                                     if let Some(p) = &mut v.git {
@@ -1618,7 +1618,7 @@ impl Patch {
                             "在此行写批注 ({}{ln})",
                             if left { "旧 L" } else { "L" }
                         ))
-                        .icon(shell::icon("file-pen-line"))
+                        .icon(shell::menu_icon("file-pen-line"))
                         .on_click(move |_, w, cx| {
                             let _ = o_note.update(cx, |v, cx| {
                                 v.open_line_annotation_dialog(
@@ -1636,7 +1636,7 @@ impl Patch {
                     )
                     .item(
                         PopupMenuItem::new(format!("复制位置 ({loc_copy})"))
-                            .icon(shell::icon("copy"))
+                            .icon(shell::menu_icon("copy"))
                             .on_click(move |_, _, cx| {
                                 let _ = o_loc.update(cx, |v, cx| {
                                     v.copy_with_receipt(

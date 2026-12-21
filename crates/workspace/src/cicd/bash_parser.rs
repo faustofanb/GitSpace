@@ -7,7 +7,7 @@ use super::{
     conf::{SecretScrubber, load_env_from_conf, normalize_conf_prefix},
     logs::{RunLogWriter, prune_old_entries},
     now_stamp,
-    toolchain::{CicdToolchainConfig, build_effective_toolchain_env},
+    toolchain::CicdToolchainConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -911,6 +911,34 @@ pub fn execute_external_bash_script(
     cancel: &Arc<AtomicBool>,
     on_line: &(dyn Fn(String) + Send + Sync),
 ) -> io::Result<BashScriptRunResult> {
+    execute_external_bash_script_with_toolchain(
+        script_path,
+        args,
+        cwd,
+        log_root,
+        keep_logs,
+        manual_protected,
+        scrubber,
+        &CicdToolchainConfig::default(),
+        cancel,
+        on_line,
+    )
+}
+
+/// 受控流式执行外部独立 Bash 脚本（使用工作区自定义工具链与目录级 `mise` 环境）。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_external_bash_script_with_toolchain(
+    script_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    log_root: &Path,
+    keep_logs: usize,
+    manual_protected: bool,
+    scrubber: &SecretScrubber,
+    toolchain: &CicdToolchainConfig,
+    cancel: &Arc<AtomicBool>,
+    on_line: &(dyn Fn(String) + Send + Sync),
+) -> io::Result<BashScriptRunResult> {
     let meta = fs::symlink_metadata(script_path)?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -943,7 +971,7 @@ pub fn execute_external_bash_script(
 
     let started = Instant::now();
     let (effective_path, tool_env) =
-        build_effective_toolchain_env(&CicdToolchainConfig::default(), &[]);
+        super::toolchain::build_effective_toolchain_env_for_dir(toolchain, &[], Some(cwd));
     let mut cmd = Command::new("/bin/bash");
     cmd.arg(script_path)
         .args(args)

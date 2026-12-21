@@ -201,6 +201,34 @@ fn parse_package_scripts(raw: &str) -> BTreeSet<String> {
     out
 }
 
+/// 判断工作区级命令是否匹配目标仓库检测到的技术栈标记（单仓显式覆写不受此过滤限制）。
+fn command_matches_repo_stack(args: &[String], detected: &[String]) -> bool {
+    if detected.is_empty() {
+        return true;
+    }
+    let Some(raw_bin) = args.iter().find(|tok| {
+        let t = tok.trim();
+        !t.is_empty() && !t.contains('=') && !matches!(t, "env" | "rtk" | "proxy")
+    }) else {
+        return true;
+    };
+    let bin = raw_bin
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw_bin)
+        .to_ascii_lowercase();
+    let has = |marker: &str| detected.iter().any(|d| d == marker);
+    match bin.as_str() {
+        "pnpm" | "npm" | "yarn" | "bun" | "npx" | "node" | "vite" | "tsc" | "eslint"
+        | "prettier" => has("package.json"),
+        "mvn" | "mvnw" => has("pom.xml"),
+        "gradle" | "gradlew" => has("gradle"),
+        "cargo" | "rustc" => has("Cargo.toml"),
+        "go" => has("go.mod"),
+        _ => true,
+    }
+}
+
 /// 读取仓库根清单并叠加 `policy.json` 的工作区/单仓覆写，自动装配默认命令。
 pub fn assemble_repo_commands(
     root: &Path,
@@ -402,6 +430,9 @@ pub fn assemble_repo_commands(
                         repo_override: is_repo,
                         ws_override: !is_repo || map.get(k).is_some_and(|old| old.ws_override),
                     };
+                    if !is_repo && !command_matches_repo_stack(&entry.args, &detected) {
+                        continue;
+                    }
                     map.insert(k.clone(), entry);
                 }
                 _ => {}
@@ -679,64 +710,7 @@ impl LiveStdinHandle {
 
 /// 清除输出中的 ANSI 转义序列（CSI / OSC / 双字符 ESC）以及不可见控制字符，保留 UTF-8 中文与制表符。
 pub fn strip_ansi_and_control(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == 0x1b {
-            i += 1;
-            if i >= bytes.len() {
-                break;
-            }
-            match bytes[i] {
-                b'[' => {
-                    // CSI: ESC [ params intermediate final(@-~)
-                    i += 1;
-                    while i < bytes.len() {
-                        let c = bytes[i];
-                        i += 1;
-                        if (0x40..=0x7e).contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                b']' => {
-                    // OSC: ESC ] ... (BEL | ESC \)
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                0x40..=0x5f | b'-' => {
-                    i += 1;
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if matches!(b, 0x00 | 0x07 | 0x08 | 0x0b | 0x0c) {
-            i += 1;
-            continue;
-        }
-        if let Some(ch) = input[i..].chars().next() {
-            if !ch.is_control() || ch == '\t' {
-                out.push(ch);
-            }
-            i += ch.len_utf8();
-        } else {
-            i += 1;
-        }
-    }
-    out
+    gitspace_domain::strip_ansi_and_control(input)
 }
 
 /// 将单行原始字节解码、清洗 ANSI 转义并写入本地缓冲与可选实时缓冲。
@@ -1512,5 +1486,36 @@ mod tests {
         assert_eq!(cmds[2].origin, CommandOrigin::Auto);
         assert_eq!(cmds[3].origin, CommandOrigin::Ai);
         assert_eq!(cmds[3].source, "AI 新增（单仓）");
+    }
+
+    /// 验证工作区级命令按目标仓技术栈自动过滤，后端 Maven 仓不混入前端 pnpm 命令。
+    #[test]
+    fn workspace_commands_filter_by_repo_stack() {
+        let maven_markers = vec!["pom.xml".to_owned()];
+        let node_markers = vec!["package.json".to_owned()];
+        assert!(!command_matches_repo_stack(
+            &["pnpm".into(), "install".into()],
+            &maven_markers
+        ));
+        assert!(!command_matches_repo_stack(
+            &["rtk".into(), "proxy".into(), "pnpm".into(), "dev".into()],
+            &maven_markers
+        ));
+        assert!(command_matches_repo_stack(
+            &["mvn".into(), "test".into()],
+            &maven_markers
+        ));
+        assert!(command_matches_repo_stack(
+            &["pnpm".into(), "install".into()],
+            &node_markers
+        ));
+        assert!(!command_matches_repo_stack(
+            &["mvn".into(), "compile".into()],
+            &node_markers
+        ));
+        assert!(command_matches_repo_stack(
+            &["echo".into(), "hello".into()],
+            &maven_markers
+        ));
     }
 }

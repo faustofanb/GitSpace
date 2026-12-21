@@ -193,35 +193,31 @@ fn prevent_branch_and_directory_aliases() -> Result<(), String> {
 /// `task.slug_style=zh_short` 严格校验：手填纯英文或超长也会直接报错，留空从中文标题提炼短句。
 #[test]
 fn slug_style_zh_short_and_ascii_rules() -> Result<(), String> {
-    let err_en = resolve_slug(
+    let Err(err_en) = resolve_slug(
         Some("cicd-upgrade"),
         Some("本地CI与CD升级"),
         Some("本地CI与CD升级，支持多环境部署"),
         SlugStyle::ZhShort,
         12,
-    )
-    .unwrap_err();
+    ) else {
+        return Err("预期拒绝纯英文 slug".into());
+    };
     assert!(err_en.contains("不含中文"));
     assert!(err_en.contains("重新生成"));
 
-    let err_long = resolve_slug(
+    let Err(err_long) = resolve_slug(
         Some("这是一个超过十二个字上限的中文需求概述"),
         None,
         None,
         SlugStyle::ZhShort,
         12,
-    )
-    .unwrap_err();
+    ) else {
+        return Err("预期拒绝超长中文 slug".into());
+    };
     assert!(err_long.contains("不超过 12 字"));
 
     assert_eq!(
-        resolve_slug(
-            Some("中文简述配置"),
-            None,
-            None,
-            SlugStyle::ZhShort,
-            12,
-        )?,
+        resolve_slug(Some("中文简述配置"), None, None, SlugStyle::ZhShort, 12,)?,
         "中文简述配置"
     );
     assert_eq!(
@@ -235,7 +231,14 @@ fn slug_style_zh_short_and_ascii_rules() -> Result<(), String> {
         "工作树中文简述"
     );
     assert!(
-        resolve_slug(None, None, Some("english-only-title"), SlugStyle::ZhShort, 12).is_err()
+        resolve_slug(
+            None,
+            None,
+            Some("english-only-title"),
+            SlugStyle::ZhShort,
+            12
+        )
+        .is_err()
     );
 
     assert!(resolve_slug(Some("中文标识"), None, None, SlugStyle::Ascii, 12).is_err());
@@ -270,6 +273,9 @@ fn slug_style_zh_short_and_ascii_rules() -> Result<(), String> {
         &eff,
     )?;
     assert_eq!(layout.branch, "feature/用户___改动__中文简述");
-    assert_eq!(layout.path, PathBuf::from(".worktrees/用户___改动__中文简述"));
+    assert_eq!(
+        layout.path,
+        PathBuf::from(".worktrees/用户___改动__中文简述")
+    );
     Ok(())
 }

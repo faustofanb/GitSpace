@@ -121,8 +121,153 @@ impl WorkspacePreview {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .gap_1()
-            .p_2();
+            .gap_3()
+            .p_3();
+
+        // 原生 SSH/SCP 服务器 CD 部署环境卡片（自动识别本区已配置的部署服务器）。
+        if !ops.cicd.config.environments.is_empty() {
+            let t = cx.theme();
+            let mut srv_section = v_flex().w_full().gap_2().child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(shell::icon("server").size(px(14.)).text_color(t.primary))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!(
+                                "远端服务器 CD 部署环境 ({})",
+                                ops.cicd.config.environments.len()
+                            )),
+                    ),
+            );
+            for (eidx, env) in ops.cicd.config.environments.iter().enumerate() {
+                let pv = ops.cicd.env_previews.get(eidx).and_then(|o| o.as_ref());
+                let host_line = pv
+                    .map(|p| {
+                        format!(
+                            "{}@{}:{} · {}",
+                            p.server.user.trim(),
+                            p.server.host.trim(),
+                            p.server.port,
+                            p.server.remote_app_dir.trim()
+                        )
+                    })
+                    .unwrap_or_else(|| "尚未配置 SSH/SCP 服务器信息".to_owned());
+                srv_section = srv_section.child(
+                    h_flex()
+                        .id(("remote-cd-env-card", eidx))
+                        .w_full()
+                        .p_3()
+                        .gap_3()
+                        .items_center()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if env.production {
+                            t.warning.opacity(0.4)
+                        } else {
+                            t.border
+                        })
+                        .bg(t.background)
+                        .shadow_xs()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(env.name.clone()),
+                                        )
+                                        .when(env.production, |r| {
+                                            r.child(shell::badge(
+                                                "正式环境",
+                                                shell::Tone::Warning,
+                                                cx,
+                                            ))
+                                        })
+                                        .when_some(pv, |r, p| {
+                                            r.child(shell::badge(
+                                                if p.from_conf_fallback {
+                                                    ".conf 识别"
+                                                } else {
+                                                    "原生 SSH/SCP"
+                                                },
+                                                if p.from_conf_fallback {
+                                                    shell::Tone::Warning
+                                                } else {
+                                                    shell::Tone::Primary
+                                                },
+                                                cx,
+                                            ))
+                                            .when(p.conf_exists, |r| {
+                                                r.child(shell::badge(
+                                                    if p.conf_is_0600 { "0600" } else { "非 0600" },
+                                                    if p.conf_is_0600 {
+                                                        shell::Tone::Success
+                                                    } else {
+                                                        shell::Tone::Danger
+                                                    },
+                                                    cx,
+                                                ))
+                                            })
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(t.mono_font_family.clone())
+                                        .text_color(t.muted_foreground)
+                                        .truncate()
+                                        .child(host_line),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .child(
+                                    Button::new(("rcd-ops", eidx))
+                                        .xsmall()
+                                        .outline()
+                                        .icon(shell::icon("globe").size(px(12.)))
+                                        .label("服务器运维台")
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if let Some(o) = &mut v.ops {
+                                                o.cicd.active_env = eidx;
+                                            }
+                                            cx.emit(WorkspaceEvent::OpenRightDrawer(
+                                                crate::preview::spatial::DrawerKind::RemoteOps,
+                                            ));
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("rcd-local", eidx))
+                                        .xsmall()
+                                        .primary()
+                                        .icon(shell::icon("rocket").size(px(12.)))
+                                        .label("构建并发布")
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if let Some(o) = &mut v.ops {
+                                                o.cicd.active_env = eidx;
+                                                o.cicd.tab = super::cicd::CicdTab::Local;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        ),
+                );
+            }
+            list = list.child(srv_section);
+        }
+
         let mut n = 0usize;
         for (i, g) in ops.groups.iter().enumerate() {
             if !ops.all && i != ops.current {

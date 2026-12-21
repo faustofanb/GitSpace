@@ -5,7 +5,8 @@ mod repositories;
 mod shell;
 
 use gpui_kit::{
-    AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, component::TitleBar, px, size,
+    AppContext, Bounds, TaskExt, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    component::TitleBar, px, size,
 };
 
 /// 装配组件、图标与窗口。关闭最后一个窗口时退出，不留下后台进程。
@@ -77,6 +78,11 @@ fn main() {
                 is_resizable: true,
                 window_min_size: Some(size(px(840.), px(540.))),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_background: if cfg!(target_os = "macos") {
+                    WindowBackgroundAppearance::Blurred
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

@@ -518,7 +518,8 @@ impl WorkspacePreview {
                             .label("Git")
                             .tooltip("在 Git 视图打开该工作树")
                             .on_click(cx.listener(move |v, _, w, cx| {
-                                v.open_git(crate::preview::git::Query::new(co_git.clone()), w, cx)
+                                let q = v.query_for_checkout(co_git.clone());
+                                v.open_git(q, w, cx)
                             })),
                     )
                     .child(
@@ -620,11 +621,8 @@ impl WorkspacePreview {
                                     .label("Git")
                                     .tooltip("在 Git 视图打开该工作树")
                                     .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.open_git(
-                                            crate::preview::git::Query::new(co_git.clone()),
-                                            w,
-                                            cx,
-                                        )
+                                        let q = v.query_for_checkout(co_git.clone());
+                                        v.open_git(q, w, cx)
                                     })),
                             )
                             .child(

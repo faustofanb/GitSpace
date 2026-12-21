@@ -167,3 +167,76 @@ impl Preview {
             .count()
     }
 }
+
+/// 清除输出中的 ANSI 转义序列（CSI / OSC / 双字符 ESC）以及不可见控制字符，保留 UTF-8 字符、制表符与换行符。
+pub fn strip_ansi_and_control(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: ESC [ params intermediate final(@-~)
+                    i += 1;
+                    while i < bytes.len() {
+                        let c = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7e).contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL | ESC \)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                0x40..=0x5f | b'-' => {
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if matches!(b, 0x00 | 0x07 | 0x08 | 0x0b | 0x0c) {
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            if !ch.is_control() || matches!(ch, '\t' | '\n') {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_ansi_and_control;
+
+    #[test]
+    fn strip_ansi_and_control_cleans_sequences_and_preserves_utf8() {
+        let raw = "\x1b[31m错误\x1b[0m\t路径\n\x1b]0;标题\x07\x08\x00\x1b(B\x1b]8;;https://example.invalid\x1b\\详情";
+        assert_eq!(strip_ansi_and_control(raw), "错误\t路径\n(B详情");
+    }
+}

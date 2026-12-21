@@ -1,0 +1,266 @@
+//! 工作区级轻量事件总线、代际防乱序守卫与读投影缓存。
+//! 各视图在完成读取或状态变更后发布 `DomainEvent`，总览与灵动状态胶囊直接消费 `WorkspaceProjection`，
+//! 无需重复触发跨模块全量扫描。
+
+use std::collections::{BTreeMap, VecDeque};
+
+/// 事件历史环形缓冲区上限。
+const MAX_EVENT_HISTORY: usize = 128;
+
+/// 工作区领域事件（保持精简、只含非敏感摘要信息）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum DomainEvent {
+    /// 仓库分支指针发生变化。
+    GitHeadChanged { repo_rel: String },
+    /// 仓库工作区变更计数更新。
+    GitWorkingTreeChanged {
+        repo_rel: String,
+        dirty_count: usize,
+    },
+    /// 远端拉取或获取完成。
+    GitFetchCompleted { repo_rel: String },
+    /// 文档库快照刷新完成。
+    DocVaultUpdated { doc_count: usize, req_count: usize },
+    /// 单个需求或交接摘要发生变化。
+    RequirementUpdated { req_id: String },
+    /// CI/CD 运行状态或结果变化。
+    CicdStageUpdated {
+        env_name: String,
+        running: bool,
+        passed: Option<bool>,
+    },
+    /// 后台命令或交互终端数量变化。
+    BgJobChanged {
+        running_count: usize,
+        open_shells: usize,
+    },
+    /// 配置或策略已保存。
+    ConfigUpdated,
+}
+
+/// 异步请求代际守卫：防止旧请求晚返回覆盖最新视图状态。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GenerationGuard {
+    counters: BTreeMap<&'static str, u64>,
+}
+
+impl GenerationGuard {
+    /// 为指定通道分配递增代际号。
+    pub(super) fn next(&mut self, channel: &'static str) -> u64 {
+        let entry = self.counters.entry(channel).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// 核对返回的代际号是否仍为该通道最新值。
+    pub(super) fn is_current(&self, channel: &'static str, generation: u64) -> bool {
+        self.counters.get(channel).copied().unwrap_or(0) == generation
+    }
+}
+
+/// 单仓库轻量只读投影（供总览卡片与灵动胶囊零开销读取）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RepoProjection {
+    pub(super) repo_rel: String,
+    pub(super) branch: String,
+    pub(super) dirty_count: usize,
+    pub(super) ahead: usize,
+    pub(super) behind: usize,
+    pub(super) last_commit_short: Option<String>,
+    pub(super) last_commit_subject: Option<String>,
+    pub(super) worktree_count: usize,
+    pub(super) running_bg: bool,
+}
+
+/// 文档库轻量只读投影。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DocProjection {
+    pub(super) req_count: usize,
+    pub(super) doc_count: usize,
+}
+
+/// 工作区实时读投影快照。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkspaceProjection {
+    pub(super) repos: BTreeMap<String, RepoProjection>,
+    pub(super) docs: DocProjection,
+    pub(super) cicd_running: bool,
+    pub(super) cicd_last_passed: Option<bool>,
+    pub(super) active_bg_commands: usize,
+    pub(super) open_shells: usize,
+    pub(super) revision: u64,
+}
+
+/// 单工作区独占事件总线与投影容器。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WorkspaceEventBus {
+    history: VecDeque<DomainEvent>,
+    projection: WorkspaceProjection,
+}
+
+impl WorkspaceEventBus {
+    /// 读取当前不可变投影引用。
+    pub(super) fn projection(&self) -> &WorkspaceProjection {
+        &self.projection
+    }
+
+    /// 发布领域事件，同步更新读投影并维护有界历史记录。
+    pub(super) fn publish(&mut self, event: DomainEvent) {
+        match &event {
+            DomainEvent::GitHeadChanged { repo_rel }
+            | DomainEvent::GitFetchCompleted { repo_rel } => {
+                self.projection
+                    .repos
+                    .entry(repo_rel.clone())
+                    .or_insert_with(|| RepoProjection {
+                        repo_rel: repo_rel.clone(),
+                        ..RepoProjection::default()
+                    });
+            }
+            DomainEvent::GitWorkingTreeChanged {
+                repo_rel,
+                dirty_count,
+            } => {
+                let entry = self
+                    .projection
+                    .repos
+                    .entry(repo_rel.clone())
+                    .or_insert_with(|| RepoProjection {
+                        repo_rel: repo_rel.clone(),
+                        ..RepoProjection::default()
+                    });
+                entry.dirty_count = *dirty_count;
+            }
+            DomainEvent::DocVaultUpdated {
+                doc_count,
+                req_count,
+            } => {
+                self.projection.docs.doc_count = *doc_count;
+                self.projection.docs.req_count = *req_count;
+            }
+            DomainEvent::RequirementUpdated { .. } | DomainEvent::ConfigUpdated => {}
+            DomainEvent::CicdStageUpdated {
+                running, passed, ..
+            } => {
+                self.projection.cicd_running = *running;
+                if passed.is_some() {
+                    self.projection.cicd_last_passed = *passed;
+                }
+            }
+            DomainEvent::BgJobChanged {
+                running_count,
+                open_shells,
+            } => {
+                self.projection.active_bg_commands = *running_count;
+                self.projection.open_shells = *open_shells;
+            }
+        }
+        self.projection.revision = self.projection.revision.saturating_add(1);
+        if self.history.len() >= MAX_EVENT_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(event);
+    }
+
+    /// 将最新 Git 快照写入仓库投影并推进修订号。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_repo_snapshot(
+        &mut self,
+        repo_rel: String,
+        branch: String,
+        dirty_count: usize,
+        ahead: usize,
+        behind: usize,
+        last_commit_short: Option<String>,
+        last_commit_subject: Option<String>,
+        worktree_count: usize,
+    ) {
+        let running_bg = self
+            .projection
+            .repos
+            .get(&repo_rel)
+            .is_some_and(|r| r.running_bg);
+        self.projection.repos.insert(
+            repo_rel.clone(),
+            RepoProjection {
+                repo_rel,
+                branch,
+                dirty_count,
+                ahead,
+                behind,
+                last_commit_short,
+                last_commit_subject,
+                worktree_count,
+                running_bg,
+            },
+        );
+        self.projection.revision = self.projection.revision.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_guard_drops_stale_responses() {
+        let mut guard = GenerationGuard::default();
+        let g1 = guard.next("git");
+        let g2 = guard.next("git");
+        let d1 = guard.next("docs");
+        assert!(!guard.is_current("git", g1));
+        assert!(guard.is_current("git", g2));
+        assert!(guard.is_current("docs", d1));
+        assert!(!guard.is_current("ops", 1));
+    }
+
+    #[test]
+    fn event_bus_updates_projection_and_bounds_history() {
+        let mut bus = WorkspaceEventBus::default();
+        bus.sync_repo_snapshot(
+            "api".into(),
+            "main".into(),
+            3,
+            1,
+            0,
+            Some("abc1234".into()),
+            Some("feat: init".into()),
+            2,
+        );
+        bus.publish(DomainEvent::GitWorkingTreeChanged {
+            repo_rel: "api".into(),
+            dirty_count: 1,
+        });
+        bus.publish(DomainEvent::DocVaultUpdated {
+            doc_count: 12,
+            req_count: 4,
+        });
+        bus.publish(DomainEvent::CicdStageUpdated {
+            env_name: "test".into(),
+            running: true,
+            passed: None,
+        });
+        bus.publish(DomainEvent::BgJobChanged {
+            running_count: 2,
+            open_shells: 1,
+        });
+
+        let proj = bus.projection();
+        let repo = proj.repos.get("api");
+        assert_eq!(repo.map(|r| r.branch.as_str()), Some("main"));
+        assert_eq!(repo.map(|r| r.dirty_count), Some(1));
+        assert_eq!(proj.docs.doc_count, 12);
+        assert_eq!(proj.docs.req_count, 4);
+        assert!(proj.cicd_running);
+        assert_eq!(proj.active_bg_commands, 2);
+        assert_eq!(proj.open_shells, 1);
+
+        for i in 0..200 {
+            bus.publish(DomainEvent::RequirementUpdated {
+                req_id: format!("R-{i}"),
+            });
+        }
+        assert_eq!(bus.history.len(), MAX_EVENT_HISTORY);
+    }
+}

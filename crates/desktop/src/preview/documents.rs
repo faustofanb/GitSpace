@@ -531,6 +531,70 @@ impl Desk {
         self.opened.shelf.library.pages.get(self.selected.as_ref()?)
     }
 
+    /// 返回当前文档库根目录路径。
+    pub(super) fn vault_root(&self) -> PathBuf {
+        self.opened.vault.root().to_path_buf()
+    }
+
+    /// 返回当前已加载文档库中的 `(文档总数, 需求总数, 活跃需求数)`。
+    pub(super) fn doc_counts(&self) -> (usize, usize, usize) {
+        let mut req_total = 0usize;
+        let mut req_active = 0usize;
+        for pg in self.opened.shelf.library.pages.values() {
+            if pg.document.kind == Kind::Requirement {
+                req_total += 1;
+                if matches!(
+                    pg.document.state.as_deref(),
+                    Some("active" | "review" | "in_progress")
+                ) {
+                    req_active += 1;
+                }
+            }
+        }
+        (self.opened.shelf.library.pages.len(), req_total, req_active)
+    }
+
+    /// 返回当前已加载文档库中适合总览展示的最多 5 条需求/文档摘要。
+    pub(super) fn recent_pages(&self) -> Vec<(String, String, String)> {
+        let mut reqs: Vec<(String, String, String)> = self
+            .opened
+            .shelf
+            .library
+            .pages
+            .values()
+            .filter(|pg| pg.document.kind == Kind::Requirement)
+            .map(|pg| {
+                let st = pg.document.state.clone().unwrap_or_else(|| "req".into());
+                (pg.document.key.id.clone(), pg.document.title.clone(), st)
+            })
+            .collect();
+        reqs.sort_by(|a, b| b.0.cmp(&a.0));
+        if reqs.len() < 5 {
+            for pg in self
+                .opened
+                .shelf
+                .library
+                .pages
+                .values()
+                .filter(|pg| pg.document.kind != Kind::Requirement)
+                .take(5 - reqs.len())
+            {
+                let st = match pg.document.kind {
+                    Kind::Knowledge => "知识",
+                    Kind::Project => "项目",
+                    Kind::Requirement => "需求",
+                };
+                reqs.push((
+                    pg.document.key.id.clone(),
+                    pg.document.title.clone(),
+                    st.into(),
+                ));
+            }
+        }
+        reqs.truncate(5);
+        reqs
+    }
+
     /// 返回当前文档库目录显示名。
     fn vault_name(&self) -> String {
         self.opened
@@ -1334,6 +1398,13 @@ impl WorkspacePreview {
                 }
                 match result {
                     Ok(shelf) => {
+                        let doc_count = shelf.library.pages.len();
+                        let req_count = shelf
+                            .library
+                            .pages
+                            .values()
+                            .filter(|p| p.document.kind == Kind::Requirement)
+                            .count();
                         desk.opened.shelf = shelf;
                         if let Some(code) = &mut desk.code
                             && let Some(page) = desk
@@ -1352,6 +1423,10 @@ impl WorkspacePreview {
                                 desk.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
                             }
                         }
+                        self.runtime.publish(runtime::DomainEvent::DocVaultUpdated {
+                            doc_count,
+                            req_count,
+                        });
                     }
                     Err(error) => desk.frozen = Some(error.to_string()),
                 }

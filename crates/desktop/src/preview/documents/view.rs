@@ -1032,12 +1032,30 @@ impl WorkspacePreview {
                         ),
                 );
         }
+        let req_artifacts = desk
+            .owner_req_dir(page)
+            .map(|(req_id, req_dir)| {
+                let abs_dir = desk.opened.vault.root().join(&req_dir);
+                gitspace_workspace::inspect_requirement_dir_artifacts(&req_id, &abs_dir)
+            });
         let session_strip = desk.owner_req_dir(page).map(|(req_id, req_dir)| {
             let docs = desk.opened.shelf.library.requirement_docs(&req_id);
             let req_id_md = req_id.clone();
             let req_dir_md = req_dir.clone();
             let req_id_sql = req_id.clone();
             let req_dir_sql = req_dir;
+            let req_id_copy = req_id.clone();
+            let req_id_orig = req_id.clone();
+            let req_id_know = req_id.clone();
+            let vault_copy = desk.opened.vault.clone();
+            let vault_orig = desk.opened.vault.clone();
+            let vault_know = desk.opened.vault.clone();
+            let art_ref = req_artifacts.as_ref();
+            let handoff_badge = art_ref
+                .filter(|a| a.has_handoff)
+                .map(|a| format!("Handoff {}L", a.handoff_lines));
+            let orig_badge = art_ref.is_some_and(|a| a.has_original);
+            let asset_count = art_ref.map(|a| a.assets.len()).unwrap_or(0);
             let mut strip = h_flex()
                 .id("session-docs-strip")
                 .px_3()
@@ -1055,7 +1073,20 @@ impl WorkspacePreview {
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .child("会话目录文档"),
-                );
+                )
+                .when(orig_badge, |s| {
+                    s.child(shell::badge("原始需求", shell::Tone::Success, cx))
+                })
+                .when_some(handoff_badge, |s, lbl| {
+                    s.child(shell::badge(lbl, shell::Tone::Primary, cx))
+                })
+                .when(asset_count > 0, |s| {
+                    s.child(shell::badge(
+                        format!("{asset_count} 图"),
+                        shell::Tone::Neutral,
+                        cx,
+                    ))
+                });
             for (idx, sub) in docs.into_iter().enumerate() {
                 let doc_id = sub.document.key.id.clone();
                 let active = doc_id == page.document.key.id;
@@ -1074,6 +1105,7 @@ impl WorkspacePreview {
                     v.select_page(&doc_id, w, cx);
                 })));
             }
+            let fallback_title = page.document.title.clone();
             strip
                 .child(
                     Button::new("session-strip-add-md")
@@ -1113,6 +1145,62 @@ impl WorkspacePreview {
                             );
                         })),
                 )
+                .child(
+                    Button::new("session-strip-copy-handoff")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("copy").size(px(11.)))
+                        .label("复制 Handoff")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            let text = match vault_copy.read_requirement_handoff(&req_id_copy) {
+                                Ok(Some(raw)) => raw,
+                                Ok(None) => format!(
+                                    "# {req_id_copy} · {fallback_title}\n\n（尚未生成 handoff.md，可经 MCP `requirement_handoff_compact` 压缩写入。）\n"
+                                ),
+                                Err(e) => {
+                                    v.error = Some(format!("读取 handoff.md 失败 · {e}"));
+                                    cx.notify();
+                                    return;
+                                }
+                            };
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            v.receipt = Some(format!("已复制 {req_id_copy} 的 Handoff 摘要"));
+                            v.error = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("session-strip-attach-orig")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("paperclip").size(px(11.)))
+                        .label("附加原需求/图片")
+                        .disabled(self.busy() || desk.frozen.is_some())
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.open_attach_original_dialog(
+                                vault_orig.clone(),
+                                req_id_orig.clone(),
+                                w,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("session-strip-promote")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("bookmark-plus").size(px(11.)))
+                        .label("晋升为知识")
+                        .disabled(self.busy() || desk.frozen.is_some())
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.open_promote_knowledge_dialog(
+                                vault_know.clone(),
+                                req_id_know.clone(),
+                                w,
+                                cx,
+                            );
+                        })),
+                )
         });
         let content = if is_script {
             render_script_viewer(page, &disk_path, cx)
@@ -1135,6 +1223,62 @@ impl WorkspacePreview {
                     cx,
                 ))
         };
+        let assets_strip: Option<AnyElement> = req_artifacts
+            .filter(|a| !a.assets.is_empty())
+            .map(|art| {
+                let t = cx.theme();
+                let base_dir = art.req_dir.join("assets");
+                let count = art.assets.len();
+                let thumbs = art.assets.into_iter().take(12).enumerate().map(|(idx, fname)| {
+                    let full_path = base_dir.join(&fname);
+                    v_flex()
+                        .id(("req-asset-thumb", idx))
+                        .w(px(148.))
+                        .gap_1()
+                        .p_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.muted.opacity(0.2))
+                        .child(
+                            img(full_path)
+                                .w(px(136.))
+                                .h(px(86.))
+                                .rounded(px(5.))
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(t.muted_foreground)
+                                .child(fname),
+                        )
+                });
+                v_flex()
+                    .w_full()
+                    .max_w(px(900.))
+                    .mt_4()
+                    .pt_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(t.border.opacity(0.7))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(shell::icon("image").size(px(13.)).text_color(t.primary))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("需求截图附件 ({count})")),
+                            ),
+                    )
+                    .child(h_flex().w_full().gap_2().flex_wrap().children(thumbs))
+                    .into_any_element()
+            });
         panel
             .child(bar)
             .when_some(session_strip, |p, s| p.child(s))
@@ -1175,7 +1319,8 @@ impl WorkspacePreview {
                     .min_h_0()
                     .p_4()
                     .overflow_y_scroll()
-                    .child(content),
+                    .child(content)
+                    .when_some(assets_strip, |d, strip| d.child(strip)),
             )
     }
 
@@ -1450,6 +1595,278 @@ impl WorkspacePreview {
     }
 
     /// 原文查看器和冲突查看器都提供逐版完整复制。
+    /// 打开「附加原始需求与图片」弹窗，安全归档至 `<req_dir>/原始需求.md` 与 `assets/`。
+    fn open_attach_original_dialog(
+        &self,
+        vault: LocalVault,
+        req_id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text_in = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .rows(5)
+                .placeholder("粘贴用户提交的原始需求文本（只追加不覆盖）")
+        });
+        let img_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("可选：图片绝对路径（png/jpg/jpeg/webp/gif），多张用英文逗号分隔")
+        });
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let (o_pick, o_save) = (owner.clone(), owner.clone());
+            let (ti, ii, pick_in) = (text_in.clone(), img_in.clone(), img_in.clone());
+            let v_save = vault.clone();
+            let rid = req_id.clone();
+            dialog
+                .title(format!("附加原始需求 / 图片 · {req_id}"))
+                .description("图片会校验格式与非符号链接后拷贝到需求 assets/ 目录。")
+                .width(px(560.))
+                .child(
+                    v_flex()
+                        .gap_2p5()
+                        .child(div().text_xs().child("原始需求文本"))
+                        .child(Textarea::new(&text_in).h(px(120.)))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_end()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(div().text_xs().child("图片附件路径"))
+                                        .child(Input::new(&img_in).small()),
+                                )
+                                .child(
+                                    Button::new("attach-orig-pick")
+                                        .small()
+                                        .outline()
+                                        .label("选取图片…")
+                                        .on_click(move |_, w, cx| {
+                                            let inp = pick_in.clone();
+                                            let _ = o_pick.update(cx, |v, cx| {
+                                                v.pick_path_into_input(
+                                                    inp,
+                                                    true,
+                                                    false,
+                                                    "选择需求截图",
+                                                    None,
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("attach-orig-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("attach-orig-save")
+                                .small()
+                                .primary()
+                                .label("追加保存")
+                                .on_click(move |_, w, cx| {
+                                    let txt = ti.read(cx).value().to_string();
+                                    let imgs: Vec<PathBuf> = ii
+                                        .read(cx)
+                                        .value()
+                                        .split(',')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(PathBuf::from)
+                                        .collect();
+                                    w.close_dialog(cx);
+                                    let v_bg = v_save.clone();
+                                    let rid_bg = rid.clone();
+                                    let o_bg = o_save.clone();
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    std::thread::spawn(move || {
+                                        let res = v_bg.append_original_requirement(
+                                            &rid_bg,
+                                            (!txt.trim().is_empty()).then_some(txt.as_str()),
+                                            &imgs,
+                                        );
+                                        let _ = tx.send(res);
+                                    });
+                                    let win = w.window_handle();
+                                    cx.spawn(async move |cx| {
+                                        loop {
+                                            cx.background_executor()
+                                                .timer(std::time::Duration::from_millis(80))
+                                                .await;
+                                            if let Ok(res) = rx.try_recv() {
+                                                let _ = win.update(cx, |_, w, cx| {
+                                                    let _ = o_bg.update(cx, |v, cx| {
+                                                        match res {
+                                                            Ok((_, saved)) => {
+                                                                v.error = None;
+                                                                v.receipt = Some(format!(
+                                                                    "已追加原始需求（附 {} 张图片）",
+                                                                    saved.len()
+                                                                ));
+                                                                v.refresh_documents(true, false, w, cx);
+                                                            }
+                                                            Err(e) => {
+                                                                v.error = Some(format!(
+                                                                    "追加原始需求失败 · {e}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                });
+                                                break;
+                                            }
+                                        }
+                                    })
+                                    .detach();
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 打开「晋升为知识文档」弹窗，自动回填 handoff 摘要并建立 `[[需求ID]]` 双链。
+    fn open_promote_knowledge_dialog(
+        &self,
+        vault: LocalVault,
+        req_id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prefill = vault
+            .read_requirement_handoff(&req_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let title_in =
+            cx.new(|cx| InputState::new(w, cx).placeholder("例如：CI/CD 抽屉布局与事件总线方案"));
+        let slug_in =
+            cx.new(|cx| InputState::new(w, cx).placeholder("可选简称（如：抽屉布局方案）"));
+        let body_in = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .rows(8)
+                .default_value(prefill)
+                .placeholder("填写可长期复用的结论、约束或排障方法…")
+        });
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, _| {
+            let o_save = owner.clone();
+            let (ti, si, bi) = (title_in.clone(), slug_in.clone(), body_in.clone());
+            let v_save = vault.clone();
+            let rid = req_id.clone();
+            dialog
+                .title(format!("晋升为知识文档 · {req_id}"))
+                .description("将在本区知识目录创建新文档并自动添加 Obsidian 反向双链。")
+                .width(px(600.))
+                .child(
+                    v_flex()
+                        .gap_2p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .gap_1()
+                                        .child(div().text_xs().child("知识标题"))
+                                        .child(Input::new(&title_in).small()),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w(px(180.))
+                                        .gap_1()
+                                        .child(div().text_xs().child("简称（可选）"))
+                                        .child(Input::new(&slug_in).small()),
+                                ),
+                        )
+                        .child(div().text_xs().child("正文内容"))
+                        .child(Textarea::new(&body_in).h(px(200.))),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("promote-know-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("promote-know-save")
+                                .small()
+                                .primary()
+                                .label("创建知识文档")
+                                .on_click(move |_, w, cx| {
+                                    let title = ti.read(cx).value().trim().to_owned();
+                                    let slug = si.read(cx).value().trim().to_owned();
+                                    let body = bi.read(cx).value().to_string();
+                                    if title.is_empty() || body.trim().is_empty() {
+                                        let _ = o_save.update(cx, |v, cx| {
+                                            v.error = Some("请填写知识标题与正文内容".into());
+                                            cx.notify();
+                                        });
+                                        return;
+                                    }
+                                    w.close_dialog(cx);
+                                    let v_bg = v_save.clone();
+                                    let rid_bg = rid.clone();
+                                    let o_bg = o_save.clone();
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    std::thread::spawn(move || {
+                                        let res = v_bg.promote_requirement_knowledge(
+                                            &rid_bg, &title, &slug, &body,
+                                        );
+                                        let _ = tx.send(res);
+                                    });
+                                    let win = w.window_handle();
+                                    cx.spawn(async move |cx| {
+                                        loop {
+                                            cx.background_executor()
+                                                .timer(std::time::Duration::from_millis(80))
+                                                .await;
+                                            if let Ok(res) = rx.try_recv() {
+                                                let _ = win.update(cx, |_, w, cx| {
+                                                    let _ = o_bg.update(cx, |v, cx| {
+                                                        match res {
+                                                            Ok(path) => {
+                                                                v.error = None;
+                                                                v.receipt = Some(format!(
+                                                                    "已晋升为知识文档：{}",
+                                                                    path.file_name()
+                                                                        .and_then(|s| s.to_str())
+                                                                        .unwrap_or("新文档")
+                                                                ));
+                                                                v.refresh_documents(true, false, w, cx);
+                                                            }
+                                                            Err(e) => {
+                                                                v.error = Some(format!(
+                                                                    "晋升知识文档失败 · {e}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                });
+                                                break;
+                                            }
+                                        }
+                                    })
+                                    .detach();
+                                }),
+                        ),
+                )
+        });
+    }
+
     pub(super) fn show_raw(name: String, raw: Arc<str>, window: &mut Window, cx: &mut App) {
         let text = SharedString::from(raw.to_string());
         window.open_dialog(cx, move |dialog, _, _| {
