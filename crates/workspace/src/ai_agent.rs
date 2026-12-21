@@ -15,7 +15,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -193,6 +193,266 @@ fn find_cli_binary(name: &str) -> Option<PathBuf> {
     if path.is_file() { Some(path) } else { None }
 }
 
+/// CLI 语义化版本元组：`(major, minor, patch, is_stable, prerelease_nums)`。
+type CliSemver = (u64, u64, u64, bool, Vec<u64>);
+
+/// 解析 CLI `--version` 输出中的语义化版本（如 `codex-cli 0.179.0-alpha.5.1`）。
+/// 返回 `(major, minor, patch, is_stable, prerelease_nums)`，用于比较新旧：
+/// 同 `X.Y.Z` 时正式版高于预发布版。
+fn parse_cli_semver(output: &str) -> Option<CliSemver> {
+    for raw in output.split_whitespace() {
+        let token = raw.trim_start_matches(|c: char| !c.is_ascii_digit());
+        if token.is_empty() {
+            continue;
+        }
+        let (core, pre) = match token.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (token, None),
+        };
+        let mut parts = core.split('.');
+        let (Some(maj_s), Some(min_s), Some(pat_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(maj), Ok(min), Ok(pat)) = (
+            maj_s.parse::<u64>(),
+            min_s.parse::<u64>(),
+            pat_s
+                .trim_end_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let is_stable = pre.is_none();
+        let pre_nums = pre
+            .map(|p| {
+                p.split(['.', '-'])
+                    .filter_map(|seg| seg.parse::<u64>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        return Some((maj, min, pat, is_stable, pre_nums));
+    }
+    None
+}
+
+/// 在给定超时时间内执行只读探测命令并读取其合并输出（无 shell 拼接）。
+fn probe_cli_output(bin: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let so_t = child.stdout.take().map(|so| {
+        let b = Arc::clone(&stdout_buf);
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = so.take(64 * 1024).read_to_end(&mut raw);
+            if let Ok(mut g) = b.lock() {
+                *g = raw;
+            }
+        })
+    });
+    let se_t = child.stderr.take().map(|se| {
+        let b = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = se.take(64 * 1024).read_to_end(&mut raw);
+            if let Ok(mut g) = b.lock() {
+                *g = raw;
+            }
+        })
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(30)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(t) = so_t {
+                    let _ = t.join();
+                }
+                if let Some(t) = se_t {
+                    let _ = t.join();
+                }
+                return None;
+            }
+        }
+    };
+    if let Some(t) = so_t {
+        let _ = t.join();
+    }
+    if let Some(t) = se_t {
+        let _ = t.join();
+    }
+    if !status.success() {
+        return None;
+    }
+    let out = stdout_buf
+        .lock()
+        .map(|g| String::from_utf8_lossy(&g).into_owned())
+        .unwrap_or_default();
+    let err = stderr_buf
+        .lock()
+        .map(|g| String::from_utf8_lossy(&g).into_owned())
+        .unwrap_or_default();
+    let combined = format!("{out}\n{err}");
+    if combined.trim().is_empty() {
+        None
+    } else {
+        Some(combined)
+    }
+}
+
+/// 进程级缓存：动态探测本机最新版本的 `codex` 可执行文件（同时检查 PATH 与桌面端内置 CLI，无硬编码个人路径）。
+fn find_newest_codex_binary() -> Option<PathBuf> {
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut candidates = Vec::<PathBuf>::new();
+            if let Some(p) = find_cli_binary("codex") {
+                candidates.push(p);
+            }
+            let mut app_bundles = Vec::<PathBuf>::new();
+            for app in ["ChatGPT.app", "Codex.app"] {
+                app_bundles.push(PathBuf::from("/Applications").join(app));
+                if let Some(home) = dirs::home_dir() {
+                    app_bundles.push(home.join("Applications").join(app));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(out) = probe_cli_output(
+                    Path::new("/usr/bin/mdfind"),
+                    &["kMDItemCFBundleIdentifier == 'com.openai.chat' || kMDItemCFBundleIdentifier == 'com.openai.codex'"],
+                    Duration::from_millis(1500),
+                ) {
+                    for line in out.lines() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() && trimmed.ends_with(".app") {
+                            app_bundles.push(PathBuf::from(trimmed));
+                        }
+                    }
+                }
+            }
+            for bundle in app_bundles {
+                for rel in [
+                    "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+                    "Contents/Resources/codex",
+                ] {
+                    let bin = bundle.join(rel);
+                    if bin.is_file() {
+                        candidates.push(bin);
+                    }
+                }
+            }
+            let mut seen = std::collections::BTreeSet::<PathBuf>::new();
+            let mut unique = Vec::new();
+            for c in candidates {
+                let key = std::fs::canonicalize(&c).unwrap_or_else(|_| c.clone());
+                if seen.insert(key) {
+                    unique.push(c);
+                }
+            }
+            if unique.len() <= 1 {
+                return unique.into_iter().next();
+            }
+            let mut best: Option<(Option<CliSemver>, PathBuf)> = None;
+            for cand in unique {
+                let ver = probe_cli_output(&cand, &["--version"], Duration::from_millis(1500))
+                    .and_then(|s| parse_cli_semver(&s));
+                let replace = match &best {
+                    None => true,
+                    Some((cur_ver, _)) => ver > *cur_ver,
+                };
+                if replace {
+                    best = Some((ver, cand));
+                }
+            }
+            best.map(|(_, p)| p)
+        })
+        .clone()
+}
+
+/// 从 CLI 的 `stderr`/`stdout` 中提取末尾真正的错误原因，跳过 `rmcp::transport::worker` 等 MCP 噪音。
+fn summarize_cli_failure(stderr: &str, stdout: &str) -> String {
+    let source = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    let is_noise = |line: &str| -> bool {
+        let t = line.trim();
+        t.is_empty()
+            || t.starts_with("--------")
+            || t.contains("rmcp::transport::worker")
+            || t.contains("codex_mcp_startup")
+            || t.to_ascii_lowercase().starts_with("warning:")
+    };
+    for line in source.lines().rev() {
+        let trimmed = line.trim();
+        if is_noise(trimmed) {
+            continue;
+        }
+        let payload = trimmed
+            .find("ERROR:")
+            .map(|idx| trimmed[idx + "ERROR:".len()..].trim())
+            .unwrap_or(trimmed);
+        if let Some(json_start) = payload.find('{')
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload[json_start..])
+        {
+            if let Some(msg) = val
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return truncate_utf8(msg, 300).to_owned();
+            }
+            if let Some(msg) = val
+                .get("message")
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return truncate_utf8(msg, 300).to_owned();
+            }
+        }
+        if payload != trimmed {
+            return truncate_utf8(payload, 300).to_owned();
+        }
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut total_bytes = 0usize;
+    for line in source.lines().rev() {
+        let trimmed = line.trim();
+        if is_noise(trimmed) {
+            continue;
+        }
+        let add = trimmed.len() + usize::from(!kept.is_empty());
+        if !kept.is_empty() && total_bytes + add > 300 {
+            break;
+        }
+        total_bytes += add;
+        kept.push(trimmed);
+        if kept.len() >= 4 {
+            break;
+        }
+    }
+    if !kept.is_empty() {
+        kept.reverse();
+        return truncate_utf8(&kept.join(" · "), 300).to_owned();
+    }
+    truncate_utf8(source.trim(), 300).to_owned()
+}
+
 /// 只读探测本机已安装的常见第三方 AI Agent CLI。
 pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
     let specs: &[(&str, &str, &str, &[&str], bool)] = &[
@@ -215,6 +475,10 @@ pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
                 "read-only",
                 "--color",
                 "never",
+                "-c",
+                "approval_policy=\"never\"",
+                "-c",
+                "model_reasoning_effort=\"low\"",
                 "-o",
                 "{output_file}",
                 "-",
@@ -222,7 +486,13 @@ pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
             true,
         ),
         ("gemini", "Gemini CLI", "gemini", &["-p", "{prompt}"], false),
-        ("opencode", "OpenCode", "opencode", &["run", "{prompt}"], false),
+        (
+            "opencode",
+            "OpenCode",
+            "opencode",
+            &["run", "{prompt}"],
+            false,
+        ),
         (
             "aider",
             "Aider",
@@ -233,7 +503,12 @@ pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
     ];
     let mut found = Vec::new();
     for (id, name, bin, args, stdin) in specs {
-        if let Some(path) = find_cli_binary(bin) {
+        let resolved = if *id == "codex" {
+            find_newest_codex_binary()
+        } else {
+            find_cli_binary(bin)
+        };
+        if let Some(path) = resolved {
             found.push(AiAgentProfile {
                 id: (*id).to_owned(),
                 name: (*name).to_owned(),
@@ -631,7 +906,11 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 }
 
 /// 从指定仓库/工作树读取暂存差异（为空则回退工作区变更）并拼接提交说明生成 Prompt。
-pub fn build_commit_prompt(repo_root: &Path, branch: &str, custom_prompt: &str) -> io::Result<String> {
+pub fn build_commit_prompt(
+    repo_root: &Path,
+    branch: &str,
+    custom_prompt: &str,
+) -> io::Result<String> {
     let git_out = |args: &[&str]| -> String {
         Command::new("git")
             .current_dir(repo_root)
@@ -706,9 +985,9 @@ pub fn invoke_ai_agent(agent: &AiAgentProfile, prompt: &str, cwd: &Path) -> io::
     let timeout = Duration::from_secs(agent.timeout_secs.clamp(10, 300));
     match agent.kind {
         AiAgentKind::Cli => invoke_cli(agent, prompt, cwd, timeout),
-        AiAgentKind::OpenAiCompat | AiAgentKind::OpenAiResponses | AiAgentKind::AnthropicMessages => {
-            invoke_http_api(agent, prompt, timeout)
-        }
+        AiAgentKind::OpenAiCompat
+        | AiAgentKind::OpenAiResponses
+        | AiAgentKind::AnthropicMessages => invoke_http_api(agent, prompt, timeout),
     }
 }
 
@@ -724,17 +1003,49 @@ fn maybe_inject_model_flag(args: &mut Vec<String>, model: &str) {
     {
         return;
     }
-    let insert_at = args
-        .iter()
-        .position(|a| a == "-")
-        .unwrap_or(args.len());
+    let insert_at = args.iter().position(|a| a == "-").unwrap_or(args.len());
     args.insert(insert_at, trimmed.to_owned());
     args.insert(insert_at, "-m".to_owned());
 }
 
 /// 通过结构化 `Command` 调用本机 CLI Agent（绝不拼接 shell）。
-/// 自动装配交互式登录 Shell 与 `mise` 环境，并发有界读取 `stdout`/`stderr` 防止管道缓冲死锁。
+/// 若配置的旧版 `codex` 因模型不受支持而失败，会自动回退至探测到的最新版本重试一次。
 fn invoke_cli(
+    agent: &AiAgentProfile,
+    prompt: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> io::Result<String> {
+    let first = invoke_cli_once(agent, prompt, cwd, timeout);
+    let Err(err) = first else {
+        return first;
+    };
+    let prog = agent.command.trim();
+    let is_codex = Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("codex"));
+    let lower_err = err.to_string().to_ascii_lowercase();
+    let model_unsupported =
+        lower_err.contains("model_not_found") || lower_err.contains("not supported");
+    if is_codex
+        && model_unsupported
+        && let Some(newer) = find_newest_codex_binary()
+    {
+        let same = std::fs::canonicalize(&newer).ok() == std::fs::canonicalize(prog).ok()
+            || newer == Path::new(prog);
+        if !same {
+            let mut retry_profile = agent.clone();
+            retry_profile.command = newer.display().to_string();
+            return invoke_cli_once(&retry_profile, prompt, cwd, timeout);
+        }
+    }
+    Err(err)
+}
+
+/// 单次结构化 `Command` 调用本机 CLI Agent。
+/// 自动装配交互式登录 Shell 与 `mise` 环境，并发有界读取 `stdout`/`stderr` 防止管道缓冲死锁。
+fn invoke_cli_once(
     agent: &AiAgentProfile,
     prompt: &str,
     cwd: &Path,
@@ -764,8 +1075,11 @@ fn invoke_cli(
             .extra_path_dirs
             .push(home.join(".npm-global/bin").display().to_string());
     }
-    let (effective_path, env_map) =
-        build_effective_toolchain_env_for_dir(&toolchain_cfg, &extra_bins, cwd.is_dir().then_some(cwd));
+    let (effective_path, env_map) = build_effective_toolchain_env_for_dir(
+        &toolchain_cfg,
+        &extra_bins,
+        cwd.is_dir().then_some(cwd),
+    );
     let resolved_prog = {
         let candidate = resolve_executable_in_path(prog, &effective_path);
         if Path::new(&candidate).is_file() {
@@ -900,19 +1214,14 @@ fn invoke_cli(
         .unwrap_or_default();
 
     if !status.success() {
-        let msg = if err.trim().is_empty() {
-            out.trim()
-        } else {
-            err.trim()
-        };
+        let msg = summarize_cli_failure(&err, &out);
         let code = status.code().unwrap_or(-1);
         return Err(io::Error::other(if msg.is_empty() {
             format!("「{}」（{resolved_prog}）返回退出码 {code}", agent.name)
         } else {
             format!(
-                "「{}」（{resolved_prog}）执行失败（退出码 {code}）· {}",
-                agent.name,
-                truncate_utf8(msg, 300)
+                "「{}」（{resolved_prog}）执行失败（退出码 {code}）· {msg}",
+                agent.name
             )
         }));
     }
@@ -984,11 +1293,7 @@ fn extract_anthropic_messages_text(val: &serde_json::Value) -> Option<String> {
 }
 
 /// 通过系统 `curl` 调用 HTTP API（支持 OpenAI Chat / Responses 与 Anthropic Messages；密钥走 `0600` 临时 Header 文件）。
-fn invoke_http_api(
-    agent: &AiAgentProfile,
-    prompt: &str,
-    timeout: Duration,
-) -> io::Result<String> {
+fn invoke_http_api(agent: &AiAgentProfile, prompt: &str, timeout: Duration) -> io::Result<String> {
     let base = agent.base_url.trim().trim_end_matches('/');
     if base.is_empty() || !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err(io::Error::new(
@@ -998,7 +1303,10 @@ fn invoke_http_api(
     }
     let model = agent.model.trim();
     if model.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "请填写模型名称"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "请填写模型名称",
+        ));
     }
 
     let key = if !agent.api_key_env.trim().is_empty() {
@@ -1141,8 +1449,9 @@ fn invoke_http_api(
             .and_then(|s| s.as_str())
             .map(str::to_owned)
             .ok_or_else(|| io::Error::other("接口响应缺少 choices[0].message.content"))?,
-        AiAgentKind::OpenAiResponses => extract_openai_responses_text(&val)
-            .ok_or_else(|| io::Error::other("接口响应缺少 output_text 或 output[].content[].text"))?,
+        AiAgentKind::OpenAiResponses => extract_openai_responses_text(&val).ok_or_else(|| {
+            io::Error::other("接口响应缺少 output_text 或 output[].content[].text")
+        })?,
         AiAgentKind::AnthropicMessages => extract_anthropic_messages_text(&val)
             .ok_or_else(|| io::Error::other("接口响应缺少 content[].text"))?,
         AiAgentKind::Cli => String::new(),
@@ -1315,5 +1624,35 @@ env_key = "RELAY_API_KEY"
         assert!(msg.contains("退出码 7"));
         assert!(msg.contains("boom diagnostic"));
         Ok(())
+    }
+
+    #[test]
+    fn parse_cli_semver_orders_prerelease_and_major_minor() {
+        let old = parse_cli_semver("codex-cli 0.164.0");
+        let newer_alpha = parse_cli_semver("codex-cli 0.179.0-alpha.5.1");
+        let newer_stable = parse_cli_semver("codex-cli 0.179.0");
+        assert!(old < newer_alpha);
+        assert!(newer_alpha < newer_stable);
+        assert!(parse_cli_semver("no version here").is_none());
+    }
+
+    #[test]
+    fn summarize_cli_failure_extracts_real_error_past_rmcp_noise() {
+        let noisy_stderr = "\
+2026-01-01T00:00:00Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed\n\
+warning: codex_mcp_startup failed for helper\n\
+--------\n\
+ERROR: {\"error\":{\"code\":\"model_not_found\",\"message\":\"The requested model is not available on this CLI version\"}}\n";
+        let summary = summarize_cli_failure(noisy_stderr, "");
+        assert_eq!(
+            summary,
+            "The requested model is not available on this CLI version"
+        );
+        assert!(!summary.contains("rmcp::transport::worker"));
+
+        let plain = "warning: minor note\nreal failure line 1\nreal failure line 2\n";
+        let plain_summary = summarize_cli_failure(plain, "");
+        assert!(plain_summary.contains("real failure line 1"));
+        assert!(plain_summary.contains("real failure line 2"));
     }
 }

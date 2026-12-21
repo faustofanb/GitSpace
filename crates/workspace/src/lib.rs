@@ -63,9 +63,9 @@ pub use registry::{
 };
 pub use repo_ops::{
     LiveLogBuffer, LiveStdinHandle, RepoCommand, RepoCommandOutput, assemble_repo_commands,
-    normalize_repo_command_spec, parse_diagnostic_locations, run_repo_command_blocking,
-    run_repo_command_streaming, run_repo_command_with_stdin, run_shell_command_streaming,
-    run_shell_command_with_stdin, upsert_repo_command_policy,
+    collect_descendant_tree, normalize_repo_command_spec, parse_diagnostic_locations,
+    run_repo_command_blocking, run_repo_command_streaming, run_repo_command_with_stdin,
+    run_shell_command_streaming, run_shell_command_with_stdin, upsert_repo_command_policy,
 };
 use serde::Deserialize;
 use std::{

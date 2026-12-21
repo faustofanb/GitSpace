@@ -1,24 +1,20 @@
-//! 工作区级后台快捷命令与终端会话管理器。
-//! 所有通过 Git 快捷栏或单仓终端启动的进程均挂载在 `WorkspacePreview` 上，
-//! 切标签、切一级视图或收起终端抽屉均不会中断或丢失实时日志。
+//! 工作区级后台快捷命令与真终端会话管理器。
+//! 所有通过 Git 快捷栏或单仓终端启动的 PTY 会话均挂载在 `WorkspacePreview` 上，
+//! 切标签、切一级视图或收起终端抽屉均不会中断子进程或丢失终端状态。
 
 use super::*;
 use gitspace_domain::CheckoutIdentity;
-use gitspace_workspace::LiveLogBuffer;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
-/// 后台日志缓冲最大保留行数。
-const MAX_BG_LOG_LINES: usize = 600;
 /// 最多保留的已结束后台会话数（运行中任务永不裁剪）。
 const MAX_FINISHED_BG_RUNS: usize = 16;
 
-/// 单次挂载在工作区级别的后台命令/终端会话。
-/// 不实现 `Clone`，确保仅在被真正移除或工作区关闭时触发 `Drop` 回收子进程。
+/// 单次挂载在工作区级别的 PTY 后台命令/交互终端会话。
+/// 不实现 `Clone`，确保仅在被真正移除或工作区关闭时触发 `Drop` 回收子进程树。
 pub(super) struct BackgroundRun {
     /// 工作区内唯一递增会话编号。
     pub(super) id: u64,
-    /// 简短显示名（如快捷命令名 `dev` 或终端命令首词）。
+    /// 简短显示名（如 `zsh`、快捷命令名 `dev` 或终端命令首词）。
     pub(super) title: String,
     /// 完整展示命令行。
     pub(super) display_cmd: String,
@@ -28,33 +24,35 @@ pub(super) struct BackgroundRun {
     pub(super) checkout_label: String,
     /// 实际执行工作目录。
     pub(super) cwd: PathBuf,
-    /// 后台子进程交互式标准输入句柄。
-    pub(super) stdin: Arc<gitspace_workspace::LiveStdinHandle>,
-    /// 当前尚未以换行结束的实时行（如交互提示或即时回显）。
-    pub(super) partial_line: String,
-    /// UI 线程展示用的有界日志行快照。
-    pub(super) lines: Vec<String>,
-    /// 上次同步的 `live.revision()`。
-    pub(super) last_rev: usize,
-    /// 优雅中止令牌。
-    pub(super) cancel: Arc<AtomicBool>,
-    /// 是否仍在运行。
-    pub(super) running: bool,
-    /// 退出码（运行中或异常终止时为 `None`）。
-    pub(super) exit_code: Option<i32>,
-    /// 已耗时或总耗时（毫秒）。
-    pub(super) elapsed_ms: u64,
-    /// 是否被用户手动中止。
-    pub(super) cancelled: bool,
-    /// 启动失败错误信息。
-    pub(super) error: Option<String>,
+    /// 是否为持久交互式 Shell 会话。
+    pub(super) is_shell: bool,
+    /// 用于一键重启的原始参数向量（`None` 表示交互式 Shell）。
+    pub(super) replay_argv: Option<Vec<String>>,
+    /// 共享运行态标志（供 `close_guards` 与无 `App` 引用场景零锁读取）。
+    pub(super) running: Arc<AtomicBool>,
+    /// 原生 GPUI + PTY 终端视图实体。
+    pub(super) terminal: Entity<terminal::TerminalView>,
 }
 
-impl Drop for BackgroundRun {
-    fn drop(&mut self) {
-        if self.running {
-            self.cancel.store(true, Ordering::Relaxed);
-        }
+impl BackgroundRun {
+    /// 当前会话是否仍在运行（零锁读取共享原子标志）。
+    pub(super) fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// 是否被用户手动中止。
+    pub(super) fn is_cancelled(&self, cx: &App) -> bool {
+        self.terminal.read(cx).is_cancelled()
+    }
+
+    /// 退出码（运行中时为 `None`）。
+    pub(super) fn exit_code(&self, cx: &App) -> Option<i32> {
+        self.terminal.read(cx).exit_code()
+    }
+
+    /// 会话已耗时或总耗时（毫秒）。
+    pub(super) fn elapsed_ms(&self, cx: &App) -> u64 {
+        self.terminal.read(cx).elapsed_ms()
     }
 }
 
@@ -83,8 +81,60 @@ fn derive_title(explicit: Option<&str>, display_cmd: &str) -> String {
     }
 }
 
+/// 解析当前默认交互式 Shell 短名。
+fn default_shell_title() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .and_then(|s| {
+            Path::new(&s)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zsh".to_owned())
+}
+
 impl WorkspacePreview {
-    /// 启动一个新的工作区级后台命令/终端会话；若相同 `(cwd, display_cmd)` 已在运行则直接聚焦并复用。
+    /// 启动一个新的持久交互式 Shell 会话并挂载至工作区级 `bg_runs`。
+    pub(super) fn start_terminal_session(
+        &mut self,
+        checkout: CheckoutIdentity,
+        cwd: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let toolchain = self.load_workspace_toolchain();
+        let checkout_label = self.repo_short_name(checkout.relative_path.as_path());
+        let shell_name = default_shell_title();
+        let id = self.next_bg_run_id;
+        self.next_bg_run_id = self.next_bg_run_id.saturating_add(1);
+
+        let term_cwd = cwd.clone();
+        let terminal = cx.new(|cx| terminal::TerminalView::spawn(term_cwd, None, toolchain, cx));
+        let running = terminal.read(cx).running_flag();
+        let focus = terminal.read(cx).focus_handle();
+        let watch = running.clone();
+
+        self.bg_runs.push(BackgroundRun {
+            id,
+            title: shell_name.clone(),
+            display_cmd: shell_name,
+            checkout,
+            checkout_label,
+            cwd,
+            is_shell: true,
+            replay_argv: None,
+            running,
+            terminal,
+        });
+        self.prune_finished_bg_runs();
+        self.spawn_bg_status_watcher(watch, w, cx);
+        w.focus(&focus, cx);
+        cx.notify();
+        id
+    }
+
+    /// 启动一个新的工作区级后台命令 PTY 会话；若相同 `(cwd, display_cmd)` 已在运行则直接聚焦并复用。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_background_run(
         &mut self,
@@ -99,10 +149,10 @@ impl WorkspacePreview {
         if let Some(existing_id) = self
             .bg_runs
             .iter()
-            .find(|r| r.running && r.cwd == cwd && r.display_cmd == display_cmd)
+            .find(|r| r.is_running() && !r.is_shell && r.cwd == cwd && r.display_cmd == display_cmd)
             .map(|r| r.id)
         {
-            self.receipt = Some("相同命令已在后台运行，已切至实时日志".into());
+            self.receipt = Some("相同命令已在后台运行，已切至实时终端".into());
             self.focus_bg_run(existing_id, w, cx);
             return existing_id;
         }
@@ -111,17 +161,25 @@ impl WorkspacePreview {
         let checkout_label = self.repo_short_name(checkout.relative_path.as_path());
         let id = self.next_bg_run_id;
         self.next_bg_run_id = self.next_bg_run_id.saturating_add(1);
-
-        let live = LiveLogBuffer::new(400);
-        let live_bg = live.clone();
-        let live_poll = live.clone();
-        let stdin = gitspace_workspace::LiveStdinHandle::new();
-        let stdin_bg = stdin.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = cancel.clone();
-        let started = Instant::now();
-        let header = format!("$ {display_cmd}");
         let label = derive_title(title.as_deref(), &display_cmd);
+
+        let spawn_argv = match argv_or_shell {
+            Ok(argv) => argv,
+            Err(script) => {
+                let shell = std::env::var("SHELL")
+                    .ok()
+                    .filter(|s| Path::new(s).is_file())
+                    .unwrap_or_else(|| "/bin/zsh".to_owned());
+                vec![shell, "-lc".to_owned(), script]
+            }
+        };
+        let replay_argv = Some(spawn_argv.clone());
+        let term_cwd = cwd.clone();
+        let terminal =
+            cx.new(|cx| terminal::TerminalView::spawn(term_cwd, Some(spawn_argv), toolchain, cx));
+        let running = terminal.read(cx).running_flag();
+        let focus = terminal.read(cx).focus_handle();
+        let watch = running.clone();
 
         self.bg_runs.push(BackgroundRun {
             id,
@@ -129,149 +187,80 @@ impl WorkspacePreview {
             display_cmd,
             checkout,
             checkout_label,
-            cwd: cwd.clone(),
-            stdin,
-            partial_line: String::new(),
-            lines: vec![header.clone()],
-            last_rev: 0,
-            cancel,
-            running: true,
-            exit_code: None,
-            elapsed_ms: 0,
-            cancelled: false,
-            error: None,
+            cwd,
+            is_shell: false,
+            replay_argv,
+            running,
+            terminal,
         });
         self.prune_finished_bg_runs();
+        self.spawn_bg_status_watcher(watch, w, cx);
+        w.focus(&focus, cx);
         cx.notify();
+        id
+    }
 
-        let task = cx.background_spawn(async move {
-            match argv_or_shell {
-                Ok(argv) => gitspace_workspace::run_repo_command_with_stdin(
-                    &cwd,
-                    &argv,
-                    &toolchain,
-                    None,
-                    Some(&cancel_bg),
-                    Some(&live_bg),
-                    Some(&stdin_bg),
-                ),
-                Err(script) => gitspace_workspace::run_shell_command_with_stdin(
-                    &cwd,
-                    &script,
-                    &toolchain,
-                    Some(&cancel_bg),
-                    Some(&live_bg),
-                    Some(&stdin_bg),
-                ),
-            }
-        });
+    /// 重启指定会话（先中止旧进程，再按原目录与命令/Shell 启动新会话并聚焦）。
+    pub(super) fn restart_background_run(
+        &mut self,
+        id: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((title, display_cmd, checkout, cwd, is_shell, replay_argv)) =
+            self.bg_run_by_id(id).map(|r| {
+                (
+                    r.title.clone(),
+                    r.display_cmd.clone(),
+                    r.checkout.clone(),
+                    r.cwd.clone(),
+                    r.is_shell,
+                    r.replay_argv.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if let Some(run) = self.bg_runs.iter().find(|r| r.id == id && r.is_running()) {
+            let term = run.terminal.clone();
+            term.update(cx, |t, cx| t.terminate(cx));
+        }
+        let new_id = if is_shell {
+            self.start_terminal_session(checkout, cwd, w, cx)
+        } else {
+            let arg = match replay_argv {
+                Some(argv) => Ok(argv),
+                None => Err(display_cmd.clone()),
+            };
+            self.start_background_run(Some(title), display_cmd, checkout, cwd, arg, w, cx)
+        };
+        if let Some(p) = &mut self.git {
+            p.active_bg_run = Some(new_id);
+            p.term_open = true;
+        }
+        cx.notify();
+    }
 
-        let header_done = header.clone();
-        // 120ms 后台轮询：无论当前位于哪个 Git 标签或一级视图，都持续同步实时日志。
+    /// 定期轻刷工作区视图以更新终端耗时、标签呼吸灯与底部状态胶囊；会话结束后补刷一次即退出。
+    fn spawn_bg_status_watcher(
+        &self,
+        running: Arc<AtomicBool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn_in(w, async move |owner, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(120))
+                    .timer(std::time::Duration::from_millis(500))
                     .await;
-                let rev = live_poll.revision();
-                let keep = cx.update(|_, cx| {
-                    owner.update(cx, |v, cx| {
-                        let Some(run) = v.bg_runs.iter_mut().find(|r| r.id == id) else {
-                            return false;
-                        };
-                        if !run.running {
-                            return false;
-                        }
-                        run.elapsed_ms = started.elapsed().as_millis() as u64;
-                        let mut grew = false;
-                        if rev != run.last_rev {
-                            let (chunk, partial, _) = live_poll.snapshot_with_partial();
-                            let mut next_lines = Vec::with_capacity(chunk.len() + 1);
-                            next_lines.push(header.clone());
-                            next_lines.extend(chunk);
-                            if next_lines.len() > MAX_BG_LOG_LINES {
-                                let drop_n = next_lines.len() - MAX_BG_LOG_LINES;
-                                next_lines.drain(..drop_n);
-                            }
-                            run.lines = next_lines;
-                            run.partial_line = partial;
-                            run.last_rev = rev;
-                            grew = true;
-                        }
-                        let viewing = v.active_view == PrimaryView::Git
-                            && v.git
-                                .as_ref()
-                                .is_some_and(|p| p.term_open && p.active_bg_run == Some(id));
-                        if viewing
-                            && grew
-                            && let Some(p) = &v.git
-                        {
-                            p.term_scroll.scroll_to_bottom();
-                        }
-                        if viewing || grew {
-                            cx.notify();
-                        }
-                        true
-                    })
-                });
-                if !matches!(keep, Ok(Ok(true))) {
+                let still_running = running.load(Ordering::Acquire);
+                let ok = cx.update(|_, cx| owner.update(cx, |_, cx| cx.notify()));
+                if !still_running || !matches!(ok, Ok(Ok(()))) {
                     break;
                 }
             }
         })
         .detach();
-
-        cx.spawn_in(w, async move |owner, cx| {
-            let res = task.await;
-            let _ = cx.update(|_, cx| {
-                let _ = owner.update(cx, |v, cx| {
-                    if let Some(run) = v.bg_runs.iter_mut().find(|r| r.id == id) {
-                        run.running = false;
-                        run.partial_line.clear();
-                        match res {
-                            Ok(out) => {
-                                let mut final_lines = Vec::with_capacity(out.lines.len() + 2);
-                                final_lines.push(header_done.clone());
-                                final_lines.extend(out.lines);
-                                if out.cancelled {
-                                    final_lines.push("（已手动中止）".into());
-                                } else if final_lines.len() == 1 {
-                                    final_lines.push(format!(
-                                        "（退出码 {}，无输出）",
-                                        out.exit_code.unwrap_or(-1)
-                                    ));
-                                }
-                                if final_lines.len() > MAX_BG_LOG_LINES {
-                                    let drop_n = final_lines.len() - MAX_BG_LOG_LINES;
-                                    final_lines.drain(..drop_n);
-                                }
-                                run.lines = final_lines;
-                                run.exit_code = out.exit_code;
-                                run.elapsed_ms = out.elapsed_ms;
-                                run.cancelled = out.cancelled;
-                            }
-                            Err(e) => {
-                                run.exit_code = Some(-1);
-                                run.elapsed_ms = started.elapsed().as_millis() as u64;
-                                run.error = Some(e.to_string());
-                                run.lines.push(format!("执行失败 · {e}"));
-                            }
-                        }
-                    }
-                    if v.git
-                        .as_ref()
-                        .is_some_and(|p| p.term_open && p.active_bg_run == Some(id))
-                        && let Some(p) = &v.git
-                    {
-                        p.term_scroll.scroll_to_bottom();
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-
-        id
     }
 
     /// 裁剪超出上限的最旧已结束记录（运行中任务永不移除）。
@@ -279,11 +268,11 @@ impl WorkspacePreview {
         let mut finished_excess = self
             .bg_runs
             .iter()
-            .filter(|r| !r.running)
+            .filter(|r| !r.is_running())
             .count()
             .saturating_sub(MAX_FINISHED_BG_RUNS);
         self.bg_runs.retain(|r| {
-            if !r.running && finished_excess > 0 {
+            if !r.is_running() && finished_excess > 0 {
                 finished_excess -= 1;
                 false
             } else {
@@ -292,31 +281,29 @@ impl WorkspacePreview {
         });
     }
 
-    /// 向运行中的指定后台会话标准输入直接写入字节（键盘输入或粘贴文本）。
-    pub(super) fn write_bg_run_stdin(&mut self, id: u64, bytes: &[u8], cx: &mut Context<Self>) {
-        if let Some(run) = self.bg_runs.iter().find(|r| r.id == id && r.running)
-            && let Err(e) = run.stdin.write_bytes(bytes)
-        {
-            self.error = Some(format!("写入终端输入失败 · {e}"));
-            cx.notify();
-        }
-    }
-
-    /// 手动请求中止指定编号的后台命令。
+    /// 手动请求中止指定编号的后台命令或终端会话。
     pub(super) fn stop_background_run(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(run) = self.bg_runs.iter_mut().find(|r| r.id == id && r.running) {
-            run.cancel.store(true, Ordering::Relaxed);
-            self.receipt = Some(format!(
-                "已发送中止信号：{} · {}",
-                run.checkout_label, run.title
-            ));
+        let target = self
+            .bg_runs
+            .iter()
+            .find(|r| r.id == id && r.is_running())
+            .map(|r| {
+                (
+                    r.terminal.clone(),
+                    r.checkout_label.clone(),
+                    r.title.clone(),
+                )
+            });
+        if let Some((term, co_label, title)) = target {
+            term.update(cx, |t, cx| t.terminate(cx));
+            self.receipt = Some(format!("已发送中止信号：{co_label} · {title}"));
             cx.notify();
         }
     }
 
     /// 清理所有已结束的后台命令记录。
     pub(super) fn clear_finished_bg_runs(&mut self, cx: &mut Context<Self>) {
-        self.bg_runs.retain(|r| r.running);
+        self.bg_runs.retain(|r| r.is_running());
         if let Some(p) = &mut self.git
             && let Some(id) = p.active_bg_run
             && !self.bg_runs.iter().any(|r| r.id == id)
@@ -326,17 +313,16 @@ impl WorkspacePreview {
         cx.notify();
     }
 
-    /// 清空指定会话当前缓冲的显示日志行（不中断运行中的任务）。
+    /// 清空指定会话当前终端画面与回滚缓冲（不中断运行中的任务）。
     pub(super) fn clear_bg_run_lines(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(run) = self.bg_runs.iter_mut().find(|r| r.id == id) {
-            run.lines.clear();
-            cx.notify();
+        if let Some(term) = self.bg_run_by_id(id).map(|r| r.terminal.clone()) {
+            term.update(cx, |t, cx| t.clear_screen(cx));
         }
     }
 
     /// 统计仍在运行的后台快捷命令/终端数量。
     pub(super) fn running_bg_count(&self) -> usize {
-        self.bg_runs.iter().filter(|r| r.running).count()
+        self.bg_runs.iter().filter(|r| r.is_running()).count()
     }
 
     /// 按编号查询后台会话。
@@ -349,7 +335,7 @@ impl WorkspacePreview {
         self.bg_runs
             .iter()
             .rev()
-            .find(|r| r.running && Self::same_checkout(&r.checkout, co))
+            .find(|r| r.is_running() && Self::same_checkout(&r.checkout, co))
     }
 
     /// 查找指定检出对应的优先会话（优先运行中，其次最新已结束）。
@@ -362,9 +348,12 @@ impl WorkspacePreview {
         })
     }
 
-    /// 跳转至指定后台会话所属的 Git 标签并展开底部终端实时日志。
+    /// 跳转至指定后台会话所属的 Git 标签并展开底部真终端并聚焦。
     pub(super) fn focus_bg_run(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(checkout) = self.bg_run_by_id(id).map(|r| r.checkout.clone()) else {
+        let Some((checkout, focus)) = self
+            .bg_run_by_id(id)
+            .map(|r| (r.checkout.clone(), r.terminal.read(cx).focus_handle()))
+        else {
             return;
         };
         let same_active = self
@@ -372,15 +361,11 @@ impl WorkspacePreview {
             .as_ref()
             .is_some_and(|p| Self::same_checkout(&p.query.checkout, &checkout));
         if same_active {
-            let focus = self.git.as_ref().map(|p| p.term_focus.clone());
             if let Some(p) = &mut self.git {
                 p.active_bg_run = Some(id);
                 p.term_open = true;
-                p.term_scroll.scroll_to_bottom();
             }
-            if let Some(fh) = focus {
-                w.focus(&fh, cx);
-            }
+            w.focus(&focus, cx);
             self.set_active_view(PrimaryView::Git, cx);
             cx.notify();
             return;
@@ -411,12 +396,12 @@ impl WorkspacePreview {
             .iter()
             .map(|r| StatusEntry {
                 id: r.id,
-                running: r.running,
+                running: r.is_running(),
                 co_label: r.checkout_label.clone(),
                 title: r.title.clone(),
-                exit_code: r.exit_code,
-                cancelled: r.cancelled,
-                elapsed_ms: r.elapsed_ms,
+                exit_code: r.exit_code(cx),
+                cancelled: r.is_cancelled(cx),
+                elapsed_ms: r.elapsed_ms(cx),
             })
             .collect();
         // 运行中任务置顶，同组按新到旧排序。

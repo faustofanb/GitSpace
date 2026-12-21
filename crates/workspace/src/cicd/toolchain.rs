@@ -201,10 +201,7 @@ fn capture_login_shell_env() -> BTreeMap<String, String> {
     }
     const SCRIPT: &str = "printf '__GITSPACE_ENV__\\0'; env -0";
     for shell in candidates {
-        for args in [
-            &["-l", "-i", "-c", SCRIPT][..],
-            &["-l", "-c", SCRIPT][..],
-        ] {
+        for args in [&["-l", "-i", "-c", SCRIPT][..], &["-l", "-c", SCRIPT][..]] {
             let env = probe_shell_args(&shell, args);
             if env.contains_key("PATH") {
                 return env;
@@ -406,8 +403,29 @@ pub fn build_effective_toolchain_env(
     build_effective_toolchain_env_for_dir(cfg, extra_tool_bins, None)
 }
 
+/// 追加目录到去重列表，可选跳过指定目录（用于避免 `mise/shims` 与第三方 wrapper shim 互调死循环）。
+fn push_filtered_dir(
+    dirs: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+    raw: &str,
+    skip_dir: Option<&str>,
+) {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return;
+    }
+    if skip_dir.is_some_and(|s| s == trimmed) {
+        return;
+    }
+    if seen.insert(trimmed.to_owned()) {
+        dirs.push(trimmed.to_owned());
+    }
+}
+
 /// 按可选目标目录构造生效的 `(PATH, 合并后白名单环境变量表)`。
 /// 启用 `mise` 且目录存在时会叠加 `mise env --json`，并过滤已失效的旧版 `*_HOME` 路径。
+/// 当 `mise env --json` 成功解析真实安装目录时，会从 `PATH` 中剔除 `mise/shims`，防止与第三方
+/// wrapper shim（如 `~/.local/bin/pnpm`）互相 `exec` 造成死循环无输出；失败时才把 `shims` 置于末尾兜底。
 pub fn build_effective_toolchain_env_for_dir(
     cfg: &CicdToolchainConfig,
     extra_tool_bins: &[PathBuf],
@@ -433,19 +451,18 @@ pub fn build_effective_toolchain_env_for_dir(
         }
     }
 
-    // 3. `mise` shims 目录
+    // 3. 记录 `mise` shims 目录路径（绝不抢先插入 PATH 头部，避免与 wrapper shim 互调死循环）
     let home = dirs::home_dir();
-    if cfg.use_mise {
-        let mise_shims = std::env::var_os("MISE_DATA_DIR")
+    let mise_shims_dir = if cfg.use_mise {
+        std::env::var_os("MISE_DATA_DIR")
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(".local/share/mise")))
-            .map(|d| d.join("shims"));
-        if let Some(sh) = mise_shims
-            && sh.is_dir()
-        {
-            push_unique_dir(&mut dirs, &mut seen, &sh.display().to_string());
-        }
-    }
+            .map(|d| d.join("shims"))
+            .filter(|d| d.is_dir())
+            .map(|d| d.display().to_string().trim_end_matches('/').to_owned())
+    } else {
+        None
+    };
 
     // 4. 登录 Shell 继承的 PATH 与白名单工具变量（忽略磁盘上已不存在的旧版 *_HOME）
     let mut shell_dirs = Vec::new();
@@ -472,13 +489,15 @@ pub fn build_effective_toolchain_env_for_dir(
     }
 
     // 4.5. 目录级 `mise env --json`（优先于全局登录 Shell PATH 与 *_HOME）
+    let mut mise_env_ok = false;
+    let skip_shims = mise_shims_dir.as_deref();
     if cfg.use_mise
-        && let Some(dir) = cwd.filter(|d| d.is_dir())
+        && let Some(dir) = cwd.filter(|d| d.is_dir()).or(home.as_deref())
     {
         let mut probe_dirs = dirs.clone();
         let mut probe_seen = seen.clone();
         for seg in &shell_dirs {
-            push_unique_dir(&mut probe_dirs, &mut probe_seen, seg);
+            push_filtered_dir(&mut probe_dirs, &mut probe_seen, seg, skip_shims);
         }
         for sys_dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
             if Path::new(sys_dir).is_dir() {
@@ -488,9 +507,10 @@ pub fn build_effective_toolchain_env_for_dir(
         let mise_bin = resolve_executable_in_path("mise", &probe_dirs.join(":"));
         if Path::new(&mise_bin).is_file() {
             let mise_env = probe_mise_env_for_dir(&mise_bin, dir);
-            if let Some(mpath) = mise_env.get("PATH") {
+            if let Some(mpath) = mise_env.get("PATH").filter(|p| !p.trim().is_empty()) {
+                mise_env_ok = true;
                 for seg in mpath.split(':') {
-                    push_unique_dir(&mut dirs, &mut seen, seg);
+                    push_filtered_dir(&mut dirs, &mut seen, seg, skip_shims);
                 }
             }
             for (k, v) in mise_env {
@@ -501,8 +521,9 @@ pub fn build_effective_toolchain_env_for_dir(
         }
     }
 
+    // 无论是剔除（`mise env` 成功）还是延迟兜底（`mise env` 失败），此处均先跳过 `mise/shims`。
     for seg in shell_dirs {
-        push_unique_dir(&mut dirs, &mut seen, &seg);
+        push_filtered_dir(&mut dirs, &mut seen, &seg, skip_shims);
     }
 
     // 5. 常见本机工具安装目录兜底
@@ -535,8 +556,13 @@ pub fn build_effective_toolchain_env_for_dir(
     if let Some(cur) = std::env::var_os("PATH") {
         let s = cur.to_string_lossy();
         for seg in s.split(':') {
-            push_unique_dir(&mut dirs, &mut seen, seg);
+            push_filtered_dir(&mut dirs, &mut seen, seg, skip_shims);
         }
+    }
+
+    // 7. 仅当 `mise env --json` 未成功时，将 `mise/shims` 追加到 PATH 末尾兜底
+    if !mise_env_ok && let Some(ref sh) = mise_shims_dir {
+        push_unique_dir(&mut dirs, &mut seen, sh);
     }
 
     let effective_path = dirs.join(":");
@@ -784,5 +810,34 @@ mod tests {
         );
         assert_eq!(parse_shell_single_var_output(b"__GITSPACE_VAL__\0"), None);
         assert_eq!(parse_shell_single_var_output(b"no marker here"), None);
+    }
+
+    #[test]
+    fn push_filtered_dir_excludes_mise_shims_when_requested() {
+        let mut dirs = Vec::new();
+        let mut seen = BTreeSet::new();
+        let shims = "/tmp/example/mise/shims";
+        push_filtered_dir(&mut dirs, &mut seen, shims, Some(shims));
+        push_filtered_dir(&mut dirs, &mut seen, "/opt/homebrew/bin/", Some(shims));
+        assert_eq!(dirs, vec!["/opt/homebrew/bin".to_owned()]);
+        // 不传 skip 时仍可兜底追加
+        push_filtered_dir(&mut dirs, &mut seen, shims, None);
+        assert_eq!(dirs, vec!["/opt/homebrew/bin".to_owned(), shims.to_owned()]);
+    }
+
+    #[test]
+    fn effective_toolchain_env_never_puts_mise_shims_first() {
+        let cfg = CicdToolchainConfig {
+            inherit_login_shell_env: true,
+            use_mise: true,
+            extra_path_dirs: vec![],
+            env_overrides: BTreeMap::new(),
+        };
+        let (effective_path, _) = build_effective_toolchain_env_for_dir(&cfg, &[], None);
+        let first = effective_path.split(':').next().unwrap_or("");
+        assert!(
+            !first.ends_with("/mise/shims"),
+            "mise/shims must not be placed first in PATH: {first}"
+        );
     }
 }

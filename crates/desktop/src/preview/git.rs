@@ -232,11 +232,7 @@ pub(super) struct GitPage {
     repo_file_annotate: bool,
     file_history: Option<FileHistoryState>,
     pub(super) term_open: bool,
-    pub(super) term_focus: FocusHandle,
-    pub(super) term_cmd_buf: String,
-    pub(super) term_history_idx: Option<usize>,
     pub(super) active_bg_run: Option<u64>,
-    pub(super) term_scroll: ScrollHandle,
     term_history: Vec<String>,
     quick_cmds: Vec<super::ops::repo_ops::RepoCommand>,
     selected_req_id: Option<String>,
@@ -822,7 +818,6 @@ impl WorkspacePreview {
                 let repo_files_search =
                     cx.new(|cx| InputState::new(w, cx).placeholder("搜索仓库文件路径…"));
                 let repo_files_sub = self.subscribe_repo_files_search(&repo_files_search, cx);
-                let term_focus = cx.focus_handle();
                 let pending_bg = self.pending_bg_run.take();
                 let active_bg_run = pending_bg
                     .filter(|id| self.bg_run_by_id(*id).is_some())
@@ -830,7 +825,7 @@ impl WorkspacePreview {
                 let term_open = pending_bg.is_some()
                     || active_bg_run
                         .and_then(|id| self.bg_run_by_id(id))
-                        .is_some_and(|r| r.running);
+                        .is_some_and(|r| r.is_running());
                 let mut next = GitPage {
                     query: target.query.clone(),
                     tabs,
@@ -885,11 +880,7 @@ impl WorkspacePreview {
                     repo_file_annotate: false,
                     file_history: None,
                     term_open,
-                    term_focus,
-                    term_cmd_buf: String::new(),
-                    term_history_idx: None,
                     active_bg_run,
-                    term_scroll: ScrollHandle::new(),
                     term_history: vec![],
                     quick_cmds: vec![],
                     selected_req_id: None,
@@ -1037,12 +1028,17 @@ impl WorkspacePreview {
             && let Some(p) = &self.git
         {
             if Self::same_checkout(&p.query.checkout, &query.checkout) {
-                if let Some(bg_id) = self.pending_bg_run.take()
-                    && let Some(p) = &mut self.git
-                {
-                    p.active_bg_run = Some(bg_id);
-                    p.term_open = true;
-                    p.term_scroll.scroll_to_bottom();
+                if let Some(bg_id) = self.pending_bg_run.take() {
+                    let focus = self
+                        .bg_run_by_id(bg_id)
+                        .map(|r| r.terminal.read(cx).focus_handle());
+                    if let Some(p) = &mut self.git {
+                        p.active_bg_run = Some(bg_id);
+                        p.term_open = true;
+                    }
+                    if let Some(fh) = focus {
+                        w.focus(&fh, cx);
+                    }
                     cx.notify();
                 }
                 return;
@@ -1227,7 +1223,6 @@ impl WorkspacePreview {
                         prev_term = Some((
                             page.term_open,
                             page.active_bg_run,
-                            std::mem::take(&mut page.term_cmd_buf),
                             std::mem::take(&mut page.term_history),
                         ));
                     }
@@ -1298,7 +1293,6 @@ impl WorkspacePreview {
                 let repo_files_search =
                     cx.new(|cx| InputState::new(w, cx).placeholder("搜索仓库文件路径…"));
                 let repo_files_sub = self.subscribe_repo_files_search(&repo_files_search, cx);
-                let term_focus = cx.focus_handle();
                 let mode = location.as_ref().map_or(GitMode::History, |p| p.mode);
                 let selected_oid = location.as_ref().and_then(|p| p.commit.clone());
                 let prev_parent = location.as_ref().map_or(0, |p| p.parent);
@@ -1321,22 +1315,21 @@ impl WorkspacePreview {
                     0
                 };
                 let pending_bg = self.pending_bg_run.take();
-                let (term_open, active_bg_run, term_cmd_buf, term_history) =
+                let (term_open, active_bg_run, term_history) =
                     if let Some(id) = pending_bg.filter(|id| self.bg_run_by_id(*id).is_some()) {
-                        let (_, _, buf, hist) =
-                            prev_term.unwrap_or((false, None, String::new(), vec![]));
-                        (true, Some(id), buf, hist)
-                    } else if let Some((open, active, buf, hist)) = prev_term {
+                        let (_, _, hist) = prev_term.unwrap_or((false, None, vec![]));
+                        (true, Some(id), hist)
+                    } else if let Some((open, active, hist)) = prev_term {
                         let resolved = active
                             .filter(|id| self.bg_run_by_id(*id).is_some())
                             .or_else(|| self.latest_bg_for_checkout(&query.checkout).map(|r| r.id));
-                        (open, resolved, buf, hist)
+                        (open, resolved, hist)
                     } else {
                         let resolved = self.latest_bg_for_checkout(&query.checkout).map(|r| r.id);
                         let open = resolved
                             .and_then(|id| self.bg_run_by_id(id))
-                            .is_some_and(|r| r.running);
-                        (open, resolved, String::new(), vec![])
+                            .is_some_and(|r| r.is_running());
+                        (open, resolved, vec![])
                     };
                 let mut page = GitPage {
                     tabs,
@@ -1392,11 +1385,7 @@ impl WorkspacePreview {
                     repo_file_annotate: false,
                     file_history: None,
                     term_open,
-                    term_focus,
-                    term_cmd_buf,
-                    term_history_idx: None,
                     active_bg_run,
-                    term_scroll: ScrollHandle::new(),
                     term_history,
                     quick_cmds: vec![],
                     selected_req_id: None,
@@ -2762,148 +2751,40 @@ impl WorkspacePreview {
         });
     }
 
-    /// 处理单仓内联终端画布的直接键盘输入：
-    /// - 运行中：按键直接透传至 PTY 标准输入（支持方向键、Ctrl+C/D/L、Cmd+V 粘贴）。
-    /// - 空闲时：直接编辑内联命令行缓冲，支持历史上下翻、Ctrl+C/U 清空、回车执行。
-    pub(super) fn handle_git_term_key(
-        &mut self,
-        ev: &KeyDownEvent,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = ev.keystroke.key.as_str();
-        let mods = &ev.keystroke.modifiers;
-        let (active_id, active_running, stdin_open, copy_text) = {
-            let Some(p) = &self.git else { return };
-            let run = p
-                .active_bg_run
-                .and_then(|id| self.bg_run_by_id(id))
-                .or_else(|| self.latest_bg_for_checkout(&p.snapshot.checkout));
-            (
-                run.map(|r| r.id),
-                run.is_some_and(|r| r.running),
-                run.is_some_and(|r| r.stdin.is_open()),
-                run.map(|r| r.lines.join("\n")).unwrap_or_default(),
-            )
+    /// 确保当前检出拥有已激活的真终端会话（无则自动启动持久交互式 Shell）。
+    pub(super) fn ensure_active_terminal_shell(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
+            return;
         };
-        if mods.platform && key == "c" {
-            if !copy_text.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_text));
+        let existing = p
+            .active_bg_run
+            .filter(|id| self.bg_run_by_id(*id).is_some())
+            .or_else(|| {
+                self.latest_bg_for_checkout(&p.snapshot.checkout)
+                    .map(|r| r.id)
+            });
+        if let Some(id) = existing {
+            let focus = self
+                .bg_run_by_id(id)
+                .map(|r| r.terminal.read(cx).focus_handle());
+            if let Some(p) = &mut self.git {
+                p.active_bg_run = Some(id);
+                p.term_open = true;
             }
-            return;
-        }
-        if active_running && let Some(id) = active_id {
-            if mods.control && key == "c" {
-                if stdin_open {
-                    self.write_bg_run_stdin(id, b"\x03", cx);
-                } else {
-                    self.stop_background_run(id, cx);
-                }
-            } else if mods.control && key == "d" {
-                self.write_bg_run_stdin(id, b"\x04", cx);
-            } else if mods.control && key == "l" {
-                self.clear_bg_run_lines(id, cx);
-            } else if mods.platform && key == "v" {
-                if let Some(text) = cx.read_from_clipboard().and_then(|it| it.text()) {
-                    self.write_bg_run_stdin(id, text.as_bytes(), cx);
-                }
-            } else {
-                let bytes: Option<&[u8]> = match key {
-                    "enter" => Some(b"\r"),
-                    "backspace" => Some(b"\x7f"),
-                    "tab" => Some(b"\t"),
-                    "escape" => Some(b"\x1b"),
-                    "up" => Some(b"\x1b[A"),
-                    "down" => Some(b"\x1b[B"),
-                    "right" => Some(b"\x1b[C"),
-                    "left" => Some(b"\x1b[D"),
-                    _ => None,
-                };
-                if let Some(seq) = bytes {
-                    self.write_bg_run_stdin(id, seq, cx);
-                } else if !mods.platform
-                    && !mods.control
-                    && let Some(ch) = ev.keystroke.key_char.as_deref()
-                {
-                    self.write_bg_run_stdin(id, ch.as_bytes(), cx);
-                }
-            }
-            if let Some(p) = &self.git {
-                p.term_scroll.scroll_to_bottom();
+            if let Some(fh) = focus {
+                w.focus(&fh, cx);
             }
             cx.notify();
             return;
         }
-
-        // 空闲态：直接编辑内联命令行缓冲。
-        let mut to_run: Option<String> = None;
+        let checkout = p.snapshot.checkout.clone();
+        let cwd = prof.workspace.root.path.join(&checkout.relative_path);
+        let id = self.start_terminal_session(checkout, cwd, w, cx);
         if let Some(p) = &mut self.git {
-            if mods.control && (key == "c" || key == "u") {
-                p.term_cmd_buf.clear();
-                p.term_history_idx = None;
-            } else if mods.control && key == "l" {
-                if let Some(id) = active_id {
-                    self.clear_bg_run_lines(id, cx);
-                    return;
-                }
-            } else if mods.platform && key == "v" {
-                if let Some(text) = cx.read_from_clipboard().and_then(|it| it.text()) {
-                    let clean = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
-                    p.term_cmd_buf.push_str(&clean);
-                    p.term_history_idx = None;
-                }
-            } else {
-                match key {
-                    "enter" => {
-                        let cmd = p.term_cmd_buf.trim().to_owned();
-                        p.term_cmd_buf.clear();
-                        p.term_history_idx = None;
-                        if !cmd.is_empty() {
-                            to_run = Some(cmd);
-                        }
-                    }
-                    "backspace" => {
-                        p.term_cmd_buf.pop();
-                        p.term_history_idx = None;
-                    }
-                    "up" => {
-                        if !p.term_history.is_empty() {
-                            let next = match p.term_history_idx {
-                                None => 0,
-                                Some(i) => (i + 1).min(p.term_history.len() - 1),
-                            };
-                            p.term_history_idx = Some(next);
-                            p.term_cmd_buf = p.term_history[next].clone();
-                        }
-                    }
-                    "down" => {
-                        if let Some(i) = p.term_history_idx {
-                            if i == 0 {
-                                p.term_history_idx = None;
-                                p.term_cmd_buf.clear();
-                            } else {
-                                let next = i - 1;
-                                p.term_history_idx = Some(next);
-                                p.term_cmd_buf = p.term_history[next].clone();
-                            }
-                        }
-                    }
-                    _ if !mods.platform && !mods.control => {
-                        if let Some(ch) = ev.keystroke.key_char.as_deref() {
-                            p.term_cmd_buf.push_str(ch);
-                            p.term_history_idx = None;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            p.term_scroll.scroll_to_bottom();
+            p.active_bg_run = Some(id);
+            p.term_open = true;
         }
-        if let Some(cmd) = to_run {
-            self.run_repo_terminal(Some(&cmd), w, cx);
-        } else {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     /// 读取当前工作区 CI/CD 工具链配置（失败回退默认继承登录 Shell + mise）。
@@ -2926,7 +2807,7 @@ impl WorkspacePreview {
         }
     }
 
-    /// 共用的单仓终端流式执行调度：委托工作区级后台会话管理器，切标签/视图不丢失进程与实时日志。
+    /// 共用的单仓终端流式执行调度：委托工作区级后台 PTY 会话管理器，切标签/视图不丢失进程。
     #[allow(clippy::too_many_arguments)]
     fn spawn_git_terminal_exec(
         &mut self,
@@ -2935,14 +2816,10 @@ impl WorkspacePreview {
         cwd: PathBuf,
         checkout: CheckoutIdentity,
         argv_or_shell: Result<Vec<String>, String>,
-        clear_input: bool,
+        _clear_input: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if clear_input && let Some(p) = &mut self.git {
-            p.term_cmd_buf.clear();
-            p.term_history_idx = None;
-        }
         let id = self.start_background_run(
             title,
             display_cmd.clone(),
@@ -2952,52 +2829,14 @@ impl WorkspacePreview {
             w,
             cx,
         );
-        let focus = if let Some(p) = &mut self.git {
+        if let Some(p) = &mut self.git {
             p.term_history.retain(|s| s != &display_cmd);
             p.term_history.insert(0, display_cmd);
             p.term_history.truncate(16);
             p.active_bg_run = Some(id);
             p.term_open = true;
-            p.term_scroll.scroll_to_bottom();
-            Some(p.term_focus.clone())
-        } else {
-            None
-        };
-        if let Some(fh) = focus {
-            w.focus(&fh, cx);
         }
         cx.notify();
-    }
-
-    /// 在当前检出目录异步流式运行单仓终端命令（继承用户 Shell / `mise` 工具链）。
-    pub(super) fn run_repo_terminal(
-        &mut self,
-        preset: Option<&str>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
-            return;
-        };
-        let raw = preset
-            .map(str::to_owned)
-            .unwrap_or_else(|| p.term_cmd_buf.trim().to_owned());
-        if raw.is_empty() {
-            return;
-        }
-        let checkout = p.snapshot.checkout.clone();
-        let cwd = prof.workspace.root.path.join(&checkout.relative_path);
-        let clear_input = preset.is_none();
-        self.spawn_git_terminal_exec(
-            None,
-            raw.clone(),
-            cwd,
-            checkout,
-            Err(raw),
-            clear_input,
-            w,
-            cx,
-        );
     }
 
     /// 解析检出所属主仓的相对路径键（工作树目录映射到主仓配置键，如 `"."`）。
@@ -3362,7 +3201,7 @@ impl WorkspacePreview {
         if let Some(existing_id) = self
             .bg_runs
             .iter()
-            .find(|r| r.running && r.cwd == cwd && r.display_cmd == cmd_text)
+            .find(|r| r.is_running() && r.cwd == cwd && r.display_cmd == cmd_text)
             .map(|r| r.id)
         {
             self.focus_bg_run(existing_id, w, cx);
@@ -3717,44 +3556,6 @@ impl WorkspacePreview {
         })
         .detach();
     }
-
-    /// 从终端输出中的仓库文件路径跳转至「仓库文件」视图并预览对应文件。
-    pub(super) fn open_terminal_location(
-        &mut self,
-        rel: PathBuf,
-        line: Option<usize>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(p) = &self.git else { return };
-        let Some(profile) = self.session.profile.as_ref() else {
-            return;
-        };
-        let repo_root = profile
-            .workspace
-            .root
-            .path
-            .join(&p.snapshot.checkout.relative_path);
-        if !rel
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-            || !repo_root.join(&rel).is_file()
-        {
-            self.error = Some(format!("当前检出中未找到文件 · {}", rel.display()));
-            cx.notify();
-            return;
-        }
-        let need_files = !p.repo_files_loaded;
-        if need_files {
-            self.load_repo_files(w, cx);
-        }
-        self.load_repo_file_preview(rel.clone(), w, cx);
-        self.receipt = Some(match line {
-            Some(n) => format!("已跳转至 {}:{}", rel.display(), n),
-            None => format!("已跳转至 {}", rel.display()),
-        });
-        cx.notify();
-    }
 }
 
 /// 批量解决文本冲突标记的模式。
@@ -3885,6 +3686,7 @@ fn next_conflict_line(text: &str, after_line_1based: usize) -> Option<usize> {
 }
 
 /// 从终端编译/报错行提取安全的仓库相对路径与可选行号（忽略 URL 与越界路径）。
+#[cfg(test)]
 fn extract_repo_location(line: &str) -> Option<(PathBuf, Option<usize>)> {
     for token in line.split_whitespace() {
         let trimmed = token

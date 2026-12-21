@@ -758,40 +758,118 @@ fn spawn_streaming_command(
     Ok((child, stdin))
 }
 
-/// 在取消或超时时按 `Ctrl-C -> SIGTERM(进程组) -> SIGKILL(进程组)` 优雅回收子孙进程。
+/// 递归收集指定根进程的全部子孙 PID 及独立进程组 PGID（排除自身 PID 所属组，供清理 PTY 子树使用）。
+pub fn collect_descendant_tree(root_pid: u32) -> (Vec<u32>, BTreeSet<u32>) {
+    let mut desc_pids = Vec::new();
+    let mut desc_pgids = BTreeSet::new();
+    #[cfg(unix)]
+    {
+        let self_pid = std::process::id();
+        let Ok(out) = Command::new("/bin/ps")
+            .args(["-eo", "pid=,ppid=,pgid="])
+            .env("LC_ALL", "C")
+            .output()
+        else {
+            return (desc_pids, desc_pgids);
+        };
+        if !out.status.success() {
+            return (desc_pids, desc_pgids);
+        }
+        let mut children_map: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        let mut self_pgid = 0u32;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut it = line.split_whitespace();
+            let (Some(p), Some(pp), Some(pg)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            let (Ok(pid), Ok(ppid), Ok(pgid)) =
+                (p.parse::<u32>(), pp.parse::<u32>(), pg.parse::<u32>())
+            else {
+                continue;
+            };
+            if pid == self_pid {
+                self_pgid = pgid;
+            }
+            children_map.entry(ppid).or_default().push((pid, pgid));
+        }
+        let mut queue = vec![root_pid];
+        let mut visited = BTreeSet::new();
+        visited.insert(root_pid);
+        while let Some(cur) = queue.pop() {
+            if let Some(kids) = children_map.get(&cur) {
+                for &(kid, pgid) in kids {
+                    if kid != self_pid && visited.insert(kid) {
+                        desc_pids.push(kid);
+                        if pgid > 1 && pgid != self_pgid {
+                            desc_pgids.insert(pgid);
+                        }
+                        queue.push(kid);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = root_pid;
+    (desc_pids, desc_pgids)
+}
+
+/// 在取消或超时时按 `Ctrl-C -> SIGTERM(进程树及独立PGID) -> SIGKILL(进程树及独立PGID)` 优雅回收子孙进程。
 fn terminate_process_group(
     child: &mut std::process::Child,
     mut child_stdin: Option<std::process::ChildStdin>,
 ) {
     use std::io::Write;
+    let root_pid = child.id();
+    let (desc_pids, desc_pgids) = collect_descendant_tree(root_pid);
     if let Some(mut stdin) = child_stdin.take() {
         let _ = stdin.write_all(b"\x03");
         let _ = stdin.flush();
         drop(stdin);
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let deadline = Instant::now() + Duration::from_millis(250);
         while Instant::now() < deadline {
             if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                return;
+                break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
     }
     #[cfg(unix)]
     {
-        let pgid = format!("-{}", child.id());
+        let root_pgid = format!("-{root_pid}");
         let _ = Command::new("/bin/kill")
-            .args(["-TERM", "--", &pgid])
+            .args(["-TERM", "--", &root_pgid])
             .status();
+        for pgid in &desc_pgids {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", "--", &format!("-{pgid}")])
+                .status();
+        }
+        for pid in &desc_pids {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", "--", &pid.to_string()])
+                .status();
+        }
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                return;
+                break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
         let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &pgid])
+            .args(["-KILL", "--", &root_pgid])
             .status();
+        for pgid in &desc_pgids {
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pgid}")])
+                .status();
+        }
+        for pid in &desc_pids {
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", "--", &pid.to_string()])
+                .status();
+        }
     }
     let _ = child.kill();
     let _ = child.wait();

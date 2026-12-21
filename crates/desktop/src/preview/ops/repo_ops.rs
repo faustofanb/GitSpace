@@ -1373,13 +1373,13 @@ impl WorkspacePreview {
         let running_bg: Vec<(u64, String, String, u64)> = self
             .bg_runs
             .iter()
-            .filter(|r| r.running)
+            .filter(|r| r.is_running())
             .map(|r| {
                 (
                     r.id,
                     r.checkout_label.clone(),
                     r.title.clone(),
-                    r.elapsed_ms,
+                    r.elapsed_ms(cx),
                 )
             })
             .collect();
