@@ -1,0 +1,820 @@
+//! 外部受控 `0600` `.conf` 配置文件的读取、严格白名单校验、无损回写与日志敏感词脱敏。
+//! 密码字段仅存在于运行时内存结构体 [`EnvServerCredentials`] 中，绝不序列化进 `cicd-config.json` 或写入日志。
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    path::Path,
+};
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_remote_upload_dir() -> String {
+    "/tmp".into()
+}
+
+fn default_health_timeout() -> u64 {
+    120
+}
+
+/// SSH 认证方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAuthMode {
+    /// SSH 密钥认证（默认，配合 `BatchMode=yes` 无交互执行）。
+    #[default]
+    Key,
+    /// SSH 密码认证（仅经环境变量传给临时 `0700` Expect 脚本，绝不进入命令行参数）。
+    Password,
+}
+
+impl SshAuthMode {
+    /// 中文显示标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Key => "SSH 密钥",
+            Self::Password => "SSH 密码",
+        }
+    }
+}
+
+/// 服务器快捷运维命令模板（可选覆写；留空则按远端部署脚本标准子命令拼接）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteOpsTemplates {
+    /// 查看服务状态命令模板。
+    #[serde(default)]
+    pub status_cmd: Option<String>,
+    /// 列出可回滚备份命令模板。
+    #[serde(default)]
+    pub list_backups_cmd: Option<String>,
+    /// 执行版本回滚命令模板（支持 `{version}` 占位符）。
+    #[serde(default)]
+    pub rollback_cmd: Option<String>,
+    /// 查看近期服务日志命令模板。
+    #[serde(default)]
+    pub service_logs_cmd: Option<String>,
+}
+
+/// 部署环境的非敏感服务器 SSH 与 CD 配置（持久化于 `cicd-config.json`，严禁包含任何密码）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSshConfig {
+    /// 服务器 IP 或域名。
+    pub host: String,
+    /// SSH 端口（默认 `22`）。
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    /// SSH 登录用户名。
+    pub user: String,
+    /// 认证方式（默认密钥认证）。
+    #[serde(default)]
+    pub auth_mode: SshAuthMode,
+    /// SSH 私钥路径（可选，留空沿用系统默认 SSH 配置/Agent）。
+    #[serde(default)]
+    pub ssh_key_path: Option<String>,
+    /// 执行远端部署脚本/落盘时是否使用 `sudo`。
+    #[serde(default)]
+    pub use_sudo: bool,
+    /// 外部 `.conf` 中的环境变量前缀（如 `TEST`、`PROD`）。
+    #[serde(default)]
+    pub conf_prefix: String,
+    /// 服务器应用部署根目录（绝对 POSIX 路径，可选）。
+    #[serde(default)]
+    pub remote_app_dir: String,
+    /// 服务器编译产物上传暂存目录（绝对 POSIX 路径，默认 `/tmp`）。
+    #[serde(default = "default_remote_upload_dir")]
+    pub remote_upload_dir: String,
+    /// 部署成功后是否保留远端暂存上传文件（默认 `false` 自动清理）。
+    #[serde(default)]
+    pub keep_uploaded_artifact: bool,
+    /// 服务器端部署脚本绝对路径（可选）。
+    #[serde(default)]
+    pub remote_script: String,
+    /// 服务器部署脚本参数模板，支持 `{env}`、`{target}`、`{artifact}`、`{remote_artifact}`、`{remote_staged}`、`{remote_app_dir}`、`{branch}`、`{commit}`、`{dry_run_flag}`。
+    #[serde(default)]
+    pub remote_script_args: Vec<String>,
+    /// 可选自定义远端预检命令（留空执行默认 SSH/目录/脚本/sudo 预检）。
+    #[serde(default)]
+    pub preflight_cmd: Option<String>,
+    /// 部署完成后可选 HTTP 健康检查地址（仅允许 `http://` 或 `https://`）。
+    #[serde(default)]
+    pub health_check_url: Option<String>,
+    /// HTTP 健康检查超时秒数（默认 `120`）。
+    #[serde(default = "default_health_timeout")]
+    pub health_timeout_secs: u64,
+    /// 远端快捷运维命令模板。
+    #[serde(default)]
+    pub remote_ops: RemoteOpsTemplates,
+}
+
+impl Default for ServerSshConfig {
+    /// 返回不含敏感信息的默认服务器 SSH 配置。
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: default_ssh_port(),
+            user: String::new(),
+            auth_mode: SshAuthMode::Key,
+            ssh_key_path: None,
+            use_sudo: false,
+            conf_prefix: String::new(),
+            remote_app_dir: String::new(),
+            remote_upload_dir: default_remote_upload_dir(),
+            keep_uploaded_artifact: false,
+            remote_script: String::new(),
+            remote_script_args: Vec::new(),
+            preflight_cmd: None,
+            health_check_url: None,
+            health_timeout_secs: default_health_timeout(),
+            remote_ops: RemoteOpsTemplates::default(),
+        }
+    }
+}
+
+/// 仅存在于内存中的服务器敏感凭据。禁止派生 `Serialize` / `Deserialize`，避免误落盘。
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct EnvServerCredentials {
+    /// SSH 登录密码（仅密码模式使用）。
+    pub ssh_password: Option<String>,
+    /// 远端 `sudo` 密码（可选）。
+    pub sudo_password: Option<String>,
+    /// 从 `.conf` 读取的 SSH 私钥路径覆写（可选）。
+    pub ssh_key_path: Option<String>,
+}
+
+impl fmt::Debug for EnvServerCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvServerCredentials")
+            .field("ssh_password", &self.ssh_password.as_deref().map(|_| "***"))
+            .field(
+                "sudo_password",
+                &self.sudo_password.as_deref().map(|_| "***"),
+            )
+            .field("ssh_key_path", &self.ssh_key_path)
+            .finish()
+    }
+}
+
+/// 日志敏感词脱敏器，将所有已知凭据字面量替换为 `***`。
+#[derive(Clone, Debug, Default)]
+pub struct SecretScrubber {
+    secrets: Vec<String>,
+}
+
+impl SecretScrubber {
+    /// 构造脱敏器，自动忽略空串并按长度降序排列避免短串先截断长串。
+    pub fn new(secrets: impl IntoIterator<Item = String>) -> Self {
+        let mut list: Vec<String> = secrets.into_iter().filter(|s| !s.is_empty()).collect();
+        list.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        list.dedup();
+        Self { secrets: list }
+    }
+
+    /// 从内存凭据构造脱敏器。
+    pub fn from_credentials(creds: &EnvServerCredentials) -> Self {
+        let mut items = Vec::new();
+        if let Some(p) = &creds.ssh_password
+            && !p.is_empty()
+        {
+            items.push(p.clone());
+        }
+        if let Some(p) = &creds.sudo_password
+            && !p.is_empty()
+        {
+            items.push(p.clone());
+        }
+        Self::new(items)
+    }
+
+    /// 将输入文本中出现的全部敏感凭据替换为 `***`。
+    pub fn scrub(&self, text: &str) -> String {
+        if self.secrets.is_empty() || text.is_empty() {
+            return text.to_owned();
+        }
+        let mut out = text.to_owned();
+        for secret in &self.secrets {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), "***");
+            }
+        }
+        out
+    }
+}
+
+/// 规范化外部 `.conf` 的环境变量前缀（仅保留 `[A-Z0-9_]`，留空则由 `env_id` 大写生成）。
+pub fn normalize_conf_prefix(prefix: &str, env_id: &str) -> String {
+    let clean = |raw: &str| -> String {
+        raw.trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('_')
+            .to_owned()
+    };
+    let p = clean(prefix);
+    if !p.is_empty() {
+        return p;
+    }
+    let e = clean(env_id);
+    if !e.is_empty() { e } else { "DEFAULT".into() }
+}
+
+/// 校验远端 POSIX 绝对路径（拒绝相对路径、`..`、空白与 shell 元字符）。
+pub fn validate_posix_remote_path(path: &str, label: &str) -> io::Result<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label}不能为空"),
+        ));
+    }
+    if !trimmed.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label}必须为以 / 开头的绝对 POSIX 路径 · {trimmed}"),
+        ));
+    }
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label}包含非法控制字符"),
+        ));
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label}禁止包含 .. 路径穿越段 · {trimmed}"),
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '+' | '-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label}包含非法字符（仅允许字母、数字及 /._+-）· {trimmed}"),
+        ));
+    }
+    Ok(())
+}
+
+/// 严格校验服务器 SSH 与 CD 配置，拦截命令注入与参数污染。
+pub fn validate_server_ssh_config(cfg: &ServerSshConfig) -> io::Result<()> {
+    let host = cfg.host.trim();
+    if host.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "服务器地址 host 不能为空",
+        ));
+    }
+    if host.starts_with('-') || host.contains("..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("服务器地址格式非法 · {host}"),
+        ));
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("服务器地址包含非法字符 · {host}"),
+        ));
+    }
+    if cfg.port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH 端口必须大于 0",
+        ));
+    }
+    let user = cfg.user.trim();
+    if user.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH 用户名不能为空",
+        ));
+    }
+    if user.starts_with('-')
+        || !user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("SSH 用户名包含非法字符 · {user}"),
+        ));
+    }
+    if let Some(key_path) = cfg
+        .ssh_key_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && (key_path.starts_with('-')
+            || key_path.contains('\0')
+            || key_path.contains('\n')
+            || key_path.contains('\r'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SSH 私钥路径非法",
+        ));
+    }
+    validate_posix_remote_path(&cfg.remote_upload_dir, "远端上传目录")?;
+    if !cfg.remote_app_dir.trim().is_empty() {
+        validate_posix_remote_path(&cfg.remote_app_dir, "远端应用目录")?;
+    }
+    if !cfg.remote_script.trim().is_empty() {
+        validate_posix_remote_path(&cfg.remote_script, "远端部署脚本")?;
+    }
+    for arg in &cfg.remote_script_args {
+        if arg.contains('\0') || arg.contains('\n') || arg.contains('\r') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "远端部署脚本参数包含非法换行或空字符",
+            ));
+        }
+    }
+    if let Some(url) = cfg
+        .health_check_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("健康检查 URL 仅支持 http:// 或 https:// · {url}"),
+            ));
+        }
+        if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("健康检查 URL 包含空白或控制字符 · {url}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 校验外部配置文件为常规文件且 Unix 权限严格等于 `0600`。
+pub fn check_conf_0600(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("外部配置文件不存在 · {}", path.display()),
+            )
+        } else {
+            e
+        }
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::other(format!(
+            "外部配置文件须为常规文件（拒绝目录或符号链接）· {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(io::Error::other(format!(
+                "外部配置文件权限须为 0600（当前 {:o}）· {}",
+                mode,
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 将外部配置文件（非软链常规文件）权限收紧为 `0600`。
+pub fn fix_conf_0600(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::other(format!(
+            "外部配置文件须为常规文件（拒绝目录或符号链接）· {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// 去除单行 `KEY=VALUE` 的引号与行尾未引用注释。
+fn parse_conf_value(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('\'') {
+        let mut out = String::new();
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                // 兼容 POSIX 单引号转义 `'\''`
+                if i + 3 < bytes.len()
+                    && bytes[i + 1] == b'\\'
+                    && bytes[i + 2] == b'\''
+                    && bytes[i + 3] == b'\''
+                {
+                    out.push('\'');
+                    i += 4;
+                    continue;
+                }
+                break;
+            }
+            if let Some(ch) = rest[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some(esc @ ('"' | '\\' | '$')) => out.push(esc),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                },
+                other => out.push(other),
+            }
+        }
+        return out;
+    }
+    // 无引号值：截断空白后出现的 `#` 行尾注释
+    let mut prev_ws = false;
+    for (idx, ch) in s.char_indices() {
+        if ch == '#' && prev_ws {
+            return s[..idx].trim_end().to_owned();
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    s.to_owned()
+}
+
+/// 解析单行赋值语句，返回 `(键名, 解析后值)`。
+fn parse_conf_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let body = trimmed
+        .strip_prefix("export ")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let (key_raw, val_raw) = body.split_once('=')?;
+    let key = key_raw.trim();
+    if key.is_empty()
+        || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || key.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((key.to_owned(), parse_conf_value(val_raw)))
+}
+
+/// 读取并解析 shell 风格外部 `.conf` 文件为有序键值表（不执行任何 shell）。
+pub fn read_external_conf(path: &Path, require_0600: bool) -> io::Result<BTreeMap<String, String>> {
+    if require_0600 {
+        check_conf_0600(path)?;
+    } else if !path.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("外部配置文件不存在 · {}", path.display()),
+        ));
+    }
+    let content = fs::read_to_string(path)?;
+    let mut map = BTreeMap::new();
+    for line in content.lines() {
+        if let Some((k, v)) = parse_conf_line(line) {
+            map.insert(k, v);
+        }
+    }
+    Ok(map)
+}
+
+/// 将字符串编码为安全的 POSIX 单引号字面量，并拒绝控制换行与 NUL。
+fn encode_conf_single_quoted(value: &str) -> io::Result<String> {
+    if value.contains('\n') || value.contains('\r') || value.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "配置值包含非法换行或空字符，无法安全写入 .conf",
+        ));
+    }
+    Ok(format!("'{}'", value.replace('\'', "'\\''")))
+}
+
+/// 解析布尔文本（支持 `1`/`true`/`yes`/`on`）。
+fn parse_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// 简易切分空格参数（保留单/双引号内容，供 `_REMOTE_SCRIPT_ARGS` 读取）。
+fn split_args_simple(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 从外部 `.conf` 读取指定前缀环境的服务器配置与内存凭据。
+pub fn load_env_from_conf(
+    path: &Path,
+    prefix: &str,
+    require_0600: bool,
+) -> io::Result<(ServerSshConfig, EnvServerCredentials)> {
+    let map = read_external_conf(path, require_0600)?;
+    let p = normalize_conf_prefix(prefix, "");
+    let get = |suffix: &str| -> Option<String> {
+        let key = format!("{p}_{suffix}");
+        map.get(&key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let get_raw = |suffix: &str| -> Option<String> {
+        let key = format!("{p}_{suffix}");
+        map.get(&key).cloned().filter(|v| !v.is_empty())
+    };
+
+    let ssh_password = get_raw("SERVER_PASSWORD");
+    let sudo_password = get_raw("SERVER_SUDO_PASSWORD");
+    let ssh_key_path = get("SSH_KEY_PATH").or_else(|| {
+        map.get("SSH_KEY_PATH")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    });
+
+    let auth_mode = match get("SSH_AUTH_MODE")
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("password") => SshAuthMode::Password,
+        Some("key") => SshAuthMode::Key,
+        _ => {
+            if ssh_password.is_some() {
+                SshAuthMode::Password
+            } else {
+                SshAuthMode::Key
+            }
+        }
+    };
+
+    let port = get("SERVER_PORT")
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(default_ssh_port);
+
+    let use_sudo = get("USE_SUDO")
+        .map(|v| parse_bool(&v))
+        .unwrap_or_else(|| sudo_password.is_some());
+
+    let remote_script_args = get("REMOTE_SCRIPT_ARGS")
+        .map(|raw| split_args_simple(&raw))
+        .unwrap_or_default();
+
+    let server = ServerSshConfig {
+        host: get("SERVER_HOST").unwrap_or_default(),
+        port,
+        user: get("SERVER_USER").unwrap_or_default(),
+        auth_mode,
+        ssh_key_path: ssh_key_path.clone(),
+        use_sudo,
+        conf_prefix: p.clone(),
+        remote_app_dir: get("REMOTE_APP_DIR").unwrap_or_default(),
+        remote_upload_dir: get("REMOTE_UPLOAD_DIR").unwrap_or_else(default_remote_upload_dir),
+        keep_uploaded_artifact: get("KEEP_UPLOADED_ARTIFACT")
+            .map(|v| parse_bool(&v))
+            .unwrap_or(false),
+        remote_script: get("REMOTE_SCRIPT").unwrap_or_default(),
+        remote_script_args,
+        preflight_cmd: get("PREFLIGHT_CMD"),
+        health_check_url: get("HEALTH_URL"),
+        health_timeout_secs: get("HEALTH_TIMEOUT_SECS")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(default_health_timeout),
+        remote_ops: RemoteOpsTemplates::default(),
+    };
+
+    let creds = EnvServerCredentials {
+        ssh_password,
+        sudo_password,
+        ssh_key_path,
+    };
+    Ok((server, creds))
+}
+
+/// 将环境服务器配置与可选新凭据无损回写到外部 `.conf`，并在创建时即锁定 Unix `0600` 权限。
+/// 保留原文件的注释、空行及其他环境前缀字段；当 `keep_existing_passwords_if_none` 为真且传入密码为空时，保留原密码行不动。
+pub fn sync_env_to_conf(
+    path: &Path,
+    prefix: &str,
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    keep_existing_passwords_if_none: bool,
+) -> io::Result<()> {
+    validate_server_ssh_config(server)?;
+    let p = normalize_conf_prefix(prefix, &server.conf_prefix);
+    let key = |suffix: &str| format!("{p}_{suffix}");
+
+    let mut updates: BTreeMap<String, String> = BTreeMap::new();
+    updates.insert(
+        key("SERVER_HOST"),
+        encode_conf_single_quoted(server.host.trim())?,
+    );
+    updates.insert(
+        key("SERVER_PORT"),
+        encode_conf_single_quoted(&server.port.to_string())?,
+    );
+    updates.insert(
+        key("SERVER_USER"),
+        encode_conf_single_quoted(server.user.trim())?,
+    );
+    let mode_str = match server.auth_mode {
+        SshAuthMode::Key => "key",
+        SshAuthMode::Password => "password",
+    };
+    updates.insert(key("SSH_AUTH_MODE"), encode_conf_single_quoted(mode_str)?);
+    updates.insert(
+        key("USE_SUDO"),
+        encode_conf_single_quoted(if server.use_sudo { "true" } else { "false" })?,
+    );
+    updates.insert(
+        key("REMOTE_UPLOAD_DIR"),
+        encode_conf_single_quoted(server.remote_upload_dir.trim())?,
+    );
+    if !server.remote_app_dir.trim().is_empty() {
+        updates.insert(
+            key("REMOTE_APP_DIR"),
+            encode_conf_single_quoted(server.remote_app_dir.trim())?,
+        );
+    }
+    if !server.remote_script.trim().is_empty() {
+        updates.insert(
+            key("REMOTE_SCRIPT"),
+            encode_conf_single_quoted(server.remote_script.trim())?,
+        );
+    }
+    if !server.remote_script_args.is_empty() {
+        updates.insert(
+            key("REMOTE_SCRIPT_ARGS"),
+            encode_conf_single_quoted(&server.remote_script_args.join(" "))?,
+        );
+    }
+    if let Some(kp) = server
+        .ssh_key_path
+        .as_deref()
+        .or(creds.ssh_key_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        updates.insert(key("SSH_KEY_PATH"), encode_conf_single_quoted(kp)?);
+    }
+    if let Some(url) = server
+        .health_check_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        updates.insert(key("HEALTH_URL"), encode_conf_single_quoted(url)?);
+    }
+    updates.insert(
+        key("KEEP_UPLOADED_ARTIFACT"),
+        encode_conf_single_quoted(if server.keep_uploaded_artifact {
+            "true"
+        } else {
+            "false"
+        })?,
+    );
+
+    if let Some(pw) = creds.ssh_password.as_deref().filter(|s| !s.is_empty()) {
+        updates.insert(key("SERVER_PASSWORD"), encode_conf_single_quoted(pw)?);
+    } else if !keep_existing_passwords_if_none {
+        updates.insert(key("SERVER_PASSWORD"), "''".into());
+    }
+    if let Some(spw) = creds.sudo_password.as_deref().filter(|s| !s.is_empty()) {
+        updates.insert(key("SERVER_SUDO_PASSWORD"), encode_conf_single_quoted(spw)?);
+    } else if !keep_existing_passwords_if_none {
+        updates.insert(key("SERVER_SUDO_PASSWORD"), "''".into());
+    }
+
+    let existing = if path.exists() {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::other(format!(
+                "目标 .conf 不是常规文件 · {}",
+                path.display()
+            )));
+        }
+        fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+
+    let mut remaining = updates.clone();
+    let mut lines_out: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        if let Some((k, _)) = parse_conf_line(line)
+            && let Some(encoded) = remaining.remove(&k)
+        {
+            lines_out.push(format!("{k}={encoded}"));
+            continue;
+        }
+        lines_out.push(line.to_owned());
+    }
+    if !remaining.is_empty() {
+        if let Some(last) = lines_out.last()
+            && !last.trim().is_empty()
+        {
+            lines_out.push(String::new());
+        }
+        for (k, encoded) in remaining {
+            lines_out.push(format!("{k}={encoded}"));
+        }
+    }
+    let mut final_text = lines_out.join("\n");
+    if !final_text.ends_with('\n') {
+        final_text.push('\n');
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("deploy.conf");
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{pid}"));
+    let _ = fs::remove_file(&tmp_path);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    if let Err(e) = file
+        .write_all(final_text.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    fix_conf_0600(path)?;
+    Ok(())
+}
