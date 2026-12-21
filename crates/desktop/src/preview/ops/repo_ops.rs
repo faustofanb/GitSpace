@@ -5,11 +5,11 @@ use super::*;
 use crate::preview::settings::SettingsSection;
 use gitspace_application::Registry;
 use gitspace_domain::{discovery::Override, jobs::command as valid_command};
-pub(in crate::preview) use gitspace_workspace::{RepoCommand, assemble_repo_commands};
 use gitspace_workspace::{
     LiveLogBuffer, parse_diagnostic_locations, run_repo_command_streaming,
     upsert_repo_command_policy,
 };
+pub(in crate::preview) use gitspace_workspace::{RepoCommand, assemble_repo_commands};
 use gpui_kit::component::{
     input::{Input, InputState},
     resizable::{ResizableState, h_resizable, resizable_panel},
@@ -1370,10 +1370,95 @@ impl WorkspacePreview {
                     .child(right_pane),
             );
 
+        let running_bg: Vec<(u64, String, String, u64)> = self
+            .bg_runs
+            .iter()
+            .filter(|r| r.running)
+            .map(|r| {
+                (
+                    r.id,
+                    r.checkout_label.clone(),
+                    r.title.clone(),
+                    r.elapsed_ms,
+                )
+            })
+            .collect();
+        let bg_strip = if running_bg.is_empty() {
+            None
+        } else {
+            let mut row = h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .flex_wrap()
+                .px_3()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .border_b_1()
+                .border_color(cx.theme().success.opacity(0.3))
+                .bg(cx.theme().success.opacity(0.06))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(format!("后台运行中的快捷命令 ({})", running_bg.len())),
+                );
+            for (i, (id, co_label, title, ms)) in running_bg.into_iter().enumerate() {
+                row = row.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .child(shell::pulse_dot(("ops-bg-live", i), cx.theme().success))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("{co_label} · {title}")),
+                        )
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(crate::preview::bg_jobs::format_bg_elapsed(ms)),
+                        )
+                        .child(
+                            Button::new(("ops-bg-view", i))
+                                .xsmall()
+                                .ghost()
+                                .label("查看日志")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.focus_bg_run(id, w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("ops-bg-stop", i))
+                                .xsmall()
+                                .outline()
+                                .label("停止")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.stop_background_run(id, cx);
+                                })),
+                        ),
+                );
+            }
+            Some(row)
+        };
+
         shell::panel(cx)
             .flex_1()
             .w_full()
             .child(top_bar)
+            .when_some(bg_strip, |el, s| el.child(s))
             .child(div().flex_1().min_h_0().w_full().child(group))
             .into_any_element()
     }

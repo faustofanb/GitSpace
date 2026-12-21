@@ -9,7 +9,7 @@ use gitspace_domain::{
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, BufRead, BufReader},
+    io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -459,6 +459,7 @@ pub fn upsert_repo_command_policy(
 /// 线程安全的有界实时日志缓冲区，供后台子进程流式写入与界面定时拉取。
 pub struct LiveLogBuffer {
     lines: Mutex<Vec<String>>,
+    partial: Mutex<String>,
     cap: usize,
     clipped: AtomicBool,
     revision: AtomicUsize,
@@ -469,6 +470,7 @@ impl LiveLogBuffer {
     pub fn new(cap: usize) -> Arc<Self> {
         Arc::new(Self {
             lines: Mutex::new(Vec::new()),
+            partial: Mutex::new(String::new()),
             cap: cap.max(16),
             clipped: AtomicBool::new(false),
             revision: AtomicUsize::new(0),
@@ -488,6 +490,16 @@ impl LiveLogBuffer {
         }
     }
 
+    /// 更新当前尚未以换行结束的实时行（如交互提示或即时回显）；内容变化时递增版本号。
+    pub fn set_partial(&self, text: String) {
+        if let Ok(mut cur) = self.partial.lock()
+            && *cur != text
+        {
+            *cur = text;
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
     /// 读取当前更新版本号（无锁）。
     pub fn revision(&self) -> usize {
         self.revision.load(Ordering::Acquire)
@@ -498,22 +510,143 @@ impl LiveLogBuffer {
         let lines = self.lines.lock().map(|g| g.clone()).unwrap_or_default();
         (lines, self.clipped.load(Ordering::Acquire))
     }
+
+    /// 取得当前已完成日志行、未换行实时行及是否发生过截断。
+    pub fn snapshot_with_partial(&self) -> (Vec<String>, String, bool) {
+        let lines = self.lines.lock().map(|g| g.clone()).unwrap_or_default();
+        let partial = self.partial.lock().map(|g| g.clone()).unwrap_or_default();
+        (lines, partial, self.clipped.load(Ordering::Acquire))
+    }
 }
 
-/// 将单行输出按 `\r` 规范切分后写入本地缓冲与可选实时缓冲。
-fn record_stream_line(
-    raw: String,
+/// 线程安全的交互式标准输入句柄，用于在命令运行期间直接向 PTY 写入按键与粘贴文本。
+pub struct LiveStdinHandle {
+    stdin: Mutex<Option<std::process::ChildStdin>>,
+}
+
+impl LiveStdinHandle {
+    /// 创建尚未绑定子进程的输入句柄。
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stdin: Mutex::new(None),
+        })
+    }
+
+    /// 判断底层标准输入管道当前是否可用。
+    pub fn is_open(&self) -> bool {
+        self.stdin.lock().is_ok_and(|g| g.is_some())
+    }
+
+    /// 向运行中的子进程标准输入写入字节并立即刷新。
+    pub fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut guard = self
+            .stdin
+            .lock()
+            .map_err(|_| io::Error::other("终端输入锁不可用"))?;
+        let Some(stdin) = guard.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "当前终端不支持交互输入或已结束",
+            ));
+        };
+        stdin.write_all(bytes)?;
+        stdin.flush()
+    }
+
+    /// 绑定子进程标准输入。
+    fn attach(&self, stdin: std::process::ChildStdin) {
+        if let Ok(mut guard) = self.stdin.lock() {
+            *guard = Some(stdin);
+        }
+    }
+
+    /// 取出并关闭子进程标准输入。
+    fn take(&self) -> Option<std::process::ChildStdin> {
+        self.stdin.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+/// 清除输出中的 ANSI 转义序列（CSI / OSC / 双字符 ESC）以及不可见控制字符，保留 UTF-8 中文与制表符。
+pub fn strip_ansi_and_control(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: ESC [ params intermediate final(@-~)
+                    i += 1;
+                    while i < bytes.len() {
+                        let c = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7e).contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL | ESC \)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                0x40..=0x5f | b'-' => {
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if matches!(b, 0x00 | 0x07 | 0x08 | 0x0b | 0x0c) {
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            if !ch.is_control() || ch == '\t' {
+                out.push(ch);
+            }
+            i += ch.len_utf8();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 将单行原始字节解码、清洗 ANSI 转义并写入本地缓冲与可选实时缓冲。
+fn push_decoded_segment(
+    raw: &[u8],
     buf: &mut Vec<String>,
     cap: usize,
     clipped: &mut bool,
     live: Option<&Arc<LiveLogBuffer>>,
 ) {
-    let cleaned = raw.trim_end_matches('\r');
-    let line = cleaned
-        .rsplit('\r')
-        .find(|s| !s.is_empty())
-        .unwrap_or(cleaned)
-        .to_owned();
+    if raw.is_empty() {
+        return;
+    }
+    let decoded = String::from_utf8_lossy(raw);
+    let cleaned = strip_ansi_and_control(&decoded);
+    let trimmed = cleaned.trim_end_matches('\r');
+    if trimmed.trim().is_empty() {
+        return;
+    }
+    let line = trimmed.to_owned();
     if let Some(sink) = live {
         sink.push(line.clone());
     }
@@ -522,6 +655,146 @@ fn record_stream_line(
         buf.remove(0);
         *clipped = true;
     }
+}
+
+/// 以原始字节块流式读取子进程输出：同时按 `\n` 与 `\r` 切分、容忍非法 UTF-8 字节并实时推送。
+fn drain_stream_to_live(
+    mut stream: impl std::io::Read + Send + 'static,
+    cap: usize,
+    live: Option<Arc<LiveLogBuffer>>,
+) -> (Vec<String>, bool) {
+    let mut buf = Vec::new();
+    let mut clipped = false;
+    let mut pending = Vec::<u8>::new();
+    let mut chunk = [0u8; 4096];
+    let mut prev_cr = false;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &chunk[..n] {
+                    if b == b'\n' {
+                        if prev_cr {
+                            prev_cr = false;
+                            continue;
+                        }
+                        push_decoded_segment(&pending, &mut buf, cap, &mut clipped, live.as_ref());
+                        pending.clear();
+                    } else if b == b'\r' {
+                        prev_cr = true;
+                        push_decoded_segment(&pending, &mut buf, cap, &mut clipped, live.as_ref());
+                        pending.clear();
+                    } else {
+                        prev_cr = false;
+                        pending.push(b);
+                    }
+                }
+                if pending.len() > 256 {
+                    push_decoded_segment(&pending, &mut buf, cap, &mut clipped, live.as_ref());
+                    pending.clear();
+                }
+                if let Some(sink) = live.as_ref() {
+                    if pending.is_empty() {
+                        sink.set_partial(String::new());
+                    } else {
+                        let decoded = String::from_utf8_lossy(&pending);
+                        sink.set_partial(strip_ansi_and_control(&decoded));
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        push_decoded_segment(&pending, &mut buf, cap, &mut clipped, live.as_ref());
+    }
+    if let Some(sink) = live.as_ref() {
+        sink.set_partial(String::new());
+    }
+    (buf, clipped)
+}
+
+/// 构造流式运行子进程：macOS 实时输出场景优先经 `/usr/bin/script` 分配 PTY 以解除 `pnpm`/`vite` 行缓冲，
+/// 其余场景直接建立管道并放入独立进程组，便于取消时连同子孙进程一并回收。
+fn spawn_streaming_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env_map: &BTreeMap<String, String>,
+    use_pty: bool,
+) -> io::Result<(std::process::Child, Option<std::process::ChildStdin>)> {
+    let want_pty = use_pty && cfg!(target_os = "macos") && Path::new("/usr/bin/script").is_file();
+    let mut cmd = if want_pty {
+        let mut pty = Command::new("/usr/bin/script");
+        pty.args(["-q", "/dev/null"]).arg(program).args(args);
+        pty
+    } else {
+        let mut direct = Command::new(program);
+        direct.args(args);
+        direct
+    };
+    cmd.current_dir(cwd)
+        .envs(env_map)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if want_pty {
+        cmd.env("TERM", "dumb")
+            .env("NO_COLOR", "1")
+            .env("FORCE_COLOR", "0")
+            .env("NPM_CONFIG_COLOR", "false")
+            .env_remove("CI")
+            .stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let stdin = if want_pty { child.stdin.take() } else { None };
+    Ok((child, stdin))
+}
+
+/// 在取消或超时时按 `Ctrl-C -> SIGTERM(进程组) -> SIGKILL(进程组)` 优雅回收子孙进程。
+fn terminate_process_group(
+    child: &mut std::process::Child,
+    mut child_stdin: Option<std::process::ChildStdin>,
+) {
+    use std::io::Write;
+    if let Some(mut stdin) = child_stdin.take() {
+        let _ = stdin.write_all(b"\x03");
+        let _ = stdin.flush();
+        drop(stdin);
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    #[cfg(unix)]
+    {
+        let pgid = format!("-{}", child.id());
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", "--", &pgid])
+            .status();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &pgid])
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// 在指定工作目录内受控执行单条非交互命令，继承登录 Shell / `mise` 工具链并支持超时与取消。
@@ -543,6 +816,20 @@ pub fn run_repo_command_streaming(
     timeout: Option<Duration>,
     cancel: Option<&Arc<AtomicBool>>,
     live: Option<&Arc<LiveLogBuffer>>,
+) -> io::Result<RepoCommandOutput> {
+    run_repo_command_with_stdin(cwd, args, toolchain_cfg, timeout, cancel, live, None)
+}
+
+/// 在指定工作目录内受控执行命令，同时支持实时日志流与交互式标准输入。
+#[allow(clippy::too_many_arguments)]
+pub fn run_repo_command_with_stdin(
+    cwd: &Path,
+    args: &[String],
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    timeout: Option<Duration>,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+    live_stdin: Option<&Arc<LiveStdinHandle>>,
 ) -> io::Result<RepoCommandOutput> {
     if !valid_command(args) {
         return Err(io::Error::new(
@@ -570,14 +857,18 @@ pub fn run_repo_command_streaming(
     }
 
     let started = Instant::now();
-    let child = Command::new(&resolved_prog)
-        .args(rest)
-        .current_dir(cwd)
-        .envs(env_map)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    collect_streaming_child(child, cwd, started, timeout, cancel, live)
+    let (child, child_stdin) =
+        spawn_streaming_command(&resolved_prog, rest, cwd, &env_map, live.is_some())?;
+    collect_streaming_child(
+        child,
+        child_stdin,
+        cwd,
+        started,
+        timeout,
+        cancel,
+        live,
+        live_stdin,
+    )
 }
 
 /// 在指定工作目录内通过用户 Shell 流式执行单仓终端命令，继承目录级工具链环境。
@@ -587,6 +878,18 @@ pub fn run_shell_command_streaming(
     toolchain_cfg: &toolchain::CicdToolchainConfig,
     cancel: Option<&Arc<AtomicBool>>,
     live: Option<&Arc<LiveLogBuffer>>,
+) -> io::Result<RepoCommandOutput> {
+    run_shell_command_with_stdin(cwd, script, toolchain_cfg, cancel, live, None)
+}
+
+/// 在指定工作目录内通过用户 Shell 执行终端命令，同时支持实时日志流与交互式标准输入。
+pub fn run_shell_command_with_stdin(
+    cwd: &Path,
+    script: &str,
+    toolchain_cfg: &toolchain::CicdToolchainConfig,
+    cancel: Option<&Arc<AtomicBool>>,
+    live: Option<&Arc<LiveLogBuffer>>,
+    live_stdin: Option<&Arc<LiveStdinHandle>>,
 ) -> io::Result<RepoCommandOutput> {
     if !cwd.is_dir() {
         return Err(io::Error::new(
@@ -611,61 +914,74 @@ pub fn run_shell_command_streaming(
         })
         .unwrap_or_else(|| "/bin/sh".into());
     let started = Instant::now();
-    let child = Command::new(&shell)
-        .args(["-c", trimmed])
-        .current_dir(cwd)
-        .envs(env_map)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    collect_streaming_child(child, cwd, started, None, cancel, live)
+    let shell_args = ["-c".to_owned(), trimmed.to_owned()];
+    let (child, child_stdin) =
+        spawn_streaming_command(&shell, &shell_args, cwd, &env_map, live.is_some())?;
+    collect_streaming_child(
+        child,
+        child_stdin,
+        cwd,
+        started,
+        None,
+        cancel,
+        live,
+        live_stdin,
+    )
 }
 
 /// 共用子进程流式采集、取消与超时回收逻辑。
+#[allow(clippy::too_many_arguments)]
 fn collect_streaming_child(
     mut child: std::process::Child,
+    mut child_stdin: Option<std::process::ChildStdin>,
     cwd: &Path,
     started: Instant,
     timeout: Option<Duration>,
     cancel: Option<&Arc<AtomicBool>>,
     live: Option<&Arc<LiveLogBuffer>>,
+    live_stdin: Option<&Arc<LiveStdinHandle>>,
 ) -> io::Result<RepoCommandOutput> {
+    if let Some(handle) = live_stdin
+        && let Some(stdin) = child_stdin.take()
+    {
+        handle.attach(stdin);
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let live_out = live.cloned();
-    let t_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut clipped = false;
-        if let Some(s) = stdout {
-            for line in BufReader::new(s).lines().map_while(Result::ok) {
-                record_stream_line(line, &mut buf, 800, &mut clipped, live_out.as_ref());
-            }
-        }
-        (buf, clipped)
+    let t_out = std::thread::spawn(move || match stdout {
+        Some(s) => drain_stream_to_live(s, 800, live_out),
+        None => (Vec::new(), false),
     });
     let live_err = live.cloned();
-    let t_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut clipped = false;
-        if let Some(s) = stderr {
-            for line in BufReader::new(s).lines().map_while(Result::ok) {
-                record_stream_line(line, &mut buf, 400, &mut clipped, live_err.as_ref());
-            }
-        }
-        (buf, clipped)
+    let t_err = std::thread::spawn(move || match stderr {
+        Some(s) => drain_stream_to_live(s, 400, live_err),
+        None => (Vec::new(), false),
     });
     let mut cancelled = false;
     let mut timed_out = false;
     let status = loop {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             cancelled = true;
-            let _ = child.kill();
-            break child.wait();
+            let stdin = child_stdin
+                .take()
+                .or_else(|| live_stdin.and_then(|h| h.take()));
+            terminate_process_group(&mut child, stdin);
+            break child.try_wait().and_then(|opt| match opt {
+                Some(st) => Ok(st),
+                None => child.wait(),
+            });
         }
         if timeout.is_some_and(|limit| started.elapsed() >= limit) {
             timed_out = true;
-            let _ = child.kill();
-            break child.wait();
+            let stdin = child_stdin
+                .take()
+                .or_else(|| live_stdin.and_then(|h| h.take()));
+            terminate_process_group(&mut child, stdin);
+            break child.try_wait().and_then(|opt| match opt {
+                Some(st) => Ok(st),
+                None => child.wait(),
+            });
         }
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
@@ -673,6 +989,8 @@ fn collect_streaming_child(
             Err(e) => break Err(e),
         }
     };
+    drop(child_stdin);
+    drop(live_stdin.and_then(|h| h.take()));
     let (mut lines, out_clipped) = t_out.join().unwrap_or_default();
     let (err_lines, err_clipped) = t_err.join().unwrap_or_default();
     let mut truncated = out_clipped || err_clipped;
@@ -804,6 +1122,116 @@ mod tests {
         let (streamed, _) = live.snapshot();
         assert!(streamed.iter().any(|l| l == "alpha"));
         assert!(streamed.iter().any(|l| l == "beta"));
+        Ok(())
+    }
+
+    /// 验证 `strip_ansi_and_control` 移除 CSI/OSC 与控制符，并保留中文 UTF-8 与制表符。
+    #[test]
+    fn strip_ansi_preserves_utf8_and_removes_sequences() {
+        let raw = "\x1b[32m✓\x1b[0m\t服务已就绪\x1b]0;title\x07\x08\x00 http://localhost:5173";
+        assert_eq!(
+            strip_ansi_and_control(raw),
+            "✓\t服务已就绪 http://localhost:5173"
+        );
+    }
+
+    /// 验证原始字节流切分能处理 `\r` 进度行、非法 UTF-8 字节与非零退出码。
+    #[test]
+    fn shell_streaming_handles_cr_invalid_utf8_and_exit_code() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let live = LiveLogBuffer::new(64);
+        let cfg = toolchain::CicdToolchainConfig {
+            inherit_login_shell_env: false,
+            use_mise: false,
+            extra_path_dirs: vec![],
+            env_overrides: BTreeMap::new(),
+        };
+        let out = run_shell_command_streaming(
+            tmp.path(),
+            "printf 'step1\\rstep2\\nraw\\377end\\n'; exit 7",
+            &cfg,
+            None,
+            Some(&live),
+        )?;
+        assert_eq!(out.exit_code, Some(7));
+        let (streamed, _) = live.snapshot();
+        assert!(streamed.iter().any(|l| l.contains("step1")));
+        assert!(streamed.iter().any(|l| l.contains("step2")));
+        assert!(
+            streamed
+                .iter()
+                .any(|l| l.contains("raw") && l.contains("end"))
+        );
+        Ok(())
+    }
+
+    /// 验证取消令牌能够通过 `Ctrl-C` / 进程组信号及时终止运行中的子进程。
+    #[test]
+    fn shell_streaming_cancels_cleanly() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let live = LiveLogBuffer::new(32);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let cfg = toolchain::CicdToolchainConfig {
+            inherit_login_shell_env: false,
+            use_mise: false,
+            extra_path_dirs: vec![],
+            env_overrides: BTreeMap::new(),
+        };
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let out = run_shell_command_streaming(
+            tmp.path(),
+            "echo started-ok; sleep 30",
+            &cfg,
+            Some(&cancel),
+            Some(&live),
+        )?;
+        let _ = timer.join();
+        assert!(out.cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let (streamed, _) = live.snapshot();
+        assert!(streamed.iter().any(|l| l.contains("started-ok")));
+        Ok(())
+    }
+
+    /// 验证 `LiveStdinHandle` 能向运行中的交互式命令写入输入并收到回显结果。
+    #[test]
+    fn shell_streaming_accepts_live_stdin() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let live = LiveLogBuffer::new(32);
+        let stdin = LiveStdinHandle::new();
+        let stdin_writer = stdin.clone();
+        let cfg = toolchain::CicdToolchainConfig {
+            inherit_login_shell_env: false,
+            use_mise: false,
+            extra_path_dirs: vec![],
+            env_overrides: BTreeMap::new(),
+        };
+        let feeder = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if stdin_writer.is_open() {
+                    let _ = stdin_writer.write_bytes(b"hello-pty\r");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let out = run_shell_command_with_stdin(
+            tmp.path(),
+            "IFS= read -r line && printf 'got:%s\\n' \"$line\"",
+            &cfg,
+            None,
+            Some(&live),
+            Some(&stdin),
+        )?;
+        let _ = feeder.join();
+        assert_eq!(out.exit_code, Some(0));
+        let (streamed, _) = live.snapshot();
+        assert!(streamed.iter().any(|l| l.contains("got:hello-pty")));
         Ok(())
     }
 }

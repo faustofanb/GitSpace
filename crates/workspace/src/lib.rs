@@ -21,18 +21,17 @@ pub use cicd::{
     RemoteOpKind, RemoteOpsTemplates, RemoteStagingGuard, RepoLockEntry, SecretScrubber,
     ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage, ToolchainStatus, UploadItem,
     build_effective_toolchain_env, build_effective_toolchain_env_for_dir, check_conf_0600,
-    compare_target_with_deployed,
-    create_bash_script_from_template, deploy_remote_target, detect_toolchains,
-    discover_bash_deploy_scripts, execute_cicd_run, execute_cicd_run_with_context,
-    execute_external_bash_script, execute_remote_op, extract_cicd_config_from_deploy_dir,
-    fix_conf_0600, format_bytes, infer_latest_deployed_version, install_tool_with_mise,
-    load_env_from_conf, normalize_conf_prefix, parse_bash_deploy_script, parse_repos_lock_file,
+    compare_target_with_deployed, create_bash_script_from_template, deploy_remote_target,
+    detect_toolchains, discover_bash_deploy_scripts, execute_cicd_run,
+    execute_cicd_run_with_context, execute_external_bash_script, execute_remote_op,
+    extract_cicd_config_from_deploy_dir, fix_conf_0600, format_bytes,
+    infer_latest_deployed_version, install_tool_with_mise, load_env_from_conf,
+    normalize_conf_prefix, parse_bash_deploy_script, parse_repos_lock_file,
     preflight_remote_server, read_bash_script_content, read_conf_tool_bins, read_external_conf,
     read_log_tail_lines, reconcile_cicd_targets, resolve_env_server_preview,
-    resolve_executable_in_path, resolve_shell_env_var, save_bash_script_content,
-    seed_cicd_targets, shell_quote, suggest_config_from_bash_script, sync_env_to_conf,
-    upload_artifacts_parallel, validate_posix_remote_path, validate_server_ssh_config,
-    wait_for_http_health,
+    resolve_executable_in_path, resolve_shell_env_var, save_bash_script_content, seed_cicd_targets,
+    shell_quote, suggest_config_from_bash_script, sync_env_to_conf, upload_artifacts_parallel,
+    validate_posix_remote_path, validate_server_ssh_config, wait_for_http_health,
 };
 pub use external::{
     ExternalApp, ExternalAppKind, ExternalAppsConfig, ResolvedOpeners, detect_installed_apps,
@@ -63,9 +62,10 @@ pub use registry::{
     DocSettingsDraft, GitLineAnnotation, LocalRegistry, WindowTabs, WorkspaceUiState,
 };
 pub use repo_ops::{
-    LiveLogBuffer, RepoCommand, RepoCommandOutput, assemble_repo_commands,
+    LiveLogBuffer, LiveStdinHandle, RepoCommand, RepoCommandOutput, assemble_repo_commands,
     normalize_repo_command_spec, parse_diagnostic_locations, run_repo_command_blocking,
-    run_repo_command_streaming, run_shell_command_streaming, upsert_repo_command_policy,
+    run_repo_command_streaming, run_repo_command_with_stdin, run_shell_command_streaming,
+    run_shell_command_with_stdin, upsert_repo_command_policy,
 };
 use serde::Deserialize;
 use std::{

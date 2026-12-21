@@ -184,7 +184,12 @@ pub fn skeleton_list(rows: usize, _cx: &App) -> Div {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(Skeleton::new().size(px(16.)).rounded(px(4.)).flex_shrink_0())
+                .child(
+                    Skeleton::new()
+                        .size(px(16.))
+                        .rounded(px(4.))
+                        .flex_shrink_0(),
+                )
                 .child(
                     Skeleton::new()
                         .h(px(13.))
@@ -606,7 +611,9 @@ pub fn field(index: usize, label: &str, value: String, cx: &App) -> Div {
                 .child(
                     text(("value", index), value.clone())
                         .text_xs()
-                        .when(mono, |el| el.font_family(cx.theme().mono_font_family.clone())),
+                        .when(mono, |el| {
+                            el.font_family(cx.theme().mono_font_family.clone())
+                        }),
                 )
                 .child(
                     Clipboard::new(("copy", index))
@@ -642,11 +649,12 @@ pub fn feedback(message: String, error: bool, cx: &App) -> Div {
         })
 }
 
-/// 窗口底部状态栏，整合加载旋转指示、错误复制与右侧键盘提示。
+/// 窗口底部状态栏，整合加载旋转指示、错误复制、后台任务胶囊与右侧键盘提示。
 pub fn status_bar(
     message: String,
     loading: bool,
     error: bool,
+    extra: Option<AnyElement>,
     hints: &[(&'static str, &'static str)],
     cx: &App,
 ) -> Div {
@@ -673,6 +681,7 @@ pub fn status_bar(
                     .tooltip("复制错误信息"),
             )
         })
+        .when_some(extra, |bar, el| bar.child(el))
         .when(!hints.is_empty(), |bar| {
             bar.child(
                 h_flex()
@@ -713,7 +722,9 @@ pub fn dialog_kv_card(rows: &[(&'static str, String)], mono_value: bool, cx: &Ap
                 .py_1p5()
                 .gap_3()
                 .items_start()
-                .when(i > 0, |r| r.border_t_1().border_color(t.border.opacity(0.6)))
+                .when(i > 0, |r| {
+                    r.border_t_1().border_color(t.border.opacity(0.6))
+                })
                 .child(
                     div()
                         .w(px(84.))
@@ -850,12 +861,7 @@ pub fn dialog_fingerprint_toggle(
                     .size(px(12.))
                     .text_color(t.muted_foreground),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child(label),
-                ),
+                .child(div().text_xs().text_color(t.muted_foreground).child(label)),
         );
     if expanded {
         let mut body = v_flex()

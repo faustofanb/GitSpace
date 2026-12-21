@@ -447,7 +447,9 @@ impl WorkspacePreview {
                                         .bg(color.opacity(0.11))
                                         .text_color(color)
                                         .child(shell::icon("git-branch").size(px(11.)))
-                                        .child(div().text_size(px(11.)).truncate().child(tag.clone())),
+                                        .child(
+                                            div().text_size(px(11.)).truncate().child(tag.clone()),
+                                        ),
                                 );
                             }
                             if ref_list.len() > max_badges {
@@ -466,8 +468,13 @@ impl WorkspacePreview {
                                 );
                             }
                         }
-                        line = line
-                            .child(div().min_w_0().flex_1().truncate().child(first_line(&c.subject).to_owned()));
+                        line = line.child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .child(first_line(&c.subject).to_owned()),
+                        );
                         let show_author = v.ui_state.git_show_author && room >= px(455.);
                         let show_date = v.ui_state.git_show_date && room >= px(560.);
                         let show_sha = v.ui_state.git_show_sha;
@@ -650,7 +657,9 @@ impl WorkspacePreview {
                                     .map(|p| p.display().to_string())
                                     .unwrap_or_default()
                             };
-                            let indent = 8. + (*depth).min(16) as f32 * 14. + if tree_mode { 16. } else { 0. };
+                            let indent = 8.
+                                + (*depth).min(16) as f32 * 14.
+                                + if tree_mode { 16. } else { 0. };
                             let selected = p.detail.row == Some(i);
                             let is_staged = f.side == Side::Index;
                             let stageable = primary_working && f.side != Side::Conflict;
@@ -715,9 +724,7 @@ impl WorkspacePreview {
                                             .child(f.code.to_string()),
                                     )
                                     .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
-                                    .on_click(
-                                        cx.listener(move |v, _, w, cx| v.git_patch(i, w, cx)),
-                                    )
+                                    .on_click(cx.listener(move |v, _, w, cx| v.git_patch(i, w, cx)))
                                     .context_menu(move |mut menu, _, _| {
                                         let copy = rel_copy.clone();
                                         let hp = hist_path.clone();
@@ -788,7 +795,9 @@ impl WorkspacePreview {
             .iter()
             .enumerate()
             .filter(|(_, c)| c.side == Side::Index)
-            .filter(|(_, c)| query.is_empty() || c.path.display().to_string().to_lowercase().contains(&query))
+            .filter(|(_, c)| {
+                query.is_empty() || c.path.display().to_string().to_lowercase().contains(&query)
+            })
             .collect();
         let unstaged: Vec<(usize, &Change)> = p
             .detail
@@ -796,16 +805,32 @@ impl WorkspacePreview {
             .iter()
             .enumerate()
             .filter(|(_, c)| c.side != Side::Index)
-            .filter(|(_, c)| query.is_empty() || c.path.display().to_string().to_lowercase().contains(&query))
+            .filter(|(_, c)| {
+                query.is_empty() || c.path.display().to_string().to_lowercase().contains(&query)
+            })
             .collect();
-        let all_staged_count = p.detail.files.iter().filter(|c| c.side == Side::Index).count();
-        let all_unstaged_count = p.detail.files.iter().filter(|c| c.side != Side::Index).count();
+        let all_staged_count = p
+            .detail
+            .files
+            .iter()
+            .filter(|c| c.side == Side::Index)
+            .count();
+        let all_unstaged_count = p
+            .detail
+            .files
+            .iter()
+            .filter(|c| c.side != Side::Index)
+            .count();
         let total = p.detail.files.len();
 
         let header = shell::toolbar(cx)
             .px_2p5()
             .gap_1()
-            .child(shell::icon("files").size(px(14.)).text_color(cx.theme().muted_foreground))
+            .child(
+                shell::icon("files")
+                    .size(px(14.))
+                    .text_color(cx.theme().muted_foreground),
+            )
             .child(shell::title("变更文件"))
             .child(shell::count_badge(total, cx))
             .child(
@@ -853,11 +878,13 @@ impl WorkspacePreview {
                     .map(|d| d.display().to_string())
                     .unwrap_or_default()
             };
-            let indent = 8. + depth.min(16) as f32 * 14. + if tree_mode && query.is_empty() {
-                16.
-            } else {
-                0.
-            };
+            let indent = 8.
+                + depth.min(16) as f32 * 14.
+                + if tree_mode && query.is_empty() {
+                    16.
+                } else {
+                    0.
+                };
             let selected = p.detail.row == Some(i);
             let is_staged = f.side == Side::Index;
             let stageable = f.side != Side::Conflict;
@@ -882,7 +909,12 @@ impl WorkspacePreview {
                 .pr_1p5()
                 .gap_1p5()
                 .text_size(px(12.))
-                .child(shell::icon(icon_name).size(px(14.)).flex_shrink_0().text_color(color))
+                .child(
+                    shell::icon(icon_name)
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(color),
+                )
                 .child(
                     div()
                         .min_w_0()
@@ -912,7 +944,9 @@ impl WorkspacePreview {
                             .xsmall()
                             .ghost()
                             .disabled(busy)
-                            .icon(shell::icon(if is_staged { "minus" } else { "plus" }).size(px(12.)))
+                            .icon(
+                                shell::icon(if is_staged { "minus" } else { "plus" }).size(px(12.)),
+                            )
                             .tooltip(if is_staged {
                                 "取消暂存此文件"
                             } else {
@@ -1006,95 +1040,96 @@ impl WorkspacePreview {
                 })
         };
 
-        let append_section =
-            |mut body: Div,
-             prefix: &'static str,
-             items: &[(usize, &Change)],
-             empty_text: &'static str|
-             -> Div {
-                if items.is_empty() {
-                    return body.child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(empty_text),
-                    );
-                }
-                if tree_mode && query.is_empty() {
-                    let subset: Vec<Change> = items.iter().map(|(_, c)| (*c).clone()).collect();
-                    let mut folded_local = BTreeSet::new();
-                    for k in &p.changes_folded_dirs {
-                        if let Some(rest) = k.strip_prefix(prefix) {
-                            folded_local.insert(rest.to_owned());
-                        }
+        let append_section = |mut body: Div,
+                              prefix: &'static str,
+                              items: &[(usize, &Change)],
+                              empty_text: &'static str|
+         -> Div {
+            if items.is_empty() {
+                return body.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(empty_text),
+                );
+            }
+            if tree_mode && query.is_empty() {
+                let subset: Vec<Change> = items.iter().map(|(_, c)| (*c).clone()).collect();
+                let mut folded_local = BTreeSet::new();
+                for k in &p.changes_folded_dirs {
+                    if let Some(rest) = k.strip_prefix(prefix) {
+                        folded_local.insert(rest.to_owned());
                     }
-                    let entries = build_file_tree(&subset, &folded_local);
-                    for (pos, entry) in entries.into_iter().enumerate() {
-                        match entry {
-                            FileEntry::Dir {
-                                key,
-                                name,
-                                depth,
-                                count,
-                                folded,
-                            } => {
-                                let store_key = format!("{prefix}{key}");
-                                let indent = 8. + depth.min(16) as f32 * 14.;
-                                body = body.child(
-                                    shell::row(
-                                        SharedString::from(format!("cdir-{prefix}{pos}")),
-                                        false,
-                                        false,
-                                        cx,
-                                    )
-                                    .flex_shrink_0()
-                                    .min_w_0()
-                                    .h(px(26.))
-                                    .pl(px(indent))
-                                    .pr_1p5()
-                                    .gap_1()
-                                    .text_size(px(12.))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(
-                                        shell::icon(if folded {
-                                            "chevron-right"
-                                        } else {
-                                            "chevron-down"
-                                        })
-                                        .size(px(12.)),
-                                    )
-                                    .child(
-                                        shell::icon(if folded { "folder" } else { "folder-open" })
-                                            .size(px(14.)),
-                                    )
-                                    .child(div().flex_1().min_w_0().truncate().child(name))
-                                    .child(shell::count_badge(count, cx))
-                                    .on_click(cx.listener(move |v, _, _, cx| {
+                }
+                let entries = build_file_tree(&subset, &folded_local);
+                for (pos, entry) in entries.into_iter().enumerate() {
+                    match entry {
+                        FileEntry::Dir {
+                            key,
+                            name,
+                            depth,
+                            count,
+                            folded,
+                        } => {
+                            let store_key = format!("{prefix}{key}");
+                            let indent = 8. + depth.min(16) as f32 * 14.;
+                            body = body.child(
+                                shell::row(
+                                    SharedString::from(format!("cdir-{prefix}{pos}")),
+                                    false,
+                                    false,
+                                    cx,
+                                )
+                                .flex_shrink_0()
+                                .min_w_0()
+                                .h(px(26.))
+                                .pl(px(indent))
+                                .pr_1p5()
+                                .gap_1()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    shell::icon(if folded {
+                                        "chevron-right"
+                                    } else {
+                                        "chevron-down"
+                                    })
+                                    .size(px(12.)),
+                                )
+                                .child(
+                                    shell::icon(if folded { "folder" } else { "folder-open" })
+                                        .size(px(14.)),
+                                )
+                                .child(div().flex_1().min_w_0().truncate().child(name))
+                                .child(shell::count_badge(count, cx))
+                                .on_click(cx.listener(
+                                    move |v, _, _, cx| {
                                         if let Some(p) = &mut v.git {
                                             if !p.changes_folded_dirs.remove(&store_key) {
                                                 p.changes_folded_dirs.insert(store_key.clone());
                                             }
                                             cx.notify();
                                         }
-                                    })),
-                                );
-                            }
-                            FileEntry::File { index, depth } => {
-                                if let Some(&(orig_idx, change)) = items.get(index) {
-                                    body = body.child(render_file_row(orig_idx, change, depth));
-                                }
+                                    },
+                                )),
+                            );
+                        }
+                        FileEntry::File { index, depth } => {
+                            if let Some(&(orig_idx, change)) = items.get(index) {
+                                body = body.child(render_file_row(orig_idx, change, depth));
                             }
                         }
                     }
-                } else {
-                    for &(orig_idx, change) in items {
-                        body = body.child(render_file_row(orig_idx, change, 0));
-                    }
                 }
-                body
-            };
+            } else {
+                for &(orig_idx, change) in items {
+                    body = body.child(render_file_row(orig_idx, change, 0));
+                }
+            }
+            body
+        };
 
         let mut body = v_flex()
             .w_full()
@@ -1293,9 +1328,7 @@ impl WorkspacePreview {
                 .xsmall()
                 .outline()
                 .disabled(busy || ai_generating || total == 0)
-                .when(!ai_generating, |b| {
-                    b.icon(shell::icon("bot").size(px(12.)))
-                })
+                .when(!ai_generating, |b| b.icon(shell::icon("bot").size(px(12.))))
                 .when(ai_generating, |b| {
                     b.child(gpui_kit::component::spinner::Spinner::new().xsmall())
                 })
@@ -1353,13 +1386,7 @@ impl WorkspacePreview {
                         let combined = msg_submit.read(cx).value().trim().to_owned();
                         let param = (!combined.is_empty()).then_some(combined.as_str());
                         if amend {
-                            v.choose_action(
-                                GitAction::AmendCommit,
-                                head_oid.clone(),
-                                param,
-                                w,
-                                cx,
-                            );
+                            v.choose_action(GitAction::AmendCommit, head_oid.clone(), param, w, cx);
                         } else {
                             v.choose_action(GitAction::CommitIndex, None, param, w, cx);
                         }
@@ -1394,7 +1421,9 @@ impl WorkspacePreview {
             ),
         );
         if self.is_loading(Lane::GitTree) && !p.repo_files_loaded {
-            return container.child(shell::skeleton_list(8, cx)).into_any_element();
+            return container
+                .child(shell::skeleton_list(8, cx))
+                .into_any_element();
         }
         if p.repo_files_filtered.is_empty() {
             return container
@@ -1497,11 +1526,9 @@ impl WorkspacePreview {
                                 } else {
                                     display.clone()
                                 };
-                                let indent = 8. + (*depth).min(16) as f32 * 14. + if p.file_tree_mode {
-                                    16.
-                                } else {
-                                    0.
-                                };
+                                let indent = 8.
+                                    + (*depth).min(16) as f32 * 14.
+                                    + if p.file_tree_mode { 16. } else { 0. };
                                 let owner = cx.weak_entity();
                                 Some(
                                     shell::row(("rfile", *index), selected, false, cx)
@@ -1569,7 +1596,11 @@ impl WorkspacePreview {
                     .child(
                         shell::tool(
                             "toggle-repo-tree",
-                            if p.file_tree_mode { "list" } else { "list-tree" },
+                            if p.file_tree_mode {
+                                "list"
+                            } else {
+                                "list-tree"
+                            },
                             if p.file_tree_mode {
                                 "切换平铺列表"
                             } else {
@@ -1612,7 +1643,11 @@ impl WorkspacePreview {
         let header = shell::toolbar(cx)
             .px_2()
             .gap_1()
-            .child(shell::icon(shell::file_icon(path)).size(px(15.)).text_color(cx.theme().muted_foreground))
+            .child(
+                shell::icon(shell::file_icon(path))
+                    .size(px(15.))
+                    .text_color(cx.theme().muted_foreground),
+            )
             .child(shell::text("rf-title", file_name))
             .when_some(p.repo_file_preview.as_ref(), |bar, prev| {
                 bar.child(shell::badge(
@@ -1745,8 +1780,10 @@ impl WorkspacePreview {
                             };
                             let blame_cell = annotate.then(|| {
                                 let origin = origins.get(i);
-                                let prev_oid =
-                                    i.checked_sub(1).and_then(|k| origins.get(k)).map(|o| &o.oid);
+                                let prev_oid = i
+                                    .checked_sub(1)
+                                    .and_then(|k| origins.get(k))
+                                    .map(|o| &o.oid);
                                 let same_run = origin.is_some_and(|cur| prev_oid == Some(&cur.oid));
                                 diff::blame_gutter_cell(
                                     "rf-origin",
@@ -1890,7 +1927,11 @@ impl WorkspacePreview {
             .child(
                 shell::tool(
                     "toggle-file-tree",
-                    if p.file_tree_mode { "list" } else { "list-tree" },
+                    if p.file_tree_mode {
+                        "list"
+                    } else {
+                        "list-tree"
+                    },
                     if p.file_tree_mode {
                         "切换为平铺文件列表"
                     } else {
@@ -2010,7 +2051,10 @@ impl WorkspacePreview {
         let counts = if staged_n > 0 || unstaged_n > 0 {
             format!("已暂存 {staged_n} · 未暂存 {unstaged_n} · {occupied_n} 处其他检出")
         } else {
-            format!("{} 条变更 · {occupied_n} 处其他检出", p.snapshot.status.changes.len())
+            format!(
+                "{} 条变更 · {occupied_n} 处其他检出",
+                p.snapshot.status.changes.len()
+            )
         };
         let is_commit_op = matches!(
             plan.intent.action,
@@ -2065,8 +2109,8 @@ impl WorkspacePreview {
                     .chars()
                     .next()
                     .is_some_and(|ch| matches!(ch, 'M' | 'A' | 'D' | 'R' | 'C' | '?' | 'U' | 'T'));
-            let is_raw_hash_line = line.starts_with("HEAD ")
-                && (line.contains("索引 ") || line.contains("工作区 "));
+            let is_raw_hash_line =
+                line.starts_with("HEAD ") && (line.contains("索引 ") || line.contains("工作区 "));
             if is_raw_file {
                 continue;
             } else if is_raw_hash_line {
@@ -2183,9 +2227,7 @@ impl WorkspacePreview {
                         }),
                 );
             } else {
-                let copy_target = target_oid
-                    .clone()
-                    .unwrap_or_else(|| parameter.clone());
+                let copy_target = target_oid.clone().unwrap_or_else(|| parameter.clone());
                 summary = summary.child(
                     h_flex()
                         .w_full()
@@ -2228,12 +2270,7 @@ impl WorkspacePreview {
                 );
             }
 
-            let mut data = v_flex()
-                .w_full()
-                .px_1()
-                .py_1()
-                .gap_3()
-                .child(summary);
+            let mut data = v_flex().w_full().px_1().py_1().gap_3().child(summary);
 
             // 2. 阻断警告卡片
             if !plan.reasons.is_empty() {
@@ -2399,11 +2436,11 @@ impl WorkspacePreview {
                             )
                         })
                         .when(!has_dir, |r| r.child(div().flex_1()))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .child(shell::badge(file.code.to_string(), tone, cx)),
-                        );
+                        .child(div().flex_shrink_0().child(shell::badge(
+                            file.code.to_string(),
+                            tone,
+                            cx,
+                        )));
                     list = list.child(row);
                 }
                 data = data.child(
@@ -2723,7 +2760,11 @@ impl WorkspacePreview {
             let banner_title = if fh.loading {
                 format!("文件历史 · {} · 正在读取…", fh.path.display())
             } else {
-                format!("文件历史 · {} · 共 {} 笔提交（--follow）", fh.path.display(), fh.commits.len())
+                format!(
+                    "文件历史 · {} · 共 {} 笔提交（--follow）",
+                    fh.path.display(),
+                    fh.commits.len()
+                )
             };
             center = center.child(
                 h_flex()
@@ -2735,8 +2776,19 @@ impl WorkspacePreview {
                     .bg(cx.theme().primary.opacity(0.07))
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(shell::icon("file-clock").size(px(13.)).text_color(cx.theme().primary))
-                    .child(div().flex_1().min_w_0().truncate().text_xs().child(banner_title))
+                    .child(
+                        shell::icon("file-clock")
+                            .size(px(13.))
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .child(banner_title),
+                    )
                     .child(
                         Button::new("clear-file-history")
                             .xsmall()
@@ -2848,7 +2900,11 @@ impl WorkspacePreview {
                     .bg(cx.theme().primary.opacity(0.07))
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(shell::icon("file-clock").size(px(13.)).text_color(cx.theme().primary))
+                    .child(
+                        shell::icon("file-clock")
+                            .size(px(13.))
+                            .text_color(cx.theme().primary),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2911,42 +2967,34 @@ impl WorkspacePreview {
                             let o2 = owner_cols.clone();
                             let o3 = owner_cols.clone();
                             menu.label("提交列表列")
-                                .item(
-                                    PopupMenuItem::new("作者")
-                                        .checked(col_author)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = o1.update(cx, |v, cx| {
-                                                v.ui_state.git_show_author =
-                                                    !v.ui_state.git_show_author;
-                                                v.persist_ui_state(cx);
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("日期")
-                                        .checked(col_date)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = o2.update(cx, |v, cx| {
-                                                v.ui_state.git_show_date =
-                                                    !v.ui_state.git_show_date;
-                                                v.persist_ui_state(cx);
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("提交号")
-                                        .checked(col_sha)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = o3.update(cx, |v, cx| {
-                                                v.ui_state.git_show_sha =
-                                                    !v.ui_state.git_show_sha;
-                                                v.persist_ui_state(cx);
-                                                cx.notify();
-                                            });
-                                        }),
-                                )
+                                .item(PopupMenuItem::new("作者").checked(col_author).on_click(
+                                    move |_, _, cx| {
+                                        let _ = o1.update(cx, |v, cx| {
+                                            v.ui_state.git_show_author =
+                                                !v.ui_state.git_show_author;
+                                            v.persist_ui_state(cx);
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("日期").checked(col_date).on_click(
+                                    move |_, _, cx| {
+                                        let _ = o2.update(cx, |v, cx| {
+                                            v.ui_state.git_show_date = !v.ui_state.git_show_date;
+                                            v.persist_ui_state(cx);
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("提交号").checked(col_sha).on_click(
+                                    move |_, _, cx| {
+                                        let _ = o3.update(cx, |v, cx| {
+                                            v.ui_state.git_show_sha = !v.ui_state.git_show_sha;
+                                            v.persist_ui_state(cx);
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
                         }),
                 ),
         );
@@ -3023,7 +3071,10 @@ impl WorkspacePreview {
         for (i, co) in p.tabs.iter().enumerate() {
             let active = co == &p.query.checkout;
             if i > 0 {
-                let prev_active = p.tabs.get(i - 1).is_some_and(|prev| prev == &p.query.checkout);
+                let prev_active = p
+                    .tabs
+                    .get(i - 1)
+                    .is_some_and(|prev| prev == &p.query.checkout);
                 if !active && !prev_active {
                     row = row.child(
                         div()
@@ -3086,6 +3137,9 @@ impl WorkspacePreview {
                         .size(px(13.)),
                     )
                     .child(div().max_w(px(206.)).truncate().child(label))
+                    .when(self.running_bg_for_checkout(co).is_some(), |e| {
+                        e.child(shell::pulse_dot(("git-tab-live", i), cx.theme().success))
+                    })
                     .when(co.git_dir != co.repo.common.path, |e| {
                         e.child(
                             div()
@@ -3109,9 +3163,9 @@ impl WorkspacePreview {
                                     v.close_git_tab(&closed_mid, cx);
                                 }),
                             )
-                            .on_click(
-                                cx.listener(move |v, _, w, cx| v.switch_git_tab(query.clone(), w, cx)),
-                            )
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.switch_git_tab(query.clone(), w, cx)
+                            }))
                             .child(
                                 Button::new(("close-tab", i))
                                     .ghost()
@@ -3158,10 +3212,18 @@ impl WorkspacePreview {
         let active_page = p
             .selected_req_id
             .as_deref()
-            .and_then(|id| req_pages.iter().find(|pg| pg.document.key.id == id).cloned())
+            .and_then(|id| {
+                req_pages
+                    .iter()
+                    .find(|pg| pg.document.key.id == id)
+                    .cloned()
+            })
             .or_else(|| {
                 linked.as_ref().and_then(|(id, _, _, _)| {
-                    req_pages.iter().find(|pg| &pg.document.key.id == id).cloned()
+                    req_pages
+                        .iter()
+                        .find(|pg| &pg.document.key.id == id)
+                        .cloned()
                 })
             });
         let active_req_id = active_page
@@ -3180,9 +3242,7 @@ impl WorkspacePreview {
             .is_some_and(|pg| pg.document.project.is_some());
         let active_req_repo = linked.as_ref().and_then(|(_, _, r, _)| r.clone());
 
-        let picker_label = active_req_id
-            .clone()
-            .unwrap_or_else(|| "关联需求".into());
+        let picker_label = active_req_id.clone().unwrap_or_else(|| "关联需求".into());
         let picker_tip = match (&active_req_id, &active_req_title) {
             (Some(id), Some(title)) => format!("当前关联需求：{id} · {title}"),
             _ => "选择要在本仓变更页联动查看或标记完成的需求".into(),
@@ -3243,15 +3303,16 @@ impl WorkspacePreview {
                                 let o_sel = owner_pick.clone();
                                 let id_sel = id.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(format!("[{st}] {id} · {title}"))
-                                        .on_click(move |_, _, cx| {
+                                    PopupMenuItem::new(format!("[{st}] {id} · {title}")).on_click(
+                                        move |_, _, cx| {
                                             let _ = o_sel.update(cx, |v, cx| {
                                                 if let Some(p) = &mut v.git {
                                                     p.selected_req_id = Some(id_sel.clone());
                                                     cx.notify();
                                                 }
                                             });
-                                        }),
+                                        },
+                                    ),
                                 );
                             }
                             let o_ref = owner_pick.clone();
@@ -3359,27 +3420,50 @@ impl WorkspacePreview {
                     })),
             );
         } else {
-            let busy = p.term_running;
             for (idx, cmd) in p.quick_cmds.iter().take(4).enumerate() {
                 let cmd_go = cmd.clone();
-                let tip = format!(
-                    "{} · {}\n{}",
-                    cmd.kind_label(),
-                    cmd.source,
-                    cmd.args.join(" ")
-                );
-                bar = bar.child(
-                    Button::new(("chg-cmd", idx))
-                        .xsmall()
-                        .outline()
-                        .disabled(busy)
-                        .icon(shell::icon("play").size(px(11.)))
-                        .label(cmd.name.clone())
-                        .tooltip(tip)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            v.confirm_git_quick_command(cmd_go.clone(), w, cx);
-                        })),
-                );
+                let cmd_text = cmd.args.join(" ");
+                let running_id = self
+                    .bg_runs
+                    .iter()
+                    .find(|r| r.running && r.cwd == checkout_path && r.display_cmd == cmd_text)
+                    .map(|r| r.id);
+                let tip = if running_id.is_some() {
+                    format!(
+                        "运行中 · 点击查看实时日志\n{} · {}\n{}",
+                        cmd.kind_label(),
+                        cmd.source,
+                        cmd_text
+                    )
+                } else {
+                    format!("{} · {}\n{}", cmd.kind_label(), cmd.source, cmd_text)
+                };
+                let mut btn = Button::new(("chg-cmd", idx))
+                    .xsmall()
+                    .outline()
+                    .label(cmd.name.clone())
+                    .tooltip(tip);
+                if running_id.is_none() {
+                    btn = btn.icon(shell::icon("play").size(px(11.)));
+                }
+                let btn = btn.on_click(cx.listener(move |v, _, w, cx| {
+                    if let Some(id) = running_id {
+                        v.focus_bg_run(id, w, cx);
+                    } else {
+                        v.confirm_git_quick_command(cmd_go.clone(), w, cx);
+                    }
+                }));
+                bar = bar.child(if running_id.is_some() {
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(shell::pulse_dot(("chg-cmd-live", idx), cx.theme().success))
+                        .child(btn)
+                        .into_any_element()
+                } else {
+                    btn.into_any_element()
+                });
             }
             if p.quick_cmds.len() > 4 {
                 let rest: Vec<_> = p.quick_cmds.iter().skip(4).cloned().collect();
@@ -3390,7 +3474,6 @@ impl WorkspacePreview {
                     Button::new("chg-more-cmds")
                         .xsmall()
                         .ghost()
-                        .disabled(busy)
                         .icon(shell::icon("chevron-down").size(px(12.)))
                         .label("更多")
                         .tooltip("查看更多已配置仓库命令或前往运维管理")
@@ -3405,11 +3488,13 @@ impl WorkspacePreview {
                                         cmd.kind_label()
                                     ))
                                     .icon(shell::icon("play"))
-                                    .on_click(move |_, w, cx| {
-                                        let _ = o_cmd.update(cx, |v, cx| {
-                                            v.confirm_git_quick_command(c_cmd.clone(), w, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = o_cmd.update(cx, |v, cx| {
+                                                v.confirm_git_quick_command(c_cmd.clone(), w, cx);
+                                            });
+                                        },
+                                    ),
                                 );
                             }
                             let o_ops = owner_more.clone();
@@ -3511,9 +3596,8 @@ impl WorkspacePreview {
     ) -> AnyElement {
         let docked = self.docked(w);
         let refs = p.layout.show_refs(w, docked);
-        let focus = docked
-            && p.layout.focus_diff
-            && (p.detail.row.is_some() || p.mode == GitMode::Files);
+        let focus =
+            docked && p.layout.focus_diff && (p.detail.row.is_some() || p.mode == GitMode::Files);
         let width = w.viewport_size().width - px(64.);
         let right = (width * 0.435).max(px(360.));
         let left = (width * 0.185).clamp(px(218.), px(304.));
@@ -3528,9 +3612,7 @@ impl WorkspacePreview {
                 .copied()
                 .filter(|v| *v >= px(300.))
                 .unwrap_or(
-                    width
-                        - if refs { left } else { px(0.) }
-                        - if docked { right } else { px(0.) },
+                    width - if refs { left } else { px(0.) } - if docked { right } else { px(0.) },
                 )
         };
         let group = if p.mode == GitMode::Changes {
@@ -3606,10 +3688,436 @@ impl WorkspacePreview {
                         .child(self.git_details(p, cx)),
                 )
         };
+        let main_panel = if p.term_open {
+            let active_run = p
+                .active_bg_run
+                .and_then(|id| self.bg_run_by_id(id))
+                .or_else(|| self.latest_bg_for_checkout(&p.snapshot.checkout));
+            let active_run_id = active_run.map(|r| r.id);
+            let term_running = active_run.is_some_and(|r| r.running);
+            let term_cancelled = active_run.is_some_and(|r| r.cancelled);
+            let term_exit_code = active_run.and_then(|r| r.exit_code);
+            let term_elapsed_ms = active_run.map(|r| r.elapsed_ms);
+            let term_lines: &[String] = active_run.map_or(&[], |r| r.lines.as_slice());
+            let partial_line = active_run.map_or("", |r| r.partial_line.as_str());
+            let term_focused = p.term_focus.is_focused(w);
+            let checkout_short = self.repo_short_name(p.snapshot.checkout.relative_path.as_path());
+            let cwd_display = active_run
+                .map(|r| r.cwd.display().to_string())
+                .or_else(|| {
+                    self.workspace_root_path().map(|r| {
+                        r.join(&p.snapshot.checkout.relative_path)
+                            .display()
+                            .to_string()
+                    })
+                })
+                .unwrap_or_else(|| p.snapshot.checkout.relative_path.display().to_string());
+            let term_status = if term_running {
+                Some(shell::badge("运行中", shell::Tone::Primary, cx))
+            } else if term_cancelled {
+                Some(shell::badge("已中止", shell::Tone::Warning, cx))
+            } else {
+                term_exit_code.map(|code| {
+                    shell::badge(
+                        if code == 0 {
+                            "退出 0".to_owned()
+                        } else {
+                            format!("退出 {code}")
+                        },
+                        if code == 0 {
+                            shell::Tone::Success
+                        } else {
+                            shell::Tone::Danger
+                        },
+                        cx,
+                    )
+                })
+            };
+            let mut log_inner = v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap(px(1.))
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .line_height(px(17.))
+                .text_color(cx.theme().foreground);
+            for (idx, line) in term_lines.iter().enumerate() {
+                if let Some((rel, line_no)) = super::extract_repo_location(line) {
+                    log_inner = log_inner.child(
+                        div()
+                            .id(("git-term-loc", idx))
+                            .cursor_pointer()
+                            .text_color(cx.theme().primary)
+                            .whitespace_normal()
+                            .child(line.clone())
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.open_terminal_location(rel.clone(), line_no, w, cx);
+                            })),
+                    );
+                } else {
+                    let lower = line.to_lowercase();
+                    let el = div().whitespace_normal();
+                    let el = if line.starts_with("$ ") {
+                        el.text_color(cx.theme().primary)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    } else if line.starts_with("# ") {
+                        el.text_color(cx.theme().muted_foreground)
+                    } else if line.contains("[ERROR]")
+                        || line.starts_with("执行失败")
+                        || lower.contains("error:")
+                        || lower.contains("build failure")
+                    {
+                        el.text_color(cx.theme().danger)
+                    } else if line.contains("[WARNING]") || lower.contains("warning:") {
+                        el.text_color(cx.theme().warning)
+                    } else {
+                        el
+                    };
+                    log_inner = log_inner.child(el.child(line.clone()));
+                }
+            }
+            let cursor = if term_focused {
+                div()
+                    .w(px(7.))
+                    .h(px(14.))
+                    .flex_shrink_0()
+                    .rounded(px(1.))
+                    .bg(cx.theme().primary)
+            } else {
+                div()
+                    .w(px(7.))
+                    .h(px(14.))
+                    .flex_shrink_0()
+                    .rounded(px(1.))
+                    .border_1()
+                    .border_color(cx.theme().muted_foreground.opacity(0.6))
+            };
+            let live_row = if term_running {
+                let mut row = h_flex().w_full().items_center().gap_1().flex_wrap();
+                if !partial_line.is_empty() {
+                    row = row.child(div().whitespace_normal().child(partial_line.to_owned()));
+                }
+                row = row.child(cursor);
+                if partial_line.is_empty() {
+                    row = row.child(
+                        div()
+                            .pl_1()
+                            .text_color(cx.theme().muted_foreground.opacity(0.75))
+                            .child(if term_focused {
+                                "可直接键入交互输入，Ctrl+C 中止"
+                            } else {
+                                "点击终端直接输入交互按键，拖动上方分隔线调节高度"
+                            }),
+                    );
+                }
+                row
+            } else {
+                let mut row = h_flex().w_full().items_center().gap_1().flex_wrap().child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(cx.theme().primary)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("{checkout_short} $")),
+                );
+                if !p.term_cmd_buf.is_empty() {
+                    row = row.child(div().whitespace_normal().child(p.term_cmd_buf.clone()));
+                }
+                row = row.child(cursor);
+                if p.term_cmd_buf.is_empty() && !term_focused {
+                    row = row.child(
+                        div()
+                            .pl_1()
+                            .text_color(cx.theme().muted_foreground.opacity(0.75))
+                            .child("点击此处直接输入命令并回车（自动继承本机与 mise 工具链）"),
+                    );
+                }
+                row
+            };
+            log_inner = log_inner.child(live_row);
+
+            let log = div()
+                .id("git-term-log")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&p.term_scroll)
+                .track_focus(&p.term_focus)
+                .cursor_text()
+                .bg(cx.theme().muted.opacity(0.18))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, _, w, cx| {
+                        if let Some(p) = &v.git {
+                            w.focus(&p.term_focus, cx);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    v.handle_git_term_key(ev, w, cx);
+                }))
+                .child(log_inner);
+
+            let hist_items = p.term_history.clone();
+            let owner_hist = cx.weak_entity();
+            let copy_text = term_lines.join("\n");
+            let mut bar = shell::toolbar(cx)
+                .px_2()
+                .gap_1()
+                .child(shell::icon("terminal").size(px(14.)))
+                .child(shell::title(
+                    active_run
+                        .map(|r| format!("单仓终端 · {}", r.title))
+                        .unwrap_or_else(|| "单仓终端".into()),
+                ))
+                .when_some(term_status, |b, badge| b.child(badge))
+                .when(term_running, |b| b.child(Spinner::new().xsmall()))
+                .when_some(term_elapsed_ms, |b, ms| {
+                    b.child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(super::super::bg_jobs::format_bg_elapsed(ms)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(cwd_display),
+                )
+                .when(term_running, |b| {
+                    b.child(
+                        Button::new("tm-stop")
+                            .xsmall()
+                            .outline()
+                            .label("中止")
+                            .on_click(cx.listener(|v, _, _, cx| v.stop_repo_terminal(cx))),
+                    )
+                    .child(
+                        Button::new("tm-new")
+                            .xsmall()
+                            .ghost()
+                            .label("+ 新命令")
+                            .tooltip("保持当前任务后台运行，切换到空闲提示符输入新命令")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                let focus = if let Some(p) = &mut v.git {
+                                    p.active_bg_run = None;
+                                    p.term_cmd_buf.clear();
+                                    p.term_history_idx = None;
+                                    Some(p.term_focus.clone())
+                                } else {
+                                    None
+                                };
+                                if let Some(fh) = focus {
+                                    w.focus(&fh, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                });
+            if !self.bg_runs.is_empty() {
+                let mut sessions: Vec<(u64, bool, String, String, u64)> = self
+                    .bg_runs
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.id,
+                            r.running,
+                            r.checkout_label.clone(),
+                            r.title.clone(),
+                            r.elapsed_ms,
+                        )
+                    })
+                    .collect();
+                sessions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                let owner_sess = cx.weak_entity();
+                bar =
+                    bar.child(
+                        Button::new("tm-sessions")
+                            .xsmall()
+                            .outline()
+                            .icon(shell::icon("chevron-down").size(px(12.)))
+                            .label(format!("后台 {}", sessions.len()))
+                            .tooltip("切换查看其他后台会话或中止运行中任务")
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for (id, running, co_label, title, ms) in &sessions {
+                                    let mark = if active_run_id == Some(*id) {
+                                        "● "
+                                    } else {
+                                        ""
+                                    };
+                                    let st = if *running {
+                                        format!(
+                                            "运行中 {}",
+                                            super::super::bg_jobs::format_bg_elapsed(*ms)
+                                        )
+                                    } else {
+                                        "已结束".into()
+                                    };
+                                    let o_sw = owner_sess.clone();
+                                    let sw_id = *id;
+                                    menu =
+                                        menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "{mark}[{st}] {co_label} · {title}"
+                                            ))
+                                            .icon(shell::icon("terminal"))
+                                            .on_click(move |_, w, cx| {
+                                                let _ = o_sw.update(cx, |v, cx| {
+                                                    v.focus_bg_run(sw_id, w, cx);
+                                                });
+                                            }),
+                                        );
+                                    if *running {
+                                        let o_st = owner_sess.clone();
+                                        let st_id = *id;
+                                        menu = menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "    停止 · {co_label} / {title}"
+                                            ))
+                                            .icon(shell::icon("x"))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = o_st.update(cx, |v, cx| {
+                                                    v.stop_background_run(st_id, cx);
+                                                });
+                                            }),
+                                        );
+                                    }
+                                }
+                                menu
+                            }),
+                    );
+            }
+            bar = bar
+                .child(
+                    Button::new("tm-status")
+                        .xsmall()
+                        .ghost()
+                        .label("status")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.run_repo_terminal(Some("git status -sb"), w, cx)
+                        })),
+                )
+                .child(
+                    Button::new("tm-log")
+                        .xsmall()
+                        .ghost()
+                        .label("log")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.run_repo_terminal(Some("git log -n 5 --oneline"), w, cx)
+                        })),
+                );
+            if !hist_items.is_empty() {
+                bar = bar.child(
+                    Button::new("tm-history")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("clock-arrow-left").size(px(12.)))
+                        .label("历史")
+                        .tooltip("查看并重跑最近执行的命令")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for cmd in &hist_items {
+                                let o = owner_hist.clone();
+                                let c = cmd.clone();
+                                menu = menu.item(PopupMenuItem::new(c.clone()).on_click(
+                                    move |_, w, cx| {
+                                        let _ = o.update(cx, |v, cx| {
+                                            v.run_repo_terminal(Some(&c), w, cx);
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
+                );
+            }
+            bar = bar
+                .child(
+                    Button::new("tm-copy")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("copy").size(px(12.)))
+                        .tooltip("复制终端输出")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        }),
+                )
+                .child(
+                    Button::new("tm-ext")
+                        .xsmall()
+                        .outline()
+                        .label("外部终端")
+                        .on_click(cx.listener(|v, _, _, cx| v.open_external_terminal(cx))),
+                )
+                .child(
+                    Button::new("tm-clear")
+                        .xsmall()
+                        .ghost()
+                        .label("清空")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(id) = active_run_id {
+                                v.clear_bg_run_lines(id, cx);
+                            }
+                        })),
+                )
+                .child(
+                    shell::tool(
+                        "tm-close",
+                        "x",
+                        "收起终端（运行中任务将在后台持续运行，可从底部状态栏随时找回）",
+                    )
+                    .xsmall()
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(p) = &mut v.git {
+                            p.term_open = false;
+                            cx.notify();
+                        }
+                    })),
+                );
+            let term_pane = shell::pane(cx).child(bar).child(log);
+            shell::panel(cx)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    v_resizable("git-term-split")
+                        .with_state(&self.git_term_split)
+                        .child(
+                            resizable_panel()
+                                .size_range(px(160.)..Pixels::MAX)
+                                .child(shell::pane(cx).child(group)),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(px(240.))
+                                .size_range(px(110.)..px(680.))
+                                .child(term_pane),
+                        ),
+                )
+        } else {
+            shell::panel(cx)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(group)
+        };
         v_flex()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
+            .overflow_hidden()
             .child(self.git_tabs(p, cx))
             .child(self.git_toolbar(p, w, cx))
             .when(p.action_open, |e| {
@@ -3621,271 +4129,7 @@ impl WorkspacePreview {
             .when(p.mode == GitMode::Changes, |e| {
                 e.child(self.changes_quick_bar(p, cx))
             })
-            .child(shell::panel(cx).flex_1().w_full().child(group))
-            .when(p.term_open, |e| {
-                let cwd_display = self
-                    .workspace_root_path()
-                    .map(|r| r.join(&p.snapshot.checkout.relative_path).display().to_string())
-                    .unwrap_or_else(|| p.snapshot.checkout.relative_path.display().to_string());
-                let term_status = if p.term_running {
-                    Some(shell::badge("运行中", shell::Tone::Primary, cx))
-                } else if p.term_cancelled {
-                    Some(shell::badge("已中止", shell::Tone::Warning, cx))
-                } else {
-                    p.term_exit_code.map(|code| {
-                        shell::badge(
-                            if code == 0 {
-                                "退出 0".to_owned()
-                            } else {
-                                format!("退出 {code}")
-                            },
-                            if code == 0 {
-                                shell::Tone::Success
-                            } else {
-                                shell::Tone::Danger
-                            },
-                            cx,
-                        )
-                    })
-                };
-                let mut log = v_flex()
-                    .id("git-term-log")
-                    .flex_1()
-                    .min_h_0()
-                    .px_3()
-                    .py_1p5()
-                    .gap(px(1.))
-                    .overflow_y_scroll()
-                    .track_scroll(&p.term_scroll)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
-                    .line_height(px(17.))
-                    .bg(cx.theme().muted.opacity(0.18))
-                    .text_color(cx.theme().foreground);
-                if p.term_lines.is_empty() {
-                    log = log.child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("输入命令后按回车执行，或点击快捷指令（自动继承本机与目录级 mise 工具链）。"),
-                    );
-                } else {
-                    for (idx, line) in p.term_lines.iter().enumerate() {
-                        if let Some((rel, line_no)) = super::extract_repo_location(line) {
-                            log = log.child(
-                                div()
-                                    .id(("git-term-loc", idx))
-                                    .cursor_pointer()
-                                    .text_color(cx.theme().primary)
-                                    .whitespace_normal()
-                                    .child(line.clone())
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.open_terminal_location(rel.clone(), line_no, w, cx);
-                                    })),
-                            );
-                        } else {
-                            let lower = line.to_lowercase();
-                            let el = div().whitespace_normal();
-                            let el = if line.starts_with("$ ") {
-                                el.text_color(cx.theme().primary)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            } else if line.starts_with("# ") {
-                                el.text_color(cx.theme().muted_foreground)
-                            } else if line.contains("[ERROR]")
-                                || line.starts_with("执行失败")
-                                || lower.contains("error:")
-                                || lower.contains("build failure")
-                            {
-                                el.text_color(cx.theme().danger)
-                            } else if line.contains("[WARNING]") || lower.contains("warning:") {
-                                el.text_color(cx.theme().warning)
-                            } else {
-                                el
-                            };
-                            log = log.child(el.child(line.clone()));
-                        }
-                    }
-                }
-                let hist_items = p.term_history.clone();
-                let owner_hist = cx.weak_entity();
-                let copy_text = p.term_lines.join("\n");
-                let term_h = if p.term_expanded {
-                    px(380.)
-                } else {
-                    px(210.)
-                };
-                let mut bar = shell::toolbar(cx)
-                    .px_2()
-                    .gap_1()
-                    .child(shell::icon("terminal").size(px(14.)))
-                    .child(shell::title("单仓终端"))
-                    .when_some(term_status, |b, badge| b.child(badge))
-                    .when(p.term_running, |b| b.child(Spinner::new().xsmall()))
-                    .when_some(p.term_elapsed_ms, |b, ms| {
-                        b.child(
-                            div()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{ms} ms")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(cwd_display),
-                    )
-                    .child(
-                        Button::new("tm-status")
-                            .xsmall()
-                            .ghost()
-                            .label("status")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.run_repo_terminal(Some("git status -sb"), w, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("tm-log")
-                            .xsmall()
-                            .ghost()
-                            .label("log")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.run_repo_terminal(Some("git log -n 5 --oneline"), w, cx)
-                            })),
-                    );
-                if !hist_items.is_empty() {
-                    bar = bar.child(
-                        Button::new("tm-history")
-                            .xsmall()
-                            .ghost()
-                            .icon(shell::icon("clock-arrow-left").size(px(12.)))
-                            .label("历史")
-                            .tooltip("查看并重跑最近执行的命令")
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for cmd in &hist_items {
-                                    let o = owner_hist.clone();
-                                    let c = cmd.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(c.clone()).on_click(move |_, w, cx| {
-                                            let _ = o.update(cx, |v, cx| {
-                                                v.run_repo_terminal(Some(&c), w, cx);
-                                            });
-                                        }),
-                                    );
-                                }
-                                menu
-                            }),
-                    );
-                }
-                bar = bar
-                    .child(
-                        Button::new("tm-copy")
-                            .xsmall()
-                            .ghost()
-                            .icon(shell::icon("copy").size(px(12.)))
-                            .tooltip("复制终端输出")
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                            }),
-                    )
-                    .child(
-                        shell::tool(
-                            "tm-expand",
-                            if p.term_expanded {
-                                "minimize"
-                            } else {
-                                "maximize"
-                            },
-                            if p.term_expanded {
-                                "收起终端高度"
-                            } else {
-                                "展开终端高度"
-                            },
-                        )
-                        .xsmall()
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(p) = &mut v.git {
-                                p.term_expanded = !p.term_expanded;
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        Button::new("tm-ext")
-                            .xsmall()
-                            .outline()
-                            .label("外部终端")
-                            .on_click(cx.listener(|v, _, _, cx| v.open_external_terminal(cx))),
-                    )
-                    .child(
-                        Button::new("tm-clear")
-                            .xsmall()
-                            .ghost()
-                            .label("清空")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                if let Some(p) = &mut v.git {
-                                    p.term_lines.clear();
-                                    p.term_exit_code = None;
-                                    p.term_elapsed_ms = None;
-                                    p.term_cancelled = false;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        shell::tool("tm-close", "x", "关闭终端").xsmall().on_click(
-                            cx.listener(|v, _, _, cx| {
-                                if let Some(p) = &mut v.git {
-                                    p.term_open = false;
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    );
-                e.child(
-                    shell::panel(cx)
-                        .mt_1()
-                        .flex_grow_0()
-                        .h(term_h)
-                        .child(bar)
-                        .child(log)
-                        .child(
-                            h_flex()
-                                .px_2()
-                                .py_1()
-                                .gap_1()
-                                .border_t_1()
-                                .border_color(cx.theme().border)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&p.term_input).small()),
-                                )
-                                .child(if p.term_running {
-                                    Button::new("tm-stop")
-                                        .small()
-                                        .outline()
-                                        .label("中止")
-                                        .on_click(cx.listener(|v, _, _, cx| {
-                                            v.stop_repo_terminal(cx)
-                                        }))
-                                } else {
-                                    Button::new("tm-run")
-                                        .small()
-                                        .primary()
-                                        .label("执行")
-                                        .on_click(cx.listener(|v, _, w, cx| {
-                                            v.run_repo_terminal(None, w, cx)
-                                        }))
-                                }),
-                        ),
-                )
-            })
+            .child(main_panel)
             .into_any_element()
     }
 }
