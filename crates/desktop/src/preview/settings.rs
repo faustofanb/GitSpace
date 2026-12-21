@@ -262,6 +262,7 @@ pub(super) struct SettingsPage {
     docs: DocSettingsDraft,
     external_apps: gitspace_workspace::ExternalAppsConfig,
     ai_agents: gitspace_workspace::AiAgentsConfig,
+    ai_api_kind: gitspace_workspace::AiAgentKind,
     ai_testing: bool,
     preview: Option<PolicyPlan>,
     preview_loading: bool,
@@ -731,6 +732,7 @@ impl WorkspacePreview {
                     .ok()
                     .and_then(|db| db.load_ai_agents().ok())
                     .unwrap_or_default(),
+                ai_api_kind: gitspace_workspace::AiAgentKind::OpenAiCompat,
                 ai_testing: false,
                 preview: None,
                 preview_loading: false,
@@ -5506,17 +5508,32 @@ impl WorkspacePreview {
 
     /// 异步测试当前默认第三方 AI Agent 连通性。
     fn test_ai_agent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = &self.settings else {
+            return;
+        };
+        let Some(agent) = gitspace_workspace::resolve_default_agent(&page.ai_agents) else {
+            if let Some(s) = &mut self.settings {
+                s.notice = Some(("暂无可用 AI Agent，请先添加或选择。".into(), true));
+                cx.notify();
+            }
+            return;
+        };
+        self.test_ai_agent_profile(agent, w, cx);
+    }
+
+    /// 异步测试指定第三方 AI Agent 档案的连通性与耗时。
+    fn test_ai_agent_profile(
+        &mut self,
+        agent: gitspace_workspace::AiAgentProfile,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(page) = &mut self.settings else {
             return;
         };
         if page.ai_testing {
             return;
         }
-        let Some(agent) = gitspace_workspace::resolve_default_agent(&page.ai_agents) else {
-            page.notice = Some(("暂无可用 AI Agent，请先添加或选择。".into(), true));
-            cx.notify();
-            return;
-        };
         let cwd = self
             .session
             .profile
@@ -5563,6 +5580,37 @@ impl WorkspacePreview {
             });
         })
         .detach();
+    }
+
+    /// 只读导入本机 Codex / Claude 配置中的 API Agent 档案并安全落盘（`0600`）。
+    fn import_local_ai_agents(&mut self, cx: &mut Context<Self>) {
+        let imported = gitspace_workspace::import_agents_from_local_cli_configs();
+        if imported.is_empty() {
+            if let Some(s) = &mut self.settings {
+                s.notice = Some((
+                    "未在 ~/.codex/config.toml 或 ~/.claude/settings.json 中发现可导入的 API 配置。"
+                        .into(),
+                    false,
+                ));
+                cx.notify();
+            }
+            return;
+        }
+        let count = imported.len();
+        let names: Vec<String> = imported.iter().map(|a| a.name.clone()).collect();
+        if let Some(s) = &mut self.settings {
+            for entry in imported {
+                if let Some(pos) = s.ai_agents.agents.iter().position(|a| a.id == entry.id) {
+                    s.ai_agents.agents[pos] = entry;
+                } else {
+                    s.ai_agents.agents.push(entry);
+                }
+            }
+        }
+        self.save_ai_agents_cfg(
+            &format!("已导入 {count} 个本机配置（0600，未改动原文件）· {}", names.join(" / ")),
+            cx,
+        );
     }
 
     /// 第三方 AI Agent 设置面板：默认 Agent、本机自动探测与自定义 CLI / OpenAI 兼容 API、提交说明提示词。
@@ -5637,9 +5685,18 @@ impl WorkspacePreview {
         let mut list_card = card(
             "已识别与自定义 Agent",
             Some(
-                "CLI 模式采用结构化传参且不经过 shell；API 模式密钥优先读取环境变量，本机保存强制 0600 权限且绝不回显。",
+                "CLI 模式自动继承交互式登录 Shell 与 mise 工具链环境且不经过 shell；API 支持 OpenAI Chat / Responses 与 Anthropic Messages，本机保存强制 0600 权限且绝不回显。",
             ),
-            None,
+            Some(
+                Button::new("ai-import-local")
+                    .xsmall()
+                    .outline()
+                    .icon(shell::icon("download").size(px(12.)))
+                    .label("导入本机配置")
+                    .tooltip("只读识别 ~/.codex/config.toml 与 ~/.claude/settings.json，绝不修改原文件")
+                    .on_click(cx.listener(|v, _, _, cx| v.import_local_ai_agents(cx)))
+                    .into_any_element(),
+            ),
             cx,
         );
         for (idx, ag) in available.iter().enumerate() {
@@ -5651,7 +5708,9 @@ impl WorkspacePreview {
                         format!("{} {}", ag.command, ag.args.join(" "))
                     }
                 }
-                AiAgentKind::OpenAiCompat => {
+                AiAgentKind::OpenAiCompat
+                | AiAgentKind::OpenAiResponses
+                | AiAgentKind::AnthropicMessages => {
                     let key_info = if !ag.api_key_env.trim().is_empty() {
                         format!("环境变量 {}", ag.api_key_env.trim())
                     } else if !ag.api_key.trim().is_empty() {
@@ -5662,6 +5721,7 @@ impl WorkspacePreview {
                     format!("{} · {} · {key_info}", ag.base_url, ag.model)
                 }
             };
+            let test_profile = ag.clone();
             let mut right = h_flex()
                 .gap_1p5()
                 .items_center()
@@ -5682,7 +5742,17 @@ impl WorkspacePreview {
                         shell::Tone::Neutral
                     },
                     cx,
-                ));
+                ))
+                .child(
+                    Button::new(("ai-test-one", idx))
+                        .xsmall()
+                        .ghost()
+                        .disabled(page.ai_testing)
+                        .label("测试")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.test_ai_agent_profile(test_profile.clone(), w, cx);
+                        })),
+                );
             if ag.custom {
                 let del_id = ag.id.clone();
                 right = right.child(
@@ -5731,7 +5801,38 @@ impl WorkspacePreview {
                 ),
         );
 
-        // 添加 OpenAI 兼容 API
+        // 添加 HTTP API（OpenAI Chat / Responses / Anthropic Messages）
+        let proto_hint = match page.ai_api_kind {
+            AiAgentKind::OpenAiCompat => "OpenAI Chat · 自动拼接 /chat/completions",
+            AiAgentKind::OpenAiResponses => "OpenAI Responses · 自动拼接 /responses",
+            AiAgentKind::AnthropicMessages => "Anthropic Messages · 自动拼接 /v1/messages",
+            AiAgentKind::Cli => "",
+        };
+        let mut proto_pills = h_flex().gap_1p5().items_center();
+        for (pi, kind) in [
+            AiAgentKind::OpenAiCompat,
+            AiAgentKind::OpenAiResponses,
+            AiAgentKind::AnthropicMessages,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = page.ai_api_kind == kind;
+            proto_pills = proto_pills.child(
+                Button::new(("ai-proto", pi))
+                    .xsmall()
+                    .rounded(px(12.))
+                    .label(kind.label())
+                    .when(active, |b| b.primary())
+                    .when(!active, |b| b.outline())
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(s) = &mut v.settings {
+                            s.ai_api_kind = kind;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
         list_card = list_card.child(
             v_flex()
                 .w_full()
@@ -5740,11 +5841,19 @@ impl WorkspacePreview {
                 .gap_2()
                 .bg(cx.theme().muted.opacity(0.14))
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(cx.theme().muted_foreground)
-                        .child("添加 OpenAI 兼容 API（Ollama / DeepSeek / OpenAI / 中转网关）"),
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("添加 API Agent（{proto_hint}）")),
+                        )
+                        .child(proto_pills),
                 )
                 .child(
                     h_flex()
@@ -5832,7 +5941,7 @@ impl WorkspacePreview {
                                         let profile = AiAgentProfile {
                                             id: gitspace_workspace::make_agent_id(&name),
                                             name: name.clone(),
-                                            kind: AiAgentKind::OpenAiCompat,
+                                            kind: s.ai_api_kind,
                                             command: String::new(),
                                             args: Vec::new(),
                                             pass_via_stdin: false,
@@ -5840,6 +5949,7 @@ impl WorkspacePreview {
                                             model,
                                             api_key_env: key_env,
                                             api_key: key_raw,
+                                            extra_env: std::collections::BTreeMap::new(),
                                             timeout_secs: 90,
                                             custom: true,
                                         };

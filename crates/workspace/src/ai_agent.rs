@@ -1,13 +1,21 @@
-//! 第三方 AI Agent 配置、自动探测与安全调用引擎。
+//! 第三方 AI Agent 配置、自动探测、本机配置导入与安全调用引擎。
 //! 同时支持本机 CLI Agent（如 Claude Code、Codex CLI、Gemini CLI、OpenCode、Aider 或自定义可执行程序）
-//! 与 OpenAI 兼容 HTTP API；API Key 优先读环境变量，落盘配置强制 Unix `0600`，绝不写入命令行或日志。
+//! 与 OpenAI Chat Completions / OpenAI Responses / Anthropic Messages HTTP 接口；
+//! CLI 调用自动继承交互式登录 Shell 与 `mise` 工具链环境（含 `PATH`、代理与相关变量），
+//! API Key 优先读环境变量（含交互式登录 Shell 回退），落盘配置强制 Unix `0600`，绝不写入命令行或日志。
 
+use crate::cicd::{
+    CicdToolchainConfig, build_effective_toolchain_env, build_effective_toolchain_env_for_dir,
+    resolve_executable_in_path, resolve_shell_env_var,
+};
 use crate::registry::{LocalRegistry, read_json, require_directory, write_json};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -18,16 +26,22 @@ pub enum AiAgentKind {
     /// 本机 CLI 工具（结构化传参，不经过 shell）。
     #[default]
     Cli,
-    /// OpenAI 兼容 Chat Completions 接口（如 Ollama、LM Studio、DeepSeek、OpenAI、中转网关等）。
+    /// OpenAI 兼容 Chat Completions 接口（`/chat/completions`）。
     OpenAiCompat,
+    /// OpenAI Responses 接口（`/responses`）。
+    OpenAiResponses,
+    /// Anthropic Messages 接口（`/v1/messages`）。
+    AnthropicMessages,
 }
 
 impl AiAgentKind {
-    /// 简短中文标签。
+    /// 简短中文/协议标签。
     pub fn label(self) -> &'static str {
         match self {
             Self::Cli => "CLI",
-            Self::OpenAiCompat => "API",
+            Self::OpenAiCompat => "OpenAI Chat",
+            Self::OpenAiResponses => "OpenAI Responses",
+            Self::AnthropicMessages => "Anthropic",
         }
     }
 }
@@ -45,13 +59,13 @@ pub struct AiAgentProfile {
     /// CLI 程序名或绝对路径（`Cli` 模式）。
     #[serde(default)]
     pub command: String,
-    /// CLI 参数模板（支持 `{prompt}` 占位符）。
+    /// CLI 参数模板（支持 `{prompt}` 与 `{output_file}` 占位符）。
     #[serde(default)]
     pub args: Vec<String>,
     /// 是否通过标准输入传入 Prompt（避免超长 diff 超过命令行长度上限）。
     #[serde(default = "default_true")]
     pub pass_via_stdin: bool,
-    /// OpenAI 兼容接口地址（如 `http://127.0.0.1:11434/v1`）。
+    /// HTTP 接口地址（如 `http://127.0.0.1:11434/v1` 或 `https://api.openai.com/v1`）。
     #[serde(default)]
     pub base_url: String,
     /// 模型名称。
@@ -63,6 +77,9 @@ pub struct AiAgentProfile {
     /// 可选：直接保存的 API Key（文件权限 `0600`，绝不写入日志或命令行参数）。
     #[serde(default)]
     pub api_key: String,
+    /// 单条 Agent 附加环境变量（例如代理地址、自定义 `CODEX_HOME` 等）。
+    #[serde(default)]
+    pub extra_env: BTreeMap<String, String>,
     /// 单次调用超时时间（秒）。
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
@@ -163,32 +180,17 @@ impl LocalRegistry {
     }
 }
 
-/// 在常见路径及 `$PATH` 中只读查找可执行文件。
+/// 复用工具链环境装配（交互式登录 Shell + `mise` + Homebrew + Node 常见目录）只读查找可执行文件。
 fn find_cli_binary(name: &str) -> Option<PathBuf> {
-    let mut dirs = Vec::new();
-    for p in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-        dirs.push(PathBuf::from(p));
-    }
+    let mut cfg = CicdToolchainConfig::default();
     if let Some(home) = dirs::home_dir() {
-        dirs.push(home.join(".local/bin"));
-        dirs.push(home.join(".npm-global/bin"));
-        dirs.push(home.join(".volta/bin"));
-        dirs.push(home.join(".cargo/bin"));
+        cfg.extra_path_dirs
+            .push(home.join(".npm-global/bin").display().to_string());
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&path_var) {
-            if !dirs.contains(&p) {
-                dirs.push(p);
-            }
-        }
-    }
-    for dir in dirs {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let (effective_path, _) = build_effective_toolchain_env(&cfg, &[]);
+    let resolved = resolve_executable_in_path(name, &effective_path);
+    let path = PathBuf::from(&resolved);
+    if path.is_file() { Some(path) } else { None }
 }
 
 /// 只读探测本机已安装的常见第三方 AI Agent CLI。
@@ -198,10 +200,27 @@ pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
             "claude",
             "Claude Code",
             "claude",
-            &["-p", "--output-format", "text"],
+            &["-p", "--output-format", "text", "--no-session-persistence"],
             true,
         ),
-        ("codex", "Codex CLI", "codex", &["exec", "-"], true),
+        (
+            "codex",
+            "Codex CLI",
+            "codex",
+            &[
+                "exec",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--color",
+                "never",
+                "-o",
+                "{output_file}",
+                "-",
+            ],
+            true,
+        ),
         ("gemini", "Gemini CLI", "gemini", &["-p", "{prompt}"], false),
         ("opencode", "OpenCode", "opencode", &["run", "{prompt}"], false),
         (
@@ -226,6 +245,7 @@ pub fn detect_installed_cli_agents() -> Vec<AiAgentProfile> {
                 model: String::new(),
                 api_key_env: String::new(),
                 api_key: String::new(),
+                extra_env: BTreeMap::new(),
                 timeout_secs: default_timeout(),
                 custom: false,
             });
@@ -294,11 +314,30 @@ pub fn infer_cli_agent_from_path(path: &Path) -> AiAgentProfile {
     let lower = name.to_ascii_lowercase();
     let (args, pass_via_stdin) = if lower.contains("claude") {
         (
-            vec!["-p".into(), "--output-format".into(), "text".into()],
+            vec![
+                "-p".into(),
+                "--output-format".into(),
+                "text".into(),
+                "--no-session-persistence".into(),
+            ],
             true,
         )
     } else if lower.contains("codex") {
-        (vec!["exec".into(), "-".into()], true)
+        (
+            vec![
+                "exec".into(),
+                "--ephemeral".into(),
+                "--skip-git-repo-check".into(),
+                "--sandbox".into(),
+                "read-only".into(),
+                "--color".into(),
+                "never".into(),
+                "-o".into(),
+                "{output_file}".into(),
+                "-".into(),
+            ],
+            true,
+        )
     } else if lower.contains("gemini") {
         (vec!["-p".into(), "{prompt}".into()], false)
     } else if lower.contains("opencode") {
@@ -317,9 +356,251 @@ pub fn infer_cli_agent_from_path(path: &Path) -> AiAgentProfile {
         model: String::new(),
         api_key_env: String::new(),
         api_key: String::new(),
+        extra_env: BTreeMap::new(),
         timeout_secs: default_timeout(),
         custom: true,
     }
+}
+
+/// 剥离 TOML 字符串值首尾引号并跳过行尾注释。
+fn parse_toml_string_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in rest.chars() {
+            if escaped {
+                match ch {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => out.push(other),
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Some(out);
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        Some(rest[..end].to_owned())
+    } else {
+        None
+    }
+}
+
+/// 只读解析本机 Codex (`config.toml` + `auth.json`) 与 Claude (`settings.json`) 配置为 API Agent 档案。
+/// 绝不修改原配置文件，也不打印或记录任何凭据内容。
+pub fn import_agents_from_local_cli_configs() -> Vec<AiAgentProfile> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let codex_dir = std::env::var_os("CODEX_HOME")
+        .or_else(|| resolve_shell_env_var("CODEX_HOME").map(Into::into))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .or_else(|| resolve_shell_env_var("CLAUDE_CONFIG_DIR").map(Into::into))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+    import_agents_from_dirs(&codex_dir, &claude_dir)
+}
+
+/// 从指定目录只读导入 Codex 与 Claude 配置（与真实用户目录解耦，便于单元测试）。
+fn import_agents_from_dirs(codex_dir: &Path, claude_dir: &Path) -> Vec<AiAgentProfile> {
+    let mut imported = Vec::new();
+
+    // 1. 解析 Claude Code settings.json
+    let claude_settings = claude_dir.join("settings.json");
+    if let Ok(val) = read_json::<serde_json::Value>(&claude_settings) {
+        let env_obj = val.get("env").and_then(|v| v.as_object());
+        let base_url = env_obj
+            .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let auth_token = env_obj
+            .and_then(|e| e.get("ANTHROPIC_AUTH_TOKEN"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let api_key_raw = env_obj
+            .and_then(|e| e.get("ANTHROPIC_API_KEY"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let model = val
+            .get("model")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                env_obj
+                    .and_then(|e| e.get("ANTHROPIC_MODEL"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("claude-sonnet-4-20250514")
+            .trim()
+            .to_owned();
+
+        let (api_key_env, api_key) = if !auth_token.is_empty() {
+            ("ANTHROPIC_AUTH_TOKEN".to_owned(), auth_token)
+        } else if !api_key_raw.is_empty() {
+            ("ANTHROPIC_API_KEY".to_owned(), api_key_raw)
+        } else {
+            (String::new(), String::new())
+        };
+
+        if !base_url.is_empty() || !api_key.is_empty() {
+            let url = if base_url.is_empty() {
+                "https://api.anthropic.com".to_owned()
+            } else {
+                base_url
+            };
+            imported.push(AiAgentProfile {
+                id: "import-claude-settings".to_owned(),
+                name: "Claude API (本机配置)".to_owned(),
+                kind: AiAgentKind::AnthropicMessages,
+                command: String::new(),
+                args: Vec::new(),
+                pass_via_stdin: false,
+                base_url: url,
+                model: if model.is_empty() {
+                    "claude-sonnet-4-20250514".to_owned()
+                } else {
+                    model
+                },
+                api_key_env,
+                api_key,
+                extra_env: BTreeMap::new(),
+                timeout_secs: default_timeout(),
+                custom: true,
+            });
+        }
+    }
+
+    // 2. 解析 Codex config.toml + auth.json
+    let codex_toml_path = codex_dir.join("config.toml");
+    if let Ok(raw_toml) = std::fs::read_to_string(&codex_toml_path) {
+        let mut section = String::new();
+        let mut top_model = String::new();
+        let mut top_provider = String::new();
+        let mut providers: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+        for line in raw_toml.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                section = trimmed[1..trimmed.len() - 1].trim().to_owned();
+                continue;
+            }
+            let Some((key_raw, val_raw)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = key_raw.trim();
+            let Some(val) = parse_toml_string_value(val_raw) else {
+                continue;
+            };
+            if section.is_empty() {
+                match key {
+                    "model" => top_model = val,
+                    "model_provider" => top_provider = val,
+                    _ => {}
+                }
+            } else if let Some(prov_name) = section.strip_prefix("model_providers.") {
+                let pname = prov_name.trim().trim_matches('"').trim_matches('\'');
+                if !pname.is_empty() {
+                    providers
+                        .entry(pname.to_owned())
+                        .or_default()
+                        .insert(key.to_owned(), val);
+                }
+            }
+        }
+
+        let auth_key = read_json::<serde_json::Value>(&codex_dir.join("auth.json"))
+            .ok()
+            .and_then(|v| {
+                v.get("OPENAI_API_KEY")
+                    .and_then(|k| k.as_str())
+                    .map(|s| s.trim().to_owned())
+            })
+            .unwrap_or_default();
+
+        let prov_map = if !top_provider.is_empty() {
+            providers.get(&top_provider)
+        } else {
+            providers.values().next()
+        };
+        let base_url = prov_map
+            .and_then(|m| m.get("base_url"))
+            .cloned()
+            .unwrap_or_default();
+        let wire_api = prov_map
+            .and_then(|m| m.get("wire_api"))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "responses".to_owned());
+        let env_key = prov_map
+            .and_then(|m| m.get("env_key"))
+            .cloned()
+            .unwrap_or_default();
+        let exp_token = prov_map
+            .and_then(|m| m.get("experimental_bearer_token"))
+            .cloned()
+            .unwrap_or_default();
+
+        let has_auth = !env_key.is_empty() || !exp_token.is_empty() || !auth_key.is_empty();
+        if !base_url.is_empty() || has_auth {
+            let kind = if wire_api == "chat" || wire_api == "chat_completions" {
+                AiAgentKind::OpenAiCompat
+            } else {
+                AiAgentKind::OpenAiResponses
+            };
+            let url = if base_url.is_empty() {
+                "https://api.openai.com/v1".to_owned()
+            } else {
+                base_url
+            };
+            let (api_key_env, api_key) = if !env_key.is_empty() {
+                (env_key, exp_token)
+            } else if !exp_token.is_empty() {
+                (String::new(), exp_token)
+            } else {
+                (String::new(), auth_key)
+            };
+            imported.push(AiAgentProfile {
+                id: "import-codex-config".to_owned(),
+                name: "Codex API (本机配置)".to_owned(),
+                kind,
+                command: String::new(),
+                args: Vec::new(),
+                pass_via_stdin: false,
+                base_url: url,
+                model: if top_model.is_empty() {
+                    "gpt-4o-mini".to_owned()
+                } else {
+                    top_model
+                },
+                api_key_env,
+                api_key,
+                extra_env: BTreeMap::new(),
+                timeout_secs: default_timeout(),
+                custom: true,
+            });
+        }
+    }
+
+    imported
 }
 
 /// 剥离模型偶尔包裹的首尾 Markdown 代码块围栏，得到干净提交文本。
@@ -409,12 +690,12 @@ pub fn build_commit_prompt(repo_root: &Path, branch: &str, custom_prompt: &str) 
     ))
 }
 
-/// 临时 Header 文件守卫（RAII 删除，确保 API Key 不进入命令行参数与日志）。
-struct TempHeaderGuard {
+/// 临时文件守卫（RAII 删除，用于 Header 文件与 CLI `-o` 输出文件）。
+struct TempFileGuard {
     path: PathBuf,
 }
 
-impl Drop for TempHeaderGuard {
+impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -425,11 +706,34 @@ pub fn invoke_ai_agent(agent: &AiAgentProfile, prompt: &str, cwd: &Path) -> io::
     let timeout = Duration::from_secs(agent.timeout_secs.clamp(10, 300));
     match agent.kind {
         AiAgentKind::Cli => invoke_cli(agent, prompt, cwd, timeout),
-        AiAgentKind::OpenAiCompat => invoke_openai_compat(agent, prompt, timeout),
+        AiAgentKind::OpenAiCompat | AiAgentKind::OpenAiResponses | AiAgentKind::AnthropicMessages => {
+            invoke_http_api(agent, prompt, timeout)
+        }
     }
 }
 
+/// 在已配置参数列表中按需注入 `-m <model>`（若用户已显式传 `-m` 或 `--model` 则不覆盖）。
+fn maybe_inject_model_flag(args: &mut Vec<String>, model: &str) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if args
+        .iter()
+        .any(|a| a == "-m" || a == "--model" || a.starts_with("--model="))
+    {
+        return;
+    }
+    let insert_at = args
+        .iter()
+        .position(|a| a == "-")
+        .unwrap_or(args.len());
+    args.insert(insert_at, trimmed.to_owned());
+    args.insert(insert_at, "-m".to_owned());
+}
+
 /// 通过结构化 `Command` 调用本机 CLI Agent（绝不拼接 shell）。
+/// 自动装配交互式登录 Shell 与 `mise` 环境，并发有界读取 `stdout`/`stderr` 防止管道缓冲死锁。
 fn invoke_cli(
     agent: &AiAgentProfile,
     prompt: &str,
@@ -443,23 +747,77 @@ fn invoke_cli(
             format!("Agent「{}」未配置 CLI 程序路径", agent.name),
         ));
     }
+
+    let mut extra_bins = Vec::new();
+    let prog_path = PathBuf::from(prog);
+    if prog_path.exists() {
+        extra_bins.push(prog_path.clone());
+        if let Ok(canon) = std::fs::canonicalize(&prog_path)
+            && canon != prog_path
+        {
+            extra_bins.push(canon);
+        }
+    }
+    let mut toolchain_cfg = CicdToolchainConfig::default();
+    if let Some(home) = dirs::home_dir() {
+        toolchain_cfg
+            .extra_path_dirs
+            .push(home.join(".npm-global/bin").display().to_string());
+    }
+    let (effective_path, env_map) =
+        build_effective_toolchain_env_for_dir(&toolchain_cfg, &extra_bins, cwd.is_dir().then_some(cwd));
+    let resolved_prog = {
+        let candidate = resolve_executable_in_path(prog, &effective_path);
+        if Path::new(&candidate).is_file() {
+            candidate
+        } else {
+            prog.to_owned()
+        }
+    };
+
+    let mut output_guard: Option<TempFileGuard> = None;
     let mut replaced_placeholder = false;
-    let args: Vec<String> = agent
-        .args
-        .iter()
-        .map(|a| {
-            if a.contains("{prompt}") {
-                replaced_placeholder = true;
-                a.replace("{prompt}", prompt)
+    let mut args = Vec::with_capacity(agent.args.len() + 2);
+    for a in &agent.args {
+        let mut s = a.clone();
+        if s.contains("{prompt}") {
+            replaced_placeholder = true;
+            s = s.replace("{prompt}", prompt);
+        }
+        if s.contains("{output_file}") {
+            let guard_path = if let Some(ref g) = output_guard {
+                g.path.clone()
             } else {
-                a.clone()
-            }
-        })
-        .collect();
-    let mut cmd = Command::new(prog);
+                let tmp = tempfile::Builder::new()
+                    .prefix("gitspace-ai-out-")
+                    .tempfile()?;
+                let (file, path) = tmp.keep().map_err(|e| e.error)?;
+                drop(file);
+                output_guard = Some(TempFileGuard { path: path.clone() });
+                path
+            };
+            s = s.replace("{output_file}", &guard_path.display().to_string());
+        }
+        args.push(s);
+    }
+    maybe_inject_model_flag(&mut args, &agent.model);
+
+    let mut cmd = Command::new(&resolved_prog);
     if cwd.is_dir() {
         cmd.current_dir(cwd);
     }
+    for (k, v) in env_map {
+        cmd.env(k, v);
+    }
+    cmd.env("PATH", &effective_path);
+    cmd.env_remove("CLAUDECODE");
+    for (k, v) in &agent.extra_env {
+        let key = k.trim();
+        if !key.is_empty() && !v.is_empty() {
+            cmd.env(key, v);
+        }
+    }
+
     cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -468,52 +826,165 @@ fn invoke_cli(
         } else {
             Stdio::null()
         });
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| io::Error::other(format!("无法启动「{}」· {e}", agent.name)))?;
+
+    let mut child = cmd.spawn().map_err(|e| {
+        io::Error::other(format!(
+            "无法启动「{}」（{resolved_prog}）· {e}",
+            agent.name
+        ))
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(prompt.as_bytes());
         let _ = stdin.flush();
     }
+
+    // 立即并发有界读取 stdout / stderr，避免输出超过系统管道缓冲区时发生死锁。
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stdout_thread = child.stdout.take().map(|so| {
+        let b = Arc::clone(&stdout_buf);
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = so.take(1024 * 1024).read_to_end(&mut raw);
+            if let Ok(mut g) = b.lock() {
+                *g = raw;
+            }
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|se| {
+        let b = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = se.take(256 * 1024).read_to_end(&mut raw);
+            if let Ok(mut g) = b.lock() {
+                *g = raw;
+            }
+        })
+    });
+
     let start = Instant::now();
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait()? {
-            let mut out = String::new();
-            let mut err = String::new();
-            if let Some(mut so) = child.stdout.take() {
-                let _ = so.read_to_string(&mut out);
-            }
-            if let Some(mut se) = child.stderr.take() {
-                let _ = se.read_to_string(&mut err);
-            }
-            if !status.success() {
-                let msg = err.trim();
-                return Err(io::Error::other(if msg.is_empty() {
-                    format!("「{}」返回退出码 {}", agent.name, status.code().unwrap_or(-1))
-                } else {
-                    format!("「{}」执行失败 · {}", agent.name, truncate_utf8(msg, 300))
-                }));
-            }
-            let clean = strip_code_fence(&out);
-            if clean.is_empty() {
-                return Err(io::Error::other(format!("「{}」返回空内容", agent.name)));
-            }
-            return Ok(clean);
+            break status;
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(t) = stdout_thread {
+                let _ = t.join();
+            }
+            if let Some(t) = stderr_thread {
+                let _ = t.join();
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("「{}」响应超时（{}s）", agent.name, timeout.as_secs()),
             ));
         }
         std::thread::sleep(Duration::from_millis(80));
+    };
+    if let Some(t) = stdout_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = stderr_thread {
+        let _ = t.join();
+    }
+
+    let out = stdout_buf
+        .lock()
+        .map(|g| String::from_utf8_lossy(&g).into_owned())
+        .unwrap_or_default();
+    let err = stderr_buf
+        .lock()
+        .map(|g| String::from_utf8_lossy(&g).into_owned())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let msg = if err.trim().is_empty() {
+            out.trim()
+        } else {
+            err.trim()
+        };
+        let code = status.code().unwrap_or(-1);
+        return Err(io::Error::other(if msg.is_empty() {
+            format!("「{}」（{resolved_prog}）返回退出码 {code}", agent.name)
+        } else {
+            format!(
+                "「{}」（{resolved_prog}）执行失败（退出码 {code}）· {}",
+                agent.name,
+                truncate_utf8(msg, 300)
+            )
+        }));
+    }
+
+    let from_file = output_guard
+        .as_ref()
+        .and_then(|g| std::fs::read_to_string(&g.path).ok())
+        .unwrap_or_default();
+    let candidate = if !from_file.trim().is_empty() {
+        from_file
+    } else {
+        out
+    };
+    let clean = strip_code_fence(&candidate);
+    if clean.is_empty() {
+        return Err(io::Error::other(format!("「{}」返回空内容", agent.name)));
+    }
+    Ok(clean)
+}
+
+/// 解析 OpenAI Responses API 响应正文（优先 `output_text`，否则拼接 `output[].content[].text`）。
+fn extract_openai_responses_text(val: &serde_json::Value) -> Option<String> {
+    if let Some(s) = val.get("output_text").and_then(|v| v.as_str())
+        && !s.trim().is_empty()
+    {
+        return Some(s.to_owned());
+    }
+    let items = val.get("output").and_then(|v| v.as_array())?;
+    let mut parts = Vec::new();
+    for item in items {
+        if let Some(content) = item.get("content").and_then(|v| v.as_array()) {
+            for block in content {
+                if let Some(t) = block.get("text").and_then(|v| v.as_str())
+                    && !t.trim().is_empty()
+                {
+                    parts.push(t);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
     }
 }
 
-/// 通过系统 `curl` 调用 OpenAI 兼容 `chat/completions` 接口（密钥走 `0600` 临时 Header 文件，绝不进命令行）。
-fn invoke_openai_compat(
+/// 解析 Anthropic Messages API 响应正文（拼接 `content[].text`）。
+fn extract_anthropic_messages_text(val: &serde_json::Value) -> Option<String> {
+    let blocks = val.get("content").and_then(|v| v.as_array())?;
+    let mut parts = Vec::new();
+    for block in blocks {
+        let is_text = block
+            .get("type")
+            .and_then(|v| v.as_str())
+            .is_none_or(|t| t == "text");
+        if is_text
+            && let Some(t) = block.get("text").and_then(|v| v.as_str())
+            && !t.trim().is_empty()
+        {
+            parts.push(t);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+/// 通过系统 `curl` 调用 HTTP API（支持 OpenAI Chat / Responses 与 Anthropic Messages；密钥走 `0600` 临时 Header 文件）。
+fn invoke_http_api(
     agent: &AiAgentProfile,
     prompt: &str,
     timeout: Duration,
@@ -529,29 +1000,77 @@ fn invoke_openai_compat(
     if model.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "请填写模型名称"));
     }
-    let url = if base.ends_with("/chat/completions") {
-        base.to_owned()
-    } else {
-        format!("{base}/chat/completions")
-    };
+
     let key = if !agent.api_key_env.trim().is_empty() {
-        std::env::var(agent.api_key_env.trim()).unwrap_or_else(|_| agent.api_key.clone())
+        resolve_shell_env_var(agent.api_key_env.trim()).unwrap_or_else(|| agent.api_key.clone())
     } else {
         agent.api_key.clone()
     };
 
-    let payload = serde_json::json!({
-        "model": model,
-        "messages": [
-            { "role": "user", "content": prompt }
-        ],
-        "temperature": 0.2,
-    });
+    let (url, payload, is_anthropic) = match agent.kind {
+        AiAgentKind::OpenAiCompat => {
+            let u = if base.ends_with("/chat/completions") {
+                base.to_owned()
+            } else {
+                format!("{base}/chat/completions")
+            };
+            let p = serde_json::json!({
+                "model": model,
+                "messages": [{ "role": "user", "content": prompt }],
+                "temperature": 0.2,
+            });
+            (u, p, false)
+        }
+        AiAgentKind::OpenAiResponses => {
+            let u = if base.ends_with("/responses") {
+                base.to_owned()
+            } else {
+                format!("{base}/responses")
+            };
+            let p = serde_json::json!({
+                "model": model,
+                "input": prompt,
+            });
+            (u, p, false)
+        }
+        AiAgentKind::AnthropicMessages => {
+            let u = if base.ends_with("/messages") {
+                base.to_owned()
+            } else if base.ends_with("/v1") {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            };
+            let p = serde_json::json!({
+                "model": model,
+                "max_tokens": 1024,
+                "messages": [{ "role": "user", "content": prompt }],
+            });
+            (u, p, true)
+        }
+        AiAgentKind::Cli => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CLI 模式不应走 HTTP 调用路径",
+            ));
+        }
+    };
+
     let body = serde_json::to_vec(&payload)
         .map_err(|e| io::Error::other(format!("请求序列化失败 · {e}")))?;
 
+    let (_, env_map) = build_effective_toolchain_env(&CicdToolchainConfig::default(), &[]);
     let mut header_guard = None;
     let mut cmd = Command::new("curl");
+    for (k, v) in env_map {
+        cmd.env(k, v);
+    }
+    for (k, v) in &agent.extra_env {
+        let ek = k.trim();
+        if !ek.is_empty() && !v.is_empty() {
+            cmd.env(ek, v);
+        }
+    }
     cmd.args([
         "-sS",
         "--fail-with-body",
@@ -560,6 +1079,9 @@ fn invoke_openai_compat(
         "-H",
         "Content-Type: application/json",
     ]);
+    if is_anthropic {
+        cmd.args(["-H", "anthropic-version: 2023-06-01"]);
+    }
     if !key.trim().is_empty() {
         let mut tmp = tempfile::Builder::new()
             .prefix("gitspace-hdr-")
@@ -569,12 +1091,16 @@ fn invoke_openai_compat(
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
         }
-        writeln!(tmp, "Authorization: Bearer {}", key.trim())?;
+        if is_anthropic && agent.api_key_env.trim() != "ANTHROPIC_AUTH_TOKEN" {
+            writeln!(tmp, "x-api-key: {}", key.trim())?;
+        } else {
+            writeln!(tmp, "Authorization: Bearer {}", key.trim())?;
+        }
         tmp.flush()?;
         let (file, path) = tmp.keep().map_err(|e| e.error)?;
         drop(file);
         cmd.arg("-H").arg(format!("@{}", path.display()));
-        header_guard = Some(TempHeaderGuard { path });
+        header_guard = Some(TempFileGuard { path });
     }
     cmd.args(["--data-binary", "@-", &url])
         .stdin(Stdio::piped())
@@ -606,16 +1132,188 @@ fn invoke_openai_compat(
     }
     let val: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| io::Error::other(format!("响应解析失败 · {e}")))?;
-    let content = val
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|s| s.as_str())
-        .ok_or_else(|| io::Error::other("接口响应缺少 choices[0].message.content"))?;
-    let clean = strip_code_fence(content);
+    let content = match agent.kind {
+        AiAgentKind::OpenAiCompat => val
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(|s| s.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("接口响应缺少 choices[0].message.content"))?,
+        AiAgentKind::OpenAiResponses => extract_openai_responses_text(&val)
+            .ok_or_else(|| io::Error::other("接口响应缺少 output_text 或 output[].content[].text"))?,
+        AiAgentKind::AnthropicMessages => extract_anthropic_messages_text(&val)
+            .ok_or_else(|| io::Error::other("接口响应缺少 content[].text"))?,
+        AiAgentKind::Cli => String::new(),
+    };
+    let clean = strip_code_fence(&content);
     if clean.is_empty() {
         return Err(io::Error::other("模型返回空内容"));
     }
     Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn write_exec_script(dir: &Path, name: &str, body: &str) -> io::Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        Ok(path)
+    }
+
+    #[test]
+    fn extracts_openai_responses_and_anthropic_texts() {
+        let resp_direct = serde_json::json!({ "output_text": "feat: add parser" });
+        assert_eq!(
+            extract_openai_responses_text(&resp_direct).as_deref(),
+            Some("feat: add parser")
+        );
+        let resp_nested = serde_json::json!({
+            "output": [{
+                "content": [
+                    { "type": "output_text", "text": "fix: repair env" },
+                    { "type": "output_text", "text": "- keep PATH" }
+                ]
+            }]
+        });
+        assert_eq!(
+            extract_openai_responses_text(&resp_nested).as_deref(),
+            Some("fix: repair env\n- keep PATH")
+        );
+
+        let anth = serde_json::json!({
+            "content": [
+                { "type": "thinking", "text": "internal" },
+                { "type": "text", "text": "docs: update guide" }
+            ]
+        });
+        assert_eq!(
+            extract_anthropic_messages_text(&anth).as_deref(),
+            Some("docs: update guide")
+        );
+    }
+
+    #[test]
+    fn imports_local_codex_and_claude_configs_without_modifying_sources() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let codex_dir = tmp.path().join("codex");
+        let claude_dir = tmp.path().join("claude");
+        std::fs::create_dir_all(&codex_dir)?;
+        std::fs::create_dir_all(&claude_dir)?;
+
+        let codex_toml = r#"
+model = "o4-mini"
+model_provider = "relay"
+
+[model_providers.relay]
+base_url = "https://relay.example.invalid/v1"
+wire_api = "responses"
+env_key = "RELAY_API_KEY"
+"#;
+        let claude_json = r#"{
+  "model": "claude-sonnet-4-20250514",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://anth.example.invalid",
+    "ANTHROPIC_AUTH_TOKEN": "tok-placeholder"
+  }
+}"#;
+        std::fs::write(codex_dir.join("config.toml"), codex_toml)?;
+        std::fs::write(claude_dir.join("settings.json"), claude_json)?;
+
+        let imported = import_agents_from_dirs(&codex_dir, &claude_dir);
+        assert_eq!(imported.len(), 2);
+
+        let claude = imported
+            .iter()
+            .find(|a| a.id == "import-claude-settings")
+            .ok_or_else(|| io::Error::other("missing claude import"))?;
+        assert_eq!(claude.kind, AiAgentKind::AnthropicMessages);
+        assert_eq!(claude.base_url, "https://anth.example.invalid");
+        assert_eq!(claude.api_key_env, "ANTHROPIC_AUTH_TOKEN");
+        assert_eq!(claude.model, "claude-sonnet-4-20250514");
+
+        let codex = imported
+            .iter()
+            .find(|a| a.id == "import-codex-config")
+            .ok_or_else(|| io::Error::other("missing codex import"))?;
+        assert_eq!(codex.kind, AiAgentKind::OpenAiResponses);
+        assert_eq!(codex.base_url, "https://relay.example.invalid/v1");
+        assert_eq!(codex.api_key_env, "RELAY_API_KEY");
+        assert_eq!(codex.model, "o4-mini");
+
+        // 确认原文件未被改动
+        assert_eq!(
+            std::fs::read_to_string(codex_dir.join("config.toml"))?,
+            codex_toml
+        );
+        assert_eq!(
+            std::fs::read_to_string(claude_dir.join("settings.json"))?,
+            claude_json
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invoke_cli_handles_output_file_env_isolation_and_large_output() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let script = write_exec_script(
+            tmp.path(),
+            "fake-agent.sh",
+            "#!/bin/sh\n\
+             out=\"$1\"\n\
+             echo \"claudecode=${CLAUDECODE:-unset}\" > \"$out\"\n\
+             echo \"custom=${MY_TEST_FLAG:-unset}\" >> \"$out\"\n\
+             # 输出超过 128 KiB 验证不会阻塞管道死锁\n\
+             i=0\n\
+             while [ $i -lt 3000 ]; do\n\
+               printf '01234567890123456789012345678901234567890123456789\\n'\n\
+               i=$((i + 1))\n\
+             done\n",
+        )?;
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("MY_TEST_FLAG".to_owned(), "enabled".to_owned());
+        let profile = AiAgentProfile {
+            id: "test-fake".to_owned(),
+            name: "Fake Agent".to_owned(),
+            kind: AiAgentKind::Cli,
+            command: script.display().to_string(),
+            args: vec!["{output_file}".to_owned()],
+            pass_via_stdin: true,
+            base_url: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+            api_key: String::new(),
+            extra_env,
+            timeout_secs: 15,
+            custom: true,
+        };
+        let out = invoke_ai_agent(&profile, "hello", tmp.path())?;
+        assert!(out.contains("claudecode=unset"));
+        assert!(out.contains("custom=enabled"));
+
+        let fail_script = write_exec_script(
+            tmp.path(),
+            "fail-agent.sh",
+            "#!/bin/sh\necho 'boom diagnostic' >&2\nexit 7\n",
+        )?;
+        let fail_profile = AiAgentProfile {
+            command: fail_script.display().to_string(),
+            args: Vec::new(),
+            ..profile
+        };
+        let err = invoke_ai_agent(&fail_profile, "hello", tmp.path())
+            .err()
+            .ok_or_else(|| io::Error::other("expected failure"))?;
+        let msg = err.to_string();
+        assert!(msg.contains("退出码 7"));
+        assert!(msg.contains("boom diagnostic"));
+        Ok(())
+    }
 }
