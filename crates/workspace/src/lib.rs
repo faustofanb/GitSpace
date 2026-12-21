@@ -6,6 +6,7 @@ pub mod external;
 mod history;
 pub mod presets;
 mod registry;
+pub mod repo_ops;
 pub use ai_agent::{
     AiAgentKind, AiAgentProfile, AiAgentsConfig, build_commit_prompt, default_commit_prompt,
     detect_installed_cli_agents, infer_cli_agent_from_path, invoke_ai_agent, make_agent_id,
@@ -57,6 +58,10 @@ pub use registry::mcp;
 pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
 pub use registry::{DocSettingsDraft, LocalRegistry, WindowTabs, WorkspaceUiState};
+pub use repo_ops::{
+    RepoCommand, RepoCommandOutput, assemble_repo_commands, normalize_repo_command_spec,
+    parse_diagnostic_locations, run_repo_command_blocking, upsert_repo_command_policy,
+};
 use serde::Deserialize;
 use std::{
     fs, io,

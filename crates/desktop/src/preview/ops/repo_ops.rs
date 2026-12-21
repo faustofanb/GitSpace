@@ -4,76 +4,28 @@
 use super::*;
 use crate::preview::settings::SettingsSection;
 use gitspace_application::Registry;
-use gitspace_domain::{
-    discovery::Override,
-    jobs::command as valid_command,
-    policy::Policy,
+use gitspace_domain::{discovery::Override, jobs::command as valid_command};
+pub(in crate::preview) use gitspace_workspace::{RepoCommand, assemble_repo_commands};
+use gitspace_workspace::{
+    parse_diagnostic_locations, run_repo_command_blocking, upsert_repo_command_policy,
 };
 use gpui_kit::component::{
     input::{Input, InputState},
     resizable::{ResizableState, h_resizable, resizable_panel},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader},
-    process::{Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
-/// 单条可配置或自动装配的仓库命令。
-#[derive(Clone, Debug)]
-pub(in crate::preview) struct RepoCommand {
-    /// 策略键（如 `job.compile`、`job.test`、`service.dev`、`terminal.shell`）。
-    pub(in crate::preview) key: String,
-    /// 显示名（键的短名）。
-    pub(in crate::preview) name: String,
-    /// 类别标签（构建 / 检查 / 测试 / 打包 / 服务 / 终端）。
-    pub(in crate::preview) kind_key: String,
-    /// 实际可执行程序与参数列表。
-    pub(in crate::preview) args: Vec<String>,
-    /// 来源说明（如 `自动装配 · pom.xml`、`工作区配置`、`单仓覆写`）。
-    pub(in crate::preview) source: String,
-    /// 是否已在当前作用域被显式禁用。
-    pub(in crate::preview) disabled: bool,
-    /// 是否存在单仓级覆写。
-    pub(in crate::preview) repo_override: bool,
-    /// 是否存在工作区级覆写。
-    pub(in crate::preview) ws_override: bool,
-}
-
-impl RepoCommand {
-    /// 中文类别标签。
-    pub(in crate::preview) fn kind_label(&self) -> &'static str {
-        match self.kind_key.as_str() {
-            "compile" => "构建",
-            "check" => "检查",
-            "test" => "测试",
-            "package" => "打包",
-            "service" => "服务",
-            "terminal" => "终端",
-            _ => "命令",
-        }
-    }
-
-    /// 类别徽章色调。
-    #[allow(dead_code)]
-    pub(in crate::preview) fn kind_tone(&self) -> shell::Tone {
-        match self.kind_key.as_str() {
-            "compile" | "package" => shell::Tone::Primary,
-            "check" => shell::Tone::Neutral,
-            "test" => shell::Tone::Success,
-            "service" | "terminal" => shell::Tone::Warning,
-            _ => shell::Tone::Neutral,
-        }
-    }
-
-    /// 人工验收保护时仅允许 `compile`。
-    fn allowed_under_manual(&self) -> bool {
-        self.kind_key == "compile"
+/// 仓库命令类别徽章色调。
+fn repo_cmd_kind_tone(cmd: &RepoCommand) -> shell::Tone {
+    match cmd.kind_key.as_str() {
+        "compile" | "package" => shell::Tone::Primary,
+        "check" => shell::Tone::Neutral,
+        "test" => shell::Tone::Success,
+        "service" | "terminal" => shell::Tone::Warning,
+        _ => shell::Tone::Neutral,
     }
 }
 
@@ -150,9 +102,7 @@ impl RepoOpsState {
             let active_co = preferred_checkout
                 .and_then(|want| {
                     checkouts.iter().position(|(_, p)| {
-                        p == want
-                            || canon_want.is_some()
-                                && p.canonicalize().ok() == canon_want
+                        p == want || canon_want.is_some() && p.canonicalize().ok() == canon_want
                     })
                 })
                 .unwrap_or(0);
@@ -182,269 +132,6 @@ impl RepoOpsState {
         let key = self.selected_key.as_deref()?;
         repo.commands.iter().find(|c| c.key == key)
     }
-}
-
-/// 从 `package.json` 极简安全提取 `scripts` 中的脚本名（无额外 serde_json 依赖）。
-fn parse_package_scripts(raw: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let Some(idx) = raw.find("\"scripts\"") else {
-        return out;
-    };
-    let tail = &raw[idx + "\"scripts\"".len()..];
-    let Some(open) = tail.find('{') else {
-        return out;
-    };
-    let inner = &tail[open + 1..];
-    let mut depth = 1usize;
-    let mut in_str = false;
-    let mut esc = false;
-    let mut cur_key = String::new();
-    let mut reading_key = false;
-    let mut at_key_pos = true;
-    for ch in inner.chars() {
-        if in_str {
-            if esc {
-                esc = false;
-                if reading_key {
-                    cur_key.push(ch);
-                }
-                continue;
-            }
-            match ch {
-                '\\' => esc = true,
-                '"' => {
-                    in_str = false;
-                    if reading_key && depth == 1 {
-                        let name = cur_key.trim();
-                        if !name.is_empty() && name.len() <= 48 {
-                            out.insert(name.to_owned());
-                        }
-                        reading_key = false;
-                        cur_key.clear();
-                    }
-                }
-                _ => {
-                    if reading_key {
-                        cur_key.push(ch);
-                    }
-                }
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_str = true;
-                if depth == 1 && at_key_pos {
-                    reading_key = true;
-                    cur_key.clear();
-                }
-            }
-            '{' => {
-                depth += 1;
-                at_key_pos = false;
-            }
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            ':' if depth == 1 => at_key_pos = false,
-            ',' if depth == 1 => at_key_pos = true,
-            _ => {}
-        }
-    }
-    out
-}
-
-/// 读取仓库根清单并叠加 `policy.json` 的工作区/单仓覆写，自动装配默认命令。
-pub(in crate::preview) fn assemble_repo_commands(
-    root: &Path,
-    rel: &str,
-    policy: &Policy,
-) -> (Vec<RepoCommand>, Vec<String>) {
-    let mut map: BTreeMap<String, RepoCommand> = BTreeMap::new();
-    let mut detected = Vec::new();
-    let mut insert_auto = |key: &str, kind_key: &str, args: &[&str], origin: &str| {
-        let name = key
-            .split_once('.')
-            .map_or(key, |(_, tail)| tail)
-            .to_owned();
-        map.insert(
-            key.to_owned(),
-            RepoCommand {
-                key: key.to_owned(),
-                name,
-                kind_key: kind_key.to_owned(),
-                args: args.iter().map(|s| (*s).to_owned()).collect(),
-                source: format!("自动装配 · {origin}"),
-                disabled: false,
-                repo_override: false,
-                ws_override: false,
-            },
-        );
-    };
-
-    if root.join("pom.xml").is_file() {
-        detected.push("pom.xml".into());
-        insert_auto("job.compile", "compile", &["mvn", "-DskipTests", "compile"], "pom.xml");
-        insert_auto("job.test", "test", &["mvn", "test"], "pom.xml");
-        insert_auto("job.package", "package", &["mvn", "-DskipTests", "package"], "pom.xml");
-    }
-    let pkg_path = root.join("package.json");
-    if pkg_path.is_file() {
-        detected.push("package.json".into());
-        let pm = if root.join("pnpm-lock.yaml").is_file() {
-            "pnpm"
-        } else if root.join("yarn.lock").is_file() {
-            "yarn"
-        } else if root.join("bun.lock").is_file() || root.join("bun.lockb").is_file() {
-            "bun"
-        } else {
-            "npm"
-        };
-        let scripts = std::fs::read_to_string(&pkg_path)
-            .map(|s| parse_package_scripts(&s))
-            .unwrap_or_default();
-        for s in ["dev", "serve", "start"] {
-            if scripts.contains(s) {
-                insert_auto("service.dev", "service", &[pm, "run", s], "package.json");
-                break;
-            }
-        }
-        if scripts.contains("build") {
-            insert_auto("job.build", "compile", &[pm, "run", "build"], "package.json");
-        }
-        for s in ["lint", "typecheck", "check"] {
-            if scripts.contains(s) {
-                insert_auto("job.lint", "check", &[pm, "run", s], "package.json");
-                break;
-            }
-        }
-        if scripts.contains("test") {
-            insert_auto("job.test", "test", &[pm, "run", "test"], "package.json");
-        }
-    }
-    if root.join("Cargo.toml").is_file() {
-        detected.push("Cargo.toml".into());
-        insert_auto("job.check", "check", &["cargo", "check"], "Cargo.toml");
-        insert_auto("job.test", "test", &["cargo", "test"], "Cargo.toml");
-    }
-    if root.join("go.mod").is_file() {
-        detected.push("go.mod".into());
-        insert_auto("job.build", "compile", &["go", "build", "./..."], "go.mod");
-        insert_auto("job.test", "test", &["go", "test", "./..."], "go.mod");
-    }
-    if root.join("build.gradle").is_file() || root.join("build.gradle.kts").is_file() {
-        detected.push("gradle".into());
-        insert_auto("job.compile", "compile", &["gradle", "compileJava"], "gradle");
-        insert_auto("job.test", "test", &["gradle", "test"], "gradle");
-    }
-
-    let apply_layer = |map: &mut BTreeMap<String, RepoCommand>,
-                       layer: &gitspace_domain::discovery::Layer,
-                       is_repo: bool| {
-        for (k, v) in layer {
-            if !(k.starts_with("job.") || k.starts_with("service.") || k.starts_with("terminal.")) {
-                continue;
-            }
-            let src_label = if is_repo { "单仓覆写" } else { "工作区配置" };
-            let name = k.split_once('.').map_or(k.as_str(), |(_, t)| t).to_owned();
-            match v {
-                Override::Disable => {
-                    let entry = map.entry(k.clone()).or_insert_with(|| RepoCommand {
-                        key: k.clone(),
-                        name,
-                        kind_key: if k.starts_with("service.") {
-                            "service".into()
-                        } else if k.starts_with("terminal.") {
-                            "terminal".into()
-                        } else {
-                            "check".into()
-                        },
-                        args: vec![],
-                        source: src_label.into(),
-                        disabled: true,
-                        repo_override: false,
-                        ws_override: false,
-                    });
-                    entry.disabled = true;
-                    entry.source = format!("{src_label}（已禁用）");
-                    if is_repo {
-                        entry.repo_override = true;
-                    } else {
-                        entry.ws_override = true;
-                    }
-                }
-                Override::Clear => {
-                    if let Some(entry) = map.get_mut(k) {
-                        entry.args.clear();
-                        entry.disabled = true;
-                        entry.source = format!("{src_label}（已清空）");
-                        if is_repo {
-                            entry.repo_override = true;
-                        } else {
-                            entry.ws_override = true;
-                        }
-                    }
-                }
-                Override::Set(list) if !list.is_empty() => {
-                    let (kind_key, args) = if k.starts_with("job.") && list.len() >= 2 {
-                        let parsed = match list[0].as_str() {
-                            "compile" | "check" | "test" | "package" => Some(list[0].clone()),
-                            _ => None,
-                        };
-                        if let Some(kind) = parsed {
-                            (kind, list[1..].to_vec())
-                        } else {
-                            ("check".into(), list.clone())
-                        }
-                    } else if k.starts_with("service.") {
-                        ("service".into(), list.clone())
-                    } else if k.starts_with("terminal.") {
-                        ("terminal".into(), list.clone())
-                    } else {
-                        ("check".into(), list.clone())
-                    };
-                    let entry = RepoCommand {
-                        key: k.clone(),
-                        name,
-                        kind_key,
-                        args,
-                        source: src_label.into(),
-                        disabled: false,
-                        repo_override: is_repo,
-                        ws_override: !is_repo
-                            || map.get(k).is_some_and(|old| old.ws_override),
-                    };
-                    map.insert(k.clone(), entry);
-                }
-                _ => {}
-            }
-        }
-    };
-
-    apply_layer(&mut map, &policy.workspace, false);
-    if let Some(repo_layer) = policy.repositories.get(rel) {
-        apply_layer(&mut map, repo_layer, true);
-    }
-
-    let mut commands: Vec<RepoCommand> = map.into_values().collect();
-    commands.sort_by(|a, b| {
-        let rank = |k: &str| match k {
-            "compile" => 0,
-            "service" => 1,
-            "check" => 2,
-            "test" => 3,
-            "package" => 4,
-            "terminal" => 5,
-            _ => 6,
-        };
-        rank(&a.kind_key)
-            .cmp(&rank(&b.kind_key))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    (commands, detected)
 }
 
 impl WorkspacePreview {
@@ -677,24 +364,7 @@ impl WorkspacePreview {
         let Ok(db) = self.workspace_db() else { return };
         let catalog = self.session.catalog.clone();
         let task = cx.background_spawn(async move {
-            let raw = db.read_policy_draft_text(ws_key)?;
-            let mut pol = LocalRegistry::parse_policy(&raw)?;
-            let layer = if repo_scope {
-                pol.repositories.entry(repo_rel.clone()).or_default()
-            } else {
-                &mut pol.workspace
-            };
-            match value {
-                Some(ov) => {
-                    layer.insert(policy_key.clone(), ov);
-                }
-                None => {
-                    layer.remove(&policy_key);
-                }
-            }
-            pol.repositories.retain(|_, l| !l.is_empty());
-            let formatted = LocalRegistry::format_policy(&pol);
-            db.save_policy_draft_text(ws_key, &formatted)?;
+            upsert_repo_command_policy(&db, ws_key, &repo_rel, repo_scope, &policy_key, value)?;
             RepoOpsState::scan(&db, &catalog, ws_key, Some(&repo_rel), None)
         });
         cx.spawn_in(w, async move |owner, cx| {
@@ -809,7 +479,7 @@ impl WorkspacePreview {
         });
     }
 
-    /// 后台受控执行仓库命令，支持取消令牌轮询回收与有界 800 行输出收集。
+    /// 后台受控执行仓库命令，继承登录 Shell / `mise` 工具链并支持取消令牌回收。
     fn spawn_repo_command(
         &mut self,
         repo_rel: String,
@@ -818,15 +488,24 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let toolchain = self
+            .workspace_db()
+            .ok()
+            .and_then(|db| {
+                self.workspace_key()
+                    .and_then(|k| db.load_cicd_config(k).ok())
+            })
+            .map(|c| c.toolchain)
+            .unwrap_or_default();
         let Some(ops) = &mut self.ops else { return };
         if ops.repo_ops.running {
             return;
         }
-        let Some((prog, rest)) = cmd.args.split_first() else {
+        if cmd.args.is_empty() {
             return;
-        };
-        let prog = prog.clone();
-        let rest = rest.to_vec();
+        }
+        let cmd_args = cmd.args.clone();
+        let cwd_bg = cwd.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();
         let cmd_text = cmd.args.join(" ");
@@ -837,7 +516,10 @@ impl WorkspacePreview {
             repo_rel: repo_rel.clone(),
             key: cmd.key.clone(),
             cwd: cwd.clone(),
-            lines: vec![format!("$ {cmd_text}"), format!("# 工作目录：{}", cwd.display())],
+            lines: vec![
+                format!("$ {cmd_text}"),
+                format!("# 工作目录：{}", cwd.display()),
+            ],
             exit_code: None,
             elapsed_ms: None,
             cancelled: false,
@@ -846,67 +528,7 @@ impl WorkspacePreview {
         cx.notify();
 
         let task = cx.background_spawn(async move {
-            let started = Instant::now();
-            let mut child = Command::new(&prog)
-                .args(&rest)
-                .current_dir(&cwd)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            let t_out = std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(s) = stdout {
-                    for line in BufReader::new(s).lines().map_while(Result::ok) {
-                        buf.push(line);
-                        if buf.len() > 800 {
-                            buf.remove(0);
-                        }
-                    }
-                }
-                buf
-            });
-            let t_err = std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(s) = stderr {
-                    for line in BufReader::new(s).lines().map_while(Result::ok) {
-                        buf.push(line);
-                        if buf.len() > 400 {
-                            buf.remove(0);
-                        }
-                    }
-                }
-                buf
-            });
-            let mut cancelled = false;
-            let status = loop {
-                if cancel_bg.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    let _ = child.kill();
-                    break child.wait();
-                }
-                match child.try_wait() {
-                    Ok(Some(st)) => break Ok(st),
-                    Ok(None) => std::thread::sleep(Duration::from_millis(60)),
-                    Err(e) => break Err(e),
-                }
-            };
-            let mut lines = t_out.join().unwrap_or_default();
-            let err_lines = t_err.join().unwrap_or_default();
-            if !err_lines.is_empty() {
-                if !lines.is_empty() {
-                    lines.push("--- stderr ---".into());
-                }
-                lines.extend(err_lines);
-            }
-            if lines.len() > 800 {
-                let drop_n = lines.len() - 800;
-                lines.drain(..drop_n);
-            }
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let exit_code = status.ok().and_then(|s| s.code());
-            Ok::<_, io::Error>((lines, exit_code, elapsed_ms, cancelled))
+            run_repo_command_blocking(&cwd_bg, &cmd_args, &toolchain, None, Some(&cancel_bg))
         });
 
         cx.spawn_in(w, async move |owner, cx| {
@@ -918,19 +540,19 @@ impl WorkspacePreview {
                         ops.repo_ops.cancel = None;
                         if let Some(run) = &mut ops.repo_ops.run {
                             match res {
-                                Ok((lines, exit_code, elapsed_ms, cancelled)) => {
-                                    run.lines.extend(lines);
-                                    if cancelled {
+                                Ok(out) => {
+                                    run.lines.extend(out.lines);
+                                    if out.cancelled {
                                         run.lines.push("（已手动中止）".into());
                                     } else if run.lines.len() == 2 {
                                         run.lines.push(format!(
                                             "（执行完成，无输出，退出码 {}）",
-                                            exit_code.unwrap_or(-1)
+                                            out.exit_code.unwrap_or(-1)
                                         ));
                                     }
-                                    run.exit_code = exit_code;
-                                    run.elapsed_ms = Some(elapsed_ms);
-                                    run.cancelled = cancelled;
+                                    run.exit_code = out.exit_code;
+                                    run.elapsed_ms = Some(out.elapsed_ms);
+                                    run.cancelled = out.cancelled;
                                 }
                                 Err(e) => {
                                     run.error = Some(e.to_string());
@@ -947,12 +569,7 @@ impl WorkspacePreview {
     }
 
     /// 渲染运维视图「仓库命令」三栏工作台（左：已登记仓，中：工作树+命令清单，右：详情与输出）。
-    pub(super) fn repo_ops_body(
-        &self,
-        ops: &Ops,
-        top_bar: Div,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn repo_ops_body(&self, ops: &Ops, top_bar: Div, cx: &Context<Self>) -> AnyElement {
         let state = &ops.repo_ops;
         let busy = self.busy();
         let running = state.running;
@@ -994,7 +611,9 @@ impl WorkspacePreview {
                                     .when(active, |e| e.font_weight(FontWeight::SEMIBOLD))
                                     .truncate()
                                     .child(match self.workspace_root_path() {
-                                        Some(root) => crate::preview::format_repo_key_display(root, &r.rel),
+                                        Some(root) => {
+                                            crate::preview::format_repo_key_display(root, &r.rel)
+                                        }
                                         None => r.rel.clone(),
                                     }),
                             )
@@ -1043,14 +662,22 @@ impl WorkspacePreview {
                 .map(|(_, p)| p.clone())
                 .unwrap_or_default();
 
-            let mut co_bar = h_flex()
+            let active_co_label = repo
+                .checkouts
+                .get(repo.active_co)
+                .map(|(l, _)| l.as_str())
+                .unwrap_or_default();
+            let is_linked_wt = repo.active_co > 0;
+            let active_co_idx = repo.active_co;
+            let checkouts_for_menu = repo.checkouts.clone();
+            let owner_for_menu = cx.weak_entity();
+            let co_bar = h_flex()
                 .id("ops-co-bar")
                 .flex_shrink_0()
                 .px_3()
                 .py_2()
-                .gap_1p5()
+                .gap_2()
                 .items_center()
-                .overflow_x_scroll()
                 .border_b_1()
                 .border_color(cx.theme().border.opacity(0.6))
                 .child(
@@ -1060,32 +687,70 @@ impl WorkspacePreview {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(cx.theme().muted_foreground)
                         .child("目标目录"),
+                )
+                .child(
+                    Button::new("ops-co-dropdown")
+                        .xsmall()
+                        .outline()
+                        .icon(
+                            shell::icon(if is_linked_wt {
+                                "git-branch"
+                            } else {
+                                "folder-git-2"
+                            })
+                            .size(px(12.)),
+                        )
+                        .label(format!("{active_co_label} ▾"))
+                        .tooltip(active_co_path.display().to_string())
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (ci, (label, _)) in checkouts_for_menu.iter().enumerate() {
+                                let o = owner_for_menu.clone();
+                                let is_cur = ci == active_co_idx;
+                                let item_label = if is_cur {
+                                    format!("✓ {label}")
+                                } else {
+                                    label.clone()
+                                };
+                                let icon_name = if is_cur {
+                                    "check"
+                                } else if ci == 0 {
+                                    "folder-git-2"
+                                } else {
+                                    "git-branch"
+                                };
+                                menu = menu.item(
+                                    PopupMenuItem::new(item_label)
+                                        .icon(shell::icon(icon_name))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = o.update(cx, |v, cx| {
+                                                if let Some(ops) = &mut v.ops
+                                                    && let Some(r) = ops
+                                                        .repo_ops
+                                                        .repos
+                                                        .get_mut(ops.repo_ops.active_repo)
+                                                {
+                                                    r.active_co = ci;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .child(shell::count_badge(repo.checkouts.len(), cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(active_co_path.display().to_string()),
                 );
-            for (ci, (label, _)) in repo.checkouts.iter().enumerate() {
-                let active = ci == repo.active_co;
-                co_bar = co_bar.child(
-                    shell::segmented_item(
-                        SharedString::from(format!("ops-co-{ci}")),
-                        active,
-                        cx,
-                    )
-                    .child(label.clone())
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(ops) = &mut v.ops
-                            && let Some(r) = ops.repo_ops.repos.get_mut(ops.repo_ops.active_repo)
-                        {
-                            r.active_co = ci;
-                            cx.notify();
-                        }
-                    })),
-                );
-            }
 
-            let active_co_label = repo
-                .checkouts
-                .get(repo.active_co)
-                .map(|(l, _)| l.as_str())
-                .unwrap_or_default();
             let linked_req = super::super::work::extract_req_from_worktree(
                 active_co_label
                     .split(" · ")
@@ -1093,7 +758,6 @@ impl WorkspacePreview {
                     .unwrap_or(active_co_label),
                 &active_co_path,
             );
-            let is_linked_wt = repo.active_co > 0;
             let wt_path_for_git = active_co_path.clone();
             let primary_co_for_git = git_co.clone();
             let sub_bar = h_flex()
@@ -1183,11 +847,7 @@ impl WorkspacePreview {
                                 })
                                 .detach();
                             } else {
-                                v.open_git(
-                                    crate::preview::git::Query::new(git_co.clone()),
-                                    w,
-                                    cx,
-                                );
+                                v.open_git(crate::preview::git::Query::new(git_co.clone()), w, cx);
                             }
                         })),
                 )
@@ -1262,7 +922,11 @@ impl WorkspacePreview {
                 for (ci, cmd) in repo.commands.iter().enumerate() {
                     let selected = state.selected_key.as_deref() == Some(cmd.key.as_str());
                     let manual_blocked = ops.manual && !cmd.allowed_under_manual();
-                    let can_run = !busy && !running && !cmd.disabled && !manual_blocked && !cmd.args.is_empty();
+                    let can_run = !busy
+                        && !running
+                        && !cmd.disabled
+                        && !manual_blocked
+                        && !cmd.args.is_empty();
                     let sel_key = cmd.key.clone();
                     let c_run = cmd.clone();
                     let r_run = repo_rel.clone();
@@ -1294,9 +958,7 @@ impl WorkspacePreview {
                             } else {
                                 cx.theme().background
                             })
-                            .when(!selected, |e| {
-                                e.hover(|s| s.bg(cx.theme().list_hover))
-                            })
+                            .when(!selected, |e| e.hover(|s| s.bg(cx.theme().list_hover)))
                             .cursor_pointer()
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if let Some(ops) = &mut v.ops {
@@ -1304,7 +966,7 @@ impl WorkspacePreview {
                                     cx.notify();
                                 }
                             }))
-                            .child(shell::badge(cmd.kind_label(), cmd.kind_tone(), cx))
+                            .child(shell::badge(cmd.kind_label(), repo_cmd_kind_tone(cmd), cx))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -1398,7 +1060,11 @@ impl WorkspacePreview {
                                             .xsmall()
                                             .primary()
                                             .icon(shell::icon("play").size(px(12.)))
-                                            .label(if running && selected { "运行中" } else { "运行" })
+                                            .label(if running && selected {
+                                                "运行中"
+                                            } else {
+                                                "运行"
+                                            })
                                             .disabled(!can_run)
                                             .tooltip(if manual_blocked {
                                                 "人工验收保护中，仅允许运行构建（compile）"
@@ -1480,14 +1146,7 @@ impl WorkspacePreview {
                         .tooltip("在当前仓库默认终端打开此目录")
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let rel = v.repo_rel_for_dir(&ext_cwd);
-                            v.open_path_in_external(
-                                ext_cwd.clone(),
-                                &rel,
-                                None,
-                                None,
-                                true,
-                                cx,
-                            );
+                            v.open_path_in_external(ext_cwd.clone(), &rel, None, None, true, cx);
                         })),
                 )
                 .child(
@@ -1681,65 +1340,4 @@ impl WorkspacePreview {
                 .child(Editor::new(&ed).h(px(460.)))
         });
     }
-}
-
-/// 从命令输出行中提取最多 `limit` 个位于 `cwd` 内且真实存在的 `路径:行号` 定位。
-fn parse_diagnostic_locations(
-    cwd: &Path,
-    lines: &[String],
-    limit: usize,
-) -> Vec<(String, PathBuf, usize)> {
-    let mut found = Vec::new();
-    let mut seen = BTreeSet::new();
-    for line in lines {
-        if found.len() >= limit {
-            break;
-        }
-        for token in line.split_whitespace() {
-            if found.len() >= limit {
-                break;
-            }
-            let cleaned = token
-                .trim_start_matches(['(', '[', '"', '\''])
-                .trim_end_matches([')', ']', ',', ';', '"', '\'']);
-            let mut parts = cleaned.split(':');
-            let Some(path_part) = parts.next() else {
-                continue;
-            };
-            let Some(line_part) = parts.next() else {
-                continue;
-            };
-            if path_part.is_empty()
-                || path_part.starts_with("http")
-                || !path_part.contains('.')
-                || !line_part.bytes().all(|b| b.is_ascii_digit())
-            {
-                continue;
-            }
-            let Ok(line_no) = line_part.parse::<usize>() else {
-                continue;
-            };
-            if line_no == 0 {
-                continue;
-            }
-            let candidate = Path::new(path_part);
-            let abs = if candidate.is_absolute() {
-                candidate.to_path_buf()
-            } else {
-                cwd.join(candidate)
-            };
-            if let Ok(canon) = abs.canonicalize()
-                && canon.is_file()
-                && canon.starts_with(cwd)
-                && seen.insert((canon.clone(), line_no))
-            {
-                let rel = canon
-                    .strip_prefix(cwd)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| path_part.to_owned());
-                found.push((rel, canon, line_no));
-            }
-        }
-    }
-    found
 }

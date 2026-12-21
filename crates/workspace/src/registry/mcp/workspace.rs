@@ -3,7 +3,14 @@
 //! 不开放自动提交、推送、强推、合并或删分支。
 
 use super::audit::record_workspace_event;
-use crate::{LocalRegistry, LocalWorkspace, VaultStatus, registry::documents::LocalVault};
+use crate::{
+    LocalRegistry, LocalWorkspace, VaultStatus,
+    registry::documents::LocalVault,
+    repo_ops::{
+        RepoCommand, assemble_repo_commands, normalize_repo_command_spec,
+        run_repo_command_blocking, upsert_repo_command_policy,
+    },
+};
 use gitspace_application::{
     Registry, WorkspaceRef,
     documents::{Library, Page, SaveError, create_document, save_document, set_requirement_state},
@@ -25,7 +32,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -37,6 +44,12 @@ const MAX_OUTPUT_LINE: usize = 2 * 1024 * 1024;
 const MAX_DOC_READ_BYTES: usize = 128 * 1024;
 /// `repo_status` 返回的最大变更条数。
 const MAX_STATUS_CHANGES: usize = 200;
+/// `ops_command_run` 返回的最大输出行数。
+const MAX_OPS_OUTPUT_LINES: usize = 400;
+/// `ops_command_run` 返回的最大输出字节数（64 KiB）。
+const MAX_OPS_OUTPUT_BYTES: usize = 64 * 1024;
+/// `ops_command_run` 默认超时秒数。
+const DEFAULT_OPS_TIMEOUT_SECS: u64 = 180;
 
 /// 基于 `LocalRegistry` 的工作区级工具分派实现。
 struct WorkspaceMcpHandler<'a> {
@@ -44,8 +57,14 @@ struct WorkspaceMcpHandler<'a> {
 }
 
 impl WorkspaceMcpHandler<'_> {
-    fn resolve_workspace(&self, spec: Option<&str>) -> Result<(WorkspaceRef, Option<WorkspaceKey>), String> {
-        let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+    fn resolve_workspace(
+        &self,
+        spec: Option<&str>,
+    ) -> Result<(WorkspaceRef, Option<WorkspaceKey>), String> {
+        let catalog = self
+            .db
+            .load()
+            .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
         if catalog.workspaces.is_empty() {
             return Err("当前尚未登记任何工作区，请先在 GitSpace 桌面端添加并登记工作区".into());
         }
@@ -60,7 +79,9 @@ impl WorkspaceMcpHandler<'_> {
             if catalog.workspaces.len() == 1 {
                 return Ok((catalog.workspaces[0].clone(), active));
             }
-            return Err("存在多个已登记工作区，请先调用 workspace_list 并传入 workspace 参数".into());
+            return Err(
+                "存在多个已登记工作区，请先调用 workspace_list 并传入 workspace 参数".into(),
+            );
         };
         if let Ok(uuid) = Uuid::parse_str(q)
             && let Some(entry) = catalog.workspaces.iter().find(|w| w.key.0 == uuid)
@@ -86,7 +107,9 @@ impl WorkspaceMcpHandler<'_> {
             return Ok((exact[0].clone(), active));
         }
         if exact.len() > 1 {
-            return Err(format!("工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"));
+            return Err(format!(
+                "工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"
+            ));
         }
         let q_lower = q.to_lowercase();
         let ci: Vec<&WorkspaceRef> = catalog
@@ -104,7 +127,9 @@ impl WorkspaceMcpHandler<'_> {
             return Ok((ci[0].clone(), active));
         }
         if ci.len() > 1 {
-            return Err(format!("工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"));
+            return Err(format!(
+                "工作区名 '{q}' 存在多个匹配，请改用 UUID 或完整路径"
+            ));
         }
         Err(format!("未找到已登记的工作区：{q}"))
     }
@@ -126,7 +151,10 @@ impl WorkspaceMcpHandler<'_> {
         Ok((policy, effective))
     }
 
-    fn open_vault_and_library(&self, entry: &WorkspaceRef) -> Result<(LocalVault, Library), String> {
+    fn open_vault_and_library(
+        &self,
+        entry: &WorkspaceRef,
+    ) -> Result<(LocalVault, Library), String> {
         let vault = match self
             .db
             .scoped(entry.clone())
@@ -148,19 +176,28 @@ impl WorkspaceMcpHandler<'_> {
         Ok((vault, library))
     }
 
-    fn read_profile(&self, entry: &WorkspaceRef) -> Result<gitspace_application::Registration, String> {
+    fn read_profile(
+        &self,
+        entry: &WorkspaceRef,
+    ) -> Result<gitspace_application::Registration, String> {
         self.db
             .read(entry)
             .map_err(|e| format!("读取工作区登记信息失败 · {e}"))
     }
 
     fn tool_workspace_list(&self) -> Result<Value, String> {
-        let catalog = self.db.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let catalog = self
+            .db
+            .load()
+            .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
         let active = catalog.active;
         let mut items = Vec::with_capacity(catalog.workspaces.len());
         for entry in &catalog.workspaces {
             let scoped = self.db.scoped(entry.clone());
-            let repo_count = scoped.read(entry).map(|p| p.repositories.len()).unwrap_or(0);
+            let repo_count = scoped
+                .read(entry)
+                .map(|p| p.repositories.len())
+                .unwrap_or(0);
             let vault_ready = matches!(scoped.inspect_vault(entry), Ok(VaultStatus::Ready(_)));
             let name = entry
                 .root
@@ -209,36 +246,33 @@ impl WorkspaceMcpHandler<'_> {
             .collect();
         let (vault_ready, vault_root, req_counts, doc_counts) =
             match self.db.scoped(entry.clone()).inspect_vault(&entry) {
-            Ok(VaultStatus::Ready(vault)) => {
-                let mut req_states: BTreeMap<String, usize> = BTreeMap::new();
-                let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
-                if let Ok(sources) = vault.collect(None, None) {
-                    let lib = Library::assemble(entry.key, &sources);
-                    for page in lib.pages.values() {
-                        match page.document.kind {
-                            Kind::Requirement => {
-                                *kinds.entry("requirement").or_default() += 1;
-                                let st = page
-                                    .document
-                                    .state
-                                    .clone()
-                                    .unwrap_or_else(|| "new".into());
-                                *req_states.entry(st).or_default() += 1;
+                Ok(VaultStatus::Ready(vault)) => {
+                    let mut req_states: BTreeMap<String, usize> = BTreeMap::new();
+                    let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
+                    if let Ok(sources) = vault.collect(None, None) {
+                        let lib = Library::assemble(entry.key, &sources);
+                        for page in lib.pages.values() {
+                            match page.document.kind {
+                                Kind::Requirement => {
+                                    *kinds.entry("requirement").or_default() += 1;
+                                    let st =
+                                        page.document.state.clone().unwrap_or_else(|| "new".into());
+                                    *req_states.entry(st).or_default() += 1;
+                                }
+                                Kind::Knowledge => *kinds.entry("knowledge").or_default() += 1,
+                                Kind::Project => *kinds.entry("project").or_default() += 1,
                             }
-                            Kind::Knowledge => *kinds.entry("knowledge").or_default() += 1,
-                            Kind::Project => *kinds.entry("project").or_default() += 1,
                         }
                     }
+                    (
+                        true,
+                        Some(vault.root().display().to_string()),
+                        json!(req_states),
+                        json!(kinds),
+                    )
                 }
-                (
-                    true,
-                    Some(vault.root().display().to_string()),
-                    json!(req_states),
-                    json!(kinds),
-                )
-            }
-            _ => (false, None, json!({}), json!({})),
-        };
+                _ => (false, None, json!({}), json!({})),
+            };
         Ok(json!({
             "id": entry.key.0.to_string(),
             "name": ws_name,
@@ -255,7 +289,9 @@ impl WorkspaceMcpHandler<'_> {
     fn tool_requirement_list(&self, args: &Value) -> Result<Value, String> {
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let (_, library) = self.open_vault_and_library(&entry)?;
-        let state_filter = opt_str(args, "state").map(str::trim).filter(|s| !s.is_empty());
+        let state_filter = opt_str(args, "state")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let query = opt_str(args, "query")
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
@@ -437,7 +473,9 @@ impl WorkspaceMcpHandler<'_> {
 
     fn tool_doc_search(&self, args: &Value) -> Result<Value, String> {
         let query = req_str(args, "query")?;
-        let kind_filter = opt_str(args, "kind").map(str::trim).filter(|s| !s.is_empty());
+        let kind_filter = opt_str(args, "kind")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -512,7 +550,9 @@ impl WorkspaceMcpHandler<'_> {
         let id = req_str(args, "id")?;
         let title = req_str(args, "title")?;
         let raw_body = req_str(args, "body")?;
-        let kind_arg = opt_str(args, "kind").map(str::trim).filter(|s| !s.is_empty());
+        let kind_arg = opt_str(args, "kind")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
             if kind_arg == Some("project") || is_project_path(Path::new(id)) {
@@ -584,9 +624,13 @@ impl WorkspaceMcpHandler<'_> {
     fn tool_worktree_list(&self, args: &Value) -> Result<Value, String> {
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let profile = self.read_profile(&entry)?;
-        let repo_filter = opt_str(args, "repo").map(str::trim).filter(|s| !s.is_empty());
+        let repo_filter = opt_str(args, "repo")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let scoped = self.db.scoped(entry.clone());
-        let catalog = scoped.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let catalog = scoped
+            .load()
+            .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
         let port = LocalWorkspace::new(scoped, catalog);
         let mut items = Vec::new();
         for co in &profile.repositories {
@@ -671,7 +715,9 @@ impl WorkspaceMcpHandler<'_> {
             } else if repo_rel.is_empty() || repo_rel == "." {
                 PathBuf::from(".worktrees").join(&folder_name)
             } else {
-                PathBuf::from(".worktrees").join(&folder_name).join(&repo_rel)
+                PathBuf::from(".worktrees")
+                    .join(&folder_name)
+                    .join(&repo_rel)
             };
             let rel_str = rel_path.display().to_string();
             if !safe_relative(&rel_str) {
@@ -696,7 +742,9 @@ impl WorkspaceMcpHandler<'_> {
             }
             let target_path = ws_root.join(&rel_path);
             let scoped = self.db.scoped(entry.clone());
-            let catalog = scoped.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let catalog = scoped
+                .load()
+                .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
             let port = LocalWorkspace::new(scoped, catalog);
             let _lock = port
                 .repo_lock(primary)
@@ -737,7 +785,10 @@ impl WorkspaceMcpHandler<'_> {
                 }
             }
             if target_path.symlink_metadata().is_ok() {
-                return Err(format!("目标路径已存在且未登记为工作树：{}", target_path.display()));
+                return Err(format!(
+                    "目标路径已存在且未登记为工作树：{}",
+                    target_path.display()
+                ));
             }
 
             let snap = gitspace_git::inspect(&primary_root)
@@ -756,8 +807,7 @@ impl WorkspaceMcpHandler<'_> {
 
             // 创建父目录并核验未逃逸出工作区根
             if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建工作树父目录失败 · {e}"))?;
+                fs::create_dir_all(parent).map_err(|e| format!("创建工作树父目录失败 · {e}"))?;
                 let parent_canon = parent
                     .canonicalize()
                     .map_err(|e| format!("核验工作树父目录失败 · {e}"))?;
@@ -818,7 +868,9 @@ impl WorkspaceMcpHandler<'_> {
                 return Err("目标路径不在当前工作区内，拒绝读取".into());
             }
             let scoped = self.db.scoped(entry.clone());
-            let catalog = scoped.load().map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let catalog = scoped
+                .load()
+                .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
             let port = LocalWorkspace::new(scoped, catalog);
             let mut matched = None;
             for co in &profile.repositories {
@@ -838,8 +890,8 @@ impl WorkspaceMcpHandler<'_> {
             (rel, ws_root.join(&primary.relative_path))
         };
 
-        let snap = gitspace_git::inspect(&target_dir)
-            .map_err(|e| format!("读取仓库状态失败 · {e}"))?;
+        let snap =
+            gitspace_git::inspect(&target_dir).map_err(|e| format!("读取仓库状态失败 · {e}"))?;
         let (_, git_dir) = gitspace_git::inspect_linked(&target_dir)
             .map_err(|e| format!("定位 Git 管理目录失败 · {e}"))?;
         let status = gitspace_git::history::read_status(&target_dir, &git_dir)
@@ -882,6 +934,404 @@ impl WorkspaceMcpHandler<'_> {
             "changes": changes,
             "truncated": status.changes.len() > MAX_STATUS_CHANGES,
         }))
+    }
+
+    fn load_ops_policy(&self, entry: &WorkspaceRef) -> Policy {
+        self.db
+            .read_policy_draft_text(entry.key)
+            .ok()
+            .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn resolve_ops_checkout(
+        &self,
+        entry: &WorkspaceRef,
+        profile: &gitspace_application::Registration,
+        repo_arg: Option<&str>,
+        wt_arg: Option<&str>,
+    ) -> Result<(String, PathBuf, bool), String> {
+        let ws_root = entry
+            .root
+            .path
+            .canonicalize()
+            .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
+        let wt_arg = wt_arg.map(str::trim).filter(|s| !s.is_empty());
+        let repo_arg = repo_arg.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(wt) = wt_arg {
+            let candidate = if Path::new(wt).is_absolute() {
+                PathBuf::from(wt)
+            } else {
+                ws_root.join(wt)
+            };
+            let cand_canon = candidate
+                .canonicalize()
+                .map_err(|e| format!("工作树目录不可访问 · {e}"))?;
+            if !cand_canon.starts_with(&ws_root) {
+                return Err("目标路径不在当前工作区内，拒绝操作".into());
+            }
+            let scoped = self.db.scoped(entry.clone());
+            let catalog = scoped
+                .load()
+                .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let port = LocalWorkspace::new(scoped, catalog);
+            let mut matched = None;
+            for co in &profile.repositories {
+                if let Ok(opts) = port.repo_checkout_options(co)
+                    && let Some(opt) = opts
+                        .iter()
+                        .find(|o| o.path.canonicalize().ok().as_ref() == Some(&cand_canon))
+                {
+                    let rel = co.relative_path.display().to_string();
+                    if let Some(want_repo) = repo_arg
+                        && rel != want_repo
+                    {
+                        return Err(format!(
+                            "worktree_path 属于仓库 {rel}，与传入的 repo={want_repo} 不一致"
+                        ));
+                    }
+                    matched = Some((rel, cand_canon, opt.is_primary));
+                    break;
+                }
+            }
+            matched.ok_or_else(|| "指定目录不是本区已登记仓库的有效检出".to_owned())
+        } else {
+            let primary = pick_repo(&profile.repositories, repo_arg)?;
+            let rel = primary.relative_path.display().to_string();
+            let dir = ws_root.join(&primary.relative_path);
+            let canon = dir.canonicalize().unwrap_or(dir);
+            Ok((rel, canon, true))
+        }
+    }
+
+    fn tool_ops_command_list(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let profile = self.read_profile(&entry)?;
+        let policy = self.load_ops_policy(&entry);
+        let manual_protected = self.db.manual(entry.key).unwrap_or(false);
+        let scoped = self.db.scoped(entry.clone());
+        let catalog = scoped
+            .load()
+            .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let port = LocalWorkspace::new(scoped, catalog);
+        let repo_filter = opt_str(args, "repo")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let selected: Vec<&CheckoutIdentity> = if repo_filter.is_some() {
+            vec![pick_repo(&profile.repositories, repo_filter)?]
+        } else {
+            profile.repositories.iter().collect()
+        };
+        let mut repos_out = Vec::with_capacity(selected.len());
+        for co in selected {
+            let rel = co.relative_path.display().to_string();
+            let checkouts: Vec<Value> = port
+                .repo_checkout_options(co)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| {
+                    json!({
+                        "label": o.label,
+                        "branch": o.branch,
+                        "path": o.path.display().to_string(),
+                        "is_primary": o.is_primary,
+                    })
+                })
+                .collect();
+            let root = entry.root.path.join(&co.relative_path);
+            let (commands, detected) = assemble_repo_commands(&root, &rel, &policy);
+            let cmds_json: Vec<Value> = commands.iter().map(repo_command_json).collect();
+            repos_out.push(json!({
+                "repo": rel,
+                "detected": detected,
+                "checkouts": checkouts,
+                "commands": cmds_json,
+            }));
+        }
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "manual_protected": manual_protected,
+            "repos": repos_out,
+        }))
+    }
+
+    fn tool_ops_command_upsert(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let name = req_str(args, "name")?;
+        let kind = req_str(args, "kind")?;
+        let scope = opt_str(args, "scope")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo");
+        if !matches!(scope, "repo" | "workspace") {
+            return Err(format!(
+                "不支持的 scope：{scope}（仅允许 repo / workspace）"
+            ));
+        }
+        let cmd_args: Vec<String> = args
+            .get("args")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "参数 args 必须是字符串数组".to_owned())?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (policy_key, values) = normalize_repo_command_spec(name, kind, &cmd_args)?;
+            let is_repo_scope = scope == "repo";
+            let repo_rel = if is_repo_scope {
+                let profile = self.read_profile(&entry)?;
+                pick_repo(&profile.repositories, opt_str(args, "repo"))?
+                    .relative_path
+                    .display()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let existed = upsert_repo_command_policy(
+                self.db,
+                entry.key,
+                &repo_rel,
+                is_repo_scope,
+                &policy_key,
+                Some(Override::Set(values)),
+            )
+            .map_err(|e| format!("写入策略草稿失败 · {e}"))?;
+            let command = if is_repo_scope {
+                let policy = self.load_ops_policy(&entry);
+                let root = entry.root.path.join(&repo_rel);
+                let (commands, _) = assemble_repo_commands(&root, &repo_rel, &policy);
+                commands
+                    .iter()
+                    .find(|c| c.key == policy_key)
+                    .map(repo_command_json)
+            } else {
+                None
+            };
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "scope": scope,
+                "repo": is_repo_scope.then_some(repo_rel),
+                "policy_key": policy_key,
+                "action": if existed { "updated" } else { "created" },
+                "command": command,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "ops_command_upsert",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    fn tool_ops_command_set_state(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let raw_key = req_str(args, "key")?.trim();
+        let action = req_str(args, "action")?.trim();
+        if !matches!(action, "disable" | "reset") {
+            return Err(format!(
+                "不支持的 action：{action}（仅允许 disable / reset）"
+            ));
+        }
+        let scope = opt_str(args, "scope")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo");
+        if !matches!(scope, "repo" | "workspace") {
+            return Err(format!(
+                "不支持的 scope：{scope}（仅允许 repo / workspace）"
+            ));
+        }
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let is_repo_scope = scope == "repo";
+            let repo_rel = if is_repo_scope {
+                let profile = self.read_profile(&entry)?;
+                pick_repo(&profile.repositories, opt_str(args, "repo"))?
+                    .relative_path
+                    .display()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let policy_key = if raw_key.contains('.') {
+                if !(raw_key.starts_with("job.")
+                    || raw_key.starts_with("service.")
+                    || raw_key.starts_with("terminal."))
+                {
+                    return Err(format!(
+                        "不支持的策略键前缀：{raw_key}（仅允许 job./service./terminal.）"
+                    ));
+                }
+                raw_key.to_owned()
+            } else if is_repo_scope {
+                let policy = self.load_ops_policy(&entry);
+                let root = entry.root.path.join(&repo_rel);
+                let (commands, _) = assemble_repo_commands(&root, &repo_rel, &policy);
+                let matches: Vec<&RepoCommand> =
+                    commands.iter().filter(|c| c.name == raw_key).collect();
+                if matches.len() == 1 {
+                    matches[0].key.clone()
+                } else if matches.len() > 1 {
+                    return Err(format!(
+                        "短名 '{raw_key}' 匹配多个命令，请传入完整策略键（如 job.{raw_key}）"
+                    ));
+                } else {
+                    format!("job.{raw_key}")
+                }
+            } else {
+                format!("job.{raw_key}")
+            };
+            let value = (action == "disable").then_some(Override::Disable);
+            let existed = upsert_repo_command_policy(
+                self.db,
+                entry.key,
+                &repo_rel,
+                is_repo_scope,
+                &policy_key,
+                value,
+            )
+            .map_err(|e| format!("更新策略草稿失败 · {e}"))?;
+            let changed = if action == "reset" { existed } else { true };
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "scope": scope,
+                "repo": is_repo_scope.then_some(repo_rel),
+                "policy_key": policy_key,
+                "action": action,
+                "changed": changed,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "ops_command_set_state",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    fn tool_ops_command_run(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let raw_key = req_str(args, "key")?.trim();
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_OPS_TIMEOUT_SECS)
+            .clamp(1, 600);
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let profile = self.read_profile(&entry)?;
+            let (repo_rel, target_dir, is_primary) = self.resolve_ops_checkout(
+                &entry,
+                &profile,
+                opt_str(args, "repo"),
+                opt_str(args, "worktree_path"),
+            )?;
+            let policy = self.load_ops_policy(&entry);
+            let (commands, _) = assemble_repo_commands(&target_dir, &repo_rel, &policy);
+            let cmd = if let Some(exact) = commands.iter().find(|c| c.key == raw_key) {
+                exact
+            } else {
+                let by_name: Vec<&RepoCommand> =
+                    commands.iter().filter(|c| c.name == raw_key).collect();
+                match by_name.as_slice() {
+                    [only] => *only,
+                    [] => {
+                        return Err(format!(
+                            "仓库 {repo_rel} 未找到命令：{raw_key}（可先调用 ops_command_list 查看）"
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "短名 '{raw_key}' 在仓库 {repo_rel} 存在多个匹配，请传入完整策略键"
+                        ));
+                    }
+                }
+            };
+            if cmd.disabled || cmd.args.is_empty() {
+                return Err(format!("命令 {} 已被禁用或清空，无法执行", cmd.key));
+            }
+            if cmd.is_long_running() {
+                return Err(format!(
+                    "命令 {} 属于 {} 类长驻/交互进程，不允许通过 MCP 阻塞执行",
+                    cmd.key, cmd.kind_key
+                ));
+            }
+            let manual_protected = self.db.manual(entry.key).unwrap_or(false);
+            if manual_protected && !cmd.allowed_under_manual() {
+                return Err(format!(
+                    "当前工作区处于人工验收保护期，仅允许执行 compile 类命令，已拦截 {}（类别：{}）",
+                    cmd.key, cmd.kind_key
+                ));
+            }
+            let toolchain = self
+                .db
+                .load_cicd_config(entry.key)
+                .map(|c| c.toolchain)
+                .unwrap_or_default();
+            let out = run_repo_command_blocking(
+                &target_dir,
+                &cmd.args,
+                &toolchain,
+                Some(Duration::from_secs(timeout_secs)),
+                None,
+            )
+            .map_err(|e| format!("启动或执行命令失败 · {e}"))?;
+            let line_truncated = out.lines.len() > MAX_OPS_OUTPUT_LINES;
+            let tail_lines: Vec<String> = if line_truncated {
+                out.lines[out.lines.len() - MAX_OPS_OUTPUT_LINES..].to_vec()
+            } else {
+                out.lines
+            };
+            let joined = tail_lines.join("\n");
+            let (output_text, byte_truncated) = truncate_utf8(&joined, MAX_OPS_OUTPUT_BYTES);
+            let diagnostics: Vec<Value> = out
+                .diagnostics
+                .iter()
+                .map(|(rel, abs, line)| {
+                    json!({
+                        "file": rel,
+                        "path": abs.display().to_string(),
+                        "line": line,
+                    })
+                })
+                .collect();
+            let passed = !out.timed_out && !out.cancelled && out.exit_code == Some(0);
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "repo": repo_rel,
+                "cwd": target_dir.display().to_string(),
+                "is_primary": is_primary,
+                "key": cmd.key,
+                "kind": cmd.kind_key,
+                "args": cmd.args,
+                "passed": passed,
+                "exit_code": out.exit_code,
+                "timed_out": out.timed_out,
+                "elapsed_ms": out.elapsed_ms,
+                "lines": tail_lines,
+                "output": output_text,
+                "truncated": out.truncated || line_truncated || byte_truncated,
+                "diagnostics": diagnostics,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "ops_command_run",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
     }
 
     fn find_req_worktrees(&self, entry: &WorkspaceRef, req_id: &str) -> Vec<Value> {
@@ -929,9 +1379,28 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "worktree_list" => self.tool_worktree_list(args),
             "worktree_create" => self.tool_worktree_create(client, args),
             "repo_status" => self.tool_repo_status(args),
+            "ops_command_list" => self.tool_ops_command_list(args),
+            "ops_command_upsert" => self.tool_ops_command_upsert(client, args),
+            "ops_command_set_state" => self.tool_ops_command_set_state(client, args),
+            "ops_command_run" => self.tool_ops_command_run(client, args),
             _ => Err(format!("未知工具：{name}")),
         }
     }
+}
+
+fn repo_command_json(cmd: &RepoCommand) -> Value {
+    json!({
+        "key": cmd.key,
+        "name": cmd.name,
+        "kind": cmd.kind_key,
+        "args": cmd.args,
+        "source": cmd.source,
+        "disabled": cmd.disabled,
+        "repo_override": cmd.repo_override,
+        "ws_override": cmd.ws_override,
+        "allowed_under_manual": cmd.allowed_under_manual(),
+        "long_running": cmd.is_long_running(),
+    })
 }
 
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -1352,7 +1821,10 @@ mod tests {
         )?;
 
         assert_eq!(replies.len(), 18);
-        assert_eq!(replies[1]["result"]["tools"].as_array().map(Vec::len), Some(12));
+        assert_eq!(
+            replies[1]["result"]["tools"].as_array().map(Vec::len),
+            Some(16)
+        );
 
         let ws_list = call_payload(&replies[2]).map_err(io::Error::other)?;
         assert_eq!(ws_list["total"], 1);
@@ -1400,10 +1872,26 @@ mod tests {
 
         // 验证写入审计已落盘
         let audit = db.mcp_history(ws_key)?;
-        assert!(audit.iter().any(|e| e.command == "requirement_create" && e.state == "ok"));
-        assert!(audit.iter().any(|e| e.command == "requirement_set_state" && e.state == "ok"));
-        assert!(audit.iter().any(|e| e.command == "doc_upsert" && e.state == "ok"));
-        assert!(audit.iter().any(|e| e.command == "worktree_create" && e.state == "ok"));
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "requirement_create" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "requirement_set_state" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "doc_upsert" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "worktree_create" && e.state == "ok")
+        );
 
         Ok(())
     }
@@ -1480,7 +1968,8 @@ mod tests {
                 repositories: vec![co_b],
             }),
         )?;
-        let VaultStatus::Proposed(plan) = db.scoped(entry_a.clone()).inspect_vault(&entry_a)? else {
+        let VaultStatus::Proposed(plan) = db.scoped(entry_a.clone()).inspect_vault(&entry_a)?
+        else {
             return Err(io::Error::other("expected proposed vault"));
         };
         let _vault = db.scoped(entry_a.clone()).enable_vault(plan)?;
@@ -1520,13 +2009,28 @@ mod tests {
         )?;
 
         assert_eq!(replies[1]["result"]["isError"], true);
-        assert!(replies[1]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("不含中文"));
+        assert!(
+            replies[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("不含中文")
+        );
         let created = call_payload(&replies[2]).map_err(io::Error::other)?;
         assert_eq!(created["slug"], "工作树简述强校验");
         assert_eq!(replies[3]["result"]["isError"], true);
-        assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("重新生成"));
+        assert!(
+            replies[3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("重新生成")
+        );
         assert_eq!(replies[4]["result"]["isError"], true);
-        assert!(replies[4]["result"]["content"][0]["text"].as_str().unwrap_or("").contains("不超过 10 字"));
+        assert!(
+            replies[4]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("不超过 10 字")
+        );
         let wt = call_payload(&replies[5]).map_err(io::Error::other)?;
         assert_eq!(wt["slug"], "工作树简述强校验");
         assert_eq!(wt["branch"], "feature/REQ-20261220-201__工作树简述强校验");
@@ -1535,6 +2039,170 @@ mod tests {
         assert_eq!(wt_list["total"], 2);
         let status = call_payload(&replies[7]).map_err(io::Error::other)?;
         assert_eq!(status["branch"], "main");
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_ops_command_list_upsert_run_and_guards() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_dir = temp.path().join("OpsWS");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+
+        run_git(&ws_canon, &["init", "-b", "main"])?;
+        fs::write(ws_canon.join("README.md"), "# OpsWS\n")?;
+        run_git(&ws_canon, &["add", "README.md"])?;
+        run_git(&ws_canon, &["commit", "-m", "init"])?;
+
+        // 创建一条独立工作树，验证在非主检出目录执行命令
+        let wt_dir = ws_canon.join(".worktrees").join("REQ-20261221-901__smoke");
+        fs::create_dir_all(wt_dir.parent().unwrap_or(&ws_canon))?;
+        run_git(
+            &ws_canon,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/REQ-20261221-901__smoke",
+                &wt_dir.display().to_string(),
+                "main",
+            ],
+        )?;
+
+        let db = LocalRegistry::at(data_dir);
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let common = identity(&ws_canon.join(".git"))?;
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common,
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(ws_key);
+        next.workspaces.push(entry.clone());
+        db.publish(
+            &before,
+            &next,
+            Some(&Registration {
+                workspace: entry,
+                repositories: vec![co],
+            }),
+        )?;
+
+        let outside_dir = temp.path().join("outside");
+        fs::create_dir_all(&outside_dir)?;
+
+        let replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                // 2. 新增 compile 命令
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["printf","ok-v1"]}}}),
+                // 3. 编辑同一命令
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["printf","ok-v2"]}}}),
+                // 4. 新增 check 命令（用于测试人工验收保护拦截）
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_check","kind":"check","args":["printf","chk"]}}}),
+                // 5. 新增 service 命令（用于测试长驻进程拦截）
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"dev_srv","kind":"service","args":["printf","srv"]}}}),
+                // 6. 拒绝禁用 shell 包装器
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"bad_sh","kind":"check","args":["bash","-c","echo hi"]}}}),
+                // 7. 列出命令
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ops_command_list","arguments":{}}}),
+                // 8. 主检出执行
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
+                // 9. 工作树内执行
+                json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"smoke_build","worktree_path":wt_dir.display().to_string()}}}),
+                // 10. 拒绝工作区外路径
+                json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build","worktree_path":outside_dir.display().to_string()}}}),
+                // 11. 拒绝 service 长驻命令
+                json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"service.dev_srv"}}}),
+            ],
+        )?;
+
+        let created = call_payload(&replies[1]).map_err(io::Error::other)?;
+        assert_eq!(created["action"], "created");
+        assert_eq!(created["policy_key"], "job.smoke_build");
+        let updated = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(updated["action"], "updated");
+        assert!(call_payload(&replies[3]).is_ok());
+        assert!(call_payload(&replies[4]).is_ok());
+        // 禁止 bash
+        assert!(call_payload(&replies[5]).is_err());
+
+        let listed = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(
+            listed["repos"][0]["commands"].as_array().map(Vec::len),
+            Some(3)
+        );
+
+        let run_primary = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(run_primary["passed"], true);
+        assert_eq!(run_primary["is_primary"], true);
+        assert_eq!(run_primary["output"], "ok-v2");
+
+        let run_wt = call_payload(&replies[8]).map_err(io::Error::other)?;
+        assert_eq!(run_wt["passed"], true);
+        assert_eq!(run_wt["is_primary"], false);
+        assert_eq!(run_wt["output"], "ok-v2");
+
+        // 拒绝工作区外路径与 service 命令
+        assert!(call_payload(&replies[9]).is_err());
+        assert!(call_payload(&replies[10]).is_err());
+
+        // 开启人工验收保护：允许 compile，拦截 check
+        db.protect_acceptance(ws_key, false)?;
+        let guard_replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_check"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_set_state","arguments":{"key":"smoke_build","action":"disable"}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ops_command_set_state","arguments":{"key":"job.smoke_build","action":"reset"}}}),
+            ],
+        )?;
+        assert_eq!(
+            call_payload(&guard_replies[1]).map_err(io::Error::other)?["passed"],
+            true
+        );
+        assert!(call_payload(&guard_replies[2]).is_err());
+        assert_eq!(
+            call_payload(&guard_replies[3]).map_err(io::Error::other)?["action"],
+            "disable"
+        );
+        assert!(call_payload(&guard_replies[4]).is_err());
+        let reset = call_payload(&guard_replies[5]).map_err(io::Error::other)?;
+        assert_eq!(reset["action"], "reset");
+        assert_eq!(reset["changed"], true);
+
+        // 验证三项写工具均记录审计
+        let audit = db.mcp_history(ws_key)?;
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "ops_command_upsert" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "ops_command_set_state" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "ops_command_run" && e.state == "ok")
+        );
         Ok(())
     }
 }
