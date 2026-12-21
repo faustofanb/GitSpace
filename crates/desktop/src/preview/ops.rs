@@ -536,39 +536,125 @@ impl WorkspacePreview {
     ) {
         let owner = cx.weak_entity();
         let board = plan.board();
-        let mut lines = vec![];
+        let mut nodes = vec![];
         for key in plan.order() {
             let job = &board.graph[key];
             let root = &board.roots[&job.repo];
-            let label = if plan.reuse().contains_key(key) {
-                "复用成功收据"
+            let (label, tone) = if plan.reuse().contains_key(key) {
+                ("复用成功收据", shell::Tone::Success)
             } else if job.kind == Kind::Install && root.ready {
-                "复用已有安装"
+                ("复用已有安装", shell::Tone::Success)
             } else if !job.permitted {
-                "未授权"
+                ("未授权", shell::Tone::Danger)
             } else if board.manual && job.kind != Kind::Compile {
-                "受验收保护"
+                ("受验收保护", shell::Tone::Warning)
             } else {
-                "申请运行"
+                ("申请运行", shell::Tone::Primary)
             };
-            lines.push(format!(
-                "{key} · {label}\n{} · {} · {}\n{:?}\n{}",
-                root.cwd.display(),
-                root.binding.branch,
-                root.input.0,
-                job.args,
-                job.trace.join(" · ")
+            let short_input: String = root.input.0.chars().take(10).collect();
+            nodes.push((
+                key.clone(),
+                label,
+                tone,
+                root.binding.branch.clone(),
+                root.cwd.display().to_string(),
+                job.args.join(" "),
+                job.trace.join(" · "),
+                short_input,
             ));
         }
         let title = format!(
             "{} · 核准 {} 个节点",
             board.page.document.key.id,
-            lines.len()
+            nodes.len()
         );
-        w.open_alert_dialog(cx,move|dialog,_,_|{
-            let (owner,p)=(owner.clone(),plan.clone());
-            dialog.title(title.clone()).width(px(690.)).description("受信程序可以修改文件、运行项目脚本和访问网络，无法自动撤销。只执行本次授权范围。失败只阻断依赖项。")
-                .child(div().id("job-preview").overflow_y_scroll().max_h(px(340.)).text_sm().child(lines.join("\n\n")))
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let (owner, p) = (owner.clone(), plan.clone());
+            let t = cx.theme();
+            let mut list = shell::dialog_scroll_card("job-preview", px(350.), cx).gap_2();
+            for (idx, (key, label, tone, branch, cwd, cmd, trace, short_in)) in
+                nodes.iter().enumerate()
+            {
+                list = list.child(
+                    v_flex()
+                        .id(("job-node", idx))
+                        .w_full()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(t.border.opacity(0.75))
+                        .bg(t.muted.opacity(0.16))
+                        .p_2p5()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.foreground)
+                                        .child(key.clone()),
+                                )
+                                .child(shell::badge(*label, *tone, cx))
+                                .child(shell::badge(branch.clone(), shell::Tone::Neutral, cx))
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .font_family(t.mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .child(short_in.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(t.mono_font_family.clone())
+                                .text_color(t.muted_foreground)
+                                .whitespace_normal()
+                                .child(cwd.clone()),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(5.))
+                                .bg(t.background)
+                                .border_1()
+                                .border_color(t.border.opacity(0.55))
+                                .font_family(t.mono_font_family.clone())
+                                .text_xs()
+                                .whitespace_normal()
+                                .child(cmd.clone()),
+                        )
+                        .when(!trace.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .whitespace_normal()
+                                    .child(trace.clone()),
+                            )
+                        }),
+                );
+            }
+            dialog
+                .title(title.clone())
+                .width(px(690.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(list)
+                        .child(shell::dialog_notice(
+                            "triangle-alert",
+                            "受信程序可以修改文件、运行项目脚本和访问网络，无法自动撤销。只执行本次授权范围。失败只阻断依赖项。",
+                            shell::Tone::Warning,
+                            cx,
+                        )),
+                )
                 .footer(DialogFooter::new().child(Button::new("back").small().label("取消").on_click(|_,w,cx|w.close_dialog(cx)))
                     .child(Button::new("run").small().primary().label("批准本次执行").on_click(move|_,w,cx|{
                         w.close_dialog(cx);

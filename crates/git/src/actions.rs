@@ -1,9 +1,5 @@
 //! 人工单仓动作。只接受已验证的固定动作参数，无自由命令入口。
-use super::{
-    delivery::checked_command,
-    query,
-    trees::{self, safe_command},
-};
+use super::{delivery::checked_command_with_path, query};
 use gitspace_domain::{
     Head,
     history::{GitAction, History, Intent, Oid, blockers},
@@ -20,29 +16,82 @@ fn denied() -> io::Error {
     io::Error::other("目标、权限或批准的 Git 参数失效")
 }
 
-/// 校验远端读写地址唯一且相同，不接受额外的接收程序、镜像或注入的推送选项。
+/// 校验单仓远端地址安全（支持 `https://`、`http://`、`ssh://` 与 SCP 风格 `user@host:path`，拒绝危险选项/外部协议）。
 pub fn endpoint(root: &Path, remote: &str, push: bool) -> io::Result<String> {
-    let endpoint = trees::endpoint(root, remote)?;
+    if !branch_name(remote)
+        || remote.contains('/')
+        || !super::inspect(root)?.remotes.iter().any(|r| r == remote)
+    {
+        return Err(io::Error::other("远端名未登记或有歧义"));
+    }
+    let result = query(root, &["remote", "get-url", "--all", remote])?;
+    if !result.status.success() {
+        return Err(io::Error::other("无法读取远端地址"));
+    }
+    let endpoint = super::output_line(&result.stdout)?.to_owned();
+    if !is_safe_remote_url(&endpoint) {
+        return Err(io::Error::other(
+            "不支持或存在风险的远端地址格式（支持 https://、http://、ssh:// 与 git@host:path）",
+        ));
+    }
+    let bad_flags = if push {
+        r"^(remote\..*\.(uploadpack|receivepack|vcs|mirror)|push\.(pushoption|recursesubmodules))$"
+    } else {
+        r"^remote\..*\.(uploadpack|vcs|mirror)$"
+    };
+    let flags = query(
+        root,
+        &[
+            "config",
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            bad_flags,
+        ],
+    )?;
+    if flags.status.code() != Some(1) {
+        return Err(denied());
+    }
     if push {
         let value = query(root, &["remote", "get-url", "--push", "--all", remote])?;
-        let options = query(
-            root,
-            &[
-                "config",
-                "--includes",
-                "--name-only",
-                "--get-regexp",
-                r"^(remote\..*\.(receivepack|pushurl|mirror)|push\.(pushoption|recursesubmodules|gpgsign))$",
-            ],
-        )?;
-        if !value.status.success()
-            || super::output_line(&value.stdout)? != endpoint
-            || options.status.code() != Some(1)
-        {
+        if !value.status.success() || super::output_line(&value.stdout)? != endpoint {
             return Err(denied());
         }
     }
     Ok(endpoint)
+}
+
+/// 校验远端地址属于安全网络协议且不含命令注入字符。
+fn is_safe_remote_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains(['?', '#', '\\'])
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("file://") {
+        return false;
+    }
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+    {
+        return true;
+    }
+    // 支持 SCP 风格 `user@host:org/repo.git`
+    if let Some((left, right)) = trimmed.split_once(':')
+        && !left.contains('/')
+        && left.contains('@')
+        && !right.is_empty()
+        && !right.starts_with('/')
+    {
+        return true;
+    }
+    false
 }
 /// 限定当前分支与唯一跟踪引用，不隐式拉取同名以外的分支。
 pub fn remote_branch(h: &History, i: &Intent) -> io::Result<String> {
@@ -68,36 +117,67 @@ pub fn remote_branch(h: &History, i: &Intent) -> io::Result<String> {
     }
     Ok(branch.into())
 }
-/// 获取使用既有 HTTPS 白名单。推送只发批准的完整对象到本地当前分支的同名目标。
-fn transmit(root: &Path, h: &History, i: &Intent, address: &str) -> io::Result<()> {
+/// 远端传输（支持 HTTPS/HTTP/SSH 与用户全局凭据助手，禁止强推与子模块递归）。
+fn transmit(
+    root: &Path,
+    h: &History,
+    i: &Intent,
+    address: &str,
+    extra_path: Option<&str>,
+) -> io::Result<()> {
     let remote = i.parameter.as_str();
     let push = i.action == GitAction::Push;
     if endpoint(root, remote, push)? != address {
         return Err(denied());
     }
     let branch = remote_branch(h, i)?;
+    let net_args = ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30"];
     if !push {
-        let oid = trees::fetch(root, remote, &branch, address)?;
+        let target = format!("refs/remotes/{remote}/{branch}");
+        let refspec = format!("refs/heads/{branch}:{target}");
+        let mut fetch_cmd = checked_command_with_path(root, true, true, extra_path)?;
+        fetch_cmd
+            .env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
+            .args(net_args)
+            .args([
+                "fetch",
+                "--no-tags",
+                "--no-prune",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--refmap=",
+                "--",
+                remote,
+                &refspec,
+            ]);
+        perform(&mut fetch_cmd)?;
         if i.action == GitAction::Fetch {
             return Ok(());
         }
-        if !h
-            .refs
-            .iter()
-            .any(|r| r.name == format!("refs/remotes/{remote}/{branch}") && r.oid == oid)
-        {
-            return Err(io::Error::other(
-                "跟踪引用已更新，未快进本地分支。请核对新提交再确认",
-            ));
+        let fetched = query(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{target}^{{commit}}"),
+            ],
+        )?;
+        if !fetched.status.success() {
+            return Err(io::Error::other("未取得远端跟踪引用"));
         }
-        let now = super::inspect(root)?;
+        let oid = Oid::parse(super::output_line(&fetched.stdout)?)
+            .ok_or_else(|| io::Error::other("无法回读远端跟踪引用"))?;
+        let now =
+            super::inspect_checkout(root, h.checkout.git_dir == h.checkout.repo.common.path)?;
         if now.head != h.head
             || now.oid.as_deref() != h.oid.as_ref().map(Oid::as_str)
             || super::history::read_status(root, &h.checkout.git_dir)? != h.status
         {
             return Err(denied());
         }
-        return perform(checked_command(root, true)?.args([
+        let mut merge_cmd = checked_command_with_path(root, true, true, extra_path)?;
+        return perform(merge_cmd.args([
             "merge",
             "--ff-only",
             "--no-overwrite-ignore",
@@ -107,29 +187,23 @@ fn transmit(root: &Path, h: &History, i: &Intent, address: &str) -> io::Result<(
     }
     let oid = h.oid.as_ref().ok_or_else(denied)?.as_str();
     let target = format!("refs/heads/{branch}");
-    let args = [
-        "-c",
-        "credential.helper=",
-        "-c",
-        "http.followRedirects=false",
-        "-c",
-        "http.lowSpeedLimit=1",
-        "-c",
-        "http.lowSpeedTime=30",
-    ];
-    let mut cmd = checked_command(root, true)?;
-    cmd.env("GIT_ALLOW_PROTOCOL", "https").args(args).args([
-        "push",
-        "--no-force",
-        "--no-follow-tags",
-        "--recurse-submodules=no",
-        "--",
-        remote,
-        &format!("{oid}:{target}"),
-    ]);
+    let mut cmd = checked_command_with_path(root, true, true, extra_path)?;
+    cmd.env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
+        .args(net_args)
+        .args([
+            "push",
+            "--no-force",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--",
+            remote,
+            &format!("{oid}:{target}"),
+        ]);
     perform(&mut cmd)?;
-    let check = safe_command(root, &args)?
-        .env("GIT_ALLOW_PROTOCOL", "https")
+    let mut check_cmd = checked_command_with_path(root, false, true, extra_path)?;
+    let check = check_cmd
+        .env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
+        .args(net_args)
         .args(["ls-remote", "--exit-code", "--heads", "--", remote, &target])
         .output()?;
     if !check.status.success() || super::output_line(&check.stdout)? != format!("{oid}\t{target}") {
@@ -312,27 +386,38 @@ pub fn sequence_editor(path: &Path) -> io::Result<()> {
     f.set_len(checked.len() as u64)?;
     f.sync_all()
 }
-/// 仅根据成功退出与后续实况判定结果。失败不重置、不自动重放。
+/// 仅根据成功退出与后续实况判定结果。失败时附带脱敏后的真实原因，不重置、不自动重放。
 fn perform(cmd: &mut Command) -> io::Result<()> {
-    if !cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?
-        .success()
-    {
-        return Err(io::Error::other(
-            "Git 未完成，请核对本地身份、钩子、冲突与实际引用。不会自动回滚或重试",
-        ));
+    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
+    if !out.status.success() {
+        let reason = super::scrub_git_stderr(&out.stderr, &out.stdout);
+        return Err(io::Error::other(match reason {
+            Some(msg) => format!("Git 未完成 · {} · {msg}", out.status),
+            None => "Git 未完成，请核对本地身份、钩子、冲突与实际引用。不会自动回滚或重试".into(),
+        }));
     }
     Ok(())
 }
-/// 分派从预览得到的单一意图。受管需求树只允许原工作流写入。
+
+/// 分派从预览得到的单一意图（兼容性包装，不注入额外工具链 `PATH`）。
 pub fn execute(
     root: &Path,
     h: &History,
     i: &Intent,
     address: Option<&str>,
     order: &[Oid],
+) -> io::Result<()> {
+    execute_with_path(root, h, i, address, order, None)
+}
+
+/// 分派从预览得到的单一意图，并在用户确认的写操作/钩子/远端操作中注入安全工具链 `PATH`。
+pub fn execute_with_path(
+    root: &Path,
+    h: &History,
+    i: &Intent,
+    address: Option<&str>,
+    order: &[Oid],
+    extra_path: Option<&str>,
 ) -> io::Result<()> {
     use GitAction::*;
     let dot_git = root.join(".git");
@@ -343,7 +428,12 @@ pub fn execute(
     }
     let name = i.parameter.as_str();
     let selected = || i.commit.as_ref().map(Oid::as_str).ok_or_else(denied);
-    let mut cmd = checked_command(root, matches!(i.action, Merge | Pick | Revert | Rebase))?;
+    let enable_hooks = matches!(i.action, Merge | Pick | Revert | Rebase);
+    let allow_global = matches!(
+        i.action,
+        Merge | Pick | Revert | Rebase | CommitIndex | AmendCommit | Fetch | Pull | Push
+    );
+    let mut cmd = checked_command_with_path(root, enable_hooks, allow_global, extra_path)?;
     let args = match i.action {
         // 暂存必须通过索引锁下的候选发布入口执行。
         Stage | Unstage => return Err(denied()),
@@ -395,9 +485,11 @@ pub fn execute(
                 return Ok(());
             }
         }
-        CommitIndex => return super::delivery::commit_index(root, name),
-        AmendCommit => return super::delivery::amend_commit(root, name),
-        Fetch | Push | Pull => return transmit(root, h, i, address.ok_or_else(denied)?),
+        CommitIndex => return super::delivery::commit_index_with_path(root, name, extra_path),
+        AmendCommit => return super::delivery::amend_commit_with_path(root, name, extra_path),
+        Fetch | Push | Pull => {
+            return transmit(root, h, i, address.ok_or_else(denied)?, extra_path);
+        }
         NewBranch => vec!["branch", "--no-track", "--", name, selected()?],
         DeleteBranch => vec!["branch", "-d", "--", name],
         // 由 Git 在实际更新工作树时检查冲突，预览后新出现的本地材料同样受保护。
@@ -417,7 +509,7 @@ pub fn execute(
         WorktreeAdd => {
             let (rel, branch) = name.split_once('|').ok_or_else(denied)?;
             let target = root.join(rel.trim());
-            let mut wt_cmd = checked_command(root, false)?;
+            let mut wt_cmd = checked_command_with_path(root, false, false, extra_path)?;
             return perform(wt_cmd.args([
                 "worktree",
                 "add",
@@ -428,7 +520,7 @@ pub fn execute(
             ]));
         }
         WorktreeRemove => {
-            let mut wt_cmd = checked_command(root, false)?;
+            let mut wt_cmd = checked_command_with_path(root, false, false, extra_path)?;
             return perform(wt_cmd.args(["worktree", "remove", "--", name.trim()]));
         }
         WorktreePrune => vec!["worktree", "prune"],
@@ -472,8 +564,8 @@ pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> 
     match mode {
         "ours" | "theirs" => {
             let flag = if mode == "ours" { "--ours" } else { "--theirs" };
-            perform(checked_command(root, false)?.args(["checkout", flag, "--", rel]))?;
-            perform(checked_command(root, false)?.args(["add", "--", rel]))
+            perform(checked_command_with_path(root, false, false, None)?.args(["checkout", flag, "--", rel]))?;
+            perform(checked_command_with_path(root, false, false, None)?.args(["add", "--", rel]))
         }
         "mark" => {
             let full = root.join(path);
@@ -488,7 +580,7 @@ pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> 
             }) {
                 return Err(io::Error::other("文件仍包含未清理的冲突标记，禁止标记已解决"));
             }
-            perform(checked_command(root, false)?.args(["add", "--", rel]))
+            perform(checked_command_with_path(root, false, false, None)?.args(["add", "--", rel]))
         }
         _ => Err(denied()),
     }
@@ -508,7 +600,7 @@ pub fn quick_index(
             "仓库正处于 {op} 中，请先处理当前操作"
         )));
     }
-    let mut cmd = checked_command(root, false)?;
+    let mut cmd = checked_command_with_path(root, false, false, None)?;
     match action {
         Stage => {
             let c = change.ok_or_else(denied)?;
@@ -620,6 +712,95 @@ mod tests {
                 std::os::unix::fs::symlink(primary.join(".git"), linked_sym.join(".git"))?;
                 assert!(resolve_git_dir(&linked_sym).is_err());
             }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn remote_url_allowlist_accepts_https_ssh_scp_and_rejects_unsafe() {
+        assert!(is_safe_remote_url("https://github.com/org/repo.git"));
+        assert!(is_safe_remote_url("http://git.local/org/repo.git"));
+        assert!(is_safe_remote_url("ssh://git@github.com/org/repo.git"));
+        assert!(is_safe_remote_url("git@github.com:org/repo.git"));
+        assert!(!is_safe_remote_url("ext::sh -c evil"));
+        assert!(!is_safe_remote_url("file:///tmp/repo"));
+        assert!(!is_safe_remote_url("--upload-pack=sh"));
+        assert!(!is_safe_remote_url("https://example.com/repo.git?x=1"));
+        assert!(!is_safe_remote_url("https://example.com/a b.git"));
+    }
+
+    #[test]
+    fn commit_collides_with_ignored_ignores_unrelated_dirs_and_catches_real_collision()
+    -> io::Result<()> {
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-ignored-collide-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let res = (|| -> io::Result<()> {
+            std::fs::create_dir_all(&base)?;
+            let run_git = |args: &[&str]| -> io::Result<std::process::Output> {
+                let out = std::process::Command::new("git")
+                    .current_dir(&base)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(out)
+            };
+            run_git(&["init", "-b", "main"])?;
+            std::fs::write(base.join(".gitignore"), "target/\nlocal.env\n")?;
+            std::fs::write(base.join("a.txt"), "1\n")?;
+            run_git(&["add", ".gitignore", "a.txt"])?;
+            run_git(&["commit", "-m", "init"])?;
+            std::fs::create_dir_all(base.join("target"))?;
+            std::fs::write(base.join("target/cache.bin"), "cache")?;
+            std::fs::write(base.join("a.txt"), "2\n")?;
+            run_git(&["add", "a.txt"])?;
+            run_git(&["commit", "-m", "feat: multi\nline without blank"])?;
+            let oid_out = run_git(&["rev-parse", "HEAD"])?;
+            let oid = Oid::parse(String::from_utf8_lossy(&oid_out.stdout).trim())
+                .ok_or_else(|| io::Error::other("bad oid"))?;
+            // 无关的 target/cache.bin 不得被误报为碰撞
+            assert!(super::super::delivery::commit_collides_with_ignored(&base, &oid)?.is_empty());
+            // 校验无空行多行提交经 history::read 只展示第一行
+            let canon = base.canonicalize()?;
+            let co = gitspace_domain::CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: gitspace_domain::WorkspaceKey::fresh(),
+                    common: gitspace_domain::DirectoryIdentity {
+                        path: canon.join(".git"),
+                        inode: 0,
+                        created: None,
+                    },
+                },
+                git_dir: canon.join(".git"),
+                relative_path: PathBuf::from("."),
+            };
+            let h = super::super::history::read(&canon, &co, None, 10)?;
+            assert_eq!(h.commits[0].subject, "feat: multi");
+            // 真实同名忽略文件碰撞必须检出
+            std::fs::write(base.join("local.env"), "tracked\n")?;
+            run_git(&["add", "-f", "local.env"])?;
+            run_git(&["commit", "-m", "track env"])?;
+            let c2 = Oid::parse(
+                String::from_utf8_lossy(&run_git(&["rev-parse", "HEAD"])?.stdout).trim(),
+            )
+            .ok_or_else(|| io::Error::other("bad oid"))?;
+            run_git(&["reset", "--hard", oid.as_str()])?;
+            std::fs::write(base.join("local.env"), "secret-local\n")?;
+            let hits = super::super::delivery::commit_collides_with_ignored(&base, &c2)?;
+            assert_eq!(hits, vec![PathBuf::from("local.env")]);
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&base);

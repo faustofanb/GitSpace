@@ -290,6 +290,14 @@ fn build_file_tree(files: &[Change], folded: &BTreeSet<String>) -> Vec<FileEntry
     out
 }
 
+/// 提取提交说明首个非空行，确保历史列表与详情标题单行整洁。
+fn first_line(text: &str) -> &str {
+    text.lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("")
+}
+
 impl WorkspacePreview {
     /// 提交行显示实际引用、作者、短号与日期；靠近列表底部时自动预取下一页。
     fn history_list(&self, p: &GitPage, room: Pixels, cx: &Context<Self>) -> AnyElement {
@@ -459,7 +467,7 @@ impl WorkspacePreview {
                             }
                         }
                         line = line
-                            .child(div().min_w_0().flex_1().truncate().child(c.subject.clone()));
+                            .child(div().min_w_0().flex_1().truncate().child(first_line(&c.subject).to_owned()));
                         let show_author = v.ui_state.git_show_author && room >= px(455.);
                         let show_date = v.ui_state.git_show_date && room >= px(560.);
                         let show_sha = v.ui_state.git_show_sha;
@@ -1818,7 +1826,7 @@ impl WorkspacePreview {
                 )
                 .child(shell::text(
                     "compare",
-                    format!("{}  ·  {}", c.author, c.subject),
+                    format!("{}  ·  {}", c.author, first_line(&c.subject)),
                 ));
             let parent = p.detail.parent;
             if c.parents.len() > 1 {
@@ -1977,67 +1985,531 @@ impl WorkspacePreview {
         panel.child(div().flex_1().min_h_0().w_full().child(split))
     }
 
-    /// 展示计划指纹和各层权限。即便通过本地检查，预览也不签发写入授权。
+    /// 展示计划指纹、IDEA 风格文件清单、阻断卡片与可折叠审计指纹。
     pub(super) fn impact(&self, action: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.weak_entity();
         let plan = action.preview().clone();
         let Some(p) = &self.git else { return };
-        let title = format!(
-            "{}   ·   {}",
-            p.title_with_root(self.workspace_root_path()),
-            head(&p.snapshot.head)
+        let repo_title = p.title_with_root(self.workspace_root_path());
+        let branch_label = head(&p.snapshot.head);
+        let staged_n = p
+            .snapshot
+            .status
+            .changes
+            .iter()
+            .filter(|c| c.side == Side::Index)
+            .count();
+        let unstaged_n = p
+            .snapshot
+            .status
+            .changes
+            .iter()
+            .filter(|c| matches!(c.side, Side::Working | Side::New))
+            .count();
+        let occupied_n = p.snapshot.occupied.len();
+        let counts = if staged_n > 0 || unstaged_n > 0 {
+            format!("已暂存 {staged_n} · 未暂存 {unstaged_n} · {occupied_n} 处其他检出")
+        } else {
+            format!("{} 条变更 · {occupied_n} 处其他检出", p.snapshot.status.changes.len())
+        };
+        let is_commit_op = matches!(
+            plan.intent.action,
+            GitAction::CommitIndex | GitAction::AmendCommit
         );
-        let counts = format!(
-            "{} 条变更 · {} 处其他检出",
-            p.snapshot.status.changes.len(),
-            p.snapshot.occupied.len()
+        let show_file_list = matches!(
+            plan.intent.action,
+            GitAction::CommitIndex
+                | GitAction::AmendCommit
+                | GitAction::StageAll
+                | GitAction::UnstageAll
         );
         let parameter = plan.intent.parameter.clone();
-        let target = plan
+        let target_oid = plan.target.as_ref().map(|o| o.as_str().to_owned());
+        let target_short = plan
             .target
             .as_ref()
-            .map_or("无本地目标", Oid::as_str)
-            .to_owned();
+            .map(|o| o.short().to_owned())
+            .unwrap_or_else(|| "无本地目标".into());
+        let file_rows: Vec<Change> = if show_file_list {
+            action
+                .shown()
+                .status
+                .changes
+                .iter()
+                .filter(|c| {
+                    if plan.intent.action == GitAction::StageAll {
+                        matches!(c.side, Side::Working | Side::New)
+                    } else {
+                        c.side == Side::Index
+                    }
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
+        let list_title = if plan.intent.action == GitAction::StageAll {
+            format!("待暂存文件 · {}", file_rows.len())
+        } else if plan.intent.action == GitAction::UnstageAll {
+            format!("待取消暂存文件 · {}", file_rows.len())
+        } else {
+            format!("待提交文件 · {}", file_rows.len())
+        };
+        // 过滤掉已结构化渲染的文件裸行与 40 位指纹行，常规区域仅留可读提示。
+        let mut readable_details = Vec::new();
+        let mut tech_lines = plan.trace.clone();
+        for line in action.detail() {
+            let is_raw_file = show_file_list
+                && line.contains("   ")
+                && line
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| matches!(ch, 'M' | 'A' | 'D' | 'R' | 'C' | '?' | 'U' | 'T'));
+            let is_raw_hash_line = line.starts_with("HEAD ")
+                && (line.contains("索引 ") || line.contains("工作区 "));
+            if is_raw_file {
+                continue;
+            } else if is_raw_hash_line {
+                tech_lines.push(line.clone());
+            } else {
+                readable_details.push(line.clone());
+            }
+        }
+        let show_tech = cx.new(|_| false);
         w.open_dialog(cx, move |dialog, _, cx| {
             let owner = owner.clone();
             let action = action.clone();
+            let expanded = *show_tech.read(cx);
+            let t = cx.theme();
+
+            // 1. 顶部概览卡片
+            let mut summary = v_flex()
+                .w_full()
+                .rounded_md()
+                .border_1()
+                .border_color(t.border)
+                .bg(t.muted.opacity(0.22))
+                .p_3()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.foreground)
+                                .child(repo_title.clone()),
+                        )
+                        .child(shell::badge(branch_label.clone(), shell::Tone::Primary, cx))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(counts.clone()),
+                        ),
+                );
+            if is_commit_op {
+                let msg_trimmed = parameter.trim();
+                let mut lines = msg_trimmed.lines();
+                let title_line = lines.next().unwrap_or("").trim().to_owned();
+                let body_text: String = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+                let copy_msg = msg_trimmed.to_owned();
+                summary = summary.child(
+                    v_flex()
+                        .w_full()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(t.border.opacity(0.8))
+                        .bg(t.background)
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if title_line.is_empty() {
+                                            t.muted_foreground
+                                        } else {
+                                            t.foreground
+                                        })
+                                        .child(if title_line.is_empty() {
+                                            "（沿用原提交说明）".to_owned()
+                                        } else {
+                                            title_line
+                                        }),
+                                )
+                                .when(!copy_msg.is_empty(), |r| {
+                                    r.child(
+                                        Button::new("impact-copy-msg")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("copy").size(px(12.)))
+                                            .tooltip("复制完整提交说明")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_msg.clone(),
+                                                ));
+                                            }),
+                                    )
+                                }),
+                        )
+                        .when(!body_text.is_empty(), |b| {
+                            b.child(
+                                div()
+                                    .w_full()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(t.border.opacity(0.5))
+                                    .text_xs()
+                                    .line_height(px(18.))
+                                    .text_color(t.muted_foreground)
+                                    .whitespace_normal()
+                                    .child(body_text),
+                            )
+                        }),
+                );
+            } else {
+                let copy_target = target_oid
+                    .clone()
+                    .unwrap_or_else(|| parameter.clone());
+                summary = summary.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .flex_shrink_0()
+                                .child("目标"),
+                        )
+                        .when(!parameter.trim().is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.foreground)
+                                    .child(parameter.clone()),
+                            )
+                        })
+                        .child(shell::badge(target_short.clone(), shell::Tone::Neutral, cx))
+                        .child(div().flex_1())
+                        .when(!copy_target.is_empty(), |r| {
+                            r.child(
+                                Button::new("impact-copy-target")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("copy").size(px(12.)))
+                                    .tooltip("复制完整目标标识")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_target.clone(),
+                                        ));
+                                    }),
+                            )
+                        }),
+                );
+            }
+
             let mut data = v_flex()
                 .id("git-impact")
-                .max_h(px(430.))
+                .w_full()
+                .max_h(px(480.))
                 .overflow_y_scroll()
+                .px_1()
+                .py_1()
+                .gap_3()
+                .child(summary);
+
+            // 2. 阻断警告卡片
+            if !plan.reasons.is_empty() {
+                let mut warn = v_flex()
+                    .w_full()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.danger.opacity(0.35))
+                    .bg(t.danger.opacity(0.08))
+                    .p_3()
+                    .gap_1p5();
+                for msg in &plan.reasons {
+                    warn = warn.child(
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                shell::icon("triangle-alert")
+                                    .size(px(14.))
+                                    .mt(px(2.))
+                                    .flex_shrink_0()
+                                    .text_color(t.danger),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .line_height(px(18.))
+                                    .text_color(t.danger)
+                                    .whitespace_normal()
+                                    .child(msg.clone()),
+                            ),
+                    );
+                }
+                data = data.child(warn);
+            }
+
+            // 3. 影响说明条
+            let mut info_box = v_flex()
+                .w_full()
+                .rounded_md()
+                .border_1()
+                .border_color(t.border.opacity(0.75))
+                .bg(t.muted.opacity(0.16))
+                .px_3()
+                .py_2()
                 .gap_1()
-                .child(shell::field(0, "当前范围", title.clone(), cx))
-                .child(shell::field(
-                    1,
-                    "目标",
-                    format!("{parameter}   {target}"),
-                    cx,
-                ))
-                .child(shell::field(2, "本地状态", counts.clone(), cx))
-                .child(div().px_3().child(plan.intent.action.effect()));
-            for msg in &plan.reasons {
-                data = data.child(
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            shell::icon("info")
+                                .size(px(13.))
+                                .mt(px(2.))
+                                .flex_shrink_0()
+                                .text_color(t.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .line_height(px(17.))
+                                .text_color(t.foreground)
+                                .whitespace_normal()
+                                .child(plan.intent.action.effect()),
+                        ),
+                );
+            for line in &readable_details {
+                info_box = info_box.child(
                     div()
+                        .pl(px(21.))
+                        .text_xs()
+                        .line_height(px(17.))
+                        .text_color(t.muted_foreground)
+                        .whitespace_normal()
+                        .child(line.clone()),
+                );
+            }
+            data = data.child(info_box);
+
+            // 4. IDEA 风格文件变更列表
+            if show_file_list && !file_rows.is_empty() {
+                let mut list = v_flex()
+                    .id("impact-file-list")
+                    .w_full()
+                    .max_h(px(210.))
+                    .overflow_y_scroll()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.background);
+                for (i, file) in file_rows.iter().enumerate() {
+                    let name_color = match file.code {
+                        'A' | '?' => t.success,
+                        'D' => t.danger,
+                        'M' => t.link,
+                        'R' | 'C' => t.info,
+                        _ => t.foreground,
+                    };
+                    let tone = match file.code {
+                        'A' | '?' => shell::Tone::Success,
+                        'D' => shell::Tone::Danger,
+                        'M' => shell::Tone::Primary,
+                        'R' | 'C' => shell::Tone::Warning,
+                        _ => shell::Tone::Neutral,
+                    };
+                    let fname = file
+                        .path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| file.path.display().to_string());
+                    let display_name = match &file.previous {
+                        Some(prev) => {
+                            let old_name = prev
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| prev.display().to_string());
+                            format!("{old_name} → {fname}")
+                        }
+                        None => fname,
+                    };
+                    let dir_label = file
+                        .path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    let has_dir = !dir_label.is_empty();
+                    let row = h_flex()
+                        .id(("impact-f", i))
+                        .w_full()
+                        .h(px(28.))
+                        .px_2p5()
+                        .gap_2()
+                        .items_center()
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(t.border.opacity(0.45))
+                        })
+                        .hover(|s| s.bg(t.list_hover))
+                        .child(
+                            shell::icon(shell::file_icon(&file.path))
+                                .size(px(14.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(260.))
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(name_color)
+                                .child(display_name),
+                        )
+                        .when(has_dir, |r| {
+                            r.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(dir_label),
+                            )
+                        })
+                        .when(!has_dir, |r| r.child(div().flex_1()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(shell::badge(file.code.to_string(), tone, cx)),
+                        );
+                    list = list.child(row);
+                }
+                data = data.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_0p5()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.muted_foreground)
+                                .child(list_title.clone()),
+                        )
+                        .child(list),
+                );
+            }
+
+            // 5. 默认折叠的技术核对与审计指纹区
+            let show_tech_btn = show_tech.clone();
+            let mut tech_card = v_flex()
+                .w_full()
+                .rounded_md()
+                .border_1()
+                .border_color(t.border.opacity(0.7))
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .id("impact-tech-toggle")
+                        .w_full()
+                        .h(px(30.))
                         .px_3()
-                        .text_color(cx.theme().danger)
-                        .child(msg.clone()),
-                )
+                        .gap_1p5()
+                        .items_center()
+                        .bg(t.muted.opacity(0.2))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.muted.opacity(0.35)))
+                        .on_click(move |_, w, cx| {
+                            show_tech_btn.update(cx, |open, cx| {
+                                *open = !*open;
+                                cx.notify();
+                            });
+                            w.refresh();
+                        })
+                        .child(
+                            shell::icon(if expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            })
+                            .size(px(12.))
+                            .text_color(t.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child("技术核对与审计指纹"),
+                        ),
+                );
+            if expanded {
+                let mut body = v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(t.border.opacity(0.6))
+                    .bg(t.background);
+                for line in &tech_lines {
+                    body = body.child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .font_family(t.mono_font_family.clone())
+                            .text_color(t.muted_foreground)
+                            .whitespace_normal()
+                            .child(line.clone()),
+                    );
+                }
+                body = body
+                    .child(shell::field(3, "快照摘要", plan.before.0.clone(), cx))
+                    .child(shell::field(4, "生效配置", plan.config.0.clone(), cx))
+                    .child(shell::field(5, "预览摘要", plan.digest.0.clone(), cx));
+                tech_card = tech_card.child(body);
             }
-            for line in &plan.trace {
-                data = data.child(div().px_3().text_xs().child(line.clone()))
-            }
-            for line in action.detail() {
-                data = data.child(div().px_3().text_sm().child(line.clone()))
-            }
-            data = data
-                .child(shell::field(3, "快照摘要", plan.before.0.clone(), cx))
-                .child(shell::field(4, "生效配置", plan.config.0.clone(), cx))
-                .child(shell::field(5, "预览摘要", plan.digest.0.clone(), cx));
+            data = data.child(tech_card);
+
             dialog
                 .title(format!("{} · 核对影响", plan.intent.action.label()))
                 .w(px(640.))
                 .child(data)
-                .child("批准仅本次有效，五分钟内复核现场。冲突或远端状态不明时保留原状。")
+                .child(
+                    div()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child("批准仅本次有效，五分钟内复核现场。冲突或远端状态不明时保留原状。"),
+                )
                 .footer(
                     DialogFooter::new()
                         .child(
@@ -2304,7 +2776,7 @@ impl WorkspacePreview {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .child(c.subject.clone()),
+                                                .child(first_line(&c.subject).to_owned()),
                                         )
                                         .child(
                                             div()
@@ -2602,6 +3074,19 @@ impl WorkspacePreview {
                         .size(px(13.)),
                     )
                     .child(div().max_w(px(206.)).truncate().child(label))
+                    .when(co.git_dir != co.repo.common.path, |e| {
+                        e.child(
+                            div()
+                                .px(px(4.))
+                                .h(px(15.))
+                                .line_height(px(15.))
+                                .rounded(px(4.))
+                                .bg(cx.theme().link.opacity(0.14))
+                                .text_size(px(10.))
+                                .text_color(cx.theme().link)
+                                .child("树"),
+                        )
+                    })
                     .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
                     .when_some(query, |e, query| {
                         e.cursor_pointer()

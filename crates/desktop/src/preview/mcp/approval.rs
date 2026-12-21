@@ -70,31 +70,75 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         let owner = cx.weak_entity();
+        let show_tech = cx.new(|_| false);
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (op, t, owner) = (op.clone(), t.clone(), owner.clone());
-            let data = v_flex()
-                .id("mcp-edit")
-                .max_h(px(390.))
-                .overflow_y_scroll()
-                .child(shell::field(0, "任务与发起连接", label.clone(), cx))
-                .child(shell::field(
-                    1,
-                    "目标",
-                    format!("{} · 第 {} 行", t.path.display(), t.line),
-                    cx,
-                ))
+            let theme = cx.theme();
+            let diff_box = v_flex()
+                .w_full()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .overflow_hidden()
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
                 .child(
                     div()
+                        .w_full()
                         .px_3()
-                        .text_color(cx.theme().danger)
-                        .child(format!("− {:?}", t.before)),
+                        .py_1p5()
+                        .bg(theme.danger.opacity(0.1))
+                        .text_color(theme.danger)
+                        .whitespace_normal()
+                        .child(format!("- {}", t.before.trim_end_matches('\n'))),
                 )
-                .child(div().px_3().child(format!("+ {:?}", t.after)))
-                .child(shell::field(2, "审批摘要", t.digest.0.clone(), cx));
+                .child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(theme.border.opacity(0.5))
+                        .bg(theme.success.opacity(0.1))
+                        .text_color(theme.success)
+                        .whitespace_normal()
+                        .child(format!("+ {}", t.after.trim_end_matches('\n'))),
+                );
+            let data = v_flex()
+                .id("mcp-edit")
+                .w_full()
+                .max_h(px(420.))
+                .overflow_y_scroll()
+                .gap_3()
+                .child(shell::dialog_kv_card(
+                    &[
+                        ("任务与连接", label.clone()),
+                        (
+                            "目标位置",
+                            format!("{} · 第 {} 行", t.path.display(), t.line),
+                        ),
+                    ],
+                    true,
+                    cx,
+                ))
+                .child(diff_box)
+                .child(shell::dialog_fingerprint_toggle(
+                    "mcp-approve-tech",
+                    "技术核对与审计指纹",
+                    show_tech.clone(),
+                    vec![(2, "审批摘要", t.digest.0.clone())],
+                    vec![],
+                    cx,
+                ))
+                .child(shell::dialog_notice(
+                    "info",
+                    "仅保存所示替换。版本变化即失效，不核销批注、不暂存。",
+                    shell::Tone::Neutral,
+                    cx,
+                ));
             dialog
                 .title("批准一次源码返工")
                 .width(px(680.))
-                .description("仅保存所示替换。版本变化即失效，不核销批注、不暂存。")
                 .child(data)
                 .footer(
                     DialogFooter::new()

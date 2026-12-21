@@ -39,13 +39,15 @@ pub fn linked(root: &Path, branch: &str) -> io::Result<(PathBuf, PathBuf, Oid)> 
     Ok((git, state.common_dir, oid))
 }
 
-/// 非交互执行，错误不包含可能带凭据的标准输出或仓库配置。
+/// 非交互执行，失败时仅附带脱敏后的简短错误摘要（隐去 URL 凭据）。
 fn perform(mut cmd: Command) -> io::Result<()> {
-    let status = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "Git 未成功 · {status}，已保留现场，请核对引用和冲突"
-        )));
+    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
+    if !out.status.success() {
+        let reason = super::scrub_git_stderr(&out.stderr, &out.stdout);
+        return Err(io::Error::other(match reason {
+            Some(msg) => format!("Git 未成功 · {} · {msg}", out.status),
+            None => format!("Git 未成功 · {}，已保留现场，请核对引用和冲突", out.status),
+        }));
     }
     Ok(())
 }
