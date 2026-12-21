@@ -264,7 +264,7 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (owner, plan) = (owner.clone(), plan.clone());
-            let mut list = shell::dialog_scroll_card("stop-list", px(300.), cx).gap_1();
+            let mut list = v_flex().w_full().gap_1();
             for (idx, (verb, tone, label, meta)) in rows.iter().enumerate() {
                 list = list.child(
                     h_flex()
@@ -304,7 +304,7 @@ impl WorkspacePreview {
                     v_flex()
                         .w_full()
                         .gap_3()
-                        .child(list)
+                        .child(shell::dialog_scroll_card("stop-list", px(300.), list, cx))
                         .child(shell::dialog_notice(
                             "info",
                             "仅向可确认归属的进程组发送终止信号。保留项、被依赖项和失联实例均排除。",

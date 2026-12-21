@@ -67,7 +67,7 @@ impl WorkspacePreview {
                         })
                     });
                 });
-            let mut list = shell::dialog_scroll_card("round-bases", px(260.), cx).gap_1();
+            let mut list = v_flex().w_full().gap_1();
             for (idx, (repo, range, tests)) in rows.iter().enumerate() {
                 list = list.child(
                     h_flex()
@@ -105,7 +105,12 @@ impl WorkspacePreview {
                     v_flex()
                         .w_full()
                         .gap_3()
-                        .child(list)
+                        .child(shell::dialog_scroll_card(
+                            "round-bases",
+                            px(260.),
+                            list,
+                            cx,
+                        ))
                         .child(shell::dialog_notice(
                             "info",
                             "保留上轮原文、测试与保留分支。新轮重新核验，只交付从新起点产生的改动。",
@@ -181,8 +186,10 @@ impl WorkspacePreview {
         w.open_alert_dialog(cx, move |d, _, cx| {
             d.width(px(680.))
                 .title(title.clone())
-                .child(
-                    shell::dialog_scroll_card("previous", px(420.), cx).child(
+                .child(shell::dialog_scroll_card(
+                    "previous",
+                    px(420.),
+                    v_flex().w_full().child(
                         div()
                             .w_full()
                             .text_xs()
@@ -191,7 +198,8 @@ impl WorkspacePreview {
                             .whitespace_normal()
                             .child(text.clone()),
                     ),
-                )
+                    cx,
+                ))
                 .footer(DialogFooter::new().child(back()))
         });
     }
@@ -268,7 +276,7 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
         let ticket = self.ticket;
         w.open_alert_dialog(cx, move |d, _, cx| {
-            let mut list = shell::dialog_scroll_card("relation-choices", px(320.), cx).gap_1();
+            let mut list = v_flex().w_full().gap_1();
             let mut shown = 0usize;
             for (i, other) in library.library.pages.values().enumerate() {
                 if other.document.kind != Kind::Requirement
@@ -356,7 +364,12 @@ impl WorkspacePreview {
                     v_flex()
                         .w_full()
                         .gap_3()
-                        .child(list)
+                        .child(shell::dialog_scroll_card(
+                            "relation-choices",
+                            px(320.),
+                            list,
+                            cx,
+                        ))
                         .child(shell::dialog_notice(
                             "info",
                             "点击右侧关系即写入本需求。对方状态和轮次保持不变。",
