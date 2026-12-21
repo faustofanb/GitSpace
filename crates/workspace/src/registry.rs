@@ -128,6 +128,12 @@ pub struct AppearanceConfig {
     /// 代码与终端等宽字号（px，有效范围 `10..=20`）。
     #[serde(default = "default_code_font_size")]
     pub code_font_size: u16,
+    /// 文字清晰度/对比度档位（`standard` | `crisp` | `high`，默认 `crisp`）。
+    #[serde(default = "default_text_clarity")]
+    pub text_clarity: String,
+    /// 页面基准字重（`normal` | `medium`，默认 `normal`；外接低分屏可选 `medium` 抗发虚）。
+    #[serde(default = "default_ui_font_weight")]
+    pub ui_font_weight: String,
 }
 
 fn default_appearance_schema() -> u32 {
@@ -142,8 +148,16 @@ fn default_code_font_size() -> u16 {
     12
 }
 
+fn default_text_clarity() -> String {
+    "crisp".to_owned()
+}
+
+fn default_ui_font_weight() -> String {
+    "normal".to_owned()
+}
+
 impl Default for AppearanceConfig {
-    /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px）。
+    /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px，清晰锐利对比度，标准字重）。
     fn default() -> Self {
         Self {
             schema_version: 1,
@@ -151,19 +165,34 @@ impl Default for AppearanceConfig {
             ui_font_size: default_ui_font_size(),
             code_font_family: String::new(),
             code_font_size: default_code_font_size(),
+            text_clarity: default_text_clarity(),
+            ui_font_weight: default_ui_font_weight(),
         }
     }
 }
 
 impl AppearanceConfig {
-    /// 裁剪字体名称首尾空白并将字号钳制在合法范围内。
+    /// 裁剪字体名称首尾空白并将字号、清晰度与字重钳制/回退到合法范围内。
     pub fn normalized(&self) -> Self {
+        let text_clarity = match self.text_clarity.trim() {
+            "standard" => "standard",
+            "high" => "high",
+            _ => "crisp",
+        }
+        .to_owned();
+        let ui_font_weight = match self.ui_font_weight.trim() {
+            "medium" => "medium",
+            _ => "normal",
+        }
+        .to_owned();
         Self {
             schema_version: 1,
             ui_font_family: self.ui_font_family.trim().to_owned(),
             ui_font_size: self.ui_font_size.clamp(11, 18),
             code_font_family: self.code_font_family.trim().to_owned(),
             code_font_size: self.code_font_size.clamp(10, 20),
+            text_clarity,
+            ui_font_weight,
         }
     }
 }
@@ -1621,7 +1650,7 @@ mod tests {
         Ok(())
     }
 
-    /// 验证全局外观字体配置读写往返与字号越界钳制。
+    /// 验证全局外观字体配置读写往返、字号越界钳制、清晰度/字重回退与旧版 JSON 兼容。
     #[test]
     fn appearance_config_roundtrips_and_clamps_sizes() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
@@ -1634,6 +1663,8 @@ mod tests {
             ui_font_size: 40,
             code_font_family: "  JetBrains Mono ".into(),
             code_font_size: 4,
+            text_clarity: "high".into(),
+            ui_font_weight: "medium".into(),
         };
         db.save_appearance(&raw)?;
         let loaded = db.load_appearance()?;
@@ -1641,6 +1672,25 @@ mod tests {
         assert_eq!(loaded.ui_font_size, 18);
         assert_eq!(loaded.code_font_family, "JetBrains Mono");
         assert_eq!(loaded.code_font_size, 10);
+        assert_eq!(loaded.text_clarity, "high");
+        assert_eq!(loaded.ui_font_weight, "medium");
+
+        // 非法清晰度/字重回退到默认值。
+        let invalid = AppearanceConfig {
+            text_clarity: "ultra-sharp".into(),
+            ui_font_weight: "heavy".into(),
+            ..raw
+        }
+        .normalized();
+        assert_eq!(invalid.text_clarity, "crisp");
+        assert_eq!(invalid.ui_font_weight, "normal");
+
+        // 旧版 JSON（缺少新增字段）向后兼容反序列化。
+        let legacy_json = r#"{"schema_version":1,"ui_font_family":"PingFang SC","ui_font_size":14,"code_font_family":"Menlo","code_font_size":13}"#;
+        let legacy: AppearanceConfig = serde_json::from_str(legacy_json)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        assert_eq!(legacy.text_clarity, "crisp");
+        assert_eq!(legacy.ui_font_weight, "normal");
         Ok(())
     }
 }

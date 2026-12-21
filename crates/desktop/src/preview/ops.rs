@@ -304,11 +304,12 @@ impl Ops {
         self.live.iter().filter(|v| v.owned).count()
     }
 
-    /// 只在确有执行记录时展示结果。
+    /// 只在确有执行记录时展示结果，计数同时覆盖受管需求与活跃轻量跨仓需求。
     pub(super) fn status(&self) -> String {
+        let total = self.groups.len() + self.light_groups.len();
         format!(
             "{} 条研发需求   ·   {}   ·   运行结果不代签验收",
-            self.groups.len(),
+            total,
             if self.manual {
                 "人工验收保护中，仅允许最小编译"
             } else {
@@ -940,22 +941,34 @@ impl WorkspacePreview {
     /// 同一列表切换单需求与工作区范围，执行按钮始终标明具体需求。
     pub(super) fn ops_body(&self, ops: &Ops, w: &Window, cx: &Context<Self>) -> AnyElement {
         let busy = self.busy();
+        let t = cx.theme();
         let mut list = v_flex()
             .id("jobs-list")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .gap_1();
+            .p_3()
+            .gap_3();
         let active_filter = ops.filter_req_id.as_deref();
+        let all_active = active_filter.is_none() && ops.all;
         let mut filter = h_flex()
             .id("ops-context")
             .overflow_x_scroll()
             .flex_shrink_0()
-            .gap_1()
-            .p_2()
+            .items_center()
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(t.border.opacity(0.65))
             .child(
-                shell::pill("all-ops", "本区".into(), active_filter.is_none() && ops.all)
+                Button::new("all-ops")
+                    .xsmall()
+                    .rounded(px(12.))
+                    .label(format!("本区 ({})", ops.groups.len() + ops.light_groups.len()))
                     .disabled(busy)
+                    .when(all_active, |b| b.primary())
+                    .when(!all_active, |b| b.outline())
                     .on_click(cx.listener(|v, _, _, cx| {
                         if let Some(p) = &mut v.ops {
                             p.all = true;
@@ -971,11 +984,12 @@ impl WorkspacePreview {
                 || (active_filter.is_none() && !ops.all && ops.current == i);
             filter = filter.child(
                 Button::new(("filter", i))
-                    .small()
-                    .rounded(px(14.))
-                    .label(doc.key.id.clone())
+                    .xsmall()
+                    .rounded(px(12.))
+                    .label(format!("{} ({})", doc.key.id, g.board.graph.len()))
                     .disabled(busy)
                     .when(selected_pill, |b| b.primary())
+                    .when(!selected_pill, |b| b.outline())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(p) = &mut v.ops {
                             p.current = i;
@@ -994,44 +1008,85 @@ impl WorkspacePreview {
             } else if !ops.all && i != ops.current {
                 continue;
             }
-            list = list.child(
-                shell::section_header(
-                    format!("{} · {}", doc.key.id, doc.title),
-                    Some(g.board.graph.len()),
-                    cx,
-                )
-                .when(!g.board.graph.is_empty(), |bar| {
-                    bar.child(
-                        Button::new(("run-all", i))
-                            .xsmall()
-                            .outline()
-                            .label("预览本需求")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |v, _, w, cx| v.ask_jobs(i, None, w, cx))),
+            let mut card = v_flex()
+                .flex_shrink_0()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.border.opacity(0.85))
+                .bg(t.background)
+                .overflow_hidden();
+            card = card.child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .bg(t.muted.opacity(0.38))
+                    .border_b_1()
+                    .border_color(t.border.opacity(0.65))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(t.background)
+                            .border_1()
+                            .border_color(t.border.opacity(0.75))
+                            .font_family(t.mono_font_family.clone())
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.foreground)
+                            .child(doc.key.id.clone()),
                     )
-                }),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.foreground)
+                            .child(doc.title.clone()),
+                    )
+                    .child(shell::count_badge(g.board.graph.len(), cx))
+                    .when(!g.board.graph.is_empty(), |bar| {
+                        bar.child(
+                            Button::new(("run-all", i))
+                                .xsmall()
+                                .outline()
+                                .label("预览本需求")
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(move |v, _, w, cx| v.ask_jobs(i, None, w, cx)),
+                                ),
+                        )
+                    }),
             );
             for (repo, reason) in &g.board.issues {
-                list = list.child(
+                card = card.child(
                     div()
                         .px_3()
-                        .py_1()
-                        .text_sm()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(t.danger)
+                        .border_t_1()
+                        .border_color(t.border.opacity(0.45))
                         .child(format!("{repo} · {reason}")),
                 );
             }
             if g.board.graph.is_empty() {
-                list = list.child(
+                card = card.child(
                     h_flex()
                         .px_3()
-                        .py_1p5()
+                        .py_2()
                         .gap_2()
                         .items_center()
                         .child(
                             div()
                                 .flex_1()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(t.muted_foreground)
                                 .child("无已装配任务，可前往设置快速应用 Rust / Maven / pnpm / Go 任务模板。"),
                         )
                         .child(
@@ -1050,7 +1105,7 @@ impl WorkspacePreview {
                         ),
                 );
             }
-            for (id, j) in &g.board.graph {
+            for (ji, (id, j)) in g.board.graph.iter().enumerate() {
                 let root = &g.board.roots[&j.repo];
                 let rec = g.result.records.get(id);
                 let status = if let Some(s) = g.result.states.get(id) {
@@ -1090,12 +1145,24 @@ impl WorkspacePreview {
                 } else {
                     shell::Tone::Neutral
                 };
-                list = list.child(
-                    shell::row(item.clone(), active, false, cx)
+                card = card.child(
+                    shell::selectable_row(item.clone(), active, cx)
+                        .min_h(px(36.))
+                        .h_auto()
+                        .rounded_none()
+                        .border_0()
+                        .when(ji > 0, |r| {
+                            r.border_t_1().border_color(t.border.opacity(0.45))
+                        })
+                        .px_3()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
                         .child(
                             shell::icon("terminal")
-                                .size(px(15.))
-                                .text_color(cx.theme().muted_foreground),
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .text_color(t.muted_foreground),
                         )
                         .child(shell::text(
                             SharedString::from(format!("title-{item}")),
@@ -1105,9 +1172,9 @@ impl WorkspacePreview {
                             row.child(
                                 div()
                                     .flex_shrink_0()
-                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .font_family(t.mono_font_family.clone())
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(t.muted_foreground)
                                     .child(time),
                             )
                         })
@@ -1123,6 +1190,7 @@ impl WorkspacePreview {
                         })),
                 );
             }
+            list = list.child(card);
         }
         // 自动聚合的轻量跨仓需求工作树分组
         for (li, lg) in ops.light_groups.iter().enumerate() {
@@ -1130,11 +1198,12 @@ impl WorkspacePreview {
             let selected_pill = active_filter == Some(lg.id.as_str());
             filter = filter.child(
                 Button::new(("filter-light", li))
-                    .small()
-                    .rounded(px(14.))
+                    .xsmall()
+                    .rounded(px(12.))
                     .label(format!("{} ({})", lg.id, lg.repos.len()))
                     .disabled(busy)
                     .when(selected_pill, |b| b.primary())
+                    .when(!selected_pill, |b| b.outline())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(p) = &mut v.ops {
                             p.all = false;
@@ -1158,17 +1227,46 @@ impl WorkspacePreview {
             });
             let id_jump = lg.id.clone();
             let id_view = lg.id.clone();
-            let mut hdr = shell::section_header(
-                format!("{} · {}", lg.id, lg.title),
-                Some(lg.repos.len()),
-                cx,
-            )
-            .when_some(st_badge, |bar, (lbl, tone)| {
-                bar.child(shell::badge(lbl, tone, cx))
-            })
-            .when(lg.has_draft, |bar| {
-                bar.child(shell::badge("有立项草案", shell::Tone::Primary, cx))
-            });
+            let mut hdr = h_flex()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .bg(t.muted.opacity(0.38))
+                .border_b_1()
+                .border_color(t.border.opacity(0.65))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(t.background)
+                        .border_1()
+                        .border_color(t.border.opacity(0.75))
+                        .font_family(t.mono_font_family.clone())
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.foreground)
+                        .child(lg.id.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.foreground)
+                        .child(lg.title.clone()),
+                )
+                .child(shell::count_badge(lg.repos.len(), cx))
+                .when_some(st_badge, |bar, (lbl, tone)| {
+                    bar.child(shell::badge(lbl, tone, cx))
+                })
+                .when(lg.has_draft, |bar| {
+                    bar.child(shell::badge("有立项草案", shell::Tone::Primary, cx))
+                });
             if lg.has_doc {
                 hdr = hdr
                     .child(
@@ -1210,7 +1308,14 @@ impl WorkspacePreview {
                             })),
                     );
             }
-            list = list.child(hdr);
+            let mut card = v_flex()
+                .flex_shrink_0()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.border.opacity(0.85))
+                .bg(t.background)
+                .overflow_hidden()
+                .child(hdr);
 
             for (ri, rt) in lg.repos.iter().enumerate() {
                 let row_selected = ops
@@ -1226,52 +1331,75 @@ impl WorkspacePreview {
                 let co_git = rt.checkout.clone();
                 let ops_rel = rt.repo_rel.clone();
                 let ops_cwd = rt.cwd.clone();
-                let mut row = shell::row(
+                let mut row = shell::selectable_row(
                     SharedString::from(format!("lg-row-{li}-{ri}")),
                     row_selected,
-                    false,
                     cx,
                 )
+                .min_h(px(38.))
+                .h_auto()
+                .rounded_none()
+                .border_0()
+                .when(ri > 0, |r| {
+                    r.border_t_1().border_color(t.border.opacity(0.45))
+                })
                 .px_3()
+                .py_1p5()
                 .gap_2()
+                .items_center()
                 .child(
                     shell::icon("folder-git-2")
                         .size(px(14.))
                         .flex_shrink_0()
-                        .text_color(cx.theme().muted_foreground),
+                        .text_color(if row_selected {
+                            shell::selection_accent(cx)
+                        } else {
+                            t.muted_foreground
+                        }),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.foreground)
                         .child(rt.repo_rel.clone()),
                 )
                 .child(
                     h_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_1()
                         .items_center()
                         .child(
-                            shell::icon("git-branch")
-                                .size(px(11.))
-                                .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(px(11.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(rt.branch.clone()),
+                            h_flex()
+                                .max_w_full()
+                                .min_w_0()
+                                .gap_1()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(t.muted.opacity(0.55))
+                                .items_center()
+                                .child(
+                                    shell::icon("git-branch")
+                                        .size(px(11.))
+                                        .flex_shrink_0()
+                                        .text_color(t.muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(t.mono_font_family.clone())
+                                        .text_size(px(11.))
+                                        .text_color(t.muted_foreground)
+                                        .child(rt.branch.clone()),
+                                ),
                         ),
                 )
                 .when(live_on_wt, |r| {
                     r.child(shell::pulse_dot(
                         SharedString::from(format!("lg-live-{li}-{ri}")),
-                        cx.theme().success,
+                        t.success,
                     ))
                 })
                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -1311,6 +1439,9 @@ impl WorkspacePreview {
                             })),
                     );
                 }
+                if !rt.commands.is_empty() {
+                    row = row.child(shell::divider_v(cx));
+                }
                 row = row
                     .child(
                         Button::new(SharedString::from(format!("lg-git-{li}-{ri}")))
@@ -1332,8 +1463,9 @@ impl WorkspacePreview {
                                 v.open_ops_for_checkout(ops_rel.clone(), ops_cwd.clone(), w, cx);
                             })),
                     );
-                list = list.child(row);
+                card = card.child(row);
             }
+            list = list.child(card);
         }
         let total_managed_jobs: usize = ops.groups.iter().map(|g| g.board.graph.len()).sum();
         let total_jobs = total_managed_jobs + ops.light_groups.len();

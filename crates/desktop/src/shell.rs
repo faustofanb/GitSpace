@@ -444,6 +444,169 @@ pub fn file_icon(path: &std::path::Path) -> &'static str {
     }
 }
 
+/// 根据文件路径渲染高辨识度的彩色文件类型微标或着色 SVG 图标（删除态固定为红色删除图标）。
+pub fn file_type_icon(path: &std::path::Path, deleted: bool, cx: &App) -> AnyElement {
+    let dark = cx.theme().is_dark();
+    if deleted {
+        return icon("file-minus")
+            .size(px(15.))
+            .flex_shrink_0()
+            .text_color(cx.theme().danger)
+            .into_any_element();
+    }
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let badge = |label: &'static str, light_rgb: u32, dark_rgb: u32| -> AnyElement {
+        let color: Hsla = if dark {
+            rgb(dark_rgb).into()
+        } else {
+            rgb(light_rgb).into()
+        };
+        let font_sz = if label.len() >= 3 { 7.5 } else { 8.5 };
+        div()
+            .flex_shrink_0()
+            .w(px(16.))
+            .h(px(16.))
+            .rounded(px(4.))
+            .bg(color.opacity(if dark { 0.18 } else { 0.11 }))
+            .border_1()
+            .border_color(color.opacity(if dark { 0.38 } else { 0.28 }))
+            .text_color(color)
+            .text_center()
+            .line_height(px(14.))
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_size(px(font_sz))
+            .font_weight(FontWeight::BOLD)
+            .child(label)
+            .into_any_element()
+    };
+
+    let tinted_svg = |glyph: &'static str, light_rgb: u32, dark_rgb: u32| -> AnyElement {
+        let color: Hsla = if dark {
+            rgb(dark_rgb).into()
+        } else {
+            rgb(light_rgb).into()
+        };
+        icon(glyph)
+            .size(px(15.))
+            .flex_shrink_0()
+            .text_color(color)
+            .into_any_element()
+    };
+
+    match name.as_str() {
+        "dockerfile" | "containerfile" => return badge("DK", 0x0284c7, 0x38bdf8),
+        "makefile" => return badge("MK", 0x475569, 0x94a3b8),
+        "pom.xml" => return badge("POM", 0xc2410c, 0xfb923c),
+        "package.json" => return badge("JS", 0xb45309, 0xfbbf24),
+        "cargo.toml" => return badge("RS", 0xb45309, 0xfb923c),
+        "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts" => {
+            return badge("GR", 0x0f766e, 0x2dd4bf);
+        }
+        "cargo.lock" | "pnpm-lock.yaml" | "package-lock.json" | "yarn.lock" | "go.sum" => {
+            return tinted_svg("file-cog", 0x64748b, 0x94a3b8);
+        }
+        ".gitignore" | ".gitattributes" => return tinted_svg("file-cog", 0xc2410c, 0xfb923c),
+        _ if name.starts_with(".env") => return badge("ENV", 0x4f46e5, 0x818cf8),
+        _ if name.starts_with("dockerfile.") => return badge("DK", 0x0284c7, 0x38bdf8),
+        _ => {}
+    }
+
+    match ext.as_str() {
+        "java" => badge("JV", 0xc2410c, 0xfb923c),
+        "kt" | "kts" => badge("KT", 0x7c3aed, 0xa78bfa),
+        "groovy" | "gradle" => badge("GR", 0x0f766e, 0x2dd4bf),
+        "vue" => badge("V", 0x15803d, 0x4ade80),
+        "svelte" => badge("SV", 0xea580c, 0xfb923c),
+        "ts" | "mts" | "cts" => badge("TS", 0x1d4ed8, 0x60a5fa),
+        "tsx" => badge("TX", 0x0369a1, 0x38bdf8),
+        "js" | "mjs" | "cjs" => badge("JS", 0xa16207, 0xfacc15),
+        "jsx" => badge("JX", 0x0284c7, 0x38bdf8),
+        "rs" => badge("RS", 0xb45309, 0xfb923c),
+        "go" => badge("GO", 0x0e7490, 0x22d3ee),
+        "py" | "pyi" => badge("PY", 0x4338ca, 0x818cf8),
+        "c" | "h" => badge("C", 0x4338ca, 0x818cf8),
+        "cc" | "cpp" | "cxx" | "hpp" => badge("C+", 0x3730a3, 0x818cf8),
+        "swift" => badge("SW", 0xea580c, 0xfb923c),
+        "xml" | "xsd" | "xsl" => badge("XML", 0xc2410c, 0xfb923c),
+        "json" | "jsonc" | "json5" => badge("{}", 0xb45309, 0xfbbf24),
+        "yml" | "yaml" => badge("YML", 0xbe123c, 0xfb7185),
+        "toml" => badge("TML", 0x6d28d9, 0xa78bfa),
+        "md" | "markdown" | "mdx" => badge("MD", 0x4f46e5, 0x818cf8),
+        "html" | "htm" => badge("HTM", 0xea580c, 0xfb923c),
+        "css" => badge("CSS", 0x1d4ed8, 0x60a5fa),
+        "scss" | "sass" | "less" => badge("CSS", 0xbe185d, 0xf472b6),
+        "sh" | "zsh" | "bash" | "fish" => badge("SH", 0x15803d, 0x4ade80),
+        "properties" | "ini" | "cfg" | "conf" => badge("CFG", 0x475569, 0x94a3b8),
+        "sql" => tinted_svg("database", 0x0e7490, 0x22d3ee),
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "bmp" => {
+            tinted_svg("file-image", 0x7c3aed, 0xc084fc)
+        }
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "jar" | "war" | "7z" => {
+            tinted_svg("file-archive", 0xb45309, 0xfbbf24)
+        }
+        "lock" => tinted_svg("file-cog", 0x64748b, 0x94a3b8),
+        "txt" | "log" | "csv" | "rst" | "adoc" => tinted_svg("file-text", 0x64748b, 0x94a3b8),
+        _ => icon("file")
+            .size(px(15.))
+            .flex_shrink_0()
+            .text_color(cx.theme().muted_foreground)
+            .into_any_element(),
+    }
+}
+
+/// 返回树/列表行选中态的原生蓝色强调色（深浅模式自适应）。
+pub fn selection_accent(cx: &App) -> Hsla {
+    if cx.theme().is_dark() {
+        rgb(0x60a5fa).into()
+    } else {
+        rgb(0x2563eb).into()
+    }
+}
+
+/// 具有高辨识度选中态（原生蓝左侧 3px 高亮条 + 柔和底色与描边）的树/列表行容器。
+pub fn selectable_row(id: impl Into<ElementId>, selected: bool, cx: &App) -> Stateful<Div> {
+    let dark = cx.theme().is_dark();
+    let accent = selection_accent(cx);
+    h_flex()
+        .id(id)
+        .relative()
+        .w_full()
+        .h(px(30.))
+        .px_2()
+        .gap_1p5()
+        .rounded(px(6.))
+        .border_1()
+        .cursor_pointer()
+        .when(selected, |e| {
+            e.bg(accent.opacity(if dark { 0.22 } else { 0.13 }))
+                .border_color(accent.opacity(if dark { 0.45 } else { 0.34 }))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(3.))
+                        .bottom(px(3.))
+                        .w(px(3.))
+                        .rounded_r(px(2.))
+                        .bg(accent),
+                )
+        })
+        .when(!selected, |e| {
+            e.border_color(transparent_black())
+                .hover(|s| s.bg(cx.theme().list_hover))
+        })
+}
+
 /// 紧凑分段控件外托，呈现 macOS / GeeTree 风格的互斥视图切换。
 pub fn segmented_wrap(cx: &App) -> Div {
     h_flex()

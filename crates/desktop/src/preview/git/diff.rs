@@ -1915,7 +1915,7 @@ impl WorkspacePreview {
             .gap_1()
             .px_2()
             .flex_shrink_0()
-            .child(shell::icon(shell::file_icon(&file.path)).size(px(15.)).text_color(cx.theme().muted_foreground))
+            .child(shell::file_type_icon(&file.path, is_deleted, cx))
             .when(loading_diff || loading_blame, |bar| {
                 bar.child(Spinner::new().xsmall())
             })
