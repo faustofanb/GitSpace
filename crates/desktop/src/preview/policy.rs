@@ -739,9 +739,9 @@ impl WorkspacePreview {
                         });
                     });
                 });
-            let mut diff_card = shell::dialog_scroll_card("policy-diff", px(200.), cx);
+            let mut diff_inner = v_flex().w_full().gap_1p5();
             if list.is_empty() {
-                diff_card = diff_card.child(
+                diff_inner = diff_inner.child(
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
@@ -749,7 +749,7 @@ impl WorkspacePreview {
                 );
             } else {
                 for (i, line) in list.iter().enumerate() {
-                    diff_card = diff_card.child(
+                    diff_inner = diff_inner.child(
                         div()
                             .w_full()
                             .when(i > 0, |el| {
@@ -764,6 +764,7 @@ impl WorkspacePreview {
                     );
                 }
             }
+            let diff_card = shell::dialog_scroll_card("policy-diff", px(200.), diff_inner, cx);
             let body = v_flex()
                 .w_full()
                 .gap_3()

@@ -104,38 +104,42 @@ impl WorkspacePreview {
                         .whitespace_normal()
                         .child(format!("+ {}", t.after.trim_end_matches('\n'))),
                 );
-            let data = v_flex()
+            let data = div()
                 .id("mcp-edit")
                 .w_full()
                 .max_h(px(420.))
                 .overflow_y_scroll()
-                .gap_3()
-                .child(shell::dialog_kv_card(
-                    &[
-                        ("任务与连接", label.clone()),
-                        (
-                            "目标位置",
-                            format!("{} · 第 {} 行", t.path.display(), t.line),
-                        ),
-                    ],
-                    true,
-                    cx,
-                ))
-                .child(diff_box)
-                .child(shell::dialog_fingerprint_toggle(
-                    "mcp-approve-tech",
-                    "技术核对与审计指纹",
-                    show_tech.clone(),
-                    vec![(2, "审批摘要", t.digest.0.clone())],
-                    vec![],
-                    cx,
-                ))
-                .child(shell::dialog_notice(
-                    "info",
-                    "仅保存所示替换。版本变化即失效，不核销批注、不暂存。",
-                    shell::Tone::Neutral,
-                    cx,
-                ));
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(shell::dialog_kv_card(
+                            &[
+                                ("任务与连接", label.clone()),
+                                (
+                                    "目标位置",
+                                    format!("{} · 第 {} 行", t.path.display(), t.line),
+                                ),
+                            ],
+                            true,
+                            cx,
+                        ))
+                        .child(diff_box.flex_shrink_0())
+                        .child(shell::dialog_fingerprint_toggle(
+                            "mcp-approve-tech",
+                            "技术核对与审计指纹",
+                            show_tech.clone(),
+                            vec![(2, "审批摘要", t.digest.0.clone())],
+                            vec![],
+                            cx,
+                        ))
+                        .child(shell::dialog_notice(
+                            "info",
+                            "仅保存所示替换。版本变化即失效，不核销批注、不暂存。",
+                            shell::Tone::Neutral,
+                            cx,
+                        )),
+                );
             dialog
                 .title("批准一次源码返工")
                 .width(px(680.))

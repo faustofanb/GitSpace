@@ -302,7 +302,7 @@ impl WorkspacePreview {
                         }
                     });
                 });
-            let mut card = shell::dialog_scroll_card("approval-text", px(320.), cx);
+            let mut card = v_flex().w_full().gap_1p5();
             for (idx, line) in details.lines().filter(|l| !l.trim().is_empty()).enumerate() {
                 card = card.child(
                     div()
@@ -324,7 +324,12 @@ impl WorkspacePreview {
                     v_flex()
                         .w_full()
                         .gap_3()
-                        .child(card)
+                        .child(shell::dialog_scroll_card(
+                            "approval-text",
+                            px(320.),
+                            card,
+                            cx,
+                        ))
                         .child(shell::dialog_notice(
                             "info",
                             "单次确认仅绑定当前计划，切区或状态变化后自动失效。",

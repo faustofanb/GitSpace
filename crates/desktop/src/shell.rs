@@ -689,6 +689,7 @@ pub fn dialog_kv_card(rows: &[(&'static str, String)], mono_value: bool, cx: &Ap
     let t = cx.theme();
     let mut card = v_flex()
         .w_full()
+        .flex_shrink_0()
         .rounded_md()
         .border_1()
         .border_color(t.border)
@@ -754,6 +755,7 @@ pub fn dialog_notice(
     };
     h_flex()
         .w_full()
+        .flex_shrink_0()
         .rounded_md()
         .border_1()
         .border_color(border)
@@ -781,20 +783,25 @@ pub fn dialog_notice(
         )
 }
 
-/// 统一确认弹窗内的圆角可滚动内容卡片。
-pub fn dialog_scroll_card(id: &'static str, max_h: Pixels, cx: &App) -> Stateful<Div> {
+/// 统一确认弹窗内的圆角可滚动内容卡片（外层普通块容器 + 内层纵向内容，避免 flex 压缩导致无法滑动）。
+pub fn dialog_scroll_card(
+    id: &'static str,
+    max_h: Pixels,
+    content: Div,
+    cx: &App,
+) -> Stateful<Div> {
     let t = cx.theme();
-    v_flex()
+    div()
         .id(id)
         .w_full()
+        .flex_shrink_0()
         .max_h(max_h)
         .overflow_y_scroll()
         .rounded_md()
         .border_1()
         .border_color(t.border)
         .bg(t.background)
-        .p_2p5()
-        .gap_1p5()
+        .child(content.w_full().p_2p5())
 }
 
 /// 统一确认弹窗内默认折叠的技术核对与审计指纹卡片。
@@ -811,6 +818,7 @@ pub fn dialog_fingerprint_toggle(
     let show_btn = show;
     let mut card = v_flex()
         .w_full()
+        .flex_shrink_0()
         .rounded_md()
         .border_1()
         .border_color(t.border.opacity(0.75))

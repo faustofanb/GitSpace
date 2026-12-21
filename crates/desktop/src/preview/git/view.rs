@@ -2085,6 +2085,7 @@ impl WorkspacePreview {
             // 1. 顶部概览卡片
             let mut summary = v_flex()
                 .w_full()
+                .flex_shrink_0()
                 .rounded_md()
                 .border_1()
                 .border_color(t.border)
@@ -2228,10 +2229,7 @@ impl WorkspacePreview {
             }
 
             let mut data = v_flex()
-                .id("git-impact")
                 .w_full()
-                .max_h(px(480.))
-                .overflow_y_scroll()
                 .px_1()
                 .py_1()
                 .gap_3()
@@ -2241,6 +2239,7 @@ impl WorkspacePreview {
             if !plan.reasons.is_empty() {
                 let mut warn = v_flex()
                     .w_full()
+                    .flex_shrink_0()
                     .rounded_md()
                     .border_1()
                     .border_color(t.danger.opacity(0.35))
@@ -2278,6 +2277,7 @@ impl WorkspacePreview {
             // 3. 影响说明条
             let mut info_box = v_flex()
                 .w_full()
+                .flex_shrink_0()
                 .rounded_md()
                 .border_1()
                 .border_color(t.border.opacity(0.75))
@@ -2323,15 +2323,7 @@ impl WorkspacePreview {
 
             // 4. IDEA 风格文件变更列表
             if show_file_list && !file_rows.is_empty() {
-                let mut list = v_flex()
-                    .id("impact-file-list")
-                    .w_full()
-                    .max_h(px(210.))
-                    .overflow_y_scroll()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.background);
+                let mut list = v_flex().w_full();
                 for (i, file) in file_rows.iter().enumerate() {
                     let name_color = match file.code {
                         'A' | '?' => t.success,
@@ -2417,6 +2409,7 @@ impl WorkspacePreview {
                 data = data.child(
                     v_flex()
                         .w_full()
+                        .flex_shrink_0()
                         .gap_1p5()
                         .child(
                             div()
@@ -2426,7 +2419,18 @@ impl WorkspacePreview {
                                 .text_color(t.muted_foreground)
                                 .child(list_title.clone()),
                         )
-                        .child(list),
+                        .child(
+                            div()
+                                .id("impact-file-list")
+                                .w_full()
+                                .max_h(px(210.))
+                                .overflow_y_scroll()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.background)
+                                .child(list),
+                        ),
                 );
             }
 
@@ -2434,6 +2438,7 @@ impl WorkspacePreview {
             let show_tech_btn = show_tech.clone();
             let mut tech_card = v_flex()
                 .w_full()
+                .flex_shrink_0()
                 .rounded_md()
                 .border_1()
                 .border_color(t.border.opacity(0.7))
@@ -2502,7 +2507,14 @@ impl WorkspacePreview {
             dialog
                 .title(format!("{} · 核对影响", plan.intent.action.label()))
                 .w(px(640.))
-                .child(data)
+                .child(
+                    div()
+                        .id("git-impact")
+                        .w_full()
+                        .max_h(px(460.))
+                        .overflow_y_scroll()
+                        .child(data),
+                )
                 .child(
                     div()
                         .pt_2()

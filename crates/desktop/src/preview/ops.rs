@@ -571,7 +571,7 @@ impl WorkspacePreview {
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let (owner, p) = (owner.clone(), plan.clone());
             let t = cx.theme();
-            let mut list = shell::dialog_scroll_card("job-preview", px(350.), cx).gap_2();
+            let mut list = v_flex().w_full().gap_2();
             for (idx, (key, label, tone, branch, cwd, cmd, trace, short_in)) in
                 nodes.iter().enumerate()
             {
@@ -647,7 +647,7 @@ impl WorkspacePreview {
                     v_flex()
                         .w_full()
                         .gap_3()
-                        .child(list)
+                        .child(shell::dialog_scroll_card("job-preview", px(350.), list, cx))
                         .child(shell::dialog_notice(
                             "triangle-alert",
                             "受信程序可以修改文件、运行项目脚本和访问网络，无法自动撤销。只执行本次授权范围。失败只阻断依赖项。",
