@@ -1,5 +1,5 @@
 //! 工作区级常驻 MCP 协议层（纯逻辑、零 I/O）。
-//! 提供工作区发现、需求建档/状态流转、文档检索/读写、隔离工作树管理与仓库只读状态查询共 12 项工具。
+//! 提供工作区发现、需求建档/状态流转、文档检索/读写、隔离工作树管理、仓库只读状态查询及运维命令管理/受控执行共 16 项工具。
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -8,6 +8,8 @@ use uuid::Uuid;
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// 普通字符串参数最大字节长度。
 const MAX_STR_LEN: usize = 1024;
+/// 字符串数组参数最大元素数。
+const MAX_STR_ARRAY_LEN: usize = 96;
 /// 正文参数 `body` 最大字节长度。
 const MAX_BODY_LEN: usize = 256 * 1024;
 
@@ -15,8 +17,9 @@ const MAX_BODY_LEN: usize = 256 * 1024;
 #[derive(Clone, Copy)]
 enum ParamKind {
     Str,
+    StrArray,
     Body,
-    Limit,
+    IntRange(i64, i64),
 }
 
 /// 单个工具参数描述。
@@ -46,11 +49,34 @@ const fn p_body(name: &'static str, description: &'static str, required: bool) -
     }
 }
 
+const fn p_str_array(name: &'static str, description: &'static str, required: bool) -> ParamSpec {
+    ParamSpec {
+        name,
+        description,
+        kind: ParamKind::StrArray,
+        required,
+    }
+}
+
 const fn p_limit(name: &'static str, description: &'static str) -> ParamSpec {
     ParamSpec {
         name,
         description,
-        kind: ParamKind::Limit,
+        kind: ParamKind::IntRange(1, 50),
+        required: false,
+    }
+}
+
+const fn p_int_range(
+    name: &'static str,
+    description: &'static str,
+    min: i64,
+    max: i64,
+) -> ParamSpec {
+    ParamSpec {
+        name,
+        description,
+        kind: ParamKind::IntRange(min, max),
         required: false,
     }
 }
@@ -75,14 +101,22 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         name: "workspace_overview",
         description: "查看指定工作区概况、已登记仓库清单、文档库状态与需求数量统计。",
         write: false,
-        params: &[p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false)],
+        params: &[p_str(
+            "workspace",
+            "工作区 UUID、根路径或唯一目录名（可省略）",
+            false,
+        )],
     },
     WsTool {
         name: "requirement_list",
         description: "列出工作区需求，支持按状态与关键词筛选。",
         write: false,
         params: &[
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
             p_str("state", "筛选状态：new / active / review / done", false),
             p_str("query", "按编号或标题模糊筛选", false),
         ],
@@ -93,7 +127,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("id", "需求编号（如 REQ-20261220-007）", true),
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
         ],
     },
     WsTool {
@@ -108,9 +146,21 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_body("body", "需求正文（Markdown，若无一级标题将自动补齐）", true),
-            p_str("id", "可选自定义需求编号，留空自动按 REQ-YYYYMMDD-NNN 递增", false),
-            p_str("state", "初始状态：new / active / review / done（默认 new）", false),
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "id",
+                "可选自定义需求编号，留空自动按 REQ-YYYYMMDD-NNN 递增",
+                false,
+            ),
+            p_str(
+                "state",
+                "初始状态：new / active / review / done（默认 new）",
+                false,
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
         ],
     },
     WsTool {
@@ -120,7 +170,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("id", "需求编号", true),
             p_str("state", "目标状态：new / active / review / done", true),
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
         ],
     },
     WsTool {
@@ -129,9 +183,17 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("query", "检索关键词", true),
-            p_str("kind", "可选类型过滤：requirement / knowledge / project", false),
+            p_str(
+                "kind",
+                "可选类型过滤：requirement / knowledge / project",
+                false,
+            ),
             p_limit("limit", "返回条数上限（1..=50，默认 20）"),
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
         ],
     },
     WsTool {
@@ -140,7 +202,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("id_or_path", "文档 ID 或相对路径", true),
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
         ],
     },
     WsTool {
@@ -151,8 +217,16 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_str("id", "文档稳定 ID", true),
             p_str("title", "文档标题", true),
             p_body("body", "Markdown 正文", true),
-            p_str("kind", "新建时的文档类型：knowledge（默认）或 requirement", false),
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "kind",
+                "新建时的文档类型：knowledge（默认）或 requirement",
+                false,
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
         ],
     },
     WsTool {
@@ -161,7 +235,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("repo", "可选仓库相对路径键（如 \".\"）", false),
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
         ],
     },
     WsTool {
@@ -176,8 +254,16 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_str("repo", "仓库相对路径键（单仓工作区可省略）", false),
-            p_str("base_branch", "可选基准分支（默认主检出当前分支或 main）", false),
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "base_branch",
+                "可选基准分支（默认主检出当前分支或 main）",
+                false,
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
         ],
     },
     WsTool {
@@ -187,7 +273,113 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("repo", "可选仓库相对路径键（如 \".\"）", false),
             p_str("worktree_path", "可选已挂载工作树绝对或相对路径", false),
-            p_str("workspace", "工作区 UUID、根路径或唯一目录名（可省略）", false),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "ops_command_list",
+        description: "列出工作区已登记仓库的检出目录及已装配/已覆写的运维命令（含自动装配与 policy.json 草稿层）。",
+        write: false,
+        params: &[
+            p_str(
+                "repo",
+                "可选仓库相对路径键（留空列出全部已登记仓库）",
+                false,
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "ops_command_upsert",
+        description: "在工作区 policy.json 草稿中新增或编辑一条仓库运维命令（受可执行程序白名单校验，禁止 shell 包装器、sudo、git、ssh）。",
+        write: true,
+        params: &[
+            p_str(
+                "name",
+                "命令标识短名（1..=64 位 ASCII 字母/数字/-/_，或带匹配的 job./service. 前缀）",
+                true,
+            ),
+            p_str(
+                "kind",
+                "命令类别：compile / check / test / package / service",
+                true,
+            ),
+            p_str_array(
+                "args",
+                "可执行程序及参数数组（1..=96 项，不含控制字符，首项为程序名）",
+                true,
+            ),
+            p_str(
+                "repo",
+                "仓库相对路径键（scope=repo 时使用；单仓工作区可省略）",
+                false,
+            ),
+            p_str(
+                "scope",
+                "作用域：repo（默认，仅当前仓）或 workspace（工作区默认）",
+                false,
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "ops_command_set_state",
+        description: "在 policy.json 草稿中禁用（disable）或恢复继承/删除覆写（reset）指定运维命令。",
+        write: true,
+        params: &[
+            p_str(
+                "key",
+                "命令策略键（如 job.test / service.dev）或唯一短名",
+                true,
+            ),
+            p_str("action", "操作类型：disable 或 reset", true),
+            p_str(
+                "repo",
+                "仓库相对路径键（scope=repo 时使用；单仓工作区可省略）",
+                false,
+            ),
+            p_str("scope", "作用域：repo（默认）或 workspace", false),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "ops_command_run",
+        description: "在指定已登记仓库的主检出或隔离工作树内受控运行单次运维命令（继承登录 Shell/mise；拒绝长驻 service/terminal；人工验收保护期仅允许 compile 类命令）。",
+        write: true,
+        params: &[
+            p_str("key", "命令策略键（如 job.compile）或唯一短名", true),
+            p_str(
+                "repo",
+                "仓库相对路径键（单仓或已传 worktree_path 时可省略）",
+                false,
+            ),
+            p_str(
+                "worktree_path",
+                "可选目标工作树绝对或相对路径（必须属于已登记仓库有效检出）",
+                false,
+            ),
+            p_int_range("timeout_secs", "可选超时秒数（1..=600，默认 180）", 1, 600),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
         ],
     },
 ];
@@ -203,16 +395,27 @@ impl WsTool {
                     "description": p.description,
                     "maxLength": MAX_STR_LEN,
                 }),
+                ParamKind::StrArray => json!({
+                    "type": "array",
+                    "description": p.description,
+                    "minItems": 1,
+                    "maxItems": MAX_STR_ARRAY_LEN,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_STR_LEN,
+                    },
+                }),
                 ParamKind::Body => json!({
                     "type": "string",
                     "description": p.description,
                     "maxLength": MAX_BODY_LEN,
                 }),
-                ParamKind::Limit => json!({
+                ParamKind::IntRange(min, max) => json!({
                     "type": "integer",
                     "description": p.description,
-                    "minimum": 1,
-                    "maximum": 50,
+                    "minimum": min,
+                    "maximum": max,
                 }),
             };
             properties.insert(p.name.to_owned(), prop);
@@ -268,6 +471,29 @@ impl WsTool {
                         return Err(format!("参数 {} 不能为空", spec.name));
                     }
                 }
+                ParamKind::StrArray => {
+                    let Some(arr) = val.as_array() else {
+                        return Err(format!("参数 {} 必须是字符串数组", spec.name));
+                    };
+                    if arr.is_empty() || arr.len() > MAX_STR_ARRAY_LEN {
+                        return Err(format!(
+                            "参数 {} 长度必须在 1..={MAX_STR_ARRAY_LEN} 之间",
+                            spec.name
+                        ));
+                    }
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(format!("参数 {} 的元素必须全是字符串", spec.name));
+                        };
+                        if s.is_empty() || s.len() > MAX_STR_LEN || s.chars().any(char::is_control)
+                        {
+                            return Err(format!(
+                                "参数 {} 包含空串、超长项或非法控制字符",
+                                spec.name
+                            ));
+                        }
+                    }
+                }
                 ParamKind::Body => {
                     let Some(s) = val.as_str() else {
                         return Err(format!("参数 {} 必须是字符串", spec.name));
@@ -279,12 +505,12 @@ impl WsTool {
                         return Err(format!("参数 {} 不能为空", spec.name));
                     }
                 }
-                ParamKind::Limit => {
+                ParamKind::IntRange(min, max) => {
                     let Some(n) = val.as_i64() else {
                         return Err(format!("参数 {} 必须是整数", spec.name));
                     };
-                    if !(1..=50).contains(&n) {
-                        return Err(format!("参数 {} 必须在 1..=50 之间", spec.name));
+                    if !(min..=max).contains(&n) {
+                        return Err(format!("参数 {} 必须在 {min}..={max} 之间", spec.name));
                     }
                 }
             }
@@ -395,7 +621,7 @@ impl WorkspaceSession {
                         "name": "gitspace",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "GitSpace 工作区级 MCP：先调用 workspace_list 确认已登记工作区，再通过 requirement_*、doc_*、worktree_* 与 repo_status 协同管理需求、文档与隔离工作树。不提供自动提交、推送或合并。",
+                    "instructions": "GitSpace 工作区级 MCP：先调用 workspace_list 确认已登记工作区，再通过 requirement_*、doc_*、worktree_*、repo_status 与 ops_command_*（运维命令查看、新增/编辑、禁用/恢复与受控执行）协同研发。不提供自动提交、推送或合并。",
                 })
             }
             _ if !self.initialized => return err_reply(-32002, "Server not initialized"),
@@ -503,7 +729,7 @@ mod tests {
                 .is_none()
         );
 
-        // tools/list 完整导出 12 项工具
+        // tools/list 完整导出 16 项工具
         let listed = session.handle(
             &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
             &handler,
@@ -512,8 +738,8 @@ mod tests {
             .as_ref()
             .and_then(|v| v["result"]["tools"].as_array())
             .map(Vec::len);
-        assert_eq!(count, Some(12));
-        assert_eq!(tool_names().len(), 12);
+        assert_eq!(count, Some(16));
+        assert_eq!(tool_names().len(), 16);
 
         // 拒绝未知参数
         let bad_key = session.handle(
@@ -524,7 +750,9 @@ mod tests {
             &handler,
         );
         assert_eq!(
-            bad_key.as_ref().and_then(|v| v["result"]["isError"].as_bool()),
+            bad_key
+                .as_ref()
+                .and_then(|v| v["result"]["isError"].as_bool()),
             Some(true)
         );
 
@@ -537,7 +765,9 @@ mod tests {
             &handler,
         );
         assert_eq!(
-            missing.as_ref().and_then(|v| v["result"]["isError"].as_bool()),
+            missing
+                .as_ref()
+                .and_then(|v| v["result"]["isError"].as_bool()),
             Some(true)
         );
 
@@ -591,6 +821,52 @@ mod tests {
             "worktree_create"
         );
         assert!(WorkspaceSession::is_write_tool("worktree_create"));
+        assert!(WorkspaceSession::is_write_tool("ops_command_upsert"));
+        assert!(WorkspaceSession::is_write_tool("ops_command_run"));
+        assert!(!WorkspaceSession::is_write_tool("ops_command_list"));
         assert!(!WorkspaceSession::is_write_tool("workspace_list"));
+
+        // 拒绝空 args 数组或非字符串元素
+        let empty_args = session.handle(
+            &json!({
+                "jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"ops_command_upsert","arguments":{"name":"build","kind":"compile","args":[]}}
+            }),
+            &handler,
+        );
+        assert_eq!(
+            empty_args
+                .as_ref()
+                .and_then(|v| v["result"]["isError"].as_bool()),
+            Some(true)
+        );
+        let non_str_args = session.handle(
+            &json!({
+                "jsonrpc":"2.0","id":10,"method":"tools/call",
+                "params":{"name":"ops_command_upsert","arguments":{"name":"build","kind":"compile","args":["mvn", 123]}}
+            }),
+            &handler,
+        );
+        assert_eq!(
+            non_str_args
+                .as_ref()
+                .and_then(|v| v["result"]["isError"].as_bool()),
+            Some(true)
+        );
+
+        // 拒绝越界 timeout_secs
+        let bad_timeout = session.handle(
+            &json!({
+                "jsonrpc":"2.0","id":11,"method":"tools/call",
+                "params":{"name":"ops_command_run","arguments":{"key":"job.compile","timeout_secs":999}}
+            }),
+            &handler,
+        );
+        assert_eq!(
+            bad_timeout
+                .as_ref()
+                .and_then(|v| v["result"]["isError"].as_bool()),
+            Some(true)
+        );
     }
 }
