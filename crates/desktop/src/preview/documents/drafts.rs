@@ -223,16 +223,35 @@ impl WorkspacePreview {
                             local: m.raw.clone().unwrap_or_default().into(),
                         })
                     });
+                    let is_script = before
+                        .as_ref()
+                        .is_some_and(|p| !p.document.format.is_markdown());
                     d.editor = Some(Editor {
+                        mode: if is_script {
+                            EditorMode::Script
+                        } else {
+                            EditorMode::Markdown
+                        },
                         before,
                         kind: m.kind,
-                        yaml: m.yaml,
+                        target_dir: None,
+                        owner_req: None,
+                        filename: cx.new(|cx| InputState::new(w, cx).placeholder("文件名")),
+                        extension: cx.new(|cx| {
+                            InputState::new(w, cx).default_value(if is_script {
+                                "sql"
+                            } else {
+                                "md"
+                            })
+                        }),
+                        yaml: m.yaml || is_script,
                         conflict,
                         id: cx.new(|cx| InputState::new(w, cx).default_value(m.id.clone())),
                         title: cx.new(|cx| InputState::new(w, cx).default_value(m.title.clone())),
                         slug: cx.new(|cx| {
-                            InputState::new(w, cx)
-                                .placeholder("可选简短需求概述（如：工作树中文简述；留空按标题推导）")
+                            InputState::new(w, cx).placeholder(
+                                "可选简短需求概述（如：工作树中文简述；留空按标题推导）",
+                            )
                         }),
                         body: cx.new(|cx| {
                             TextareaState::new(w, cx)

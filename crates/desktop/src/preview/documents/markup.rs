@@ -7,9 +7,12 @@ use gitspace_domain::{
 use gpui_kit::component::input::{Input, Textarea};
 
 impl Editor {
-    /// YAML 里的未知字段与注释必须在表单往返后原样保留。
+    /// YAML 里的未知字段与注释必须在表单往返后原样保留；脚本文档直接返回原始缓冲。
     pub(super) fn local(&self, desk: &Desk, cx: &App) -> Result<String, String> {
         let original = self.before.as_ref().ok_or("无文档原文")?;
+        if self.mode == EditorMode::Script || !original.document.format.is_markdown() {
+            return Ok(self.raw.read(cx).value().to_string());
+        }
         let layout = desk.opened.vault.layout();
         let raw = preserve(&original.raw, &self.raw.read(cx).value())?;
         if self.yaml {
@@ -22,7 +25,8 @@ impl Editor {
             original.path.clone(),
             raw.clone().into(),
         )?;
-        Document::edit(
+        Document::edit_for(
+            &original.path,
             &raw,
             layout,
             &Changes {
@@ -66,7 +70,7 @@ impl WorkspacePreview {
                 }
                 return Ok((merge(&original.raw, &raw, &disk), latest));
             }
-            Document::check_edit(&original.raw, &raw, vault.layout())?;
+            Document::check_edit_for(&original.path, &original.raw, &raw, vault.layout())?;
             let page = parse(raw.clone().into())?;
             Ok((raw, page))
         };

@@ -154,7 +154,8 @@ fn renamed_paths_and_removed_volume_keep_identity() -> io::Result<()> {
     let renamed = PathBuf::from("知识/新名称.md");
     fs::rename(vault.root().join(&a.path), vault.root().join(&renamed))?;
     let changed = [a.path.clone(), renamed.clone()].into();
-    let moved = vault.update_cancellable(Some(&shelf), Some(&changed), false, &CancelToken::new())?;
+    let moved =
+        vault.update_cancellable(Some(&shelf), Some(&changed), false, &CancelToken::new())?;
     assert!(moved.warning.is_none(), "{:?}", moved.warning);
     assert_eq!(moved.library.pages["A"].path, renamed);
     let backup = vault.root().with_file_name("暂离");
@@ -164,7 +165,12 @@ fn renamed_paths_and_removed_volume_keep_identity() -> io::Result<()> {
     assert_eq!(fs::read(vault.cache_path())?, cache);
     fs::rename(backup, vault.root())?;
     fs::remove_file(vault.root().join(&renamed))?;
-    let deleted = vault.update_cancellable(Some(&moved), Some(&[renamed].into()), false, &CancelToken::new())?;
+    let deleted = vault.update_cancellable(
+        Some(&moved),
+        Some(&[renamed].into()),
+        false,
+        &CancelToken::new(),
+    )?;
     assert!(deleted.library.pages.is_empty() && deleted.warning.is_none());
     let db = Connection::open(vault.cache_path()).map_err(io::Error::other)?;
     let count: i64 = db
@@ -456,7 +462,11 @@ fn discovers_project_architecture_docs_readonly_and_crosslinks() -> io::Result<(
     )
     .map_err(failed)?;
     let shelf = vault.refresh(None, false)?;
-    assert!(shelf.library.issues.is_empty(), "{:?}", shelf.library.issues);
+    assert!(
+        shelf.library.issues.is_empty(),
+        "{:?}",
+        shelf.library.issues
+    );
     assert!(shelf.warning.is_none(), "{:?}", shelf.warning);
 
     let arch_page = shelf
@@ -518,8 +528,8 @@ fn skips_unchanged_files_by_stat_and_fast_skips_oversized_and_cancels() -> io::R
         return Err(io::Error::other("应当先预览"));
     };
     let vault = db.enable_vault(plan)?;
-    let good = create_document(&vault, &draft("K1", Kind::Knowledge, "正常可索引内容"))
-        .map_err(failed)?;
+    let good =
+        create_document(&vault, &draft("K1", Kind::Knowledge, "正常可索引内容")).map_err(failed)?;
 
     // 排除目录中的文档不得进入索引。
     let excluded_dir = vault.root().join("知识/ignored_notes");
@@ -588,5 +598,75 @@ fn scoped_registry_inspects_non_active_vault() -> io::Result<()> {
         db.scoped(a.clone()).inspect_vault(&a)?,
         VaultStatus::Ready(_)
     ));
+    Ok(())
+}
+
+/// 保存文档设置必须同步更新已绑定 `vault.json` 的 layout 并即时生效（含隐藏、项目文档开关与 extra_dirs）。
+#[test]
+fn save_documents_settings_syncs_vault_binding_and_extra_dirs() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let db = LocalRegistry::at(base.join("data"));
+    let entry = register(&db, &base.join("客户区"))?;
+    let ws_root = entry.root.path.clone();
+    fs::write(ws_root.join("README.md"), "# 根说明\n")?;
+    let extra_dir = base.join("外部SQL脚本");
+    fs::create_dir_all(&extra_dir)?;
+    fs::write(extra_dir.join("01-check.sql"), "SELECT 1;\n")?;
+    fs::write(extra_dir.join(".env"), "SECRET=skip\n")?;
+
+    let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("应当先预览"));
+    };
+    let _vault = db.enable_vault(plan)?;
+
+    let raw_settings = serde_json::json!({
+        "schema_version": 1,
+        "layout": {
+            "show_project_docs": false,
+            "hidden_dirs": ["知识/草稿"],
+            "extra_dirs": [{
+                "id": "ext_sql",
+                "label": "外部SQL",
+                "path": extra_dir,
+                "writable": true,
+                "visible": true,
+                "extensions": ["sql"]
+            }]
+        }
+    })
+    .to_string();
+    db.save_documents_settings_text(entry.key, &raw_settings)?;
+
+    // 重新 inspect_vault 应拿到最新同步的 layout
+    let VaultStatus::Ready(reloaded) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("应当已就绪"));
+    };
+    assert!(!reloaded.layout().show_project_docs);
+    assert_eq!(reloaded.layout().hidden_dirs, vec!["知识/草稿"]);
+    let shelf = reloaded.refresh(None, false)?;
+    // show_project_docs=false 时不应出现 README.md
+    assert!(
+        !shelf
+            .library
+            .pages
+            .values()
+            .any(|p| p.path == Path::new("@project/README.md"))
+    );
+    // 外部 SQL 目录应被索引，且 `.env` 必须被过滤
+    assert!(
+        shelf
+            .library
+            .pages
+            .values()
+            .any(|p| p.path == Path::new("@extra/ext_sql/01-check.sql"))
+    );
+    assert!(
+        !shelf
+            .library
+            .pages
+            .values()
+            .any(|p| p.path.to_string_lossy().contains(".env"))
+    );
     Ok(())
 }

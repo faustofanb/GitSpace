@@ -244,8 +244,118 @@ fn explicit_draft_slug_renders_and_round_trips() -> Result<(), String> {
         body: "# 标题\n\n内容\n".into(),
     };
     let (path, text) = d.render_at(key, &layout, 2026, None)?;
-    assert_eq!(path, Path::new("需求/2026/REQ-20261220-901__工作树中文简述配置/需求.md"));
+    assert_eq!(
+        path,
+        Path::new("需求/2026/REQ-20261220-901__工作树中文简述配置/需求.md")
+    );
     let parsed = Document::parse(key, &layout, &path, &text)?;
     assert_eq!(parsed.slug.as_deref(), Some("工作树中文简述配置"));
+    Ok(())
+}
+
+/// 脚本文档解析、敏感文件名拦截、数字编号前缀与相对 Markdown 链接提取。
+#[test]
+fn script_docs_numeric_prefix_and_relative_links() -> Result<(), String> {
+    let key = WorkspaceKey::fresh();
+    let mut layout = Layout {
+        extra_dirs: vec![ExtraDocDir {
+            id: "ops_sql".into(),
+            label: "运维SQL".into(),
+            path: "scripts/sql".into(),
+            writable: true,
+            visible: true,
+            extensions: vec!["sql".into(), "sh".into()],
+        }],
+        hidden_dirs: vec!["需求/2024".into(), "@root:project".into()],
+        exclude_dirs: vec!["archive/old".into()],
+        ..Layout::default()
+    };
+    layout.validate()?;
+    assert!(layout.is_hidden_path("需求/2024/REQ-1"));
+    assert!(layout.is_hidden_path("@root:project"));
+    assert!(!layout.is_hidden_path("需求/2025/REQ-2"));
+    assert!(layout.is_excluded_path(Path::new("archive/old/a.md")));
+    assert!(!layout.is_excluded_path(Path::new("archive/new/a.md")));
+
+    // 敏感文件名必须拦截
+    assert!(layout.kind(Path::new(".env")).is_none());
+    assert!(layout.kind(Path::new("知识/.env.local")).is_none());
+    assert!(layout.kind(Path::new("@extra/ops_sql/id_rsa")).is_none());
+    assert!(layout.kind(Path::new("知识/cert.pem")).is_none());
+
+    // 需求目录下嵌套子文档与脚本识别
+    let sql_path = Path::new("需求/2026/REQ-20261221-002__增强/02-存量清理.sql");
+    assert_eq!(layout.kind(sql_path), Some(Kind::Knowledge));
+    let sql_doc = Document::parse(
+        key,
+        &layout,
+        sql_path,
+        "-- 关联 [[REQ-20261221-002]]\nSELECT 1;\n",
+    )?;
+    assert_eq!(sql_doc.format, DocFormat::Script("sql".into()));
+    assert_eq!(
+        sql_doc.owner_requirement.as_deref(),
+        Some("REQ-20261221-002")
+    );
+    assert!(
+        sql_doc
+            .references
+            .iter()
+            .any(|r| r.target == "REQ-20261221-002")
+    );
+    assert!(Document::check_edit_for(sql_path, "SELECT 1;\n", "SELECT 2;\n", &layout).is_ok());
+    let edited = Document::edit_for(
+        sql_path,
+        "SELECT 1;\r\n",
+        &layout,
+        &Changes {
+            title: None,
+            body: Some("SELECT 2;\n".into()),
+        },
+    )?;
+    assert_eq!(edited, "SELECT 2;\r\n");
+
+    // 额外目录只读/可写映射
+    let extra_sql = Path::new("@extra/ops_sql/01-init.sql");
+    assert_eq!(layout.kind(extra_sql), Some(Kind::Knowledge));
+    layout.extra_dirs[0].writable = false;
+    assert_eq!(layout.kind(extra_sql), Some(Kind::Project));
+
+    // 数字编号前缀解析与格式化
+    assert_eq!(parse_numeric_prefix("01-调研.md"), Some(1));
+    assert_eq!(parse_numeric_prefix("12_cleanup.sql"), Some(12));
+    assert_eq!(parse_numeric_prefix("2026年总结.md"), None);
+    let cfg = SessionDocsConfig::default();
+    assert_eq!(
+        cfg.format_filename(3, "存量清理", "sql")?,
+        "03-存量清理.sql"
+    );
+    assert_eq!(
+        cfg.format_filename(3, "05-已有前缀", "md")?,
+        "05-已有前缀.md"
+    );
+
+    // Markdown 站内相对链接与 aliases 解析
+    let md_path = Path::new("需求/2026/REQ-20261221-002__增强/01-方案.md");
+    let md_doc = Document::parse(
+        key,
+        &layout,
+        md_path,
+        "---\naliases: [方案草稿, tech-plan]\n---\n# 方案\n\n见 [SQL](./02-存量清理.sql) 与 [外链](https://example.com) 和 [文档](../../../知识/总览.md#sec)\n",
+    )?;
+    assert_eq!(md_doc.aliases, vec!["方案草稿", "tech-plan"]);
+    assert!(
+        md_doc
+            .references
+            .iter()
+            .any(|r| r.target == "需求/2026/REQ-20261221-002__增强/02-存量清理.sql")
+    );
+    assert!(md_doc.references.iter().any(|r| r.target == "知识/总览"));
+    assert!(
+        !md_doc
+            .references
+            .iter()
+            .any(|r| r.target.contains("example.com"))
+    );
     Ok(())
 }

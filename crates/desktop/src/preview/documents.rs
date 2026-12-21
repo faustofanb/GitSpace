@@ -5,17 +5,24 @@ mod drafts;
 mod markdown;
 mod markup;
 pub(in crate::preview) mod view;
-pub(in crate::preview) use markdown::render_markdown_preview;
+pub(in crate::preview) use markdown::{
+    LinkHandler, MarkdownLink, render_markdown_interactive, render_markdown_preview,
+};
 
 use super::*;
 use gitspace_application::{
-    documents::{Conflict, DocumentStore, Page, SaveError, create_document, save_raw},
+    documents::{
+        Conflict, DocumentStore, Page, SaveError, create_document, create_file_document, save_raw,
+    },
     editor::{self as editing, Drafts},
     policy::{PolicyStore, Source},
 };
 use gitspace_domain::{
     discovery::Evidence,
-    documents::{Changes, Draft, Kind, strip_project_prefix},
+    documents::{
+        Changes, Draft, Kind, Layout, parse_extra_path, parse_numeric_prefix, strip_project_prefix,
+        valid_extension,
+    },
     trees::{SlugStyle, resolve_slug, slug_policy},
 };
 use gitspace_workspace::{DocumentWatch, LocalVault, Shelf, VaultPlan, VaultStatus};
@@ -29,6 +36,52 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// 侧栏文档类型过滤胶囊。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DocFilter {
+    #[default]
+    All,
+    Requirements,
+    Knowledge,
+    Scripts,
+    Project,
+}
+
+impl DocFilter {
+    /// 显示标签。
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Requirements => "需求",
+            Self::Knowledge => "知识",
+            Self::Scripts => "脚本",
+            Self::Project => "项目",
+        }
+    }
+
+    /// 判断文档是否符合当前过滤器。
+    pub(super) fn matches(self, page: &Page) -> bool {
+        match self {
+            Self::All => true,
+            Self::Requirements => {
+                page.document.kind == Kind::Requirement || page.document.owner_requirement.is_some()
+            }
+            Self::Knowledge => {
+                page.document.kind == Kind::Knowledge && page.document.format.is_markdown()
+            }
+            Self::Scripts => !page.document.format.is_markdown(),
+            Self::Project => page.document.kind == Kind::Project,
+        }
+    }
+}
+
+/// 编辑器模式：原生 Markdown 文档或脚本/配置文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditorMode {
+    Markdown,
+    Script,
+}
+
 /// 文档侧栏目录树的虚拟化扁平行。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum DocTreeRow {
@@ -40,6 +93,10 @@ pub(super) enum DocTreeRow {
         count: usize,
         folded: bool,
         root_kind: Option<Kind>,
+        extra_id: Option<String>,
+        req_id: Option<String>,
+        hidden: bool,
+        rel_dir: Option<String>,
     },
     /// 具体文档叶子节点。
     Doc { id: String, depth: usize },
@@ -57,7 +114,15 @@ impl DocNode {
         self.files.len() + self.dirs.values().map(DocNode::count).sum::<usize>()
     }
 
-    fn is_hoistable_req(&self, name: &str, pages: &BTreeMap<String, Arc<Page>>) -> bool {
+    fn is_hoistable_req(
+        &self,
+        name: &str,
+        pages: &BTreeMap<String, Arc<Page>>,
+        always_show_folder: bool,
+    ) -> bool {
+        if always_show_folder {
+            return false;
+        }
         self.dirs.is_empty()
             && self.files.len() == 1
             && name.contains("__")
@@ -66,15 +131,30 @@ impl DocNode {
                 .is_some_and(|p| p.document.kind == Kind::Requirement)
     }
 
+    fn detect_req_id(&self, pages: &BTreeMap<String, Arc<Page>>) -> Option<String> {
+        self.files.iter().find_map(|(_, id)| {
+            pages
+                .get(id)
+                .filter(|p| p.document.kind == Kind::Requirement)
+                .map(|p| p.document.key.id.clone())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn flatten(
         &self,
         prefix: &str,
+        rel_prefix: &str,
         depth: usize,
         pages: &BTreeMap<String, Arc<Page>>,
         folded: &BTreeSet<String>,
         searching: bool,
+        layout: &Layout,
+        show_hidden: bool,
+        can_hide: bool,
         out: &mut Vec<DocTreeRow>,
     ) {
+        let always_show_folder = layout.session_docs.always_show_folder;
         let mut hoisted: Vec<(PathBuf, String)> = Vec::new();
         let is_year = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
         let is_month = |s: &str| {
@@ -98,26 +178,38 @@ impl DocNode {
             let Some(child) = self.dirs.get(name) else {
                 continue;
             };
-            if child.is_hoistable_req(name, pages) {
+            if child.is_hoistable_req(name, pages, always_show_folder) {
                 hoisted.extend(child.files.iter().cloned());
                 continue;
             }
-            // 单链空目录自动合并（Compact Folders），但避免吞并可提升的原生需求目录。
+            // 单链空目录自动合并（Compact Folders），但避免吞并需求目录。
             let mut compact_name = name.clone();
             let mut node = child;
             while node.files.is_empty() && node.dirs.len() == 1 {
                 let Some((sub_name, sub_node)) = node.dirs.iter().next() else {
                     break;
                 };
-                if sub_node.is_hoistable_req(sub_name, pages) {
+                if sub_node.is_hoistable_req(sub_name, pages, always_show_folder)
+                    || sub_node.detect_req_id(pages).is_some()
+                {
                     break;
                 }
                 compact_name.push('/');
                 compact_name.push_str(sub_name);
                 node = sub_node;
             }
+            let child_rel = if rel_prefix.is_empty() {
+                compact_name.clone()
+            } else {
+                format!("{rel_prefix}/{compact_name}")
+            };
+            let is_hidden = can_hide && layout.is_hidden_path(&child_rel);
+            if is_hidden && !searching && !show_hidden {
+                continue;
+            }
             let key = format!("{prefix}/{compact_name}");
             let is_folded = !searching && folded.contains(&key);
+            let req_id = node.detect_req_id(pages);
             out.push(DocTreeRow::Dir {
                 key: key.clone(),
                 name: compact_name,
@@ -125,13 +217,48 @@ impl DocNode {
                 count: node.count(),
                 folded: is_folded,
                 root_kind: None,
+                extra_id: None,
+                req_id,
+                hidden: is_hidden,
+                rel_dir: can_hide.then_some(child_rel.clone()),
             });
             if !is_folded {
-                node.flatten(&key, depth + 1, pages, folded, searching, out);
+                node.flatten(
+                    &key,
+                    &child_rel,
+                    depth + 1,
+                    pages,
+                    folded,
+                    searching,
+                    layout,
+                    show_hidden,
+                    can_hide,
+                    out,
+                );
             }
         }
+        let file_rank = |p: &Path, id: &str| {
+            let is_req = pages
+                .get(id)
+                .is_some_and(|pg| pg.document.kind == Kind::Requirement);
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let seq = parse_numeric_prefix(name);
+            let bucket = if is_req {
+                0u8
+            } else if seq.is_some() {
+                1u8
+            } else {
+                2u8
+            };
+            (bucket, seq.unwrap_or(u32::MAX))
+        };
         let mut files: Vec<&(PathBuf, String)> = self.files.iter().chain(hoisted.iter()).collect();
-        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        files.sort_by(|a, b| {
+            file_rank(&a.0, &a.1)
+                .cmp(&file_rank(&b.0, &b.1))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
         for (_, id) in files {
             out.push(DocTreeRow::Doc {
                 id: id.clone(),
@@ -142,6 +269,7 @@ impl DocNode {
 }
 
 /// 将可见文档集合按目录树或平铺模式投影为 `uniform_list` 所需的扁平行列表。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_doc_tree(
     visible: &[String],
     pages: &BTreeMap<String, Arc<Page>>,
@@ -149,6 +277,8 @@ pub(super) fn build_doc_tree(
     tree_mode: bool,
     folded: &BTreeSet<String>,
     searching: bool,
+    layout: &Layout,
+    show_hidden: bool,
 ) -> Vec<DocTreeRow> {
     if !tree_mode {
         let mut items: Vec<(&Path, &String)> = visible
@@ -164,18 +294,28 @@ pub(super) fn build_doc_tree(
             })
             .collect();
     }
-    let mut project_root = DocNode::default();
     let mut vault_root = DocNode::default();
+    let mut extra_roots: BTreeMap<String, DocNode> = BTreeMap::new();
+    let mut project_root = DocNode::default();
     for id in visible {
         let Some(page) = pages.get(id) else {
             continue;
         };
-        let (target, rel) = if page.document.kind == Kind::Project {
+        let (target, rel) = if let Some((extra_id, rest)) = parse_extra_path(&page.path) {
+            if !searching && !show_hidden && layout.extra_dir(extra_id).is_some_and(|d| !d.visible)
+            {
+                continue;
+            }
+            (extra_roots.entry(extra_id.to_owned()).or_default(), rest)
+        } else if page.document.kind == Kind::Project {
             (
                 &mut project_root,
                 strip_project_prefix(&page.path).unwrap_or(&page.path),
             )
         } else {
+            if !searching && !show_hidden && layout.is_hidden_path(&page.path.to_string_lossy()) {
+                continue;
+            }
             (&mut vault_root, page.path.as_path())
         };
         let mut cursor = target;
@@ -190,22 +330,6 @@ pub(super) fn build_doc_tree(
         cursor.files.push((rel.to_path_buf(), id.clone()));
     }
     let mut out = Vec::new();
-    let project_count = project_root.count();
-    if project_count > 0 {
-        let key = "@root:project".to_owned();
-        let is_folded = !searching && folded.contains(&key);
-        out.push(DocTreeRow::Dir {
-            key: key.clone(),
-            name: "项目文档".into(),
-            depth: 0,
-            count: project_count,
-            folded: is_folded,
-            root_kind: Some(Kind::Project),
-        });
-        if !is_folded {
-            project_root.flatten(&key, 1, pages, folded, searching, &mut out);
-        }
-    }
     let vault_count = vault_root.count();
     if vault_count > 0 {
         let key = "@root:vault".to_owned();
@@ -217,9 +341,97 @@ pub(super) fn build_doc_tree(
             count: vault_count,
             folded: is_folded,
             root_kind: Some(Kind::Knowledge),
+            extra_id: None,
+            req_id: None,
+            hidden: false,
+            rel_dir: None,
         });
         if !is_folded {
-            vault_root.flatten(&key, 1, pages, folded, searching, &mut out);
+            vault_root.flatten(
+                &key,
+                "",
+                1,
+                pages,
+                folded,
+                searching,
+                layout,
+                show_hidden,
+                true,
+                &mut out,
+            );
+        }
+    }
+    for (extra_id, node) in extra_roots {
+        let count = node.count();
+        if count == 0 {
+            continue;
+        }
+        let cfg = layout.extra_dir(&extra_id);
+        let label = cfg.map(|d| d.label.as_str()).unwrap_or(&extra_id);
+        let hidden = cfg.is_some_and(|d| !d.visible);
+        let root_kind = if cfg.is_some_and(|d| d.writable) {
+            Kind::Knowledge
+        } else {
+            Kind::Project
+        };
+        let key = format!("@root:extra:{extra_id}");
+        let is_folded = !searching && folded.contains(&key);
+        out.push(DocTreeRow::Dir {
+            key: key.clone(),
+            name: label.to_owned(),
+            depth: 0,
+            count,
+            folded: is_folded,
+            root_kind: Some(root_kind),
+            extra_id: Some(extra_id.clone()),
+            req_id: None,
+            hidden,
+            rel_dir: None,
+        });
+        if !is_folded {
+            node.flatten(
+                &key,
+                &format!("@extra/{extra_id}"),
+                1,
+                pages,
+                folded,
+                searching,
+                layout,
+                show_hidden,
+                true,
+                &mut out,
+            );
+        }
+    }
+    let project_count = project_root.count();
+    if project_count > 0 {
+        let key = "@root:project".to_owned();
+        let is_folded = !searching && folded.contains(&key);
+        out.push(DocTreeRow::Dir {
+            key: key.clone(),
+            name: "项目文档".into(),
+            depth: 0,
+            count: project_count,
+            folded: is_folded,
+            root_kind: Some(Kind::Project),
+            extra_id: None,
+            req_id: None,
+            hidden: false,
+            rel_dir: None,
+        });
+        if !is_folded {
+            project_root.flatten(
+                &key,
+                "",
+                1,
+                pages,
+                folded,
+                searching,
+                layout,
+                show_hidden,
+                false,
+                &mut out,
+            );
         }
     }
     out
@@ -272,8 +484,13 @@ impl Response {
 
 /// 编辑时锁住打开版。表单和 YAML 共享一份原文，草稿不覆盖磁盘。
 struct Editor {
+    mode: EditorMode,
     before: Option<Arc<Page>>,
     kind: Kind,
+    target_dir: Option<PathBuf>,
+    owner_req: Option<String>,
+    filename: Entity<InputState>,
+    extension: Entity<InputState>,
     id: Entity<InputState>,
     title: Entity<InputState>,
     slug: Entity<InputState>,
@@ -288,11 +505,15 @@ pub(super) struct Desk {
     code: Option<code::Pane>,
     opened: Opened,
     search: Entity<InputState>,
+    doc_filter: DocFilter,
+    show_hidden: bool,
     visible: Vec<String>,
     tree_mode: bool,
     folded: BTreeSet<String>,
     tree_rows: Vec<DocTreeRow>,
     selected: Option<String>,
+    back_stack: Vec<String>,
+    forward_stack: Vec<String>,
     scroll: UniformListScrollHandle,
     panes: Entity<ResizableState>,
     _sizing: Subscription,
@@ -329,6 +550,7 @@ impl Desk {
 
     fn rebuild_tree_with_searching(&mut self, searching: bool) {
         let vault_name = self.vault_name();
+        let layout = self.opened.vault.layout();
         self.tree_rows = build_doc_tree(
             &self.visible,
             &self.opened.shelf.library.pages,
@@ -336,6 +558,8 @@ impl Desk {
             self.tree_mode,
             &self.folded,
             searching,
+            layout,
+            self.show_hidden,
         );
     }
 
@@ -346,18 +570,42 @@ impl Desk {
             .position(|row| matches!(row, DocTreeRow::Doc { id: row_id, .. } if row_id == id))
     }
 
-    /// 展开目标文档所属根组及全部祖先目录（兼容 Compact Folders 合并键）。
+    /// 记录阅读历史，避免重复压栈并限制容量。
+    fn push_history(&mut self, next_id: &str) {
+        if let Some(prev) = self.selected.as_deref()
+            && prev != next_id
+        {
+            if self.back_stack.last().map(String::as_str) != Some(prev) {
+                self.back_stack.push(prev.to_owned());
+                if self.back_stack.len() > 64 {
+                    self.back_stack.remove(0);
+                }
+            }
+            self.forward_stack.clear();
+        }
+    }
+
+    /// 展开目标文档所属根组及全部祖先目录（兼容额外目录、隐藏目录与 Compact Folders 合并键）。
     fn unfold_ancestors(&mut self, id: &str, cx: &App) {
         let Some(page) = self.opened.shelf.library.pages.get(id) else {
             return;
         };
-        let (root_key, rel) = if page.document.kind == Kind::Project {
+        let layout = self.opened.vault.layout();
+        let (root_key, rel) = if let Some((extra_id, rest)) = parse_extra_path(&page.path) {
+            if layout.extra_dir(extra_id).is_some_and(|d| !d.visible) {
+                self.show_hidden = true;
+            }
+            (format!("@root:extra:{extra_id}"), rest)
+        } else if page.document.kind == Kind::Project {
             (
-                "@root:project",
+                "@root:project".to_owned(),
                 strip_project_prefix(&page.path).unwrap_or(&page.path),
             )
         } else {
-            ("@root:vault", page.path.as_path())
+            if layout.is_hidden_path(&page.path.to_string_lossy()) {
+                self.show_hidden = true;
+            }
+            ("@root:vault".to_owned(), page.path.as_path())
         };
         let parent_rel = rel
             .parent()
@@ -370,7 +618,7 @@ impl Desk {
             .unwrap_or_default();
         let prefix = format!("{root_key}/");
         self.folded.retain(|key| {
-            if key == root_key {
+            if key == &root_key {
                 return false;
             }
             if let Some(sub) = key.strip_prefix(&prefix)
@@ -382,6 +630,25 @@ impl Desk {
             true
         });
         self.rebuild_tree(cx);
+    }
+
+    /// 获取文档所属需求 ID 及目录相对路径（需求本身或其子文档/脚本）。
+    pub(super) fn owner_req_dir(&self, page: &Page) -> Option<(String, PathBuf)> {
+        if page.document.kind == Kind::Requirement {
+            let dir = page.path.parent()?.to_path_buf();
+            return Some((page.document.key.id.clone(), dir));
+        }
+        if let Some(req_id) = &page.document.owner_requirement {
+            if let Some(req_page) = self.opened.shelf.library.pages.get(req_id)
+                && let Some(dir) = req_page.path.parent()
+            {
+                return Some((req_id.clone(), dir.to_path_buf()));
+            }
+            if let Some(dir) = page.path.parent() {
+                return Some((req_id.clone(), dir.to_path_buf()));
+            }
+        }
+        None
     }
 
     /// 切换单个目录节点折叠状态。
@@ -465,7 +732,16 @@ impl Desk {
 
     /// 搜索只改变可见集合，外部更新后优先保留同一 ID 的选择。
     fn display(&mut self, rows: Vec<String>, fallback: bool, cx: &App) {
-        self.visible = rows;
+        let filter = self.doc_filter;
+        let pages = &self.opened.shelf.library.pages;
+        let filtered: Vec<String> = if filter == DocFilter::All {
+            rows
+        } else {
+            rows.into_iter()
+                .filter(|id| pages.get(id).is_some_and(|p| filter.matches(p)))
+                .collect()
+        };
+        self.visible = filtered;
         self.fallback = fallback;
         self.rebuild_tree(cx);
         if !self
@@ -473,10 +749,14 @@ impl Desk {
             .as_ref()
             .is_some_and(|id| self.visible.contains(id))
         {
-            self.selected = self.tree_rows.iter().find_map(|row| match row {
-                DocTreeRow::Doc { id, .. } => Some(id.clone()),
-                _ => None,
-            }).or_else(|| self.visible.first().cloned());
+            self.selected = self
+                .tree_rows
+                .iter()
+                .find_map(|row| match row {
+                    DocTreeRow::Doc { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .or_else(|| self.visible.first().cloned());
             if let Some(id) = self.selected.clone() {
                 self.unfold_ancestors(&id, cx);
                 if let Some(pos) = self.doc_row_index(&id) {
@@ -556,6 +836,12 @@ impl WorkspacePreview {
         if let Some(desk) = &mut self.desk
             && desk.opened.shelf.library.pages.contains_key(&id)
         {
+            desk.push_history(&id);
+            if let Some(target_page) = desk.opened.shelf.library.pages.get(&id)
+                && !desk.doc_filter.matches(target_page)
+            {
+                desk.doc_filter = DocFilter::All;
+            }
             desk.selected = Some(id.clone());
             desk.search
                 .update(cx, |input, cx| input.set_value("", window, cx));
@@ -575,6 +861,241 @@ impl WorkspacePreview {
         }
         self.pending_doc_id = Some(id);
         self.open_documents(window, cx);
+    }
+
+    /// 统一处理 Markdown 正文里的双链与标准链接点击。
+    pub(in crate::preview) fn follow_markdown_link(
+        &mut self,
+        link: MarkdownLink,
+        from_id: Option<String>,
+        in_work: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match link {
+            MarkdownLink::Href(url)
+                if url.starts_with("http://") || url.starts_with("https://") =>
+            {
+                cx.open_url(&url);
+            }
+            MarkdownLink::Href(url) if url.starts_with('#') => {
+                self.error = Some(format!("页内锚点暂不支持自动滚动 · {url}"));
+                cx.notify();
+            }
+            MarkdownLink::Href(url) => {
+                let (target, anchor) = url
+                    .split_once('#')
+                    .map_or((url.as_str(), None), |(t, a)| (t, Some(a)));
+                self.jump_internal_target(target, anchor, from_id.as_deref(), in_work, window, cx);
+            }
+            MarkdownLink::Wiki { target, anchor } => {
+                self.jump_internal_target(
+                    &target,
+                    anchor.as_deref(),
+                    from_id.as_deref(),
+                    in_work,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// 解析内部链接并跳转至目标文档或需求；未命中时给出明确提示。
+    pub(super) fn jump_internal_target(
+        &mut self,
+        target: &str,
+        anchor: Option<&str>,
+        from_id: Option<&str>,
+        in_work: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved = if in_work {
+            self.board
+                .as_ref()
+                .and_then(|b| {
+                    let lib = b.library();
+                    let from_path = from_id
+                        .and_then(|fid| lib.pages.get(fid))
+                        .map(|p| p.path.as_path());
+                    lib.resolve_link(from_path, target)
+                })
+                .map(|id| (id, true))
+                .or_else(|| {
+                    self.desk
+                        .as_ref()
+                        .and_then(|d| {
+                            let lib = &d.opened.shelf.library;
+                            let from_path = from_id
+                                .and_then(|fid| lib.pages.get(fid))
+                                .map(|p| p.path.as_path());
+                            lib.resolve_link(from_path, target)
+                        })
+                        .map(|id| (id, false))
+                })
+        } else {
+            self.desk
+                .as_ref()
+                .and_then(|d| {
+                    let lib = &d.opened.shelf.library;
+                    let from_path = from_id
+                        .and_then(|fid| lib.pages.get(fid))
+                        .map(|p| p.path.as_path());
+                    lib.resolve_link(from_path, target)
+                })
+                .map(|id| (id, false))
+        };
+        let Some((id, is_work_req)) = resolved else {
+            let suffix = anchor.map(|a| format!("#{a}")).unwrap_or_default();
+            self.error = Some(format!("未找到引用目标：{target}{suffix}"));
+            cx.notify();
+            return;
+        };
+        self.error = None;
+        if in_work
+            && is_work_req
+            && let Some(board) = &mut self.board
+            && let Some(page) = board.library().pages.get(&id)
+            && page.document.kind == Kind::Requirement
+        {
+            board.select_id(&id, cx);
+            cx.notify();
+            return;
+        }
+        self.open_document_by_id(id, window, cx);
+    }
+
+    /// 切换指定目录（或 `@extra-root:<id>` 额外目录）的隐藏配置并立即同步刷新。
+    pub(super) fn toggle_hidden_dir(
+        &mut self,
+        rel_dir: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() || self.editing() {
+            return;
+        }
+        let Some(desk) = &self.desk else { return };
+        let Some(entry) = self.session.profile.as_ref().map(|p| p.workspace.clone()) else {
+            return;
+        };
+        let entry_key = desk.opened.vault.workspace();
+        let dir = rel_dir;
+        self.run("更新目录显示规则", None, window, cx, move |db| {
+            db.mutate_document_layout(entry_key, |layout| {
+                if let Some(extra_id) = dir.strip_prefix("@extra-root:") {
+                    if let Some(extra) = layout.extra_dirs.iter_mut().find(|e| e.id == extra_id) {
+                        extra.visible = !extra.visible;
+                    }
+                } else if let Some(pos) = layout.hidden_dirs.iter().position(|d| d == &dir) {
+                    layout.hidden_dirs.remove(pos);
+                } else {
+                    layout.hidden_dirs.push(dir);
+                }
+                Ok(())
+            })?;
+            match db.inspect_vault(&entry)? {
+                VaultStatus::Ready(vault) => Response::open(vault),
+                VaultStatus::Proposed(plan) => {
+                    Ok(Response::Ask(plan, db.document_settings(entry_key)).outcome())
+                }
+            }
+        });
+    }
+
+    /// 从需求工作台跳转至文档视图并直接打开会话子文档/脚本新建编辑器。
+    pub(super) fn open_new_session_doc_from_work(
+        &mut self,
+        mode: EditorMode,
+        req_id: String,
+        req_dir: PathBuf,
+        ext_hint: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.desk.is_some() {
+            self.set_active_view(PrimaryView::Documents, cx);
+            self.start_new_file_editor(
+                mode,
+                Kind::Knowledge,
+                Some(req_dir),
+                Some(req_id),
+                ext_hint,
+                window,
+                cx,
+            );
+            return;
+        }
+        self.pending_new_doc = Some((mode, req_id, req_dir, ext_hint));
+        self.open_documents(window, cx);
+    }
+
+    /// 后退至上一篇阅读文档，不覆盖前进栈。
+    pub(super) fn go_back_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.editing() {
+            return;
+        }
+        let Some(desk) = &mut self.desk else { return };
+        let Some(prev) = desk.back_stack.pop() else {
+            return;
+        };
+        if !desk.opened.shelf.library.pages.contains_key(&prev) {
+            return;
+        }
+        if let Some(cur) = desk.selected.clone()
+            && cur != prev
+        {
+            desk.forward_stack.push(cur);
+        }
+        Self::focus_desk_doc(desk, &prev, window, cx);
+        self.focus_if_active(window, cx);
+        cx.notify();
+    }
+
+    /// 前进至下一篇阅读文档，不覆盖后退栈。
+    pub(super) fn go_forward_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.editing() {
+            return;
+        }
+        let Some(desk) = &mut self.desk else { return };
+        let Some(next) = desk.forward_stack.pop() else {
+            return;
+        };
+        if !desk.opened.shelf.library.pages.contains_key(&next) {
+            return;
+        }
+        if let Some(cur) = desk.selected.clone()
+            && cur != next
+        {
+            desk.back_stack.push(cur);
+        }
+        Self::focus_desk_doc(desk, &next, window, cx);
+        self.focus_if_active(window, cx);
+        cx.notify();
+    }
+
+    /// 在不修改历史栈的前提下定位并高亮指定文档。
+    fn focus_desk_doc(desk: &mut Desk, id: &str, window: &mut Window, cx: &mut App) {
+        if let Some(target_page) = desk.opened.shelf.library.pages.get(id)
+            && !desk.doc_filter.matches(target_page)
+        {
+            desk.doc_filter = DocFilter::All;
+        }
+        desk.selected = Some(id.to_owned());
+        if !desk.visible.iter().any(|s| s == id) {
+            desk.search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            desk.display(
+                desk.opened.shelf.library.pages.keys().cloned().collect(),
+                false,
+                cx,
+            );
+        }
+        desk.unfold_ancestors(id, cx);
+        if let Some(pos) = desk.doc_row_index(id) {
+            desk.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+        }
     }
 
     /// 进入时只读检查本区绑定。首次使用必须经过专门的确认按钮。
@@ -750,11 +1271,15 @@ impl WorkspacePreview {
                     code: None,
                     opened,
                     search,
+                    doc_filter: DocFilter::All,
+                    show_hidden: false,
                     visible: vec![],
                     tree_mode: true,
                     folded: BTreeSet::new(),
                     tree_rows: vec![],
                     selected: None,
+                    back_stack: vec![],
+                    forward_stack: vec![],
                     scroll: UniformListScrollHandle::new(),
                     panes,
                     _sizing: sizing,
@@ -777,7 +1302,19 @@ impl WorkspacePreview {
                 }
                 self.desk = Some(desk);
                 self.set_active_view(PrimaryView::Documents, cx);
-                self.focus_if_active(window, cx);
+                if let Some((mode, req_id, req_dir, ext_hint)) = self.pending_new_doc.take() {
+                    self.start_new_file_editor(
+                        mode,
+                        Kind::Knowledge,
+                        Some(req_dir),
+                        Some(req_id),
+                        ext_hint,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.focus_if_active(window, cx);
+                }
             }
             Response::Updated(result, saved) => {
                 let Some(desk) = &mut self.desk else { return };
@@ -843,16 +1380,23 @@ impl WorkspacePreview {
             "核对文档"
         };
         let dedup = Some(format!("{full}:{rebuild}"));
-        self.run_read(Lane::Documents, message, dedup, window, cx, move |_, cancel| {
-            let result = match watch {
-                Some(watch) if !rebuild => watch.refresh_cancellable(&shelf, full, &cancel),
-                _ => vault.refresh_cancellable(Some(&shelf), rebuild, &cancel),
-            };
-            Ok(Response::Updated(result.map(Arc::new), None).outcome())
-        });
+        self.run_read(
+            Lane::Documents,
+            message,
+            dedup,
+            window,
+            cx,
+            move |_, cancel| {
+                let result = match watch {
+                    Some(watch) if !rebuild => watch.refresh_cancellable(&shelf, full, &cancel),
+                    _ => vault.refresh_cancellable(Some(&shelf), rebuild, &cancel),
+                };
+                Ok(Response::Updated(result.map(Arc::new), None).outcome())
+            },
+        );
     }
 
-    /// 新文档用户可填业务 ID，已有文档锁定 ID、工作区和状态。
+    /// 新建或编辑需求/知识 Markdown 文档（若当前选中脚本则自动切入脚本编辑模式）。
     fn start_editor(&mut self, new: Option<Kind>, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy()
             || self
@@ -876,6 +1420,25 @@ impl WorkspacePreview {
         let Some(kind) = new.or_else(|| before.as_ref().map(|p| p.document.kind)) else {
             return;
         };
+        let is_script = before
+            .as_ref()
+            .is_some_and(|p| !p.document.format.is_markdown());
+        let mode = if is_script {
+            EditorMode::Script
+        } else {
+            EditorMode::Markdown
+        };
+        let ext_default = before
+            .as_ref()
+            .and_then(|p| p.document.format.script_ext())
+            .unwrap_or("md")
+            .to_owned();
+        let filename_default = before
+            .as_ref()
+            .and_then(|p| p.path.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
         let id = before
             .as_ref()
             .map(|p| p.document.key.id.clone())
@@ -888,21 +1451,33 @@ impl WorkspacePreview {
             .as_ref()
             .map(|p| p.body().replace("\r\n", "\n"))
             .unwrap_or_default();
+        let raw_default = before
+            .as_ref()
+            .map(|p| p.raw.to_string())
+            .unwrap_or_default();
         let editor = Editor {
+            mode,
             raw: cx.new(|cx| {
                 EditorState::new(window, cx)
                     .line_number(true)
                     .searchable(true)
-                    .default_value(
-                        before
-                            .as_ref()
-                            .map(|p| p.raw.to_string())
-                            .unwrap_or_default(),
-                    )
+                    .default_value(raw_default)
             }),
-            yaml: false,
+            yaml: is_script,
             before,
             kind,
+            target_dir: None,
+            owner_req: None,
+            filename: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("文件名（不含扩展名，自动加数字前缀时可留空前缀）")
+                    .default_value(filename_default)
+            }),
+            extension: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("扩展名（如 md、sql、sh）")
+                    .default_value(ext_default)
+            }),
             id: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("唯一文档 ID")
@@ -925,7 +1500,111 @@ impl WorkspacePreview {
             }),
             conflict: None,
         };
-        editor.title.read(cx).focus_handle(cx).focus(window, cx);
+        if is_script {
+            editor.raw.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            editor.title.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        desk.editor = Some(editor);
+        self.error = None;
+        cx.notify();
+    }
+
+    /// 在指定目录（如需求会话目录或知识库目录）下新建 Markdown 子文档或脚本文件。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_new_file_editor(
+        &mut self,
+        mode: EditorMode,
+        kind: Kind,
+        target_dir: Option<PathBuf>,
+        owner_req: Option<String>,
+        ext_hint: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy()
+            || self
+                .desk
+                .as_ref()
+                .is_some_and(|d| d.editor.is_some() || d.code.is_some())
+        {
+            return;
+        }
+        let Some(desk) = &mut self.desk else { return };
+        if desk.frozen.is_some() {
+            return;
+        }
+        let seq_prefix = owner_req.as_deref().map(|req_id| {
+            let layout = desk.opened.vault.layout();
+            let seq = desk.opened.shelf.library.next_session_seq(req_id, layout);
+            layout.session_docs.format_prefix(seq)
+        });
+        let suggested_name = seq_prefix
+            .as_deref()
+            .map(|p| {
+                if mode == EditorMode::Script {
+                    format!("{p}脚本")
+                } else {
+                    format!("{p}补充说明")
+                }
+            })
+            .unwrap_or_default();
+        let initial_body = if mode == EditorMode::Script {
+            match ext_hint {
+                "sql" => "-- 说明：请勿在此写入生产密码或密钥\nSELECT 1;\n",
+                "sh" => "#!/usr/bin/env bash\nset -euo pipefail\n",
+                "py" => "\"\"\"说明：请勿在此写入生产密码或密钥\"\"\"\n",
+                _ => "",
+            }
+        } else {
+            "# 新文档\n\n"
+        };
+        let editor = Editor {
+            mode,
+            before: None,
+            kind,
+            target_dir,
+            owner_req,
+            filename: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("文件名（如：01-调研分析 或 02-存量清理）")
+                    .default_value(suggested_name)
+            }),
+            extension: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("扩展名（如 sql、sh、py、md）")
+                    .default_value(ext_hint.to_owned())
+            }),
+            id: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("唯一文档 ID")
+                    .default_value(Draft::suggested_id())
+            }),
+            title: cx.new(|cx| InputState::new(window, cx).placeholder("文档标题")),
+            slug: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("可选简短需求概述（如：工作树中文简述；留空按标题推导）")
+            }),
+            body: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(12)
+                    .placeholder(if mode == EditorMode::Script {
+                        "脚本或配置正文"
+                    } else {
+                        "Markdown 正文 · 用 # 加空格写一级标题，可插入同区双链"
+                    })
+                    .default_value(initial_body.to_owned())
+            }),
+            raw: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .line_number(true)
+                    .searchable(true)
+                    .default_value(initial_body.to_owned())
+            }),
+            yaml: mode == EditorMode::Script,
+            conflict: None,
+        };
+        editor.filename.read(cx).focus_handle(cx).focus(window, cx);
         desk.editor = Some(editor);
         self.error = None;
         cx.notify();
@@ -936,6 +1615,8 @@ impl WorkspacePreview {
         let Some(desk) = &self.desk else { return };
         let Some(editor) = &desk.editor else { return };
         let before = editor.before.clone();
+        let mode = editor.mode;
+        let target_dir = editor.target_dir.clone();
         let text = if before.is_some() {
             match editor.local(desk, cx) {
                 Ok(t) => Some(t),
@@ -948,6 +1629,15 @@ impl WorkspacePreview {
         } else {
             None
         };
+        let filename_raw = editor.filename.read(cx).value().trim().to_owned();
+        let ext_raw = editor
+            .extension
+            .read(cx)
+            .value()
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let raw_script = editor.raw.read(cx).value().to_string();
         let slug_raw = editor.slug.read(cx).value().trim().to_owned();
         let mut draft = Draft {
             id: editor.id.read(cx).value().trim().into(),
@@ -967,6 +1657,57 @@ impl WorkspacePreview {
                     before,
                     text.ok_or_else(|| io::Error::other("编辑原文缺失"))?,
                 ),
+                None if mode == EditorMode::Script || target_dir.is_some() => {
+                    let ext = if ext_raw.is_empty() {
+                        if mode == EditorMode::Script {
+                            "sql".to_owned()
+                        } else {
+                            "md".to_owned()
+                        }
+                    } else {
+                        ext_raw
+                    };
+                    if !valid_extension(&ext) {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "扩展名不合法"));
+                    }
+                    let stem = if filename_raw.is_empty() {
+                        draft.title.trim().to_owned()
+                    } else {
+                        filename_raw
+                    };
+                    if stem.is_empty()
+                        || stem.contains('/')
+                        || stem.contains('\\')
+                        || stem.contains("..")
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "文件名不能为空且不能包含路径分隔符",
+                        ));
+                    }
+                    let fname = if stem.to_ascii_lowercase().ends_with(&format!(".{ext}")) {
+                        stem
+                    } else {
+                        format!("{stem}.{ext}")
+                    };
+                    let rel_dir =
+                        target_dir.unwrap_or_else(|| PathBuf::from(&vault.layout().knowledge));
+                    let rel_path = if rel_dir.as_os_str().is_empty() {
+                        PathBuf::from(&fname)
+                    } else {
+                        rel_dir.join(&fname)
+                    };
+                    let content = if mode == EditorMode::Script {
+                        raw_script
+                    } else if draft.body.trim_start().starts_with('#')
+                        || draft.title.trim().is_empty()
+                    {
+                        draft.body
+                    } else {
+                        format!("# {}\n\n{}", draft.title.trim(), draft.body)
+                    };
+                    create_file_document(&vault, rel_path, content)
+                }
                 None => {
                     if draft.kind == Kind::Requirement
                         && let Some(db) = db.as_ref()
@@ -980,13 +1721,8 @@ impl WorkspacePreview {
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                         let explicit = (!slug_raw.is_empty()).then_some(slug_raw.as_str());
                         if style != SlugStyle::DocSlug || explicit.is_some() {
-                            match resolve_slug(
-                                explicit,
-                                None,
-                                Some(&draft.title),
-                                style,
-                                max_chars,
-                            ) {
+                            match resolve_slug(explicit, None, Some(&draft.title), style, max_chars)
+                            {
                                 Ok(resolved) => draft.slug = Some(resolved),
                                 Err(msg) => {
                                     return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
@@ -1069,35 +1805,86 @@ mod tests {
             pages.insert(p.document.key.id.clone(), p);
         }
         let visible: Vec<String> = pages.keys().cloned().collect();
-        let rows = build_doc_tree(&visible, &pages, "knowledge", true, &BTreeSet::new(), false);
+        let layout = Layout::default();
+        let rows = build_doc_tree(
+            &visible,
+            &pages,
+            "knowledge",
+            true,
+            &BTreeSet::new(),
+            false,
+            &layout,
+            false,
+        );
 
         assert!(matches!(
             rows.first(),
-            Some(DocTreeRow::Dir { name, root_kind: Some(Kind::Project), count: 1, .. })
-                if name == "项目文档"
+            Some(DocTreeRow::Dir { name, root_kind: Some(Kind::Knowledge), .. })
+                if name.starts_with("文档库")
         ));
         assert!(rows.iter().any(|r| matches!(
             r,
             DocTreeRow::Dir { name, .. } if name == "需求/2026"
         )));
-        // 原生单文件需求目录 `REQ-1__示例` 应被提升，不再出现多余子目录。
-        assert!(!rows.iter().any(|r| matches!(
+        // 默认 always_show_folder=true 时保留需求目录节点，支持放置数字前缀会话文档。
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            DocTreeRow::Dir { name, req_id: Some(req_id), .. }
+                if name.contains("REQ-1__") && req_id == "REQ-1"
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            DocTreeRow::Doc { id, depth: 3 } if id == "REQ-1"
+        )));
+
+        // 关闭 always_show_folder 后，单文件原生需求目录提升至年份层。
+        let mut hoisted_layout = Layout::default();
+        hoisted_layout.session_docs.always_show_folder = false;
+        let hoisted_rows = build_doc_tree(
+            &visible,
+            &pages,
+            "knowledge",
+            true,
+            &BTreeSet::new(),
+            false,
+            &hoisted_layout,
+            false,
+        );
+        assert!(!hoisted_rows.iter().any(|r| matches!(
             r,
             DocTreeRow::Dir { name, .. } if name.contains("REQ-1__")
         )));
-        assert!(rows.iter().any(|r| matches!(
+        assert!(hoisted_rows.iter().any(|r| matches!(
             r,
             DocTreeRow::Doc { id, depth: 2 } if id == "REQ-1"
         )));
 
         // 折叠项目根后文档隐藏；搜索态下自动忽略折叠并显示命中项。
         let folded = BTreeSet::from(["@root:project".to_owned()]);
-        let collapsed = build_doc_tree(&visible, &pages, "knowledge", true, &folded, false);
+        let collapsed = build_doc_tree(
+            &visible,
+            &pages,
+            "knowledge",
+            true,
+            &folded,
+            false,
+            &layout,
+            false,
+        );
         assert!(!collapsed.iter().any(|r| matches!(
             r,
             DocTreeRow::Doc { id, .. } if id == &arch.document.key.id
         )));
-        let searched = build_doc_tree(&visible, &pages, "knowledge", true, &folded, true);
+        let searched = build_doc_tree(
+            &visible,
+            &pages,
+            "knowledge",
+            true,
+            &folded,
+            true,
+            &layout,
+            false,
+        );
         assert!(searched.iter().any(|r| matches!(
             r,
             DocTreeRow::Doc { id, .. } if id == &arch.document.key.id

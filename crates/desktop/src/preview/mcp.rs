@@ -329,7 +329,11 @@ impl WorkspacePreview {
                             .text_color(cx.theme().muted_foreground),
                     )
                     .child(shell::text(("scope", i), t.id.clone()))
-                    .child(shell::badge(format!("第 {} 轮", t.round), shell::Tone::Neutral, cx))
+                    .child(shell::badge(
+                        format!("第 {} 轮", t.round),
+                        shell::Tone::Neutral,
+                        cx,
+                    ))
                     .child(shell::badge(t.repo.clone(), shell::Tone::Primary, cx))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(p) = &mut v.mcp {
@@ -430,7 +434,10 @@ impl WorkspacePreview {
                             .items_center()
                             .child(shell::title("工作区级常驻 MCP"))
                             .child(shell::badge(
-                                "常驻工作区模式 · 12 个工具",
+                                format!(
+                                    "常驻工作区模式 · {} 个工具",
+                                    gitspace_application::mcp::workspace::tool_names().len()
+                                ),
                                 shell::Tone::Primary,
                                 cx,
                             )),
@@ -439,7 +446,7 @@ impl WorkspacePreview {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("支持 AI 客户端直接通过 GitSpace 管理需求、状态流转、知识文档与隔离工作树（含全量审计，不开放自动提交/推送）。"),
+                            .child("支持 AI 客户端直接通过 GitSpace 管理需求、状态流转、会话子文档与脚本文档及隔离工作树（含全量审计，不开放自动提交/推送）。"),
                     ),
             )
             .child(

@@ -13,14 +13,21 @@ use crate::{
 };
 use gitspace_application::{
     Registry, WorkspaceRef,
-    documents::{Library, Page, SaveError, create_document, save_document, set_requirement_state},
+    documents::{
+        Library, Page, SaveError, create_document, create_file_document, save_document, save_raw,
+        set_requirement_state,
+    },
     mcp::workspace::{WorkspaceHandler, WorkspaceSession},
     policy::{PolicyStore, Source},
 };
 use gitspace_domain::{
     CheckoutIdentity, Head, WorkspaceKey,
     discovery::{Evidence, Layer, Override},
-    documents::{Changes, DocKey, Draft, Kind, Layout, is_project_path, strip_project_prefix},
+    documents::{
+        Changes, DocFormat, DocKey, Draft, EXTRA_PREFIX, Kind, Layout, is_extra_path,
+        is_project_path, is_sensitive_doc_name, parse_numeric_prefix, strip_project_prefix,
+        valid_extension,
+    },
     history::Side,
     policy::{Effective, Pack, Policy, branch_name},
     review::snapshot_allowed,
@@ -339,6 +346,7 @@ impl WorkspaceMcpHandler<'_> {
         let id = req_str(args, "id")?;
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let (vault, library) = self.open_vault_and_library(&entry)?;
+        let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
         let page = library
             .find(&DocKey {
                 workspace: entry.key,
@@ -348,6 +356,13 @@ impl WorkspaceMcpHandler<'_> {
             .ok_or_else(|| format!("未找到需求：{id}"))?;
         let linked_wts = self.find_req_worktrees(&entry, id);
         let body = truncate_utf8(page.body(), MAX_DOC_READ_BYTES);
+        let req_dir = page.path.parent().map(|p| p.display().to_string());
+        let next_seq = library.next_session_seq(id, &layout);
+        let docs: Vec<Value> = library
+            .requirement_docs(id)
+            .into_iter()
+            .map(|p| session_doc_json(&vault, &p, id))
+            .collect();
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "id": page.document.key.id,
@@ -358,6 +373,10 @@ impl WorkspaceMcpHandler<'_> {
             "managed": page.document.project.is_some(),
             "path": page.path.display().to_string(),
             "disk_path": vault.disk_path(page).display().to_string(),
+            "req_dir": req_dir,
+            "next_seq": next_seq,
+            "next_prefix": layout.session_docs.format_prefix(next_seq),
+            "documents": docs,
             "worktrees": linked_wts,
             "body": body.0,
             "truncated": body.1,
@@ -413,6 +432,40 @@ impl WorkspaceMcpHandler<'_> {
             } else {
                 created
             };
+            let mut created_docs = Vec::new();
+            let mut next_seq = layout.session_docs.start_index;
+            if layout.session_docs.enabled
+                && let Some(req_dir) = final_page.path.parent()
+            {
+                for slot in &layout.session_docs.slots {
+                    if !slot.auto_create {
+                        continue;
+                    }
+                    let seq = slot.seq.unwrap_or(next_seq);
+                    let ext = slot
+                        .extension
+                        .trim()
+                        .trim_start_matches('.')
+                        .to_ascii_lowercase();
+                    if let Ok(filename) = layout.session_docs.format_filename(seq, &slot.name, &ext)
+                    {
+                        let rel = req_dir.join(&filename);
+                        let content = if ext == "md" || ext == "markdown" {
+                            ensure_single_h1(&slot.name, &slot.template)
+                        } else {
+                            slot.template.clone()
+                        };
+                        if let Ok(sub) = create_file_document(&vault, rel, content) {
+                            created_docs.push(session_doc_json(
+                                &vault,
+                                &sub,
+                                &final_page.document.key.id,
+                            ));
+                            next_seq = next_seq.max(seq.saturating_add(1));
+                        }
+                    }
+                }
+            }
             Ok(json!({
                 "workspace": entry.key.0.to_string(),
                 "id": final_page.document.key.id,
@@ -421,6 +474,9 @@ impl WorkspaceMcpHandler<'_> {
                 "state": final_page.document.state.as_deref().unwrap_or(want_state),
                 "path": final_page.path.display().to_string(),
                 "disk_path": vault.disk_path(&final_page).display().to_string(),
+                "req_dir": final_page.path.parent().map(|p| p.display().to_string()),
+                "next_seq": next_seq,
+                "created_docs": created_docs,
             }))
         })();
         let _ = record_workspace_event(
@@ -471,9 +527,265 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
+    fn tool_doc_config_get(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let (vault, _) = self.open_vault_and_library(&entry)?;
+        let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+        let exts = layout.effective_script_extensions();
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "vault_root": vault.root().display().to_string(),
+            "layout": layout,
+            "effective_script_extensions": exts,
+        }))
+    }
+
+    fn tool_requirement_doc_list(&self, args: &Value) -> Result<Value, String> {
+        let req_id = req_str(args, "req_id")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let (vault, library) = self.open_vault_and_library(&entry)?;
+        let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+        let req_page = library
+            .find(&DocKey {
+                workspace: entry.key,
+                id: req_id.to_owned(),
+            })
+            .filter(|p| p.document.kind == Kind::Requirement)
+            .ok_or_else(|| format!("未找到需求：{req_id}"))?;
+        let req_dir = req_page
+            .path
+            .parent()
+            .ok_or_else(|| format!("需求 {req_id} 缺少独立目录"))?;
+        let next_seq = library.next_session_seq(req_id, &layout);
+        let docs: Vec<Value> = library
+            .requirement_docs(req_id)
+            .into_iter()
+            .map(|p| session_doc_json(&vault, &p, req_id))
+            .collect();
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "req_id": req_id,
+            "req_title": req_page.document.title,
+            "req_dir": req_dir.display().to_string(),
+            "disk_dir": vault.root().join(req_dir).display().to_string(),
+            "next_seq": next_seq,
+            "next_prefix": layout.session_docs.format_prefix(next_seq),
+            "session_docs": layout.session_docs,
+            "documents": docs,
+            "total": docs.len(),
+        }))
+    }
+
+    fn tool_requirement_doc_upsert(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let name = req_str(args, "name")?;
+        let content = req_str(args, "content")?;
+        let ext_raw = opt_str(args, "extension")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("md");
+        let ext = ext_raw.trim_start_matches('.').to_ascii_lowercase();
+        let explicit_seq = args.get("seq").and_then(Value::as_u64).map(|n| n as u16);
+        let title_arg = opt_str(args, "title")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let subdir = opt_str(args, "subdir")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let link_from_primary = args
+            .get("link_from_primary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = self.upsert_requirement_doc_inner(
+            &entry,
+            req_id,
+            name,
+            content,
+            &ext,
+            explicit_seq,
+            title_arg,
+            subdir,
+            link_from_primary,
+        );
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_doc_upsert",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_requirement_doc_inner(
+        &self,
+        entry: &WorkspaceRef,
+        req_id: &str,
+        name: &str,
+        content: &str,
+        ext: &str,
+        explicit_seq: Option<u16>,
+        title_arg: Option<&str>,
+        subdir: Option<&str>,
+        link_from_primary: bool,
+    ) -> Result<Value, String> {
+        let (vault, library) = self.open_vault_and_library(entry)?;
+        let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+        if !valid_extension(ext) {
+            return Err(format!("不支持的文件扩展名：{ext}"));
+        }
+        let is_md = matches!(ext, "md" | "markdown");
+        if !is_md
+            && (!layout.enable_script_docs
+                || !layout
+                    .effective_script_extensions()
+                    .iter()
+                    .any(|e| e == ext))
+        {
+            return Err(format!(
+                "扩展名 .{ext} 未在文档库脚本支持列表中启用（可用 doc_config_get 查看）"
+            ));
+        }
+        let req_page = library
+            .find(&DocKey {
+                workspace: entry.key,
+                id: req_id.to_owned(),
+            })
+            .filter(|p| p.document.kind == Kind::Requirement)
+            .cloned()
+            .ok_or_else(|| format!("未找到需求：{req_id}"))?;
+        let req_dir = req_page
+            .path
+            .parent()
+            .ok_or_else(|| format!("需求 {req_id} 缺少独立目录"))?
+            .to_path_buf();
+        let mut target_dir = req_dir.clone();
+        if let Some(sub) = subdir {
+            if !safe_relative(sub) || sub.split('/').any(|s| s.starts_with('.')) {
+                return Err(format!("子目录路径不合法：{sub}"));
+            }
+            target_dir = target_dir.join(sub);
+        }
+        let existing_docs = library.requirement_docs(req_id);
+        let name_clean = name
+            .trim()
+            .strip_suffix(&format!(".{ext}"))
+            .unwrap_or(name.trim());
+        let name_no_prefix = strip_leading_seq(name_clean);
+        let matched = existing_docs.iter().find(|p| {
+            if p.document.key.id == req_id && p.document.kind == Kind::Requirement {
+                return false;
+            }
+            if p.path.parent() != Some(target_dir.as_path()) {
+                return false;
+            }
+            let Some(fname) = p.path.file_name().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            let f_ext = p
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if f_ext != ext {
+                return false;
+            }
+            let f_stem = p.path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            fname == name.trim()
+                || f_stem == name_clean
+                || (explicit_seq.is_none() && strip_leading_seq(f_stem) == name_no_prefix)
+                || (explicit_seq.is_some()
+                    && parse_numeric_prefix(fname).map(|n| n as u16) == explicit_seq
+                    && strip_leading_seq(f_stem) == name_no_prefix)
+        });
+        let final_body = if is_md {
+            if content.trim_start().starts_with("---\n")
+                || content.trim_start().starts_with("---\r\n")
+            {
+                if content.ends_with('\n') {
+                    content.to_owned()
+                } else {
+                    format!("{content}\n")
+                }
+            } else {
+                let heading = title_arg.unwrap_or(name_no_prefix);
+                ensure_single_h1(heading, content)
+            }
+        } else {
+            content.to_owned()
+        };
+        let (action, saved_page) = if let Some(existing) = matched {
+            let updated =
+                save_raw(&vault, existing.clone(), final_body).map_err(format_save_error)?;
+            ("updated", updated)
+        } else {
+            let seq = explicit_seq.unwrap_or_else(|| library.next_session_seq(req_id, &layout));
+            let filename = layout.session_docs.format_filename(seq, name, ext)?;
+            let rel_path = target_dir.join(&filename);
+            if is_sensitive_doc_name(&rel_path) {
+                return Err("敏感文件名禁止写入需求目录".into());
+            }
+            let created =
+                create_file_document(&vault, rel_path, final_body).map_err(format_save_error)?;
+            ("created", created)
+        };
+        let mut linked = false;
+        if link_from_primary && req_page.document.state.as_deref() != Some("done") {
+            let wiki = saved_page.wiki();
+            let target_rel = saved_page.path.display().to_string();
+            let already = req_page.raw.contains(&target_rel)
+                || req_page
+                    .path
+                    .with_extension("")
+                    .to_str()
+                    .is_some_and(|no_ext| req_page.raw.contains(no_ext));
+            if !already {
+                let mut next_raw = req_page.raw.to_string();
+                if !next_raw.ends_with('\n') {
+                    next_raw.push('\n');
+                }
+                next_raw.push_str(&format!("\n- {wiki}\n"));
+                if save_raw(&vault, req_page, next_raw).is_ok() {
+                    linked = true;
+                }
+            }
+        }
+        let next_seq = {
+            let sources = vault
+                .collect(None, None)
+                .map_err(|e| format!("回读文档库失败 · {e}"))?;
+            Library::assemble(entry.key, &sources).next_session_seq(req_id, &layout)
+        };
+        Ok(json!({
+            "action": action,
+            "workspace": entry.key.0.to_string(),
+            "req_id": req_id,
+            "id": saved_page.document.key.id,
+            "title": saved_page.document.title,
+            "extension": ext,
+            "format": format_name(&saved_page.document.format),
+            "path": saved_page.path.display().to_string(),
+            "disk_path": vault.disk_path(&saved_page).display().to_string(),
+            "wiki_link": saved_page.wiki(),
+            "linked_from_primary": linked,
+            "next_seq": next_seq,
+        }))
+    }
+
     fn tool_doc_search(&self, args: &Value) -> Result<Value, String> {
         let query = req_str(args, "query")?;
         let kind_filter = opt_str(args, "kind")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let format_filter = opt_str(args, "format")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_filter = opt_str(args, "req_id")
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let limit = args
@@ -496,10 +808,31 @@ impl WorkspaceMcpHandler<'_> {
             {
                 continue;
             }
+            let fmt_str = format_name(&page.document.format);
+            if let Some(want_fmt) = format_filter
+                && fmt_str != want_fmt
+            {
+                continue;
+            }
+            if let Some(want_req) = req_filter
+                && page.document.key.id != want_req
+                && page.document.owner_requirement.as_deref() != Some(want_req)
+            {
+                continue;
+            }
             let snippet = build_snippet(page.body(), query);
+            let ext = page
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("md")
+                .to_ascii_lowercase();
             results.push(json!({
                 "id": page.document.key.id,
                 "kind": kind_str,
+                "format": fmt_str,
+                "extension": ext,
+                "owner_requirement": page.document.owner_requirement,
                 "title": page.document.title,
                 "path": page.path.display().to_string(),
                 "readonly": page.document.kind == Kind::Project,
@@ -524,22 +857,49 @@ impl WorkspaceMcpHandler<'_> {
         let page = find_doc_page(&library, entry.key, target)
             .ok_or_else(|| format!("未找到文档：{target}"))?;
         let body_bytes = page.body().as_bytes();
-        if page.document.kind == Kind::Project {
+        if page.document.kind == Kind::Project || !page.document.format.is_markdown() {
             let check_path = strip_project_prefix(&page.path).unwrap_or(&page.path);
             if !snapshot_allowed(check_path, body_bytes, MAX_DOC_READ_BYTES) {
-                return Err("目标项目文档包含受限敏感内容或超过大小上限，拒绝返回原文".into());
+                return Err("目标文档包含受限敏感内容或超过大小上限，拒绝返回原文".into());
             }
         }
         let (body, truncated) = truncate_utf8(page.body(), MAX_DOC_READ_BYTES);
+        let ext = page
+            .path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("md")
+            .to_ascii_lowercase();
+        let map_links = |back: bool| -> Vec<Value> {
+            library
+                .links(&page.document.key, back)
+                .into_iter()
+                .filter_map(|lid| {
+                    let tp = library.pages.get(&lid)?;
+                    Some(json!({
+                        "id": tp.document.key.id,
+                        "title": tp.document.title,
+                        "path": tp.path.display().to_string(),
+                    }))
+                })
+                .collect()
+        };
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "id": page.document.key.id,
             "kind": kind_name(page.document.kind),
+            "format": format_name(&page.document.format),
+            "extension": ext,
+            "owner_requirement": page.document.owner_requirement,
             "title": page.document.title,
             "state": page.document.state,
             "path": page.path.display().to_string(),
             "disk_path": vault.disk_path(page).display().to_string(),
+            "wiki_link": page.wiki(),
             "readonly": page.document.kind == Kind::Project,
+            "links": map_links(false),
+            "backlinks": map_links(true),
+            "unresolved_links": library.unresolved_links(&page.document.key),
             "body": body,
             "truncated": truncated,
         }))
@@ -553,12 +913,99 @@ impl WorkspaceMcpHandler<'_> {
         let kind_arg = opt_str(args, "kind")
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let ext_arg = opt_str(args, "extension")
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let dir_arg = opt_str(args, "dir")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let req_id_arg = opt_str(args, "req_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
+            if let Some(req_id) = req_id_arg {
+                let ext = ext_arg.as_deref().unwrap_or("md");
+                return self.upsert_requirement_doc_inner(
+                    &entry,
+                    req_id,
+                    id,
+                    raw_body,
+                    ext,
+                    None,
+                    Some(title),
+                    dir_arg,
+                    false,
+                );
+            }
             if kind_arg == Some("project") || is_project_path(Path::new(id)) {
                 return Err("项目文档为只读自动识别，禁止通过 MCP 创建或覆盖".into());
             }
             let (vault, library) = self.open_vault_and_library(&entry)?;
+            let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+            let ext = ext_arg.as_deref().unwrap_or("md");
+            let is_script = !matches!(ext, "md" | "markdown");
+            if is_script {
+                if !valid_extension(ext)
+                    || !layout.enable_script_docs
+                    || !layout
+                        .effective_script_extensions()
+                        .iter()
+                        .any(|e| e == ext)
+                {
+                    return Err(format!("扩展名 .{ext} 未在文档库脚本支持列表中启用"));
+                }
+                let base_dir = match dir_arg {
+                    Some(d) if d.starts_with(&format!("{EXTRA_PREFIX}/")) => PathBuf::from(d),
+                    Some(d) => {
+                        if !safe_relative(d) || d.split('/').any(|s| s.starts_with('.')) {
+                            return Err(format!("目标目录不合法：{d}"));
+                        }
+                        PathBuf::from(d)
+                    }
+                    None => PathBuf::from(&layout.knowledge),
+                };
+                let fname = if id.ends_with(&format!(".{ext}")) {
+                    id.to_owned()
+                } else {
+                    format!("{id}.{ext}")
+                };
+                let rel_path = base_dir.join(fname);
+                if is_sensitive_doc_name(&rel_path) {
+                    return Err("敏感文件名禁止写入文档库".into());
+                }
+                if let Some(existing) = library
+                    .pages
+                    .values()
+                    .find(|p| p.path == rel_path || p.document.key.id == id)
+                    .cloned()
+                {
+                    let updated = save_raw(&vault, existing, raw_body.to_owned())
+                        .map_err(format_save_error)?;
+                    return Ok(json!({
+                        "action": "updated",
+                        "workspace": entry.key.0.to_string(),
+                        "id": updated.document.key.id,
+                        "kind": kind_name(updated.document.kind),
+                        "format": format_name(&updated.document.format),
+                        "extension": ext,
+                        "title": updated.document.title,
+                        "path": updated.path.display().to_string(),
+                    }));
+                }
+                let created = create_file_document(&vault, rel_path, raw_body.to_owned())
+                    .map_err(format_save_error)?;
+                return Ok(json!({
+                    "action": "created",
+                    "workspace": entry.key.0.to_string(),
+                    "id": created.document.key.id,
+                    "kind": kind_name(created.document.kind),
+                    "format": format_name(&created.document.format),
+                    "extension": ext,
+                    "title": created.document.title,
+                    "path": created.path.display().to_string(),
+                }));
+            }
             let body = ensure_single_h1(title, raw_body);
             if let Some(existing) = library
                 .find(&DocKey {
@@ -584,6 +1031,7 @@ impl WorkspaceMcpHandler<'_> {
                     "workspace": entry.key.0.to_string(),
                     "id": updated.document.key.id,
                     "kind": kind_name(updated.document.kind),
+                    "format": format_name(&updated.document.format),
                     "title": updated.document.title,
                     "path": updated.path.display().to_string(),
                 }));
@@ -606,6 +1054,7 @@ impl WorkspaceMcpHandler<'_> {
                 "workspace": entry.key.0.to_string(),
                 "id": created.document.key.id,
                 "kind": kind_name(created.document.kind),
+                "format": format_name(&created.document.format),
                 "title": created.document.title,
                 "path": created.path.display().to_string(),
             }))
@@ -1373,6 +1822,9 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "requirement_get" => self.tool_requirement_get(args),
             "requirement_create" => self.tool_requirement_create(client, args),
             "requirement_set_state" => self.tool_requirement_set_state(client, args),
+            "doc_config_get" => self.tool_doc_config_get(args),
+            "requirement_doc_list" => self.tool_requirement_doc_list(args),
+            "requirement_doc_upsert" => self.tool_requirement_doc_upsert(client, args),
             "doc_search" => self.tool_doc_search(args),
             "doc_read" => self.tool_doc_read(args),
             "doc_upsert" => self.tool_doc_upsert(client, args),
@@ -1429,11 +1881,63 @@ fn format_save_error(err: SaveError) -> String {
     }
 }
 
+fn format_name(format: &DocFormat) -> &'static str {
+    match format {
+        DocFormat::Markdown => "markdown",
+        DocFormat::Script(_) => "script",
+    }
+}
+
+fn strip_leading_seq(stem: &str) -> &str {
+    let bytes = stem.as_bytes();
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0
+        && digits <= 6
+        && let Some(&sep) = bytes.get(digits)
+        && matches!(sep, b'-' | b'_' | b'.' | b' ')
+    {
+        return stem[digits + 1..].trim();
+    }
+    stem.trim()
+}
+
+fn session_doc_json(vault: &LocalVault, page: &Page, req_id: &str) -> Value {
+    let filename = page
+        .path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let ext = page
+        .path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("md")
+        .to_ascii_lowercase();
+    json!({
+        "id": page.document.key.id,
+        "title": page.document.title,
+        "filename": filename,
+        "seq": parse_numeric_prefix(filename),
+        "extension": ext,
+        "format": format_name(&page.document.format),
+        "is_primary": page.document.key.id == req_id && page.document.kind == Kind::Requirement,
+        "path": page.path.display().to_string(),
+        "disk_path": vault.disk_path(page).display().to_string(),
+        "wiki_link": page.wiki(),
+        "readonly": page.document.kind == Kind::Project && !is_extra_path(&page.path),
+    })
+}
+
 fn find_doc_page<'a>(library: &'a Library, ws: WorkspaceKey, target: &str) -> Option<&'a Page> {
     if let Some(page) = library.find(&DocKey {
         workspace: ws,
         id: target.to_owned(),
     }) {
+        return Some(page.as_ref());
+    }
+    if let Some(id) = library.resolve_link(None, target)
+        && let Some(page) = library.pages.get(&id)
+    {
         return Some(page.as_ref());
     }
     let clean = target.trim().trim_start_matches("./");
@@ -1823,7 +2327,7 @@ mod tests {
         assert_eq!(replies.len(), 18);
         assert_eq!(
             replies[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(16)
+            Some(19)
         );
 
         let ws_list = call_payload(&replies[2]).map_err(io::Error::other)?;
@@ -2203,6 +2707,141 @@ mod tests {
                 .iter()
                 .any(|e| e.command == "ops_command_run" && e.state == "ok")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_session_docs_numbering_scripts_and_extra_dirs() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_dir = temp.path().join("DocsWS");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+
+        run_git(&ws_canon, &["init", "-b", "main"])?;
+        fs::write(ws_canon.join("README.md"), "# DocsWS\n")?;
+        run_git(&ws_canon, &["add", "README.md"])?;
+        run_git(&ws_canon, &["commit", "-m", "init"])?;
+
+        // 创建工作区内额外脚本目录
+        let extra_sql = ws_canon.join("sql-scripts");
+        fs::create_dir_all(&extra_sql)?;
+        fs::write(extra_sql.join("00-seed.sql"), "SELECT 'seed';\n")?;
+
+        let db = LocalRegistry::at(data_dir);
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: identity(&ws_canon.join(".git"))?,
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(ws_key);
+        next.workspaces.push(entry.clone());
+        db.publish(
+            &before,
+            &next,
+            Some(&Registration {
+                workspace: entry.clone(),
+                repositories: vec![co],
+            }),
+        )?;
+        let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+            return Err(io::Error::other("expected proposed vault"));
+        };
+        let _vault = db.enable_vault(plan)?;
+
+        // 配置 extra_dirs（只读）与自定义编号
+        db.mutate_document_layout(ws_key, |layout| {
+            layout
+                .extra_dirs
+                .push(gitspace_domain::documents::ExtraDocDir {
+                    id: "sql_repo".into(),
+                    label: "SQL脚本".into(),
+                    path: "sql-scripts".into(),
+                    writable: false,
+                    visible: true,
+                    extensions: vec!["sql".into()],
+                });
+            Ok(())
+        })?;
+
+        let replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"doc_config_get","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261221-010","title":"会话目录化验证","body":"测试会话目录"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_doc_upsert","arguments":{"req_id":"REQ-20261221-010","name":"调研分析","content":"第一篇调研","link_from_primary":true}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_doc_upsert","arguments":{"req_id":"REQ-20261221-010","name":"存量清理","extension":"sql","content":"-- 关联 [[REQ-20261221-010]]\nSELECT 1;\n","link_from_primary":true}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"requirement_doc_upsert","arguments":{"req_id":"REQ-20261221-010","name":"存量清理","extension":"sql","content":"-- 关联 [[REQ-20261221-010]]\nSELECT 2;\n"}}}),
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"requirement_doc_list","arguments":{"req_id":"REQ-20261221-010"}}}),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"doc_search","arguments":{"query":"SELECT 2","format":"script","req_id":"REQ-20261221-010"}}}),
+                json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"try_ro","title":"ro","extension":"sql","dir":"@extra/sql_repo","body":"SELECT 3;"}}}),
+                json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"@extra/sql_repo/00-seed.sql"}}}),
+            ],
+        )?;
+
+        let cfg = call_payload(&replies[1]).map_err(io::Error::other)?;
+        assert_eq!(cfg["layout"]["session_docs"]["number_width"], 2);
+        assert_eq!(
+            cfg["layout"]["extra_dirs"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        assert!(call_payload(&replies[2]).is_ok());
+
+        let doc1 = call_payload(&replies[3]).map_err(io::Error::other)?;
+        assert_eq!(doc1["action"], "created");
+        assert!(
+            doc1["path"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("01-调研分析.md")
+        );
+        assert_eq!(doc1["linked_from_primary"], true);
+
+        let sql1 = call_payload(&replies[4]).map_err(io::Error::other)?;
+        assert_eq!(sql1["action"], "created");
+        assert_eq!(sql1["format"], "script");
+        assert!(
+            sql1["path"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("02-存量清理.sql")
+        );
+
+        let sql2 = call_payload(&replies[5]).map_err(io::Error::other)?;
+        assert_eq!(sql2["action"], "updated");
+
+        let list = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(list["total"], 3);
+        assert_eq!(list["next_seq"], 3);
+
+        let search = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(search["total"], 1);
+        assert_eq!(search["results"][0]["format"], "script");
+
+        // 只读 extra_dirs 必须拒绝写入，但允许读取
+        assert!(call_payload(&replies[8]).is_err());
+        let ro_seed = call_payload(&replies[9]).map_err(io::Error::other)?;
+        assert_eq!(ro_seed["readonly"], true);
+        assert!(ro_seed["body"].as_str().unwrap_or("").contains("seed"));
+
+        // 验证脚本文件内容原样保存，无 YAML 或 H1 污染
+        let sql_disk = PathBuf::from(sql2["disk_path"].as_str().unwrap_or(""));
+        let sql_raw = fs::read_to_string(&sql_disk)?;
+        assert!(sql_raw.starts_with("-- 关联"));
+        assert!(!sql_raw.contains("schema_version"));
         Ok(())
     }
 }

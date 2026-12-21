@@ -601,7 +601,11 @@ impl WorkspacePreview {
                     .flex_shrink_0()
                     .gap(px(6.))
                     .items_center()
-                    .child(shell::badge(work.workflow.label(), shell::Tone::Primary, cx))
+                    .child(shell::badge(
+                        work.workflow.label(),
+                        shell::Tone::Primary,
+                        cx,
+                    ))
                     .child(shell::badge(
                         format!("第 {} 轮", doc.round.unwrap_or_default()),
                         shell::Tone::Neutral,
@@ -767,8 +771,8 @@ impl WorkspacePreview {
                     );
                 }
                 if let Some(flow) = &work.delivery {
-                    let has_logs = !flow.log.is_empty()
-                        || flow.repos.values().any(|d| d.finish.is_some());
+                    let has_logs =
+                        !flow.log.is_empty() || flow.repos.values().any(|d| d.finish.is_some());
                     if has_logs {
                         let section = v_flex()
                             .flex_shrink_0()
@@ -956,7 +960,128 @@ impl WorkspacePreview {
             {
                 body = body.child(self.render_linked_worktrees(&req.worktrees, cx));
             }
+            let session_docs = b.library().requirement_docs(&doc.key.id);
+            let req_dir_opt = page.path.parent().map(Path::to_path_buf);
+            if let Some(req_dir) = req_dir_opt {
+                let req_id_md = doc.key.id.clone();
+                let req_dir_md = req_dir.clone();
+                let req_id_sql = doc.key.id.clone();
+                let req_dir_sql = req_dir.clone();
+                let mut card = v_flex()
+                    .w_full()
+                    .max_w(px(760.))
+                    .gap_1p5()
+                    .p_2p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.22))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(shell::icon("folder-open").size(px(13.)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("会话目录文档"),
+                                    )
+                                    .child(shell::count_badge(session_docs.len(), cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("work-add-subdoc")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("file-plus").size(px(12.)))
+                                            .label("+ 子文档")
+                                            .disabled(self.busy())
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                v.open_new_session_doc_from_work(
+                                                    crate::preview::documents::EditorMode::Markdown,
+                                                    req_id_md.clone(),
+                                                    req_dir_md.clone(),
+                                                    "md",
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("work-add-script")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("file-code").size(px(12.)))
+                                            .label("+ 脚本")
+                                            .disabled(self.busy())
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                v.open_new_session_doc_from_work(
+                                                    crate::preview::documents::EditorMode::Script,
+                                                    req_id_sql.clone(),
+                                                    req_dir_sql.clone(),
+                                                    "sql",
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    );
+                if !session_docs.is_empty() {
+                    let mut list = h_flex().flex_wrap().gap_1p5();
+                    for (idx, sub_page) in session_docs.iter().enumerate() {
+                        let open_id = sub_page.document.key.id.clone();
+                        let fname = sub_page
+                            .path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&sub_page.document.title)
+                            .to_owned();
+                        let badge = if sub_page.document.format.is_markdown() {
+                            if sub_page.document.kind == Kind::Requirement {
+                                "主".to_owned()
+                            } else {
+                                "MD".to_owned()
+                            }
+                        } else {
+                            sub_page.document.format.badge_label()
+                        };
+                        let is_primary = open_id == doc.key.id;
+                        list = list.child(
+                            Button::new(("work-session-doc", idx))
+                                .xsmall()
+                                .outline()
+                                .when(is_primary, |btn| btn.primary())
+                                .icon(shell::icon(shell::file_icon(&sub_page.path)).size(px(12.)))
+                                .label(format!("[{badge}] {fname}"))
+                                .disabled(self.busy())
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.open_document_by_id(open_id.clone(), w, cx);
+                                })),
+                        );
+                    }
+                    card = card.child(list);
+                }
+                body = body.child(card);
+            }
             body = body.child(self.relations(b, page, cx));
+            let owner_md = cx.weak_entity();
+            let from_id_md = doc.key.id.clone();
+            let link_handler: crate::preview::documents::LinkHandler =
+                std::rc::Rc::new(move |link, w, cx| {
+                    let from = from_id_md.clone();
+                    let _ = owner_md.update(cx, |v, cx| {
+                        v.follow_markdown_link(link, Some(from), true, w, cx);
+                    });
+                });
             body = body.child(
                 div()
                     .w_full()
@@ -964,8 +1089,10 @@ impl WorkspacePreview {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .pt_3()
-                    .child(crate::preview::documents::render_markdown_preview(
+                    .child(crate::preview::documents::render_markdown_interactive(
+                        &format!("work-md-{}", doc.key.id),
                         page.body(),
+                        link_handler,
                         cx,
                     )),
             );
@@ -1219,6 +1346,76 @@ impl WorkspacePreview {
                         cx,
                     ))
                     .child(shell::field(3, "Obsidian 双链", page.wiki(), cx));
+                let lib = b.library();
+                for (back, title) in [(false, "链接"), (true, "反链")] {
+                    let links = lib.links(&page.document.key, back);
+                    if links.is_empty() {
+                        continue;
+                    }
+                    details = details.child(shell::section_header(title, Some(links.len()), cx));
+                    for target_id in links {
+                        let Some(target) = lib.pages.get(&target_id) else {
+                            continue;
+                        };
+                        let from_id = page.document.key.id.clone();
+                        let jump_id = target_id.clone();
+                        let row_el_id = SharedString::from(format!(
+                            "work-rel-link-{}-{}-{}",
+                            page.document.key.id,
+                            if back { "in" } else { "out" },
+                            target_id
+                        ));
+                        let tip = format!("{} · {}", target.document.title, target.path.display());
+                        let badge_label = if target.document.format.is_markdown() {
+                            match target.document.kind {
+                                Kind::Requirement => "需求".to_owned(),
+                                Kind::Knowledge => "知识".to_owned(),
+                                Kind::Project => "项目".to_owned(),
+                            }
+                        } else {
+                            target.document.format.badge_label()
+                        };
+                        let arrow_icon = if back {
+                            "corner-down-right"
+                        } else {
+                            "arrow-up-right"
+                        };
+                        details = details.child(
+                            shell::row(row_el_id, false, false, cx)
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .child(
+                                    shell::icon(arrow_icon)
+                                        .size(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(shell::badge(badge_label, shell::Tone::Neutral, cx))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_xs()
+                                        .child(target.document.title.clone()),
+                                )
+                                .tooltip(move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                        .build(w, cx)
+                                })
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.jump_internal_target(
+                                        &jump_id,
+                                        None,
+                                        Some(&from_id),
+                                        true,
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        );
+                    }
+                }
             }
             if let Some(profile) = &self.session.profile {
                 details = details
@@ -1273,6 +1470,10 @@ impl WorkspacePreview {
                     ),
             );
         }
-        shell::panel(cx).flex_1().w_full().child(group).into_any_element()
+        shell::panel(cx)
+            .flex_1()
+            .w_full()
+            .child(group)
+            .into_any_element()
     }
 }
