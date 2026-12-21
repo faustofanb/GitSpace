@@ -11,6 +11,7 @@ mod ops;
 mod policy;
 mod settings;
 mod tasks;
+mod terminal;
 mod work;
 
 use cache::GitCache;

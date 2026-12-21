@@ -37,6 +37,7 @@ pub struct ActionPlan {
     address: Option<String>,
     order: Vec<Oid>,
     detail: Vec<String>,
+    worktree_dirty: Vec<Change>,
     tips: Vec<Oid>,
     limit: usize,
     shown: std::sync::Arc<History>,
@@ -52,6 +53,10 @@ impl ActionPlan {
     /// 额外端点、改写提交顺序和钩子说明。
     pub fn detail(&self) -> &[String] {
         &self.detail
+    }
+    /// 待移除工作树内的未提交变更清单（非空时需用户明确确认丢弃并强制移除）。
+    pub fn worktree_dirty(&self) -> &[Change] {
+        &self.worktree_dirty
     }
     /// 计划绑定时刻的检出历史快照（供确认弹窗渲染结构化变更文件列表）。
     pub fn shown(&self) -> &History {
@@ -100,7 +105,7 @@ struct Receipt {
     state: String,
 }
 
-/// 快速索引暂存/取消暂存操作类型（绕过逐行差异指纹与全量历史重载）。
+/// 快速索引暂存/取消暂存及目录批量操作类型（绕过逐行差异指纹与全量历史重载）。
 #[derive(Clone, Debug)]
 pub enum QuickIndexOp {
     /// 暂存单个工作区变更或未跟踪文件。
@@ -111,6 +116,14 @@ pub enum QuickIndexOp {
     StageAll,
     /// 取消暂存全部索引条目。
     UnstageAll,
+    /// 批量暂存指定路径集合。
+    StagePaths(Vec<std::path::PathBuf>),
+    /// 批量取消暂存指定路径集合。
+    UnstagePaths(Vec<std::path::PathBuf>),
+    /// 批量丢弃已跟踪工作区修改（需确认弹窗）。
+    DiscardTrackedPaths(Vec<std::path::PathBuf>),
+    /// 批量删除未跟踪文件（需确认弹窗）。
+    DeleteUntrackedPaths(Vec<std::path::PathBuf>),
 }
 
 /// 快速索引操作完成后返回的最新工作区状态与提示文案。
@@ -282,12 +295,7 @@ impl LocalWorkspace {
             .find(co.repo.workspace)
             .ok()
             .and_then(|entry| self.registry.read(entry).ok())
-            .and_then(|profile| {
-                profile
-                    .repositories
-                    .into_iter()
-                    .find(|r| r.repo == co.repo)
-            })
+            .and_then(|profile| profile.repositories.into_iter().find(|r| r.repo == co.repo))
             .unwrap_or_else(|| co.clone());
         let journal = self.journal(&primary_co)?;
         if journal
@@ -449,6 +457,27 @@ impl LocalWorkspace {
         }
         let mut order = vec![];
         let mut address = None;
+        let mut worktree_dirty = vec![];
+        if action == WorktreeRemove && preview.reasons.is_empty() {
+            let target_raw = preview.intent.parameter.trim();
+            let wt_path = shown
+                .occupied
+                .iter()
+                .find(|o| o.path.to_string_lossy() == target_raw)
+                .map(|o| o.path.clone())
+                .unwrap_or_else(|| std::path::PathBuf::from(target_raw));
+            if wt_path.is_dir()
+                && let Ok(wt_git_dir) = actions::resolve_git_dir(&wt_path)
+                && let Ok(st) = gitspace_git::history::read_status(&wt_path, &wt_git_dir)
+                && !st.changes.is_empty()
+            {
+                detail.push(format!(
+                    "检测到 {} 项未提交或未跟踪变更；确认后将强制移除工作树并丢弃这些变更（保留分支）",
+                    st.changes.len()
+                ));
+                worktree_dirty = st.changes;
+            }
+        }
         if matches!(
             action,
             Merge | Pick | Rebase | Revert | Pull | Push | CommitIndex | AmendCommit
@@ -458,7 +487,10 @@ impl LocalWorkspace {
                 hooks.display()
             ));
         }
-        if matches!(action, Switch | Merge | Pull | Revert | Rebase | ApplyStash | PopStash) {
+        if matches!(
+            action,
+            Switch | Merge | Pull | Revert | Rebase | ApplyStash | PopStash
+        ) {
             detail.push("Git 将保留无关的本地忽略文件，遇到冲突时中止并保留现场".into());
         } else if action == Pick {
             if let Some(target_oid) = preview.target.as_ref() {
@@ -553,12 +585,14 @@ impl LocalWorkspace {
             &order,
             &journal,
             &detail,
+            &worktree_dirty,
         ))?;
         Ok(ActionPlan {
             index,
             preview,
             stamp,
             detail,
+            worktree_dirty,
             order,
             address,
             tips,
@@ -647,13 +681,14 @@ impl LocalWorkspace {
                 &[],
                 Some(&root),
             );
-            actions::execute_with_path(
+            actions::execute_with_options(
                 &root,
                 &plan.shown,
                 &old.intent,
                 fresh.address.as_deref(),
                 &fresh.order,
                 Some(effective_path.as_str()),
+                !fresh.worktree_dirty.is_empty(),
             )
         };
         let is_index_action = matches!(old.intent.action, Stage | Unstage | StageAll | UnstageAll);
@@ -820,9 +855,7 @@ fn verify_after(root: &Path, before: &History, h: &History, p: &GitPreview) -> i
         ApplyStash => same && h.stashes == before.stashes && !clean,
         PopStash | DropStash => same && stash(h) + 1 == stash(before),
         SaveStash => same && h.stashes.first() != before.stashes.first(),
-        WorktreeAdd => {
-            same && h.occupied.len() >= before.occupied.len()
-        }
+        WorktreeAdd => same && h.occupied.len() >= before.occupied.len(),
         WorktreeRemove => {
             same && !h
                 .occupied
@@ -868,19 +901,21 @@ impl LocalWorkspace {
             .relative_path
             .to_str()
             .ok_or_else(|| io::Error::other("仓名无法表示"))?;
-        let (action, change_ref, message) = match &op {
-            QuickIndexOp::StageFile(c) => {
-                (Stage, Some(c), format!("已暂存 {}", c.path.display()))
+        let policy_action = match &op {
+            QuickIndexOp::StageFile(_) | QuickIndexOp::StagePaths(_) => Stage,
+            QuickIndexOp::UnstageFile(_) | QuickIndexOp::UnstagePaths(_) => Unstage,
+            QuickIndexOp::StageAll => StageAll,
+            QuickIndexOp::UnstageAll => UnstageAll,
+            QuickIndexOp::DiscardTrackedPaths(_) | QuickIndexOp::DeleteUntrackedPaths(_) => {
+                DiscardFile
             }
-            QuickIndexOp::UnstageFile(c) => {
-                (Unstage, Some(c), format!("已取消暂存 {}", c.path.display()))
-            }
-            QuickIndexOp::StageAll => (StageAll, None, "已全部暂存".to_owned()),
-            QuickIndexOp::UnstageAll => (UnstageAll, None, "已全部取消暂存".to_owned()),
         };
-        let active_policy = self.registry.inputs(co.repo.workspace, Source::Active)?.active;
+        let active_policy = self
+            .registry
+            .inputs(co.repo.workspace, Source::Active)?
+            .active;
         active_policy
-            .allows_git_action(primary_name, action)
+            .allows_git_action(primary_name, policy_action)
             .map_err(io::Error::other)?;
         let journal = self.journal(&primary_co)?;
         if journal
@@ -893,7 +928,40 @@ impl LocalWorkspace {
             ));
         }
         let _repo = self.repo_lock(co)?;
-        let status = actions::quick_index(&root, &co.git_dir, has_head, action, change_ref)?;
+        let (status, message) = match &op {
+            QuickIndexOp::StageFile(c) => (
+                actions::quick_index(&root, &co.git_dir, has_head, Stage, Some(c))?,
+                format!("已暂存 {}", c.path.display()),
+            ),
+            QuickIndexOp::UnstageFile(c) => (
+                actions::quick_index(&root, &co.git_dir, has_head, Unstage, Some(c))?,
+                format!("已取消暂存 {}", c.path.display()),
+            ),
+            QuickIndexOp::StageAll => (
+                actions::quick_index(&root, &co.git_dir, has_head, StageAll, None)?,
+                "已全部暂存".to_owned(),
+            ),
+            QuickIndexOp::UnstageAll => (
+                actions::quick_index(&root, &co.git_dir, has_head, UnstageAll, None)?,
+                "已全部取消暂存".to_owned(),
+            ),
+            QuickIndexOp::StagePaths(paths) => (
+                actions::quick_index_paths(&root, &co.git_dir, has_head, Stage, paths)?,
+                format!("已暂存 {} 个文件", paths.len()),
+            ),
+            QuickIndexOp::UnstagePaths(paths) => (
+                actions::quick_index_paths(&root, &co.git_dir, has_head, Unstage, paths)?,
+                format!("已取消暂存 {} 个文件", paths.len()),
+            ),
+            QuickIndexOp::DiscardTrackedPaths(paths) => (
+                actions::quick_index_paths(&root, &co.git_dir, has_head, DiscardFile, paths)?,
+                format!("已丢弃 {} 个文件的修改", paths.len()),
+            ),
+            QuickIndexOp::DeleteUntrackedPaths(paths) => (
+                actions::delete_untracked_paths(&root, &co.git_dir, paths)?,
+                format!("已删除 {} 个未跟踪文件", paths.len()),
+            ),
+        };
         Ok(QuickIndexResult { status, message })
     }
 

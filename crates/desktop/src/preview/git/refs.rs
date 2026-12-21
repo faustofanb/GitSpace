@@ -114,7 +114,10 @@ pub(super) fn apply_tree_prefs(rows: Vec<TreeRow>, prefs: &WorkspaceUiState) -> 
                     }
                 }
                 blocks.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                group.push(std::mem::replace(&mut header, TreeRow::group("", "", "folder", 0)));
+                group.push(std::mem::replace(
+                    &mut header,
+                    TreeRow::group("", "", "folder", 0),
+                ));
                 for (_, _, mut items) in blocks {
                     group.append(&mut items);
                 }
@@ -543,26 +546,21 @@ impl WorkspacePreview {
                             let o = owner_bar.clone();
                             let k = (*key).to_owned();
                             let visible = !hidden_now.contains(&k);
-                            menu = menu.item(
-                                PopupMenuItem::new(*label)
-                                    .checked(visible)
-                                    .on_click(move |_, w, cx| {
-                                        let _ = o.update(cx, |v, cx| {
-                                            if let Some(pos) = v
-                                                .ui_state
-                                                .git_ref_hidden
-                                                .iter()
-                                                .position(|x| x == &k)
-                                            {
-                                                v.ui_state.git_ref_hidden.remove(pos);
-                                            } else {
-                                                v.ui_state.git_ref_hidden.push(k.clone());
-                                            }
-                                            v.persist_ui_state(cx);
-                                            v.rebuild_ref_tree(w, cx);
-                                        });
-                                    }),
-                            );
+                            menu = menu.item(PopupMenuItem::new(*label).checked(visible).on_click(
+                                move |_, w, cx| {
+                                    let _ = o.update(cx, |v, cx| {
+                                        if let Some(pos) =
+                                            v.ui_state.git_ref_hidden.iter().position(|x| x == &k)
+                                        {
+                                            v.ui_state.git_ref_hidden.remove(pos);
+                                        } else {
+                                            v.ui_state.git_ref_hidden.push(k.clone());
+                                        }
+                                        v.persist_ui_state(cx);
+                                        v.rebuild_ref_tree(w, cx);
+                                    });
+                                },
+                            ));
                         }
                         let o_wrap = owner_wrap.clone();
                         menu = menu.separator().item(
@@ -570,7 +568,8 @@ impl WorkspacePreview {
                                 .checked(wrap_wt)
                                 .on_click(move |_, _, cx| {
                                     let _ = o_wrap.update(cx, |v, cx| {
-                                        v.ui_state.git_worktree_wrap = !v.ui_state.git_worktree_wrap;
+                                        v.ui_state.git_worktree_wrap =
+                                            !v.ui_state.git_worktree_wrap;
                                         v.persist_ui_state(cx);
                                         cx.notify();
                                     });
@@ -758,50 +757,50 @@ impl WorkspacePreview {
                             })
                             .size(px(15.)),
                         )
-                                .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
-                                .child(shell::count_badge(count, cx))
-                                .when(r.key == "trees/", |e| {
-                                    let o_add = owner_eye.clone();
-                                    let o_prune = owner_eye.clone();
-                                    e.child(
-                                        Button::new("wt-add-btn")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(shell::icon("plus").size(px(13.)))
-                                            .tooltip("创建工作树")
-                                            .on_click(move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                let _ = o_add.update(cx, |v, cx| {
-                                                    v.choose_action(
-                                                        GitAction::WorktreeAdd,
-                                                        None,
-                                                        None,
-                                                        w,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("wt-prune-btn")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(shell::icon("trash").size(px(12.)))
-                                            .tooltip("清理失效工作树")
-                                            .on_click(move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                let _ = o_prune.update(cx, |v, cx| {
-                                                    v.choose_action(
-                                                        GitAction::WorktreePrune,
-                                                        None,
-                                                        None,
-                                                        w,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    )
-                                })
+                        .child(div().flex_1().min_w_0().truncate().child(r.label.clone()))
+                        .child(shell::count_badge(count, cx))
+                        .when(r.key == "trees/", |e| {
+                            let o_add = owner_eye.clone();
+                            let o_prune = owner_eye.clone();
+                            e.child(
+                                Button::new("wt-add-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("plus").size(px(13.)))
+                                    .tooltip("创建工作树")
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        let _ = o_add.update(cx, |v, cx| {
+                                            v.choose_action(
+                                                GitAction::WorktreeAdd,
+                                                None,
+                                                None,
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("wt-prune-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("trash").size(px(12.)))
+                                    .tooltip("清理失效工作树")
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        let _ = o_prune.update(cx, |v, cx| {
+                                            v.choose_action(
+                                                GitAction::WorktreePrune,
+                                                None,
+                                                None,
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        })
                         .when(r.has_group_targets, |e| {
                             let o = owner_eye.clone();
                             e.child(
@@ -898,9 +897,7 @@ impl WorkspacePreview {
                                         .on_click(move |_, w, cx| {
                                             let _ = o_hide.update(cx, |v, cx| {
                                                 if !v.ui_state.git_ref_hidden.contains(&k_hide) {
-                                                    v.ui_state
-                                                        .git_ref_hidden
-                                                        .push(k_hide.clone());
+                                                    v.ui_state.git_ref_hidden.push(k_hide.clone());
                                                     v.persist_ui_state(cx);
                                                     v.rebuild_ref_tree(w, cx);
                                                 }
@@ -1025,7 +1022,7 @@ impl WorkspacePreview {
                             )
                             .separator()
                             .item(
-                                PopupMenuItem::new("移除干净工作树")
+                                PopupMenuItem::new("移除工作树…")
                                     .icon(shell::icon("folder-minus"))
                                     .on_click({
                                         let o = o_menu.clone();
@@ -1090,9 +1087,7 @@ impl WorkspacePreview {
                             .xsmall()
                             .ghost()
                             .disabled(busy)
-                            .icon(
-                                shell::icon(if shown { "eye" } else { "eye-off" }).size(px(14.)),
-                            )
+                            .icon(shell::icon(if shown { "eye" } else { "eye-off" }).size(px(14.)))
                             .tooltip(if shown {
                                 "从历史起点移除 · 最后一项恢复全部"
                             } else {

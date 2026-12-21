@@ -476,6 +476,170 @@ impl WorkspacePreview {
         })
     }
 
+    /// 批量执行目录级暂存/取消暂存/丢弃已跟踪修改/删除未跟踪文件操作，并原地刷新工作区状态。
+    pub(super) fn run_batch_index_op(
+        &mut self,
+        op: gitspace_workspace::QuickIndexOp,
+        verb: &'static str,
+        was_staged: Option<bool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let Some(p) = &self.git else { return };
+        if p.mode != GitMode::Changes {
+            return;
+        }
+        let checkout = p.query.checkout.clone();
+        let has_head = p.snapshot.oid.is_some();
+        let catalog = self.session.catalog.clone();
+        self.run(verb, None, w, cx, move |db| {
+            let res =
+                LocalWorkspace::new(db, catalog).quick_index_action(&checkout, has_head, op)?;
+            Ok(Response::StatusRefreshed {
+                checkout,
+                status: res.status,
+                message: res.message,
+                affected_path: None,
+                was_staged,
+            }
+            .outcome())
+        });
+    }
+
+    /// 弹出目录级破坏性操作（批量丢弃修改或删除未跟踪文件）确认弹窗，展示受影响路径清单。
+    pub(super) fn confirm_batch_dir_destructive(
+        &self,
+        dir_label: String,
+        paths: Vec<PathBuf>,
+        delete_untracked: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() || self.busy() {
+            return;
+        }
+        let owner = cx.weak_entity();
+        let count = paths.len();
+        let title = if delete_untracked {
+            format!("删除目录未跟踪文件 · {count} 个")
+        } else {
+            format!("丢弃目录修改 · {count} 个")
+        };
+        let notice_text = if delete_untracked {
+            format!("将永久删除「{dir_label}」下的 {count} 个未跟踪文件，此操作不可恢复。")
+        } else {
+            format!("将丢弃「{dir_label}」下 {count} 个已跟踪文件的工作区修改，此操作不可恢复。")
+        };
+        let confirm_label = if delete_untracked {
+            "确认删除未跟踪文件"
+        } else {
+            "确认丢弃修改"
+        };
+        let verb = if delete_untracked {
+            "正在删除未跟踪文件"
+        } else {
+            "正在丢弃目录修改"
+        };
+        let list_paths = paths.clone();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let t = cx.theme();
+            let owner = owner.clone();
+            let action_paths = paths.clone();
+            let mut list = v_flex().w_full();
+            for (i, p) in list_paths.iter().enumerate() {
+                list = list.child(
+                    h_flex()
+                        .id(("batch-dir-f", i))
+                        .w_full()
+                        .h(px(26.))
+                        .px_2p5()
+                        .gap_2()
+                        .items_center()
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(t.border.opacity(0.45))
+                        })
+                        .child(
+                            shell::icon(shell::file_icon(p))
+                                .size(px(13.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(if delete_untracked {
+                                    t.danger
+                                } else {
+                                    t.foreground
+                                })
+                                .child(p.display().to_string()),
+                        ),
+                );
+            }
+            dialog
+                .title(title.clone())
+                .w(px(540.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(shell::dialog_notice(
+                            "triangle-alert",
+                            notice_text.clone(),
+                            shell::Tone::Danger,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("batch-dir-paths")
+                                .w_full()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.background)
+                                .child(list),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("batch-dir-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("batch-dir-ok")
+                                .small()
+                                .danger()
+                                .label(confirm_label)
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let op = if delete_untracked {
+                                        gitspace_workspace::QuickIndexOp::DeleteUntrackedPaths(
+                                            action_paths.clone(),
+                                        )
+                                    } else {
+                                        gitspace_workspace::QuickIndexOp::DiscardTrackedPaths(
+                                            action_paths.clone(),
+                                        )
+                                    };
+                                    let _ = owner.update(cx, |v, cx| {
+                                        v.run_batch_index_op(op, verb, None, w, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
     /// 单一有效远端或已明确的引用可以直接进入复核。需要填写的操作保留可编辑参数栏。
     pub(super) fn choose_action(
         &mut self,
@@ -778,16 +942,18 @@ impl WorkspacePreview {
         .child(
             shell::tool("git-term", "terminal", "切换单仓内置终端").on_click(cx.listener(
                 |v, _, w, cx| {
-                    let focus = if let Some(p) = &mut v.git {
-                        p.term_open = !p.term_open;
-                        p.term_open.then(|| p.term_focus.clone())
-                    } else {
-                        None
+                    let opening = match &mut v.git {
+                        Some(p) => {
+                            p.term_open = !p.term_open;
+                            p.term_open
+                        }
+                        None => return,
                     };
-                    if let Some(fh) = focus {
-                        w.focus(&fh, cx);
+                    if opening {
+                        v.ensure_active_terminal_shell(w, cx);
+                    } else {
+                        cx.notify();
                     }
-                    cx.notify();
                 },
             )),
         )

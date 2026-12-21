@@ -21,6 +21,8 @@ gitspace-application = { path = "crates/application" }
 gitspace-git = { path = "crates/git" }
 gitspace-workspace = { path = "crates/workspace" }
 gpui-kit = "=1.0.0"
+alacritty_terminal = "=0.26.0"
+portable-pty = "=0.9.0"
 icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 dirs = "=6.0.0"
 libc = "=0.2.191"

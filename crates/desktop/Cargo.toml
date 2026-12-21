@@ -17,3 +17,5 @@ gitspace-domain.workspace = true
 gitspace-application.workspace = true
 gitspace-workspace.workspace = true
 gpui-kit.workspace = true
+alacritty_terminal.workspace = true
+portable-pty.workspace = true
