@@ -2108,9 +2108,9 @@ impl WorkspacePreview {
             {
                 let mut seg = shell::segmented_wrap(cx);
                 for (val, lbl) in [
-                    ("subtle", "简洁浅底"),
-                    ("tinted", "柔和着色"),
-                    ("solid", "高对比实色"),
+                    ("subtle", "简洁玉质"),
+                    ("tinted", "柔和渐变"),
+                    ("solid", "深邃釉面"),
                 ] {
                     let c = app_cfg.clone();
                     let v_str = val.to_owned();

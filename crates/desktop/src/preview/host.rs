@@ -1577,15 +1577,38 @@ impl AppShell {
                 .gap(px(5.))
                 .flex_shrink_0()
                 .items_center()
-                .rounded(px(7.))
+                .rounded(px(8.))
                 .border_1()
                 .text_size(px(12.))
                 .cursor_pointer()
                 .when(is_active, |e| {
-                    e.bg(shell::elevated_bg(cx))
-                        .border_color(cx.theme().border)
-                        .shadow_xs()
-                        .text_color(cx.theme().foreground)
+                    let t = cx.theme();
+                    let dark = t.is_dark();
+                    e.bg(shell::elevated_tab_bg(cx))
+                        .border_color(if dark {
+                            rgba(0xffffff1a).into()
+                        } else {
+                            t.border.opacity(0.85)
+                        })
+                        .shadow(vec![
+                            BoxShadow::new(
+                                px(0.),
+                                px(1.),
+                                if dark {
+                                    rgba(0xffffff16).into()
+                                } else {
+                                    rgba(0xffffffe8).into()
+                                },
+                            )
+                            .inset(),
+                            BoxShadow::new(
+                                px(0.),
+                                px(1.),
+                                black().opacity(if dark { 0.28 } else { 0.05 }),
+                            )
+                            .blur_radius(px(4.)),
+                        ])
+                        .text_color(t.foreground)
                         .font_weight(FontWeight::MEDIUM)
                 })
                 .when(!is_active, |e| {
@@ -1725,7 +1748,7 @@ impl AppShell {
                     shell::icon("layers")
                         .size(px(13.))
                         .text_color(if is_active {
-                            cx.theme().primary
+                            cx.theme().link
                         } else {
                             cx.theme().muted_foreground
                         }),
@@ -1854,15 +1877,38 @@ impl AppShell {
                     .gap(px(5.))
                     .flex_shrink_0()
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(8.))
                     .border_1()
                     .text_size(px(12.))
                     .cursor_pointer()
                     .when(is_active, |e| {
-                        e.bg(shell::elevated_bg(cx))
-                            .border_color(cx.theme().border)
-                            .shadow_xs()
-                            .text_color(cx.theme().foreground)
+                        let t = cx.theme();
+                        let dark = t.is_dark();
+                        e.bg(shell::elevated_tab_bg(cx))
+                            .border_color(if dark {
+                                rgba(0xffffff1a).into()
+                            } else {
+                                t.border.opacity(0.85)
+                            })
+                            .shadow(vec![
+                                BoxShadow::new(
+                                    px(0.),
+                                    px(1.),
+                                    if dark {
+                                        rgba(0xffffff16).into()
+                                    } else {
+                                        rgba(0xffffffe8).into()
+                                    },
+                                )
+                                .inset(),
+                                BoxShadow::new(
+                                    px(0.),
+                                    px(1.),
+                                    black().opacity(if dark { 0.28 } else { 0.05 }),
+                                )
+                                .blur_radius(px(4.)),
+                            ])
+                            .text_color(t.foreground)
                             .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!is_active, |e| {
@@ -1882,13 +1928,15 @@ impl AppShell {
                             this.activate_onboarding(window, cx);
                         });
                     })
-                    .child(shell::icon("folder-plus").size(px(13.)).text_color(
-                        if is_active {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().muted_foreground
-                        },
-                    ))
+                    .child(
+                        shell::icon("folder-plus")
+                            .size(px(13.))
+                            .text_color(if is_active {
+                                cx.theme().link
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                     .child(
                         Button::new("ws-tab-onboarding-close")
@@ -2008,7 +2056,7 @@ impl AppShell {
         TitleBar::new()
             .h(px(38.))
             .border_b_1()
-            .border_color(cx.theme().title_bar_border.opacity(0.65))
+            .border_color(cx.theme().title_bar_border.opacity(0.55))
             .bg(cx.theme().title_bar)
             .child(
                 h_flex()
@@ -2092,7 +2140,14 @@ impl AppShell {
                                         }),
                                 )
                             })
-                            .child(shell::divider_v(cx))
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(14.))
+                                    .mx(px(2.))
+                                    .flex_shrink_0()
+                                    .bg(cx.theme().border.opacity(0.5)),
+                            )
                             .child(theme_menu_btn)
                             .when(has_details, |bar| {
                                 bar.child(
