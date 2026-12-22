@@ -1282,8 +1282,9 @@ impl AppShell {
                 group: "快捷操作",
                 label: "切换主题与外观设置".into(),
                 subtitle: format!(
-                    "当前主题：{} · 内置 12 套浅色/深色主题",
-                    crate::themes::active_preset().name
+                    "当前主题：{} · 内置 {} 套浅色/深色主题",
+                    crate::themes::active_preset().name,
+                    crate::themes::all_presets().len()
                 ),
                 icon: "palette",
                 shortcut: "⌘,",
@@ -1525,8 +1526,8 @@ impl AppShell {
             .min_w_0()
             .flex_shrink_1()
             .h_full()
-            .items_end()
-            .gap(px(2.))
+            .items_center()
+            .gap(px(4.))
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
 
@@ -1568,46 +1569,32 @@ impl AppShell {
             let mut item = h_flex()
                 .id(("ws-tab", i))
                 .relative()
-                .h(px(29.))
-                .max_w(px(208.))
-                .min_w(px(92.))
-                .px_2()
-                .gap(px(6.))
+                .h(px(26.))
+                .max_w(px(196.))
+                .min_w(px(84.))
+                .pl(px(8.))
+                .pr(px(4.))
+                .gap(px(5.))
                 .flex_shrink_0()
                 .items_center()
-                .rounded_t(px(7.))
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
+                .rounded(px(7.))
+                .border_1()
                 .text_size(px(12.))
                 .cursor_pointer()
                 .when(is_active, |e| {
                     e.bg(shell::elevated_bg(cx))
                         .border_color(cx.theme().border)
+                        .shadow_xs()
                         .text_color(cx.theme().foreground)
                         .font_weight(FontWeight::MEDIUM)
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(8.))
-                                .right(px(8.))
-                                .h(px(2.))
-                                .rounded_b(px(2.))
-                                .bg(cx.theme().primary)
-                                .with_animation(
-                                    ("ws-tab-top", i),
-                                    Animation::new(Duration::from_millis(140)).with_easing(
-                                        gpui_kit::component::animation::ease_out_cubic,
-                                    ),
-                                    |el, t| el.opacity(t),
-                                ),
-                        )
                 })
                 .when(!is_active, |e| {
                     e.border_color(transparent_black())
                         .text_color(cx.theme().muted_foreground)
-                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .hover(|s| {
+                            s.bg(cx.theme().list_hover)
+                                .text_color(cx.theme().foreground)
+                        })
                 })
                 .on_drag(drag, |drag, _, _, cx| {
                     cx.stop_propagation();
@@ -1738,7 +1725,7 @@ impl AppShell {
                     shell::icon("layers")
                         .size(px(13.))
                         .text_color(if is_active {
-                            cx.theme().foreground
+                            cx.theme().primary
                         } else {
                             cx.theme().muted_foreground
                         }),
@@ -1782,10 +1769,9 @@ impl AppShell {
                     tab_row = tab_row.child(
                         div()
                             .w(px(1.))
-                            .h(px(14.))
-                            .mb(px(7.))
+                            .h(px(12.))
                             .flex_shrink_0()
-                            .bg(cx.theme().border.opacity(0.7)),
+                            .bg(cx.theme().border.opacity(0.65)),
                     );
                 }
             }
@@ -1861,45 +1847,31 @@ impl AppShell {
                 h_flex()
                     .id("ws-tab-onboarding")
                     .relative()
-                    .h(px(29.))
-                    .max_w(px(208.))
-                    .px_2()
-                    .gap(px(6.))
+                    .h(px(26.))
+                    .max_w(px(196.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .gap(px(5.))
                     .flex_shrink_0()
                     .items_center()
-                    .rounded_t(px(7.))
-                    .border_t_1()
-                    .border_l_1()
-                    .border_r_1()
+                    .rounded(px(7.))
+                    .border_1()
                     .text_size(px(12.))
                     .cursor_pointer()
                     .when(is_active, |e| {
                         e.bg(shell::elevated_bg(cx))
                             .border_color(cx.theme().border)
+                            .shadow_xs()
                             .text_color(cx.theme().foreground)
                             .font_weight(FontWeight::MEDIUM)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left(px(8.))
-                                    .right(px(8.))
-                                    .h(px(2.))
-                                    .rounded_b(px(2.))
-                                    .bg(cx.theme().primary)
-                                    .with_animation(
-                                        "ws-tab-onboarding-top",
-                                        Animation::new(Duration::from_millis(140)).with_easing(
-                                            gpui_kit::component::animation::ease_out_cubic,
-                                        ),
-                                        |el, t| el.opacity(t),
-                                    ),
-                            )
                     })
                     .when(!is_active, |e| {
                         e.border_color(transparent_black())
                             .text_color(cx.theme().muted_foreground)
-                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .hover(|s| {
+                                s.bg(cx.theme().list_hover)
+                                    .text_color(cx.theme().foreground)
+                            })
                     })
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         window.prevent_default();
@@ -1910,7 +1882,13 @@ impl AppShell {
                             this.activate_onboarding(window, cx);
                         });
                     })
-                    .child(shell::icon("folder-plus").size(px(13.)))
+                    .child(shell::icon("folder-plus").size(px(13.)).text_color(
+                        if is_active {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().muted_foreground
+                        },
+                    ))
                     .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                     .child(
                         Button::new("ws-tab-onboarding-close")
@@ -1931,7 +1909,7 @@ impl AppShell {
         let owner_add = owner.clone();
         let add_btn = h_flex()
             .flex_shrink_0()
-            .h(px(29.))
+            .h(px(26.))
             .items_center()
             .pl_0p5()
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -1953,10 +1931,6 @@ impl AppShell {
         let owner_cancel = owner.clone();
         let owner_mcp = owner.clone();
         let owner_dock = owner.clone();
-        let owner_cmd = owner.clone();
-        let owner_ctx = owner.clone();
-        let header_ctx = active_entity.and_then(|e| e.read(cx).header_context_summary());
-        let show_center_ctx = header_ctx.is_some() && window.viewport_size().width >= px(1180.);
         let active_theme_id = crate::themes::active_preset_id();
         let active_theme_name = crate::themes::active_preset().name;
 
@@ -1994,92 +1968,6 @@ impl AppShell {
                 });
             },
         );
-        let cmd_bar = h_flex()
-            .id("header-cmd-bar")
-            .h(px(26.))
-            .w(if window.viewport_size().width >= px(1240.) {
-                px(280.)
-            } else {
-                px(200.)
-            })
-            .px_2p5()
-            .gap_2()
-            .flex_shrink_0()
-            .items_center()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .cursor_pointer()
-            .hover(|s| s.border_color(cx.theme().list_active_border.opacity(0.75)))
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(move |_, window, cx| {
-                let _ = owner_cmd.update(cx, |this, cx| {
-                    this.open_command_center(false, window, cx);
-                });
-            })
-            .child(
-                shell::icon("search")
-                    .size(px(12.5))
-                    .flex_shrink_0()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("搜索工作区、需求、文档或命令…"),
-            )
-            .child(gpui_kit::component::kbd::Kbd::label("⌘K"));
-
-        let center_ctx_el =
-            header_ctx
-                .filter(|_| show_center_ctx)
-                .map(|(summary, glyph, target_view)| {
-                    h_flex()
-                        .id("header-ctx-pill")
-                        .h(px(26.))
-                        .max_w(px(180.))
-                        .px_2()
-                        .gap_1p5()
-                        .flex_shrink_0()
-                        .items_center()
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.85))
-                        .bg(cx.theme().muted.opacity(0.55))
-                        .text_xs()
-                        .text_color(cx.theme().foreground)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_, window, cx| {
-                            let _ = owner_ctx.update(cx, |this, cx| {
-                                if let Some(entity) = this.active_entity().cloned() {
-                                    entity.update(cx, |v, cx| {
-                                        v.navigate_view(target_view.index(), window, cx)
-                                    });
-                                }
-                            });
-                        })
-                        .child(
-                            shell::icon(glyph)
-                                .size(px(12.))
-                                .flex_shrink_0()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(div().min_w_0().truncate().child(summary))
-                });
-
         let theme_menu_btn = Button::new("header-theme-picker")
             .xsmall()
             .ghost()
@@ -2114,7 +2002,7 @@ impl AppShell {
                             }),
                     );
                 }
-                menu
+                menu.scrollable(true).max_h(px(480.))
             });
 
         TitleBar::new()
@@ -2130,27 +2018,25 @@ impl AppShell {
                     .pr_2()
                     .gap_2()
                     .items_center()
-                    // 左区：工作区标签页与 `+` 按钮，多余宽度保留自然窗口拖动空白。
+                    // 左区：交通灯分隔线 + 垂直居中胶囊工作区标签页与 `+` 按钮，中间留白供拖拽窗口。
                     .child(
                         h_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .gap_1()
-                            .items_end()
+                            .items_center()
                             .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(1.))
+                                    .h(px(14.))
+                                    .mr_1()
+                                    .flex_shrink_0()
+                                    .bg(cx.theme().border.opacity(0.6)),
+                            )
                             .child(tab_row)
                             .child(add_btn),
-                    )
-                    // 中区：可点击全局命令搜索条（⌘K）与轻量实时上下文胶囊。
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .h_full()
-                            .gap_1p5()
-                            .items_center()
-                            .child(cmd_bar)
-                            .when_some(center_ctx_el, |row, el| row.child(el)),
                     )
                     // 右区：状态通知胶囊 + 取消/审批 + 主题下拉 + 详情停靠 + 明暗切换。
                     .child(

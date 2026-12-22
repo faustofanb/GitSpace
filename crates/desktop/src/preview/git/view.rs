@@ -206,7 +206,7 @@ impl Layout {
     }
 }
 
-/// 分支泳道按列设色。双亲合并节点空心，拐弯使用平滑过渡。
+/// 分支泳道按分支持久着色，双亲合并节点空心，拐弯使用平滑贝塞尔过渡。
 fn graph(lane: GraphLane, width: Pixels, selected: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -214,10 +214,10 @@ fn graph(lane: GraphLane, width: Pixels, selected: bool) -> impl IntoElement {
             let x = |i: usize| bounds.origin.x + px(7. + i as f32 * 11.);
             let y = |v| bounds.origin.y + px(v);
             let t = cx.theme();
-            let colors = [t.link, t.chart_2, t.chart_3, t.chart_4, t.chart_5];
-            let color = |i: usize| colors[i % colors.len()];
-            let mut draw = |a, b, from: f32, to: f32| {
-                let mut path = PathBuilder::stroke(px(1.65));
+            let colors = crate::themes::graph_palette(t.is_dark());
+            let color = |slot: usize| colors[slot % colors.len()];
+            let mut draw = |a, b, from: f32, to: f32, stroke_color: Hsla| {
+                let mut path = PathBuilder::stroke(px(1.8));
                 path.move_to(point(x(a), y(from)));
                 let mid = y((from + to) * 0.5);
                 if a == b {
@@ -226,17 +226,19 @@ fn graph(lane: GraphLane, width: Pixels, selected: bool) -> impl IntoElement {
                     path.cubic_bezier_to(point(x(b), y(to)), point(x(a), mid), point(x(b), mid));
                 }
                 if let Ok(path) = path.build() {
-                    w.paint_path(path, color(b));
+                    w.paint_path(path, stroke_color);
                 }
             };
             if lane.incoming {
-                draw(lane.node, lane.node, 0., 15.);
+                draw(lane.node, lane.node, 0., 15., color(lane.node_color));
             }
-            for (a, b) in lane.continuing {
-                draw(a, b, 0., 30.);
+            for (idx, (a, b)) in lane.continuing.iter().copied().enumerate() {
+                let slot = lane.continuing_colors.get(idx).copied().unwrap_or(b);
+                draw(a, b, 0., 30., color(slot));
             }
-            for &b in &lane.parents {
-                draw(lane.node, b, 15., 30.);
+            for (idx, &b) in lane.parents.iter().enumerate() {
+                let slot = lane.parent_colors.get(idx).copied().unwrap_or(b);
+                draw(lane.node, b, 15., 30., color(slot));
             }
             if selected {
                 let accent = shell::selection_accent(cx);
@@ -246,27 +248,23 @@ fn graph(lane: GraphLane, width: Pixels, selected: bool) -> impl IntoElement {
                             point(x(lane.node) - px(6.5), y(15. - 6.5)),
                             size(px(13.), px(13.)),
                         ),
-                        accent.opacity(0.24),
+                        accent.opacity(0.26),
                     )
                     .corner_radii(px(6.5)),
                 );
             }
-            let dot_accent = shell::selection_accent(cx);
+            let node_fill = color(lane.node_color);
             let dot = |radius: f32| {
                 fill(
                     Bounds::new(
                         point(x(lane.node) - px(radius), y(15. - radius)),
                         size(px(radius * 2.), px(radius * 2.)),
                     ),
-                    if selected {
-                        dot_accent
-                    } else {
-                        color(lane.node)
-                    },
+                    node_fill,
                 )
                 .corner_radii(px(radius))
             };
-            w.paint_quad(dot(if selected { 4.3 } else { 3.65 }));
+            w.paint_quad(dot(if selected { 4.3 } else { 3.7 }));
             if lane.parents.len() > 1 {
                 w.paint_quad(
                     fill(
@@ -598,8 +596,7 @@ impl WorkspacePreview {
                                 .unwrap_or('?')
                                 .to_uppercase()
                                 .to_string();
-                            let t = cx.theme();
-                            let palette = [t.link, t.chart_2, t.chart_3, t.chart_4, t.chart_5];
+                            let palette = crate::themes::graph_palette(is_dark);
                             let bucket = name
                                 .bytes()
                                 .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
@@ -3549,6 +3546,8 @@ impl WorkspacePreview {
                 readable_details.push(line.clone());
             }
         }
+        let is_fetch_or_pull = matches!(plan.intent.action, GitAction::Fetch | GitAction::Pull);
+        let cur_fetch_scope = action.fetch_scope();
         let show_tech = cx.new(|_| false);
         w.open_dialog(cx, move |dialog, _, cx| {
             let owner = owner.clone();
@@ -3756,6 +3755,64 @@ impl WorkspacePreview {
                 .py_1()
                 .gap_3()
                 .child(summary);
+
+            if is_fetch_or_pull {
+                let all_on = cur_fetch_scope
+                    == gitspace_domain::history::FetchScope::AllRemoteBranches;
+                let owner_cur = owner.clone();
+                let owner_all = owner.clone();
+                data = data.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.muted.opacity(0.18))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.foreground)
+                                .child("同步分支范围"),
+                        )
+                        .child(
+                            shell::segmented_wrap(cx)
+                                .child(
+                                    shell::segmented_item("impact-scope-current", !all_on, cx)
+                                        .child("仅检出分支")
+                                        .when(all_on, |el| {
+                                            el.on_click(move |_, w, cx| {
+                                                w.close_dialog(cx);
+                                                let _ = owner_cur.update(cx, |v, cx| {
+                                                    v.ui_state.git_pull_all_branches = false;
+                                                    v.persist_ui_state(cx);
+                                                    v.preview_action(w, cx);
+                                                });
+                                            })
+                                        }),
+                                )
+                                .child(
+                                    shell::segmented_item("impact-scope-all", all_on, cx)
+                                        .child("全部远端分支")
+                                        .when(!all_on, |el| {
+                                            el.on_click(move |_, w, cx| {
+                                                w.close_dialog(cx);
+                                                let _ = owner_all.update(cx, |v, cx| {
+                                                    v.ui_state.git_pull_all_branches = true;
+                                                    v.persist_ui_state(cx);
+                                                    v.preview_action(w, cx);
+                                                });
+                                            })
+                                        }),
+                                ),
+                        ),
+                );
+            }
 
             if is_dirty_wt_remove {
                 data = data.child(shell::dialog_notice(
@@ -4156,11 +4213,17 @@ impl WorkspacePreview {
                 .map(|e| format!("策略不允许丢弃变更：{e}"))
         })();
 
+        let all_branches_state = cx.new(|_| self.ui_state.git_pull_all_branches);
         let owner = cx.weak_entity();
         w.open_dialog(cx, move |dialog, _, cx| {
             let t = cx.theme();
             let owner_go = owner.clone();
             let owner_discard = owner.clone();
+            let owner_scope_cur = owner.clone();
+            let owner_scope_all = owner.clone();
+            let st_cur = all_branches_state.clone();
+            let st_all = all_branches_state.clone();
+            let all_on = *all_branches_state.read(cx);
             let remote_for_pull = remote.clone();
             let tip_full_title = full_repo_title.clone();
             let block_tip = discard_block_reason.clone();
@@ -4301,6 +4364,59 @@ impl WorkspacePreview {
                         .min_w_0()
                         .gap_3()
                         .child(summary)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.muted.opacity(0.18))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.foreground)
+                                        .child("同步分支范围"),
+                                )
+                                .child(
+                                    shell::segmented_wrap(cx)
+                                        .child(
+                                            shell::segmented_item("dirty-pull-scope-current", !all_on, cx)
+                                                .child("仅检出分支")
+                                                .on_click(move |_, w, cx| {
+                                                    st_cur.update(cx, |v, cx| {
+                                                        *v = false;
+                                                        cx.notify();
+                                                    });
+                                                    let _ = owner_scope_cur.update(cx, |v, cx| {
+                                                        v.ui_state.git_pull_all_branches = false;
+                                                        v.persist_ui_state(cx);
+                                                    });
+                                                    w.refresh();
+                                                }),
+                                        )
+                                        .child(
+                                            shell::segmented_item("dirty-pull-scope-all", all_on, cx)
+                                                .child("全部远端分支")
+                                                .on_click(move |_, w, cx| {
+                                                    st_all.update(cx, |v, cx| {
+                                                        *v = true;
+                                                        cx.notify();
+                                                    });
+                                                    let _ = owner_scope_all.update(cx, |v, cx| {
+                                                        v.ui_state.git_pull_all_branches = true;
+                                                        v.persist_ui_state(cx);
+                                                    });
+                                                    w.refresh();
+                                                }),
+                                        ),
+                                ),
+                        )
                         .child(shell::dialog_notice(
                             "triangle-alert",
                             format!(

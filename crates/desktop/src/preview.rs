@@ -1912,36 +1912,6 @@ impl WorkspacePreview {
         body.into_any_element()
     }
 
-    /// 返回顶栏中部上下文胶囊用的轻量只读摘要（零磁盘/Git I/O）。
-    pub(super) fn header_context_summary(&self) -> Option<(String, &'static str, PrimaryView)> {
-        if self.active_view == PrimaryView::Git
-            && let Some(p) = &self.git
-        {
-            let repo = self.repo_display_name(&p.snapshot.checkout.relative_path);
-            let branch = crate::repositories::head(&p.snapshot.head);
-            return Some((format!("{repo} · {branch}"), "git-branch", PrimaryView::Git));
-        }
-        let prof = self.session.profile.as_ref()?;
-        let repo_count = prof.repositories.len();
-        if let Some(b) = &self.board {
-            let (total, _, _) = b.summary_counts();
-            Some((
-                format!("{repo_count} 仓 · {total} 需求"),
-                "layers",
-                PrimaryView::Overview,
-            ))
-        } else if let Some(d) = &self.desk {
-            let (docs, _, _) = d.doc_counts();
-            Some((
-                format!("{repo_count} 仓 · {docs} 文档"),
-                "layers",
-                PrimaryView::Overview,
-            ))
-        } else {
-            Some((format!("{repo_count} 仓"), "layers", PrimaryView::Overview))
-        }
-    }
-
     /// 渲染底部状态栏左侧结构化上下文（按视图呈现指标、选中项、可清空标签筛选与可复制路径）。
     fn context_status_el(&self, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
@@ -2472,93 +2442,7 @@ impl Render for WorkspacePreview {
         } else {
             self.active_view.index()
         };
-        let mut center_items: Vec<AnyElement> = Vec::new();
-        let snap = self.island_snapshot(cx);
-        if snap.cicd_running {
-            center_items.push(
-                h_flex()
-                    .id("status-cicd-live")
-                    .gap_1p5()
-                    .px_1p5()
-                    .h(px(20.))
-                    .items_center()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(|v, _, w, cx| v.open_cicd_env(None, w, cx)))
-                    .child(shell::pulse_dot("status-cicd-dot", cx.theme().primary))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().primary)
-                            .child(format!(
-                                "{} · {}/{}",
-                                snap.cicd_stage.as_deref().unwrap_or("CI/CD 执行中"),
-                                snap.cicd_done,
-                                snap.cicd_total
-                            )),
-                    )
-                    .into_any_element(),
-            );
-        } else if let Some(task) = snap.active_task {
-            center_items.push(
-                h_flex()
-                    .gap_1p5()
-                    .px_1p5()
-                    .h(px(20.))
-                    .items_center()
-                    .child(Spinner::new().xsmall())
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{task}…")),
-                    )
-                    .into_any_element(),
-            );
-        } else {
-            if let Some(prof) = &self.session.profile {
-                let repos = prof.repositories.len();
-                center_items.push(
-                    shell::status_chip(
-                        "status-repos-chip",
-                        "folder-git-2",
-                        format!("{repos} 仓"),
-                        None,
-                        cx,
-                    )
-                    .tooltip(|w, cx| Tooltip::new("跳转至空间总览").build(w, cx))
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.navigate_view(PrimaryView::Overview.index(), w, cx)
-                    }))
-                    .into_any_element(),
-                );
-            }
-            if let Some(run) = self.ops.as_ref().and_then(|o| o.cicd.runs.first()) {
-                let (lbl, tone) = if run.passed {
-                    ("CI 通过", shell::Tone::Success)
-                } else if run.cancelled {
-                    ("CI 中止", shell::Tone::Warning)
-                } else {
-                    ("CI 失败", shell::Tone::Danger)
-                };
-                center_items.push(
-                    shell::status_chip("status-ci-chip", "rocket", lbl, Some(tone), cx)
-                        .tooltip(|w, cx| Tooltip::new("查看 CI/CD 流水线").build(w, cx))
-                        .on_click(cx.listener(|v, _, w, cx| v.open_cicd_env(None, w, cx)))
-                        .into_any_element(),
-                );
-            }
-        }
-        let active_theme_name = crate::themes::active_preset().name;
-        center_items.push(
-            shell::status_chip("status-theme-chip", "palette", active_theme_name, None, cx)
-                .tooltip(|w, cx| Tooltip::new("打开主题与外观设置").build(w, cx))
-                .on_click(cx.listener(|v, _, w, cx| {
-                    v.open_settings_section(settings::SettingsSection::Appearance, w, cx)
-                }))
-                .into_any_element(),
-        );
+        let center_items: Vec<AnyElement> = Vec::new();
 
         let mut right_actions: Vec<AnyElement> = vec![
             shell::status_action("status-act-cmd", "⌘K", "命令中心", cx)

@@ -9,7 +9,7 @@ use gitspace_application::{
 };
 use gitspace_domain::{
     Head,
-    history::{Change, GitAction::*, History, Intent, Oid, Side},
+    history::{Change, FetchScope, GitAction::*, History, Intent, Oid, Side},
     review::{Comparison, Selection, stage_allowed},
 };
 use gitspace_git::{actions, delivery, review};
@@ -35,6 +35,7 @@ pub struct ActionPlan {
     preview: GitPreview,
     index: Option<IndexPlan>,
     address: Option<String>,
+    fetch_scope: FetchScope,
     order: Vec<Oid>,
     detail: Vec<String>,
     worktree_dirty: Vec<Change>,
@@ -61,6 +62,10 @@ impl ActionPlan {
     /// 计划绑定时刻的检出历史快照（供确认弹窗渲染结构化变更文件列表）。
     pub fn shown(&self) -> &History {
         &self.shown
+    }
+    /// 获取/拉取操作绑定的远端分支同步范围。
+    pub fn fetch_scope(&self) -> FetchScope {
+        self.fetch_scope
     }
 }
 
@@ -239,7 +244,19 @@ impl LocalWorkspace {
         limit: usize,
         intent: Intent,
     ) -> io::Result<ActionPlan> {
-        self.build_plan(shown, tips, limit, intent, None)
+        self.build_plan(shown, tips, limit, intent, None, FetchScope::CurrentBranch)
+    }
+
+    /// 经过分支筛选时保存完整拓扑起点，并显式绑定远端获取/拉取范围。
+    pub fn prepare_action_tips_with_scope(
+        &self,
+        shown: std::sync::Arc<History>,
+        tips: Vec<Oid>,
+        limit: usize,
+        intent: Intent,
+        fetch_scope: FetchScope,
+    ) -> io::Result<ActionPlan> {
+        self.build_plan(shown, tips, limit, intent, None, fetch_scope)
     }
 
     /// 从当前变更行发起，按已加载的两侧指纹重算候选内容，不信任陈旧的行号。
@@ -268,7 +285,14 @@ impl LocalWorkspace {
                 .into(),
             commit: None,
         };
-        self.build_plan(shown, tips, limit, intent, Some((selection, displayed)))
+        self.build_plan(
+            shown,
+            tips,
+            limit,
+            intent,
+            Some((selection, displayed)),
+            FetchScope::CurrentBranch,
+        )
     }
 
     /// 所有单仓变更共享同一权限、占用检查和失效策略。
@@ -279,6 +303,7 @@ impl LocalWorkspace {
         limit: usize,
         intent: Intent,
         request: Option<(Selection, Fingerprint)>,
+        fetch_scope: FetchScope,
     ) -> io::Result<ActionPlan> {
         let co = &shown.checkout;
         let root = self.checkout_root(co)?;
@@ -516,6 +541,12 @@ impl LocalWorkspace {
                     detail.push("未发现与本地忽略文件的路径碰撞，无关忽略目录（如 target/node_modules）将原样保留".into());
                 }
             }
+            if !shown.status.changes.is_empty() && preview.reasons.is_empty() {
+                detail.push(format!(
+                    "当前工作区存在 {} 项未暂存或未跟踪变更；无路径重叠与冲突时将保留这些改动并完成优选，如遇重叠或冲突将中止并保留现场",
+                    shown.status.changes.len()
+                ));
+            }
         } else if action == ResetHard && delivery::has_ignored(&root)? {
             preview
                 .reasons
@@ -523,8 +554,23 @@ impl LocalWorkspace {
         }
         if preview.reasons.is_empty() && matches!(action, Fetch | Pull | Push) {
             let url = actions::endpoint(&root, &preview.intent.parameter, action == Push)?;
-            let branch = actions::remote_branch(&shown, &preview.intent)?;
-            detail.push(format!("{url} · refs/heads/{branch}"));
+            if action == Fetch && fetch_scope == FetchScope::AllRemoteBranches {
+                detail.push(format!(
+                    "{url} · 同步远端全部远程分支 (refs/heads/* → refs/remotes/{}/*)",
+                    preview.intent.parameter
+                ));
+            } else if action == Pull && fetch_scope == FetchScope::AllRemoteBranches {
+                let branch = actions::remote_branch(&shown, &preview.intent)?;
+                detail.push(format!(
+                    "{url} · 同步远端全部远程分支并合并当前分支 refs/heads/{branch}"
+                ));
+            } else if matches!(action, Fetch | Pull) {
+                let branch = actions::remote_branch(&shown, &preview.intent)?;
+                detail.push(format!("{url} · 仅同步当前检出分支 refs/heads/{branch}"));
+            } else {
+                let branch = actions::remote_branch(&shown, &preview.intent)?;
+                detail.push(format!("{url} · refs/heads/{branch}"));
+            }
             if let Some((ahead, behind)) = shown.status.ahead_behind {
                 if action == Pull && ahead > 0 && behind > 0 {
                     detail.push(format!(
@@ -643,6 +689,7 @@ impl LocalWorkspace {
             &journal,
             &detail,
             &worktree_dirty,
+            fetch_scope,
         ))?;
         Ok(ActionPlan {
             index,
@@ -652,6 +699,7 @@ impl LocalWorkspace {
             worktree_dirty,
             order,
             address,
+            fetch_scope,
             tips,
             limit,
             shown,
@@ -672,6 +720,7 @@ impl LocalWorkspace {
             plan.limit,
             old.intent.clone(),
             plan.index.as_ref().map(|i| i.request.clone()),
+            plan.fetch_scope,
         )?;
         if plan.issued.elapsed() >= Duration::from_secs(300) {
             return Err(io::Error::other(
@@ -751,7 +800,7 @@ impl LocalWorkspace {
                 &[],
                 Some(&root),
             );
-            actions::execute_with_options(
+            actions::execute_with_fetch_scope(
                 &root,
                 &plan.shown,
                 &old.intent,
@@ -759,6 +808,7 @@ impl LocalWorkspace {
                 &fresh.order,
                 Some(effective_path.as_str()),
                 !fresh.worktree_dirty.is_empty(),
+                fresh.fetch_scope,
             )
         };
         let is_index_action = matches!(old.intent.action, Stage | Unstage | StageAll | UnstageAll);
@@ -785,7 +835,7 @@ impl LocalWorkspace {
         } else if after.dirty > 0
             && matches!(
                 old.intent.action,
-                Switch | Pull | Merge | Pick | Revert | Rebase | DropCommit | ResetHard
+                Switch | Pull | Merge | Revert | Rebase | DropCommit | ResetHard
             )
         {
             "工作区仍有未提交变更"
@@ -935,7 +985,17 @@ fn verify_after(root: &Path, before: &History, h: &History, p: &GitPreview) -> i
                     _ => false,
                 }
         }
-        Pick | Revert | Rebase => h.head == before.head && h.oid != before.oid && clean,
+        Pick => {
+            h.head == before.head
+                && h.oid != before.oid
+                && h.status.operation.is_none()
+                && !h
+                    .status
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c.side, Side::Index | Side::Conflict))
+        }
+        Revert | Rebase => h.head == before.head && h.oid != before.oid && clean,
         DropCommit => {
             h.head == before.head
                 && h.oid != before.oid
@@ -1135,6 +1195,18 @@ impl LocalWorkspace {
         tips: &[Oid],
         limit: usize,
     ) -> io::Result<String> {
+        self.discard_all_and_pull_with_scope(co, remote, tips, limit, FetchScope::CurrentBranch)
+    }
+
+    /// 先安全丢弃全部未提交变更（保留 `.gitignore` 忽略目录），再按指定分支同步范围执行拉取。
+    pub fn discard_all_and_pull_with_scope(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        remote: &str,
+        tips: &[Oid],
+        limit: usize,
+        fetch_scope: FetchScope,
+    ) -> io::Result<String> {
         if Some(co.repo.workspace) != self.catalog.active {
             return Err(io::Error::other("当前工作区与目标仓库不符"));
         }
@@ -1177,7 +1249,7 @@ impl LocalWorkspace {
         }
         // 在丢弃任何本地文件之前，先校验除「未提交变更」之外的所有拉取前置条件（游离 HEAD、远程不存在、策略限制、冲突等）。
         let pre_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
-        let pre_plan = self.prepare_action_tips(
+        let pre_plan = self.prepare_action_tips_with_scope(
             pre_history,
             tips.to_vec(),
             limit,
@@ -1186,6 +1258,7 @@ impl LocalWorkspace {
                 parameter: remote.to_owned(),
                 commit: None,
             },
+            fetch_scope,
         )?;
         let other_reasons: Vec<String> = pre_plan
             .preview()
@@ -1238,7 +1311,7 @@ impl LocalWorkspace {
             count
         };
         let fresh_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
-        let plan = self.prepare_action_tips(
+        let plan = self.prepare_action_tips_with_scope(
             fresh_history,
             tips.to_vec(),
             limit,
@@ -1247,6 +1320,7 @@ impl LocalWorkspace {
                 parameter: remote.to_owned(),
                 commit: None,
             },
+            fetch_scope,
         )?;
         let pull_msg = self.execute_action(&plan)?;
         Ok(format!(
@@ -1435,6 +1509,112 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(repo.join("ignored.log"))?,
             "keep-me\n"
+        );
+        Ok(())
+    }
+
+    /// 工作区存在无关未暂存修改与未跟踪文件时，优选提交须可通过完整审计预览与后态校验。
+    #[test]
+    fn pick_action_succeeds_and_verifies_with_unrelated_dirty_worktree() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let run_git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+
+        let ws_root = temp.path().join("ws");
+        let repo = ws_root.join("backend");
+        std::fs::create_dir_all(&repo)?;
+        run_git(&repo, &["init", "-b", "main"])?;
+        std::fs::write(repo.join("base.txt"), "base\n")?;
+        std::fs::write(repo.join("unrelated.txt"), "u1\n")?;
+        run_git(&repo, &["add", "-A"])?;
+        run_git(&repo, &["commit", "-m", "base"])?;
+
+        run_git(&repo, &["checkout", "-b", "topic"])?;
+        std::fs::write(repo.join("picked.txt"), "picked\n")?;
+        run_git(&repo, &["add", "picked.txt"])?;
+        run_git(&repo, &["commit", "-m", "add picked"])?;
+        let pick_oid = Oid::parse(&run_git(&repo, &["rev-parse", "HEAD"])?)
+            .ok_or_else(|| io::Error::other("bad oid"))?;
+
+        run_git(&repo, &["checkout", "main"])?;
+        std::fs::write(repo.join("unrelated.txt"), "u-dirty\n")?;
+        std::fs::write(repo.join("note.tmp"), "untracked\n")?;
+
+        use crate::LocalRegistry;
+        use gitspace_application::{Catalog, Registration, WorkspaceRef};
+        use gitspace_domain::{CheckoutIdentity, RepoKey};
+        use std::path::PathBuf;
+
+        let db = LocalRegistry::at(temp.path().join("native"));
+        db.initialize()?;
+        let ws_id = crate::identity(&ws_root)?;
+        let common_id = crate::identity(&repo.join(".git"))?;
+        let git_dir = common_id.path.clone();
+        let ws_key = gitspace_domain::WorkspaceKey(Uuid::new_v4());
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common_id,
+            },
+            relative_path: PathBuf::from("backend"),
+            git_dir,
+        };
+        let profile = Registration {
+            workspace: WorkspaceRef {
+                key: ws_key,
+                root: ws_id,
+                version: Uuid::new_v4(),
+            },
+            repositories: vec![co.clone()],
+        };
+        let catalog = Catalog {
+            active: Some(ws_key),
+            workspaces: vec![profile.workspace.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+
+        let lw = LocalWorkspace::new(db, catalog);
+        let shown = std::sync::Arc::new(lw.history_tips(&co, &[], 50)?);
+        let plan = lw.prepare_action_tips(
+            shown,
+            vec![],
+            50,
+            Intent {
+                action: Pick,
+                parameter: String::new(),
+                commit: Some(pick_oid),
+            },
+        )?;
+        assert!(
+            plan.preview().reasons.is_empty(),
+            "unexpected blockers: {:?}",
+            plan.preview().reasons
+        );
+        let msg = lw.execute_action(&plan)?;
+        assert!(msg.contains("优选提交"), "unexpected msg: {msg}");
+        assert_eq!(std::fs::read_to_string(repo.join("picked.txt"))?, "picked\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("unrelated.txt"))?,
+            "u-dirty\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("note.tmp"))?,
+            "untracked\n"
         );
         Ok(())
     }

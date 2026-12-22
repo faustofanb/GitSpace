@@ -1301,6 +1301,11 @@ impl WorkspacePreview {
             .items_center()
             .rounded(px(6.))
             .bg(t.muted.opacity(0.30));
+        let scope_label = if self.ui_state.git_pull_all_branches {
+            "全部远端分支"
+        } else {
+            "仅当前检出分支"
+        };
         for (a, n) in [(Fetch, 0), (Pull, behind), (Push, ahead)] {
             let text = match a {
                 Fetch => "获取",
@@ -1313,6 +1318,11 @@ impl WorkspacePreview {
             } else {
                 text.to_owned()
             };
+            let tip = match a {
+                Fetch => format!("获取远端跟踪引用（当前范围：{scope_label}）"),
+                Pull => format!("拉取并合入当前分支（当前范围：{scope_label}）"),
+                _ => a.effect().to_owned(),
+            };
             git_group = git_group.child(
                 Button::new(a.key())
                     .xsmall()
@@ -1321,7 +1331,7 @@ impl WorkspacePreview {
                     .disabled(busy)
                     .label(label)
                     .icon(shell::icon(glyph(a)).size(px(12.)))
-                    .tooltip(a.effect())
+                    .tooltip(tip)
                     .on_click(
                         cx.listener(move |v, _, w, cx| v.choose_action(a, None, None, w, cx)),
                     ),
