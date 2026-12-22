@@ -114,75 +114,16 @@ struct TermPalette {
 }
 
 impl TermPalette {
-    /// 根据当前主题明暗模式生成高对比度终端调色板。
+    /// 从全局诗词金石主题语义 Token 生成终端配色板。
     fn from_theme(cx: &App) -> Self {
-        let t = cx.theme();
-        let is_dark = t.mode.is_dark();
-        let hex = |v: u32| -> Rgba {
-            let r = ((v >> 16) & 0xFF) as f32 / 255.0;
-            let g = ((v >> 8) & 0xFF) as f32 / 255.0;
-            let b = (v & 0xFF) as f32 / 255.0;
-            Rgba { r, g, b, a: 1.0 }
-        };
-        let ansi = if is_dark {
-            [
-                hex(0x282c34), // Black
-                hex(0xe06c75), // Red
-                hex(0x98c379), // Green
-                hex(0xe5c07b), // Yellow
-                hex(0x61afef), // Blue
-                hex(0xc678dd), // Magenta
-                hex(0x56b6c2), // Cyan
-                hex(0xdcdfe4), // White
-                hex(0x5c6370), // Bright Black
-                hex(0xff7b84), // Bright Red
-                hex(0xb0df8e), // Bright Green
-                hex(0xffd78c), // Bright Yellow
-                hex(0x7cc4ff), // Bright Blue
-                hex(0xdf92ff), // Bright Magenta
-                hex(0x6cd6e3), // Bright Cyan
-                hex(0xffffff), // Bright White
-            ]
-        } else {
-            [
-                hex(0x24292f), // Black
-                hex(0xcf222e), // Red
-                hex(0x1a7f37), // Green
-                hex(0x9a6700), // Yellow
-                hex(0x0969da), // Blue
-                hex(0x8250df), // Magenta
-                hex(0x1b7c83), // Cyan
-                hex(0x6e7781), // White
-                hex(0x57606a), // Bright Black
-                hex(0xa40e26), // Bright Red
-                hex(0x116329), // Bright Green
-                hex(0x7d4e00), // Bright Yellow
-                hex(0x0550ae), // Bright Blue
-                hex(0x6639ba), // Bright Magenta
-                hex(0x0c5b63), // Bright Cyan
-                hex(0x8c959f), // Bright White
-            ]
-        };
-        let (bg, fg, selection) = if is_dark {
-            (
-                hex(0x13161c).into(),
-                hex(0xe6edf3).into(),
-                t.primary.opacity(0.32),
-            )
-        } else {
-            (
-                hex(0xf6f8fa).into(),
-                hex(0x1f2328).into(),
-                t.primary.opacity(0.20),
-            )
-        };
+        let p = crate::themes::terminal_palette(cx);
         Self {
-            bg,
-            fg,
-            cursor: t.primary,
-            selection,
-            dim_factor: 0.62,
-            ansi,
+            bg: p.bg,
+            fg: p.fg,
+            cursor: p.cursor,
+            selection: p.selection,
+            dim_factor: p.dim_factor,
+            ansi: p.ansi,
         }
     }
 
@@ -1552,16 +1493,15 @@ impl Render for TerminalView {
                         if history_size > 0 && rows > 0 {
                             let track_h = (f32::from(bounds.size.height) - 8.0).max(24.0);
                             let total_lines = (rows + history_size) as f32;
-                            let thumb_h = (track_h * (rows as f32 / total_lines))
-                                .clamp(20.0, track_h);
+                            let thumb_h =
+                                (track_h * (rows as f32 / total_lines)).clamp(20.0, track_h);
                             let ratio = (content.display_offset as f32 / history_size as f32)
                                 .clamp(0.0, 1.0);
                             let thumb_y = f32::from(bounds.origin.y)
                                 + 4.0
                                 + (track_h - thumb_h) * (1.0 - ratio);
-                            let thumb_x = f32::from(bounds.origin.x)
-                                + f32::from(bounds.size.width)
-                                - 7.0;
+                            let thumb_x =
+                                f32::from(bounds.origin.x) + f32::from(bounds.size.width) - 7.0;
                             window.paint_quad(fill(
                                 Bounds::new(
                                     point(px(thumb_x), px(thumb_y)),
@@ -1595,7 +1535,7 @@ impl Render for TerminalView {
                         .bg(bg_col_btn.opacity(0.92))
                         .shadow_sm()
                         .cursor_pointer()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(fg_col_btn)
                         .hover(|s| s.opacity(1.0))
                         .on_mouse_down(

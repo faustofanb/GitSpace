@@ -17,7 +17,6 @@ mod terminal;
 mod work;
 
 use cache::GitCache;
-use std::collections::BTreeMap;
 use gitspace_application::policy::{Audit, PolicyPlan, Source};
 use gitspace_application::{
     Catalog, Registration, RegistrationPlan, Session, WorkspaceRef, confirm_registration,
@@ -41,6 +40,7 @@ use gpui_kit::{
     *,
 };
 pub(crate) use host::AppShell;
+use std::collections::BTreeMap;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -401,7 +401,6 @@ pub(super) struct WorkspacePreview {
     error: Option<String>,
     last_toasted_error: Option<String>,
     last_toasted_receipt: Option<String>,
-    view_slide_dir: i8,
     pub(super) dragging_commit_col: Option<(u8, f32, u16)>,
     pub(super) runtime: runtime::WorkspaceEventBus,
     pub(super) gen_guard: runtime::GenerationGuard,
@@ -566,7 +565,6 @@ impl WorkspacePreview {
             error: None,
             last_toasted_error: None,
             last_toasted_receipt: None,
-            view_slide_dir: 0,
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
             gen_guard: runtime::GenerationGuard::default(),
@@ -649,7 +647,6 @@ impl WorkspacePreview {
             error: None,
             last_toasted_error: None,
             last_toasted_receipt: None,
-            view_slide_dir: 0,
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
             gen_guard: runtime::GenerationGuard::default(),
@@ -761,10 +758,10 @@ impl WorkspacePreview {
             });
         let cfg_dir = ws_root.join(".gitspace");
         let cfg_opt = cfg_dir.is_dir().then_some(cfg_dir.as_path());
-        let signal_dir = self
-            .workspace_db()
-            .ok()
-            .and_then(|db| self.workspace_key().and_then(|k| db.workspace_data_dir(k).ok()));
+        let signal_dir = self.workspace_db().ok().and_then(|db| {
+            self.workspace_key()
+                .and_then(|k| db.workspace_data_dir(k).ok())
+        });
         let Ok(w) = gitspace_workspace::WorkspaceAnchorWatcher::start(
             &repos,
             docs_root.as_deref(),
@@ -877,21 +874,24 @@ impl WorkspacePreview {
         let is_external = matches!(event, runtime::DomainEvent::ExternalRefreshSignaled { .. });
         let reactions = self.runtime.publish_and_plan(event);
         if let Some(hint_opt) = reactions.refresh_active_git.as_ref() {
-            let active_matches = self.git.as_ref().is_some_and(|page| match hint_opt.as_deref() {
-                None => true,
-                Some(hint) => {
-                    if git::checkout_matches_hint(&page.snapshot.checkout, hint) {
-                        return true;
-                    }
-                    let cur_common = &page.snapshot.checkout.repo.common.path;
-                    self.session.profile.as_ref().is_some_and(|prof| {
-                        prof.repositories.iter().any(|repo| {
-                            &repo.repo.common.path == cur_common
-                                && repo.relative_path.display().to_string() == hint
+            let active_matches = self
+                .git
+                .as_ref()
+                .is_some_and(|page| match hint_opt.as_deref() {
+                    None => true,
+                    Some(hint) => {
+                        if git::checkout_matches_hint(&page.snapshot.checkout, hint) {
+                            return true;
+                        }
+                        let cur_common = &page.snapshot.checkout.repo.common.path;
+                        self.session.profile.as_ref().is_some_and(|prof| {
+                            prof.repositories.iter().any(|repo| {
+                                &repo.repo.common.path == cur_common
+                                    && repo.relative_path.display().to_string() == hint
+                            })
                         })
-                    })
-                }
-            });
+                    }
+                });
             if is_external && let Some(inv_opt) = reactions.invalidate_git_repo.as_ref() {
                 self.invalidate_inactive_git_tabs(inv_opt.as_deref());
             }
@@ -1099,11 +1099,6 @@ impl WorkspacePreview {
     /// 更新当前一级视图并持久化至本区 `ui-state.json`。
     pub(super) fn set_active_view(&mut self, view: PrimaryView, cx: &mut Context<Self>) {
         if self.active_view != view {
-            self.view_slide_dir = if view.index() > self.active_view.index() {
-                1
-            } else {
-                -1
-            };
             self.active_view = view;
             self.persist_ui_state(cx);
         }
@@ -1700,18 +1695,10 @@ impl WorkspacePreview {
     }
 }
 
-/// 记录当前生效的页面字重增强开关（`true` 时根视图应用 `FontWeight::MEDIUM`）。
-static ACTIVE_UI_FONT_MEDIUM: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 impl WorkspacePreview {
     /// 返回当前生效的页面根字重（供 `AppShell::render` 实时读取）。
-    pub(super) fn current_ui_font_weight() -> FontWeight {
-        if ACTIVE_UI_FONT_MEDIUM.load(std::sync::atomic::Ordering::Relaxed) {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        }
+    pub(super) fn current_ui_font_weight(cx: &App) -> FontWeight {
+        crate::ui::prefs::ui_font_weight(cx)
     }
 
     /// 将内置主题预设、字体/字号、文字清晰度与字重应用至全局主题与当前窗口根 `rem`（统一实色无毛玻璃）。
@@ -1721,17 +1708,15 @@ impl WorkspacePreview {
         cx: &mut App,
     ) {
         let clean = cfg.normalized();
-        ACTIVE_UI_FONT_MEDIUM.store(
-            clean.ui_font_weight == "medium",
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        shell::set_island_width(&clean.island_width);
+        crate::ui::prefs::set_ui_font_medium(clean.ui_font_weight == "medium", cx);
+        shell::set_island_width(&clean.island_width, cx);
         shell::set_capsule_style(
             &clean.capsule_shape,
             &clean.capsule_color,
             &clean.capsule_custom_hex,
             &clean.capsule_surface,
             clean.capsule_duration_secs,
+            cx,
         );
         // `Theme::change` 与 `Theme::update` 会在内部重建 Base 投影并刷新全部窗口。
         crate::themes::apply_theme_preset(
@@ -1782,13 +1767,36 @@ impl WorkspacePreview {
 
     /// 快速切换当前主题配对的浅色 / 深色主题（`⌘⇧L`），不重建工作区。
     pub(super) fn theme(window: &mut Window, cx: &mut App) {
-        let next_id = crate::themes::paired_opposite(crate::themes::active_preset_id());
+        let next_id = crate::themes::paired_opposite(crate::themes::active_preset_id(cx));
         Self::select_theme_preset(next_id, Some(window), cx);
     }
 
     /// 是否正在执行目录扫描。
     pub(super) fn is_scanning(&self) -> bool {
         self.scan_handle.is_some()
+    }
+
+    /// 判断焦点是否位于主视图或非输入型子列表/详情面板，安全分发方向键导航而不劫持 `InputState`。
+    fn pane_navigation_focused(&self, window: &Window) -> bool {
+        if self.focus.is_focused(window) {
+            return true;
+        }
+        match self.active_view {
+            PrimaryView::Git => self.git.as_ref().is_some_and(|p| {
+                p.layout.refs_focus.is_focused(window)
+                    || p.layout.list_focus.is_focused(window)
+                    || p.layout.detail_focus.is_focused(window)
+            }),
+            PrimaryView::Work => self
+                .board
+                .as_ref()
+                .is_some_and(|b| b.list_focus.is_focused(window)),
+            PrimaryView::Documents => self
+                .desk
+                .as_ref()
+                .is_some_and(|d| d.list_focus.is_focused(window)),
+            _ => false,
+        }
     }
 
     /// 指定读取通道是否正在加载。
@@ -2122,11 +2130,7 @@ impl WorkspacePreview {
                         .hover(|s| s.bg(t.list_hover))
                         .tooltip(move |w, cx| Tooltip::new(repo_tip.clone()).build(w, cx))
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.copy_with_receipt(
-                                abs_copy.clone(),
-                                "已复制检出路径".to_owned(),
-                                cx,
-                            );
+                            v.copy_with_receipt(abs_copy.clone(), "已复制检出路径".to_owned(), cx);
                         }))
                         .child(
                             shell::icon(if is_primary {
@@ -2156,13 +2160,7 @@ impl WorkspacePreview {
                             cx,
                         )),
                 )
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(10.))
-                        .flex_shrink_0()
-                        .bg(divider_color),
-                )
+                .child(div().w(px(1.)).h(px(10.)).flex_shrink_0().bg(divider_color))
                 .child(
                     h_flex()
                         .id("status-git-branch")
@@ -2194,20 +2192,14 @@ impl WorkspacePreview {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(t.mono_font_family.clone())
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .text_color(t.link)
                                         .child(format!("↑{a} ↓{b}")),
                                 )
                             }
                         }),
                 )
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(10.))
-                        .flex_shrink_0()
-                        .bg(divider_color),
-                )
+                .child(div().w(px(1.)).h(px(10.)).flex_shrink_0().bg(divider_color))
                 .when(changes_len > 0, |row| {
                     row.child(shell::badge(
                         format!("{changes_len} 变更"),
@@ -2218,14 +2210,13 @@ impl WorkspacePreview {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(t.muted_foreground)
                         .child(format!("{commits_len} 提交")),
                 )
                 .when_some(op, |row, op_name| {
-                    let op_tip = format!(
-                        "当前处于「{op_name}」中，点击前往工作区变更继续、跳过或中止"
-                    );
+                    let op_tip =
+                        format!("当前处于「{op_name}」中，点击前往工作区变更继续、跳过或中止");
                     row.child(
                         div()
                             .id("status-git-op")
@@ -2732,7 +2723,7 @@ impl Render for WorkspacePreview {
                 .items_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .text_size(px(11.))
+                .text_size(crate::themes::type_scale(cx).caption)
                 .when(term_open, |el| {
                     el.bg(t.primary.opacity(0.12))
                         .text_color(t.primary)
@@ -2855,7 +2846,7 @@ impl Render for WorkspacePreview {
                         return;
                     }
                     view.cancel(window, cx);
-                } else if view.focus.is_focused(window)
+                } else if view.pane_navigation_focused(window)
                     && view.selection.is_none()
                     && view.policy.is_none()
                 {
@@ -2896,11 +2887,7 @@ impl Render for WorkspacePreview {
                         window,
                         cx,
                     ))
-                    .child(shell::enter_vertical(
-                        ("view-stage", rail_index),
-                        self.view_slide_dir,
-                        h_flex().flex_1().min_w_0().min_h_0().h_full().child(body),
-                    )),
+                    .child(h_flex().flex_1().min_w_0().min_h_0().h_full().child(body)),
             )
             .child(shell::status_bar(
                 left_context,

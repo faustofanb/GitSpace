@@ -147,7 +147,11 @@ impl CicdLogView {
     }
 
     /// 追加一批总日志行（自动维持 1000 行上限并仅重绘日志实体）。
-    pub(in crate::preview::ops) fn append_summary_logs(&mut self, lines: Vec<String>, cx: &mut Context<Self>) {
+    pub(in crate::preview::ops) fn append_summary_logs(
+        &mut self,
+        lines: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         if lines.is_empty() {
             return;
         }
@@ -248,11 +252,9 @@ impl CicdLogView {
             return;
         };
         let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let changed = last_meta
-            .as_ref()
-            .is_none_or(|(lid, lstage, lp, ll)| {
-                lid != &active_id || *lstage != active_stage || lp != &path || *ll != file_len
-            });
+        let changed = last_meta.as_ref().is_none_or(|(lid, lstage, lp, ll)| {
+            lid != &active_id || *lstage != active_stage || lp != &path || *ll != file_len
+        });
         if !changed {
             return;
         }
@@ -335,11 +337,7 @@ impl CicdLogView {
         self.log_scroll.scroll_to_bottom();
     }
 
-    fn open_repo_log_tab_inner(
-        &mut self,
-        target_id: &str,
-        stage_override: Option<RepoLogStage>,
-    ) {
+    fn open_repo_log_tab_inner(&mut self, target_id: &str, stage_override: Option<RepoLogStage>) {
         self.closed_log_repos.remove(target_id);
         if !self.open_log_repos.iter().any(|x| x == target_id) {
             self.open_log_repos.push(target_id.to_owned());
@@ -745,11 +743,13 @@ impl Render for CicdLogView {
                                         auto_label
                                     })
                                     .icon(shell::menu_icon("sparkles"))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = o_auto.update(cx, |lv, cx| {
-                                            lv.set_repo_log_stage(&t_auto, None, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = o_auto.update(cx, |lv, cx| {
+                                                lv.set_repo_log_stage(&t_auto, None, cx);
+                                            });
+                                        },
+                                    ),
                                 )
                                 .separator();
                             for (st, exists) in stage_avail {
@@ -766,15 +766,14 @@ impl Render for CicdLogView {
                                 }
                                 let o_st = owner_menu.clone();
                                 let t_st = tid_menu.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(text).disabled(!exists).on_click(
+                                menu =
+                                    menu.item(PopupMenuItem::new(text).disabled(!exists).on_click(
                                         move |_, _, cx| {
                                             let _ = o_st.update(cx, |lv, cx| {
                                                 lv.set_repo_log_stage(&t_st, Some(st), cx);
                                             });
                                         },
-                                    ),
-                                );
+                                    ));
                             }
                             menu
                         }),
@@ -974,20 +973,6 @@ impl Render for CicdLogView {
                 log_el = log_el.child(div().whitespace_normal().child(line.clone()));
             }
         }
-        let log_tab_hash = {
-            let mut h = DefaultHasher::new();
-            match &self.log_tab {
-                LogViewTab::Summary => 0u8.hash(&mut h),
-                LogViewTab::Repo(id) => {
-                    1u8.hash(&mut h);
-                    id.hash(&mut h);
-                    if let Some((_, st, _)) = self.resolved_active_log_source() {
-                        st.hash(&mut h);
-                    }
-                }
-            }
-            h.finish()
-        };
         v_flex()
             .flex_1()
             .w_full()
@@ -995,8 +980,7 @@ impl Render for CicdLogView {
             .min_h_0()
             .child(log_bar)
             .child(log_tabs)
-            .child(shell::enter_fade(
-                ("cicd-log-stage", log_tab_hash),
+            .child(
                 v_flex()
                     .flex_1()
                     .min_h_0()
@@ -1006,6 +990,6 @@ impl Render for CicdLogView {
                         &self.log_scroll,
                         log_el,
                     )),
-            ))
+            )
     }
 }

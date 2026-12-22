@@ -3930,6 +3930,20 @@ impl WorkspacePreview {
             self.jump_change(key == "]", cx);
             return;
         }
+        if p.mode == GitMode::History && p.layout.detail_focus.is_focused(w) {
+            let len = p.detail.files.len();
+            if len == 0 {
+                return;
+            }
+            let next = match key {
+                "up" => p.detail.row.unwrap_or(0).saturating_sub(1),
+                "down" => p.detail.row.map_or(0, |i| (i + 1).min(len - 1)),
+                _ => return,
+            };
+            self.git_patch(next, w, cx);
+            return;
+        }
+        let list_focus = p.layout.list_focus.clone();
         let (current, len) = match p.mode {
             GitMode::History => (
                 p.visible.iter().position(|i| Some(*i) == p.detail.commit),
@@ -3952,6 +3966,9 @@ impl WorkspacePreview {
             "down" => current.map_or(0, |i| (i + 1).min(len - 1)),
             _ => return,
         };
+        if !list_focus.is_focused(w) {
+            w.focus(&list_focus, cx);
+        }
         match p.mode {
             GitMode::History => self.git_detail(Some(p.visible[next]), 0, w, cx),
             GitMode::Changes => self.git_patch(next, w, cx),

@@ -13,25 +13,27 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = &ops.cicd;
-        let tab_bar = shell::segmented_wrap(cx).children(
-            [
-                ("cicd-tab-local", "本地流水线", CicdTab::Local),
-                ("cicd-tab-remote", "远端流水线", CicdTab::Remote),
-            ]
-            .into_iter()
-            .map(|(id, label, tab)| {
-                shell::segmented_item(id, state.tab == tab, cx)
-                    .child(label)
-                    .when(state.tab != tab, |el| {
-                        el.on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(o) = &mut v.ops {
-                                o.cicd.tab = tab;
-                                cx.notify();
-                            }
-                        }))
-                    })
-            }),
-        );
+        let tab_bar = {
+            let owner = cx.weak_entity();
+            shell::segmented_bar(
+                "cicd-tab-seg",
+                &["本地流水线", "远端流水线"],
+                usize::from(state.tab == CicdTab::Remote),
+                move |ix, _, cx| {
+                    let tab = if ix == 0 {
+                        CicdTab::Local
+                    } else {
+                        CicdTab::Remote
+                    };
+                    let _ = owner.update(cx, |v, cx| {
+                        if let Some(o) = &mut v.ops {
+                            o.cicd.tab = tab;
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+        };
         if state.tab == CicdTab::Remote {
             let main = shell::pane(cx)
                 .child(top_bar)
@@ -299,42 +301,34 @@ impl WorkspacePreview {
                         })),
                 );
         }
-        let mode_switch = shell::segmented_wrap(cx)
-            .child(
-                shell::segmented_item("cicd-mode-compose", !state.war_room, cx)
-                    .child(shell::icon("layout-grid").size(px(11.)))
-                    .child("编排")
-                    .tooltip(|w, cx| {
-                        Tooltip::new("编排态：展开仓库目标矩阵与完整命令参数").build(w, cx)
-                    })
-                    .on_click(cx.listener(|v, _, _, cx| {
+        let mode_switch = {
+            let owner = cx.weak_entity();
+            shell::SegmentedControl::new("cicd-mode-seg", usize::from(state.war_room))
+                .option_full(
+                    Some("layout-grid"),
+                    "编排",
+                    Some(SharedString::from("编排态：展开仓库目标矩阵与完整命令参数")),
+                )
+                .option_full(
+                    Some("activity"),
+                    "战情",
+                    Some(SharedString::from(
+                        "战情态：收缩目标栏并放大实时日志与阶段步进（⌘B）",
+                    )),
+                )
+                .on_select(move |ix, _, cx| {
+                    let war_room = ix == 1;
+                    let _ = owner.update(cx, |v, cx| {
                         if let Some(o) = &mut v.ops
-                            && o.cicd.war_room
+                            && o.cicd.war_room != war_room
                         {
-                            o.cicd.war_room = false;
+                            o.cicd.war_room = war_room;
                             o.cicd.summary_height = None;
                             cx.notify();
                         }
-                    })),
-            )
-            .child(
-                shell::segmented_item("cicd-mode-war", state.war_room, cx)
-                    .child(shell::icon("activity").size(px(11.)))
-                    .child("战情")
-                    .tooltip(|w, cx| {
-                        Tooltip::new("战情态：收缩目标栏并放大实时日志与阶段步进（⌘B）")
-                            .build(w, cx)
-                    })
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(o) = &mut v.ops
-                            && !o.cicd.war_room
-                        {
-                            o.cicd.war_room = true;
-                            o.cicd.summary_height = None;
-                            cx.notify();
-                        }
-                    })),
-            );
+                    });
+                })
+        };
         let toolbar_left = h_flex()
             .id("cicd-toolbar-left")
             .flex_1()
@@ -627,7 +621,6 @@ impl WorkspacePreview {
         let war_room = state.war_room;
         let run_cancelled = state.active_run.as_ref().is_some_and(|r| r.cancelled);
         let eff_stage_of = |s: TargetStage| effective_target_stage(s, state.running, run_cancelled);
-        let total_targets = state.config.targets.len();
         for (idx, t) in state.config.targets.iter().enumerate() {
             let checked = state.selected.contains(&t.id);
             let extra_checked = state.extras.contains(&t.id);
@@ -949,10 +942,10 @@ impl WorkspacePreview {
             } else {
                 transparent_black()
             };
-            let fail_pres = shell::presence(
-                SharedString::from(format!("cicd-fail-pres-{idx}")),
+            let target_key = shell::stable_key(&t.id);
+            let fail_pres = shell::presence_normal(
+                SharedString::from(format!("cicd-fail-pres-{}", t.id)),
                 is_failed && !war_room,
-                160,
                 window,
                 cx,
             );
@@ -1056,7 +1049,7 @@ impl WorkspacePreview {
                         .items_center()
                         .when(is_running_row, |h| {
                             h.child(shell::pulse_dot(
-                                ("cicd-war-row-dot", idx),
+                                ("cicd-war-row-dot", target_key),
                                 cx.theme().primary,
                             ))
                         })
@@ -1090,7 +1083,7 @@ impl WorkspacePreview {
                             h.child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(10.5))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format_bytes(sz)),
@@ -1098,7 +1091,10 @@ impl WorkspacePreview {
                         })
                 } else {
                     row_top.when(is_running_row, |h| {
-                        h.child(shell::pulse_dot(("cicd-run-dot", idx), cx.theme().primary))
+                        h.child(shell::pulse_dot(
+                            ("cicd-run-dot", target_key),
+                            cx.theme().primary,
+                        ))
                     })
                 });
 
@@ -1140,7 +1136,7 @@ impl WorkspacePreview {
                 let fail_stage = fail_stage_opt.map(|(st, _)| st);
                 let has_fail_stage = fail_stage.is_some();
                 let fail_el = h_flex()
-                    .id(("cicd-row-err", idx))
+                    .id(("cicd-row-err", target_key))
                     .w_full()
                     .min_w_0()
                     .pl(px(24.))
@@ -1179,14 +1175,14 @@ impl WorkspacePreview {
                     })
                     .into_any_element();
                 row = row.child(shell::motion_reveal(
-                    ("cicd-fail-rev", idx),
+                    ("cicd-fail-rev", target_key),
                     fail_pres.progress,
                     fail_el,
                 ));
             }
             let row_el: AnyElement = if war_room {
                 div()
-                    .id(("cicd-war-row", idx))
+                    .id(("cicd-war-row", target_key))
                     .w_full()
                     .cursor_pointer()
                     .tooltip(|w, cx| Tooltip::new("点击切换右侧日志到该目标").build(w, cx))
@@ -1205,12 +1201,7 @@ impl WorkspacePreview {
             } else {
                 row.into_any_element()
             };
-            target_list = target_list.child(shell::stagger_enter(
-                SharedString::from(format!("cicd-row-stagger-{}-{idx}", state.active_env)),
-                idx,
-                total_targets,
-                div().w_full().child(row_el),
-            ));
+            target_list = target_list.child(div().w_full().child(row_el));
         }
 
         // 左侧目标矩阵不带 `.flex_1()`，避免 `flex_basis: 0%` 吞掉显式宽度动画。
@@ -1321,7 +1312,7 @@ impl WorkspacePreview {
                 .gap_1()
                 .items_center()
                 .rounded_full()
-                .text_size(px(11.))
+                .text_size(crate::themes::type_scale(cx).caption)
                 .font_weight(FontWeight::MEDIUM)
                 .when(is_active, |p| {
                     p.bg(t_prog.primary.opacity(0.14))
@@ -1511,7 +1502,7 @@ impl WorkspacePreview {
                         ))
                     });
                 let mut cards = h_flex().w_full().flex_wrap().gap_2().items_stretch();
-                for (sidx, rec) in state.live_targets.iter().enumerate() {
+                for rec in &state.live_targets {
                     let short_oid = if rec.commit_oid.len() >= 8 {
                         &rec.commit_oid[..8]
                     } else {
@@ -1533,8 +1524,9 @@ impl WorkspacePreview {
                     let can_jump = target_has_any_log(rec);
                     let jump_id = rec.id.clone();
                     let card_active = active_log_repo_owned.as_deref() == Some(rec.id.as_str());
+                    let card_key = shell::stable_key(&rec.id);
                     let card = v_flex()
-                        .id(("cicd-war-card", sidx))
+                        .id(("cicd-war-card", card_key))
                         .flex_grow_1()
                         .min_w(px(200.))
                         .max_w(px(320.))
@@ -1577,7 +1569,7 @@ impl WorkspacePreview {
                                 .items_center()
                                 .when(is_active, |row| {
                                     row.child(shell::pulse_dot(
-                                        ("cicd-war-card-dot", sidx),
+                                        ("cicd-war-card-dot", card_key),
                                         cx.theme().primary,
                                     ))
                                 })
@@ -1597,7 +1589,7 @@ impl WorkspacePreview {
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(10.5))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(cx.theme().muted_foreground)
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .child(format!("{} {short_oid}", rec.branch)),
@@ -1608,7 +1600,7 @@ impl WorkspacePreview {
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(11.))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(if is_fail {
                                         cx.theme().danger
                                     } else if is_skip {
@@ -1627,7 +1619,7 @@ impl WorkspacePreview {
                                     .when_some(rec.artifact_bytes, |row, bytes| {
                                         row.child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(crate::themes::type_scale(cx).caption)
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(format_bytes(bytes)),
@@ -1637,7 +1629,7 @@ impl WorkspacePreview {
                                     .when(can_jump, |row| {
                                         row.child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(crate::themes::type_scale(cx).caption)
                                                 .text_color(cx.theme().primary)
                                                 .child("看日志 →"),
                                         )
@@ -1670,7 +1662,7 @@ impl WorkspacePreview {
                     .px_3()
                     .py_1p5()
                     .gap_1p5();
-                for (sidx, rec) in state.live_targets.iter().enumerate() {
+                for rec in &state.live_targets {
                     let short_oid = if rec.commit_oid.len() >= 8 {
                         &rec.commit_oid[..8]
                     } else {
@@ -1713,7 +1705,7 @@ impl WorkspacePreview {
                         .when_some(fail_stage_opt, |r, (stage, _)| {
                             let tid = fail_tid.clone();
                             r.child(
-                                Button::new(("cicd-sum-log", sidx))
+                                Button::new(("cicd-sum-log", shell::stable_key(&rec.id)))
                                     .xsmall()
                                     .ghost()
                                     .label("查看日志")
@@ -1831,7 +1823,7 @@ impl WorkspacePreview {
         };
 
         let target_left_w = if state.war_room { 0.0 } else { 580.0 };
-        let left_w = shell::spring_f32("cicd-left-w", target_left_w, 260, 0.90, 0.5, window, cx);
+        let left_w = shell::spring_move_f32("cicd-left-w", target_left_w, window, cx);
         let group = h_flex()
             .w_full()
             .h_full()
@@ -2059,17 +2051,13 @@ impl WorkspacePreview {
             bar
         };
 
-        let stage_key = ((state.tab as u64) << 16) | state.active_env as u64;
         shell::panel(cx)
             .flex_1()
             .w_full()
             .child(top_bar)
             .child(action_bar)
             .child(server_banner)
-            .child(shell::enter_fade(
-                ("cicd-stage", stage_key),
-                h_flex().flex_1().min_h_0().w_full().h_full().child(group),
-            ))
+            .child(h_flex().flex_1().min_h_0().w_full().h_full().child(group))
             .into_any_element()
     }
 }

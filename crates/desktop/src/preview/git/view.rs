@@ -10,7 +10,6 @@ use super::diff_selection::{DiffPoint, clamp_char_boundary, word_range_at};
 use super::file_menu::{OpenMenuOpts, append_copy_path_items, append_open_and_locate_items};
 use super::*;
 use gpui_kit::component::{
-    animation::ease_out_cubic,
     hover_card::HoverCard,
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     tooltip::Tooltip,
@@ -31,85 +30,14 @@ fn git_change_status_label(code: char) -> &'static str {
     }
 }
 
-/// 按需求页签组色盘下标返回高对比主题适配强调色。
+/// 按需求页签组色盘下标返回诗词金石强调色。
 fn git_tab_group_color(req_id: &str, cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    match req_group_color_index(req_id) {
-        0 => rgb(if dark { 0x818cf8 } else { 0x4f46e5 }).into(),
-        1 => rgb(if dark { 0x34d399 } else { 0x059669 }).into(),
-        2 => rgb(if dark { 0xfbbf24 } else { 0xd97706 }).into(),
-        3 => rgb(if dark { 0xc084fc } else { 0x9333ea }).into(),
-        4 => rgb(if dark { 0x38bdf8 } else { 0x0284c7 }).into(),
-        _ => rgb(if dark { 0xfb7185 } else { 0xe11d48 }).into(),
-    }
+    crate::themes::tab_group_accent(req_group_color_index(req_id), cx)
 }
 
-/// 按 Git 变更状态返回高对比语义色（徽标色、文件名着色、删除线标记），脱离中性主题的近黑主色。
+/// 按 Git 变更状态返回语义 Token 配色（徽标色、文件名着色、删除线标记）。
 fn git_change_style(code: char, cx: &App) -> (Hsla, Hsla, bool) {
-    let dark = cx.theme().is_dark();
-    match code {
-        // 暂存新增：翠绿
-        'A' => (
-            if dark {
-                rgb(0x4ade80).into()
-            } else {
-                rgb(0x15803d).into()
-            },
-            if dark {
-                rgb(0x86efac).into()
-            } else {
-                rgb(0x166534).into()
-            },
-            false,
-        ),
-        // 未跟踪新建：青绿
-        '?' => (
-            if dark {
-                rgb(0x2dd4bf).into()
-            } else {
-                rgb(0x0d9488).into()
-            },
-            if dark {
-                rgb(0x5eead4).into()
-            } else {
-                rgb(0x115e59).into()
-            },
-            false,
-        ),
-        // 已修改：鲜明琥珀橙
-        'M' => (
-            if dark {
-                rgb(0xfbbf24).into()
-            } else {
-                rgb(0xd97706).into()
-            },
-            if dark {
-                rgb(0xfcd34d).into()
-            } else {
-                rgb(0xb45309).into()
-            },
-            false,
-        ),
-        // 已删除：危险红 + 删除线
-        'D' => (cx.theme().danger, cx.theme().danger, true),
-        // 重命名/复制：紫罗兰
-        'R' | 'C' => (
-            if dark {
-                rgb(0xc084fc).into()
-            } else {
-                rgb(0x7c3aed).into()
-            },
-            if dark {
-                rgb(0xd8b4fe).into()
-            } else {
-                rgb(0x6d28d9).into()
-            },
-            false,
-        ),
-        // 冲突：加粗危险红
-        'U' => (cx.theme().danger, cx.theme().danger, false),
-        _ => (cx.theme().muted_foreground, cx.theme().foreground, false),
-    }
+    crate::themes::git_change_colors(code, cx)
 }
 
 /// 将 `YYYY-MM-DD...` 转为简洁相对时间；解析失败时回退原日期前 10 位。
@@ -160,6 +88,9 @@ pub(in crate::preview) struct Layout {
     dock_split: Entity<ResizableState>,
     changes_split: Entity<ResizableState>,
     _sizing: [Subscription; 4],
+    pub(in crate::preview) refs_focus: FocusHandle,
+    pub(in crate::preview) list_focus: FocusHandle,
+    pub(in crate::preview) detail_focus: FocusHandle,
     pub(in crate::preview) refs: Option<bool>,
     pub(in crate::preview) focus_diff: bool,
     pub(in crate::preview) split: Option<bool>,
@@ -189,6 +120,9 @@ impl Layout {
             dock_split,
             changes_split,
             _sizing: sizing,
+            refs_focus: cx.focus_handle(),
+            list_focus: cx.focus_handle(),
+            detail_focus: cx.focus_handle(),
             refs: None,
             focus_diff: false,
             split: None,
@@ -418,4 +352,3 @@ fn first_line(text: &str) -> &str {
         .map(str::trim)
         .unwrap_or("")
 }
-

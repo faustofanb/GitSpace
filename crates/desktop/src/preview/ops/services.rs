@@ -629,7 +629,7 @@ impl WorkspacePreview {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(short_repo.clone()),
                                 ),
@@ -640,7 +640,7 @@ impl WorkspacePreview {
                                     .w_full()
                                     .truncate()
                                     .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(10.5))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(cx.theme().muted_foreground.opacity(0.85))
                                     .child(format!("$ {cmd_txt}")),
                             )
@@ -991,7 +991,7 @@ impl WorkspacePreview {
                                 .gap_1()
                                 .items_center()
                                 .cursor_pointer()
-                                .text_size(px(11.))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .text_color(cx.theme().muted_foreground)
                                 .hover(|s| s.text_color(cx.theme().foreground))
                                 .tooltip(move |w, cx| {
@@ -1021,7 +1021,7 @@ impl WorkspacePreview {
                                     .rounded(px(4.))
                                     .bg(cx.theme().muted.opacity(0.75))
                                     .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(10.5))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .line_height(px(17.))
                                     .text_color(cx.theme().foreground.opacity(0.82))
                                     .truncate()
