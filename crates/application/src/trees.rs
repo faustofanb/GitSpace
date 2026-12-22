@@ -8,10 +8,10 @@ use crate::{
     policy::{Fingerprint, PolicyStore, preview_scoped_policy},
 };
 use gitspace_domain::{
-    CheckoutIdentity, Head,
+    CheckoutIdentity, DirectoryIdentity, Head,
     history::{GitAction, History, Oid},
     policy::{Method, Placement},
-    trees::{Baseline, Binding, Layout, Task, available},
+    trees::{Baseline, Binding, Layout, Task, available, safe_relative},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -432,7 +432,9 @@ fn preview_scope(
             .unwrap_or(0),
     };
     if let Some(b) = &data.tree {
-        if b.branch != data.layout.branch || b.checkout.relative_path != data.layout.path {
+        if !b.claimed
+            && (b.branch != data.layout.branch || b.checkout.relative_path != data.layout.path)
+        {
             return Err(invalid("现有任务绑定与当前目录或分支规则不符，未自动改绑"));
         }
         let h = port.history(&b.checkout, None, 1)?;
@@ -689,6 +691,325 @@ pub fn confirm_tree(port: &impl TreePort, plan: &TreePlan) -> io::Result<Receipt
         return Err(invalid("任务树已就绪，无待执行步骤"));
     }
     port.apply_tree(ApprovedTree(plan))
+}
+
+/// 观测工作树的只读清理前检查结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObservedCheckoutState {
+    /// 相对工作区根的路径。
+    pub relative_path: PathBuf,
+    /// 实际当前分支。
+    pub branch: String,
+    /// 当前 HEAD 提交 OID。
+    pub head: Oid,
+    /// 已修改或暂存文件数。
+    pub dirty_count: usize,
+    /// 未跟踪文件数。
+    pub untracked_count: usize,
+    /// 是否存在被忽略但可能包含本地材料的文件。
+    pub has_ignored: bool,
+    /// 是否存在未完成的 Git 操作。
+    pub has_operation: bool,
+    /// 是否已纳入本区受管 `Journal`。
+    pub is_managed: bool,
+}
+
+/// 观测工作树认领预览（两阶段显式确认，绝不自动认领）。
+#[derive(Debug, Clone)]
+pub struct ClaimPlan {
+    page: Arc<Page>,
+    task: Task,
+    checkout: CheckoutIdentity,
+    location: DirectoryIdentity,
+    control: DirectoryIdentity,
+    branch: String,
+    base: Oid,
+    created: SystemTime,
+    request: Uuid,
+    digest: Fingerprint,
+}
+
+impl ClaimPlan {
+    /// 目标需求与物理仓任务标识。
+    pub fn task(&self) -> &Task {
+        &self.task
+    }
+    /// 待认领工作树的相对路径。
+    pub fn relative_path(&self) -> &Path {
+        &self.checkout.relative_path
+    }
+    /// 待认领工作树的当前分支。
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+    /// 待认领工作树当前的基准提交号。
+    pub fn base(&self) -> &Oid {
+        &self.base
+    }
+    /// 认领操作 ID。
+    pub fn operation(&self) -> Uuid {
+        self.request
+    }
+    /// 计划摘要。
+    pub fn digest(&self) -> &Fingerprint {
+        &self.digest
+    }
+    /// 拟写入的受管绑定（`claimed = true`）。
+    pub fn binding(&self) -> Binding {
+        Binding {
+            owner: Some(self.task.clone()),
+            checkout: self.checkout.clone(),
+            location: self.location.clone(),
+            control: self.control.clone(),
+            branch: self.branch.clone(),
+            base: self.base.clone(),
+            receipt: self.request,
+            claimed: true,
+        }
+    }
+}
+
+/// 仅限用户显式点击确认认领时构造。
+pub struct ApprovedClaim<'a>(&'a ClaimPlan);
+
+impl ApprovedClaim<'_> {
+    /// 访问已核对的认领计划。
+    pub fn plan(&self) -> &ClaimPlan {
+        self.0
+    }
+    /// 锁内重检过期时间、任务状态与双向指针，返回待落盘的 `Started` 凭据。
+    pub fn recheck(&self, port: &impl ClaimPort) -> io::Result<Receipt> {
+        let p = self.0;
+        if p.created.elapsed().map_err(io::Error::other)? > Duration::from_secs(300) {
+            return Err(invalid("认领计划已过期，请重新预览"));
+        }
+        let repo = p
+            .task
+            .primary
+            .relative_path
+            .to_str()
+            .ok_or_else(|| invalid("仓名无法表示"))?;
+        let current = preview_claim_worktree(
+            port,
+            p.page.clone(),
+            repo,
+            &p.checkout.relative_path,
+            &p.branch,
+        )?;
+        if current.digest != p.digest {
+            return Err(invalid("工作树现场、需求原文或配置已变化，请重新预览"));
+        }
+        Ok(Receipt {
+            operation: p.request,
+            task: Fingerprint::of(&p.task)?,
+            plan: p.digest.clone(),
+            step: "create".into(),
+            signature: Fingerprint::of(&("claim", &p.checkout.relative_path, &p.branch, &p.base))?,
+            state: ResultState::Started,
+            at: SystemTime::now(),
+            after: None,
+        })
+    }
+}
+
+/// 观测/闲置工作树安全清理预览（仅删目录并保留分支，绝不执行 `--force`）。
+#[derive(Debug, Clone)]
+pub struct ObservedCleanupPlan {
+    primary: CheckoutIdentity,
+    state: ObservedCheckoutState,
+    created: SystemTime,
+    digest: Fingerprint,
+    blocked_reason: Option<String>,
+}
+
+impl ObservedCleanupPlan {
+    /// 目标主仓身份。
+    pub fn primary(&self) -> &CheckoutIdentity {
+        &self.primary
+    }
+    /// 预检采集的工作树现场状态。
+    pub fn state(&self) -> &ObservedCheckoutState {
+        &self.state
+    }
+    /// 是否允许执行安全移除。
+    pub fn allowed(&self) -> bool {
+        self.blocked_reason.is_none()
+    }
+    /// 若不允许移除，返回可读阻因。
+    pub fn blocked_reason(&self) -> Option<&str> {
+        self.blocked_reason.as_deref()
+    }
+    /// 计划摘要。
+    pub fn digest(&self) -> &Fingerprint {
+        &self.digest
+    }
+}
+
+/// 仅限用户显式确认清理时构造。
+pub struct ApprovedObservedCleanup<'a>(&'a ObservedCleanupPlan);
+
+impl ApprovedObservedCleanup<'_> {
+    /// 访问已预览的清理计划。
+    pub fn plan(&self) -> &ObservedCleanupPlan {
+        self.0
+    }
+    /// 锁内复核未过期且仍干净无阻因。
+    pub fn recheck(&self, port: &impl ClaimPort) -> io::Result<ObservedCheckoutState> {
+        let p = self.0;
+        if p.created.elapsed().map_err(io::Error::other)? > Duration::from_secs(300) {
+            return Err(invalid("清理预览已过期，请重新预览"));
+        }
+        let current = preview_observed_cleanup(
+            port,
+            p.primary.clone(),
+            &p.state.relative_path,
+            &p.state.branch,
+        )?;
+        if let Some(reason) = current.blocked_reason() {
+            return Err(invalid(format!("已阻止清理：{reason}")));
+        }
+        if current.digest != p.digest {
+            return Err(invalid("工作树现场已变化，请重新预览清理"));
+        }
+        Ok(current.state)
+    }
+}
+
+/// 认领既有观测树与安全清理观测树的本地端口（独立于 `TreePort` 以避免破坏既有实现）。
+pub trait ClaimPort: TreePort {
+    /// 校验工作区边界、安全相对路径与双向 `.git` 指针，返回真实物理身份与 HEAD。
+    fn inspect_observed(
+        &self,
+        primary: &CheckoutIdentity,
+        relative: &Path,
+        branch: &str,
+    ) -> io::Result<(CheckoutIdentity, DirectoryIdentity, DirectoryIdentity, Oid)>;
+    /// 锁内写入 `Verified` 的 `"create"` 收据与 `claimed: true` 的受管绑定。
+    fn apply_claim(&self, command: ApprovedClaim<'_>) -> io::Result<Receipt>;
+    /// 只读采集观测/受管工作树的清理前状态（脏改动、未跟踪、忽略文件与操作状态）。
+    fn inspect_cleanup(
+        &self,
+        primary: &CheckoutIdentity,
+        relative: &Path,
+        branch: &str,
+    ) -> io::Result<ObservedCheckoutState>;
+    /// 锁内校验人工验收保护期并复核现场后执行 `git worktree remove`（保留分支，绝不 `--force`）。
+    /// 本方法不检测外部活跃进程/服务/终端，仅依赖 Git 脏状态、未跟踪/忽略文件与人工保护期拦截。
+    fn apply_observed_cleanup(&self, command: ApprovedObservedCleanup<'_>) -> io::Result<()>;
+}
+
+/// 预览将已存在的未纳管观测工作树显式认领入受管研发需求（不执行任何写入）。
+pub fn preview_claim_worktree(
+    port: &impl ClaimPort,
+    page: Arc<Page>,
+    repo: &str,
+    relative_path: &Path,
+    branch: &str,
+) -> io::Result<ClaimPlan> {
+    let rel_str = relative_path
+        .to_str()
+        .ok_or_else(|| invalid("工作树路径编码无效"))?;
+    if !safe_relative(rel_str) {
+        return Err(invalid("待认领工作树路径越界或不安全"));
+    }
+    let (task, policy) = scoped_task(port, &page, repo, false)?;
+    let journal = port.journal(&task.primary)?;
+    if journal.task(&task)?.is_some() {
+        return Err(invalid("当前需求在此仓库已有受管工作树绑定，禁止重复认领"));
+    }
+    let scope = Fingerprint::of(&task)?;
+    if journal
+        .steps
+        .iter()
+        .any(|s| s.task == scope && s.state == ResultState::Started)
+    {
+        return Err(invalid("上次执行中断未核实，请先核对现场后再认领"));
+    }
+    if journal
+        .bindings
+        .iter()
+        .any(|b| b.checkout.relative_path == relative_path || b.branch == branch)
+    {
+        return Err(invalid("目标工作树或分支已被其他绑定占用"));
+    }
+    let (checkout, location, control, base) =
+        port.inspect_observed(&task.primary, relative_path, branch)?;
+    let digest = Fingerprint::of(&(
+        &task,
+        &checkout,
+        &location,
+        &control,
+        branch,
+        &base,
+        &page.version,
+        policy.digest(),
+        &journal,
+    ))?;
+    Ok(ClaimPlan {
+        page,
+        task,
+        checkout,
+        location,
+        control,
+        branch: branch.to_owned(),
+        base,
+        created: SystemTime::now(),
+        request: Uuid::new_v4(),
+        digest,
+    })
+}
+
+/// 用户显式确认后写入认领绑定与 `"create"` 验证收据。
+pub fn confirm_claim_worktree(port: &impl ClaimPort, plan: &ClaimPlan) -> io::Result<Receipt> {
+    port.apply_claim(ApprovedClaim(plan))
+}
+
+/// 预览安全清理工作树（零改动优先；脏树、未跟踪、忽略材料或未完成操作均阻断）。
+pub fn preview_observed_cleanup(
+    port: &impl ClaimPort,
+    primary: CheckoutIdentity,
+    relative_path: &Path,
+    branch: &str,
+) -> io::Result<ObservedCleanupPlan> {
+    let rel_str = relative_path
+        .to_str()
+        .ok_or_else(|| invalid("工作树路径编码无效"))?;
+    if !safe_relative(rel_str) {
+        return Err(invalid("工作树路径越界或不安全"));
+    }
+    let state = port.inspect_cleanup(&primary, relative_path, branch)?;
+    let blocked_reason = if state.is_managed {
+        Some("受管工作树请通过「交付与清理」执行受控收尾，确保写入收据与轮次记录".into())
+    } else if state.has_operation {
+        Some("存在未完成的 Git 操作（如合并/变基/优选）".into())
+    } else if state.dirty_count > 0 {
+        Some(format!("仍有 {} 处未提交改动", state.dirty_count))
+    } else if state.untracked_count > 0 {
+        Some(format!("仍有 {} 个未跟踪文件", state.untracked_count))
+    } else if state.has_ignored {
+        Some("存在被忽略的本地材料文件，请先核实保留或备份".into())
+    } else {
+        None
+    };
+    let digest = Fingerprint::of(&(&primary, &state))?;
+    Ok(ObservedCleanupPlan {
+        primary,
+        state,
+        created: SystemTime::now(),
+        digest,
+        blocked_reason,
+    })
+}
+
+/// 用户显式确认后执行受控目录移除并保留本地分支。
+pub fn confirm_observed_cleanup(
+    port: &impl ClaimPort,
+    plan: &ObservedCleanupPlan,
+) -> io::Result<()> {
+    if let Some(reason) = plan.blocked_reason() {
+        return Err(invalid(format!("拒绝清理工作树：{reason}")));
+    }
+    port.apply_observed_cleanup(ApprovedObservedCleanup(plan))
 }
 
 #[cfg(test)]

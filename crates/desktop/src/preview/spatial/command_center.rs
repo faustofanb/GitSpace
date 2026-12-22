@@ -13,6 +13,12 @@ pub(in crate::preview) enum CommandAction {
     ReloadCatalog,
     /// 切换当前工作区一级视图。
     OpenView(PrimaryView),
+    /// 直达指定需求详情。
+    OpenRequirement(String),
+    /// 新建需求草稿。
+    NewRequirement,
+    /// 打开需求视图并切至待分诊筛选。
+    OpenWorkTriage,
     /// 直达 CI/CD 流水线（可选指定环境下标）。
     OpenCicd(Option<usize>),
     /// 在 Git 视图打开指定仓库。

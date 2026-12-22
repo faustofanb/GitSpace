@@ -231,36 +231,7 @@ pub(super) fn lookup_requirement_meta(
 }
 
 pub(super) fn extract_req_id(branch: &str, path: &Path) -> Option<String> {
-    let parse = |seg: &str| -> Option<String> {
-        let tail = seg
-            .strip_prefix("task/")
-            .or_else(|| seg.strip_prefix("feature/"))
-            .or_else(|| seg.strip_prefix("feat/"))
-            .or_else(|| seg.strip_prefix("fix/"))
-            .or_else(|| seg.strip_prefix("hotfix/"))
-            .unwrap_or(seg);
-        let (id, _) = tail.split_once("__")?;
-        if id.len() >= 4
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            Some(id.to_owned())
-        } else {
-            None
-        }
-    };
-    if let Some(id) = parse(branch) {
-        return Some(id);
-    }
-    for comp in path.components().rev().take(2) {
-        if let Some(name) = comp.as_os_str().to_str()
-            && let Some(id) = parse(name)
-        {
-            return Some(id);
-        }
-    }
-    None
+    gitspace_domain::documents::extract_requirement_from_worktree(branch, path).map(|(id, _)| id)
 }
 
 pub(super) fn has_h1_outside_fences(body: &str) -> bool {

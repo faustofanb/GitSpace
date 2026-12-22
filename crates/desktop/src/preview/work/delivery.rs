@@ -26,6 +26,13 @@ pub(in crate::preview) struct Panel {
     filter: Option<(String, Status)>,
 }
 
+/// 供外层五层页签直达交付子区域。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::preview::work) enum DeliveryViewTab {
+    Validation,
+    Targets,
+}
+
 /// 只提供已经有真实用例的三个区域。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -34,7 +41,21 @@ enum Tab {
     Targets,
 }
 
+impl From<DeliveryViewTab> for Tab {
+    fn from(value: DeliveryViewTab) -> Self {
+        match value {
+            DeliveryViewTab::Validation => Self::Validation,
+            DeliveryViewTab::Targets => Self::Targets,
+        }
+    }
+}
+
 impl Panel {
+    /// 由外部五层页签切换交付内部区域。
+    pub(in crate::preview::work) fn set_view_tab(&mut self, tab: DeliveryViewTab) {
+        self.tab = tab.into();
+        self.filter = None;
+    }
     /// 先检查上次核销结果，删树后也可以恢复未落盘的主记录。
     fn read(port: &LocalWorkspace, page: Arc<Page>, repo: String, tab: Tab) -> io::Result<Self> {
         let data = match port.pending_delivery(&page)? {
@@ -151,14 +172,40 @@ enum Apply {
 
 impl WorkspacePreview {
     /// 重入时从需求原文装配，过滤器只存在于本次打开的仓。
-    pub(in crate::preview) fn open_delivery(&mut self, repo: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn open_delivery(
+        &mut self,
+        repo: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = match self.board.as_ref().and_then(|b| b.review.as_ref()) {
+            Some(Review::Delivery(p)) => p.tab,
+            _ => Tab::Validation,
+        };
+        self.open_delivery_with_tab(repo, tab, w, cx);
+    }
+
+    /// 打开交付面板并定位到指定子页签（证据中心 / 交付与清理）。
+    pub(in crate::preview::work) fn open_delivery_tab(
+        &mut self,
+        repo: String,
+        tab: DeliveryViewTab,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_delivery_with_tab(repo, tab.into(), w, cx);
+    }
+
+    fn open_delivery_with_tab(
+        &mut self,
+        repo: String,
+        tab: Tab,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(b) = &self.board else { return };
         let Some(page) = b.page().cloned() else {
             return;
-        };
-        let tab = match &b.review {
-            Some(Review::Delivery(p)) => p.tab,
-            _ => Tab::Validation,
         };
         let catalog = self.session.catalog.clone();
         self.run("核对验收与交付", None, w, cx, move |db| {

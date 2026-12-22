@@ -377,6 +377,7 @@ pub(super) struct WorkspacePreview {
     ui_state: WorkspaceUiState,
     board: Option<work::Board>,
     pending_work_jump: Option<WorkJump>,
+    pending_work_triage: bool,
     pending_doc_id: Option<String>,
     pending_new_doc: Option<(documents::EditorMode, String, PathBuf, &'static str)>,
     pending_cicd_view: Option<(
@@ -546,6 +547,7 @@ impl WorkspacePreview {
             ui_state,
             board: None,
             pending_work_jump: None,
+            pending_work_triage: false,
             pending_doc_id: None,
             pending_new_doc: None,
             pending_cicd_view: None,
@@ -628,6 +630,7 @@ impl WorkspacePreview {
             ui_state: WorkspaceUiState::default(),
             board: None,
             pending_work_jump: None,
+            pending_work_triage: false,
             pending_doc_id: None,
             pending_new_doc: None,
             pending_cicd_view: None,
@@ -811,11 +814,21 @@ impl WorkspacePreview {
                                     );
                                 }
                             }
-                            if !v.editing() && signals.docs_changed && v.desk.is_some() {
+                            if !v.editing()
+                                && signals.docs_changed
+                                && (v.desk.is_some() || v.board.is_some())
+                            {
+                                let mut scopes = Vec::new();
+                                if v.desk.is_some() {
+                                    scopes.push("documents".into());
+                                }
+                                if v.board.is_some() {
+                                    scopes.push("work".into());
+                                }
                                 v.dispatch_domain_event(
                                     runtime::DomainEvent::ExternalRefreshSignaled {
                                         seq: 0,
-                                        scopes: vec!["documents".into()],
+                                        scopes,
                                         repo_hint: None,
                                     },
                                     window,
@@ -1899,6 +1912,12 @@ impl WorkspacePreview {
                     cx.notify();
                 }
             }
+            PrimaryView::Work => {
+                if let Some(b) = &mut self.board {
+                    b.sidebar_collapsed = !b.sidebar_collapsed;
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
@@ -2301,12 +2320,13 @@ impl WorkspacePreview {
                                 .child(sid),
                         )
                         .child(shell::badge(
-                            st,
-                            match st {
-                                "完成" => shell::Tone::Success,
+                            st.clone(),
+                            match st.as_str() {
+                                "已完成" | "完成" => shell::Tone::Success,
+                                "进行中" => shell::Tone::Primary,
                                 "草稿" | "验收中" => shell::Tone::Warning,
                                 "待核实" => shell::Tone::Danger,
-                                _ => shell::Tone::Primary,
+                                _ => shell::Tone::Neutral,
                             },
                             cx,
                         ))
@@ -3044,7 +3064,7 @@ impl Render for WorkspacePreview {
                             view.navigate_documents(&event.keystroke.key, window, cx);
                         }
                         PrimaryView::Work if view.board.is_some() => {
-                            view.navigate_work(&event.keystroke.key, window, cx);
+                            view.navigate_work(event, window, cx);
                         }
                         _ => {}
                     }

@@ -105,11 +105,21 @@ pub(crate) struct DocProjection {
     pub(super) doc_count: usize,
 }
 
+/// 需求工作台轻量只读投影（供总览与状态胶囊零开销读取）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkProjection {
+    pub(super) triage_count: usize,
+    pub(super) pending_drafts: usize,
+    pub(super) idle_worktrees: usize,
+    pub(super) active_count: usize,
+}
+
 /// 工作区实时读投影快照。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorkspaceProjection {
     pub(super) repos: BTreeMap<String, RepoProjection>,
     pub(super) docs: DocProjection,
+    pub(super) work: WorkProjection,
     pub(super) cicd_running: bool,
     pub(super) cicd_last_passed: Option<bool>,
     pub(super) active_bg_commands: usize,
@@ -197,6 +207,14 @@ impl WorkspaceEventBus {
             DomainEvent::GitHeadChanged { repo_rel } => EventReactions {
                 invalidate_git_repo: Some(Some(repo_rel.clone())),
                 refresh_active_git: Some(Some(repo_rel.clone())),
+                refresh_work: true,
+                notify_view: true,
+                ..EventReactions::default()
+            },
+            DomainEvent::GitWorkingTreeChanged { .. }
+            | DomainEvent::CicdStageUpdated { .. }
+            | DomainEvent::RequirementUpdated { .. } => EventReactions {
+                refresh_work: true,
                 notify_view: true,
                 ..EventReactions::default()
             },
@@ -215,10 +233,7 @@ impl WorkspaceEventBus {
                 }
             }
             DomainEvent::GitFetchCompleted { .. }
-            | DomainEvent::GitWorkingTreeChanged { .. }
             | DomainEvent::DocVaultUpdated { .. }
-            | DomainEvent::RequirementUpdated { .. }
-            | DomainEvent::CicdStageUpdated { .. }
             | DomainEvent::BgJobChanged { .. }
             | DomainEvent::ConfigUpdated
             | DomainEvent::AiCommitFinished { .. } => EventReactions {
@@ -262,6 +277,23 @@ impl WorkspaceEventBus {
                 running_bg,
             },
         );
+        self.projection.revision = self.projection.revision.saturating_add(1);
+    }
+
+    /// 将最新需求工作台计数同步到投影缓存并推进修订号。
+    pub(super) fn sync_work_projection(
+        &mut self,
+        triage_count: usize,
+        pending_drafts: usize,
+        idle_worktrees: usize,
+        active_count: usize,
+    ) {
+        self.projection.work = WorkProjection {
+            triage_count,
+            pending_drafts,
+            idle_worktrees,
+            active_count,
+        };
         self.projection.revision = self.projection.revision.saturating_add(1);
     }
 
@@ -347,8 +379,28 @@ mod tests {
         });
         assert_eq!(head_rx.invalidate_git_repo, Some(Some("backend".into())));
         assert_eq!(head_rx.refresh_active_git, Some(Some("backend".into())));
+        assert!(head_rx.refresh_work);
         assert!(!head_rx.refresh_documents);
         assert!(head_rx.notify_view);
+
+        let wt_rx = bus.publish_and_plan(DomainEvent::GitWorkingTreeChanged {
+            repo_rel: "backend".into(),
+            dirty_count: 2,
+        });
+        assert!(wt_rx.refresh_work);
+        assert!(wt_rx.notify_view);
+
+        let cicd_rx = bus.publish_and_plan(DomainEvent::CicdStageUpdated {
+            env_name: "test".into(),
+            running: false,
+            passed: Some(true),
+        });
+        assert!(cicd_rx.refresh_work);
+
+        let req_rx = bus.publish_and_plan(DomainEvent::RequirementUpdated {
+            req_id: "REQ-1".into(),
+        });
+        assert!(req_rx.refresh_work);
 
         let all_rx = bus.publish_and_plan(DomainEvent::ExternalRefreshSignaled {
             seq: 5,

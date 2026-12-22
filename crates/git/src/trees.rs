@@ -304,3 +304,109 @@ pub fn fetch(root: &Path, remote: &str, branch: &str, expected: &str) -> io::Res
     Oid::parse(super::output_line(&result.stdout)?)
         .ok_or_else(|| io::Error::other("无法回读跟踪引用"))
 }
+
+/// 只读比较 `<base_ref>...HEAD`，返回 `(ahead, behind)`（不触发任何可选索引锁或钩子）。
+pub fn rev_list_counts(root: &Path, base_ref: &str) -> io::Result<(usize, usize)> {
+    let trimmed = base_ref.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "基准引用无效",
+        ));
+    }
+    let range = format!("{trimmed}...HEAD");
+    let out = query(root, &["rev-list", "--left-right", "--count", &range, "--"])?;
+    if !out.status.success() {
+        return Err(io::Error::other("无法计算相对基准的提交差"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.split_whitespace();
+    let behind = parts
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| io::Error::other("rev-list 落后数格式无效"))?;
+    let ahead = parts
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| io::Error::other("rev-list 领先数格式无效"))?;
+    Ok((ahead, behind))
+}
+
+/// 只读计算两个引用或提交对象的共同祖先提交号（`merge-base`）。
+pub fn merge_base(root: &Path, a: &str, b: &str) -> io::Result<Oid> {
+    let left = a.trim();
+    let right = b.trim();
+    if left.is_empty() || right.is_empty() || left.starts_with('-') || right.starts_with('-') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "merge-base 引用参数无效",
+        ));
+    }
+    let out = query(root, &["merge-base", "--", left, right])?;
+    if !out.status.success() {
+        return Err(io::Error::other("无法解析共同祖先提交"));
+    }
+    Oid::parse(super::output_line(&out.stdout)?)
+        .ok_or_else(|| io::Error::other("merge-base 提交号无效"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rev_list_counts_and_merge_base_reject_bad_args_and_report_commits() -> io::Result<()> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("gitspace-trees-{}-{nanos}", std::process::id())),
+        );
+        fs::create_dir_all(&dir.0)?;
+        run_git(&dir.0, &["init", "-b", "main"])?;
+        fs::write(dir.0.join("a.txt"), "1\n")?;
+        run_git(&dir.0, &["add", "a.txt"])?;
+        run_git(&dir.0, &["commit", "-m", "base"])?;
+        let base = resolve(&dir.0, "main")?;
+
+        run_git(&dir.0, &["checkout", "-b", "task/REQ-1--1"])?;
+        fs::write(dir.0.join("b.txt"), "2\n")?;
+        run_git(&dir.0, &["add", "b.txt"])?;
+        run_git(&dir.0, &["commit", "-m", "feat"])?;
+
+        assert_eq!(rev_list_counts(&dir.0, "main")?, (1, 0));
+        assert_eq!(merge_base(&dir.0, "main", "HEAD")?, base);
+        assert!(rev_list_counts(&dir.0, "--help").is_err());
+        assert!(rev_list_counts(&dir.0, "").is_err());
+        assert!(merge_base(&dir.0, "--all", "HEAD").is_err());
+        assert!(rev_list_counts(&dir.0, "missing-ref").is_err());
+        Ok(())
+    }
+}

@@ -1,8 +1,10 @@
 //! 交付门禁、分轨验证与多目标核销。领域判定只依赖已经取得的事实。
+mod dod;
 use crate::{
     history::{Change, Oid},
     policy::Effective,
 };
+pub use dod::{DoDChecklist, DoDInput, DoDItem, GateStatus, SuggestedAction, evaluate_dod};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
