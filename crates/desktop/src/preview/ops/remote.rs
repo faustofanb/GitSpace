@@ -30,14 +30,26 @@ impl WorkspacePreview {
             "外部程序将查询远端状态。仅使用已信任且支持只读协议的适配器。"
         };
         let fields = vec![
-            ("需求与仓库", format!("{} · {}", row.page.document.key.id, row.repo)),
-            ("项目与流水线", format!("{} / {}", request.project, request.flow)),
+            (
+                "需求与仓库",
+                format!("{} · {}", row.page.document.key.id, row.repo),
+            ),
+            (
+                "项目与流水线",
+                format!("{} / {}", request.project, request.flow),
+            ),
             ("分支", request.branch.clone()),
             ("提交号", request.commit.as_str().to_owned()),
-            ("适配器命令", format!("{} --gitspace-json", call.program().display())),
+            (
+                "适配器命令",
+                format!("{} --gitspace-json", call.program().display()),
+            ),
             ("工作目录", row.cwd.display().to_string()),
             ("请求编号", request.request.to_string()),
-            ("运行编号", request.run.as_deref().unwrap_or("待提供方返回").to_owned()),
+            (
+                "运行编号",
+                request.run.as_deref().unwrap_or("待提供方返回").to_owned(),
+            ),
             ("配置来源", row.adapter.trace.join(" · ")),
         ];
         let owner = cx.weak_entity();
@@ -155,115 +167,120 @@ impl WorkspacePreview {
                         )
                     })
                     .unwrap_or_else(|| "尚未配置 SSH/SCP 服务器信息".to_owned());
-                srv_section = srv_section.child(
-                    h_flex()
-                        .id(("remote-cd-env-card", eidx))
-                        .w_full()
-                        .p_3()
-                        .gap_3()
-                        .items_center()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(if env.production {
-                            t.warning.opacity(0.4)
-                        } else {
-                            t.border
-                        })
-                        .bg(t.background)
-                        .shadow_xs()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(env.name.clone()),
-                                        )
-                                        .when(env.production, |r| {
-                                            r.child(shell::badge(
-                                                "正式环境",
-                                                shell::Tone::Warning,
-                                                cx,
-                                            ))
-                                        })
-                                        .when_some(pv, |r, p| {
-                                            r.child(shell::badge(
-                                                if p.from_conf_fallback {
-                                                    ".conf 识别"
-                                                } else {
-                                                    "原生 SSH/SCP"
-                                                },
-                                                if p.from_conf_fallback {
-                                                    shell::Tone::Warning
-                                                } else {
-                                                    shell::Tone::Primary
-                                                },
-                                                cx,
-                                            ))
-                                            .when(p.conf_exists, |r| {
+                srv_section =
+                    srv_section.child(
+                        h_flex()
+                            .id(("remote-cd-env-card", eidx))
+                            .w_full()
+                            .p_3()
+                            .gap_3()
+                            .items_center()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(if env.production {
+                                t.warning.opacity(0.4)
+                            } else {
+                                t.border
+                            })
+                            .bg(shell::elevated_bg(cx))
+                            .shadow_xs()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(env.name.clone()),
+                                            )
+                                            .when(env.production, |r| {
                                                 r.child(shell::badge(
-                                                    if p.conf_is_0600 { "0600" } else { "非 0600" },
-                                                    if p.conf_is_0600 {
-                                                        shell::Tone::Success
-                                                    } else {
-                                                        shell::Tone::Danger
-                                                    },
+                                                    "正式环境",
+                                                    shell::Tone::Warning,
                                                     cx,
                                                 ))
                                             })
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(t.mono_font_family.clone())
-                                        .text_color(t.muted_foreground)
-                                        .truncate()
-                                        .child(host_line),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .gap_1p5()
-                                .child(
-                                    Button::new(("rcd-ops", eidx))
-                                        .xsmall()
-                                        .outline()
-                                        .icon(shell::icon("globe").size(px(12.)))
-                                        .label("服务器运维台")
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            if let Some(o) = &mut v.ops {
-                                                o.cicd.active_env = eidx;
-                                            }
-                                            cx.emit(WorkspaceEvent::OpenRightDrawer(
-                                                crate::preview::spatial::DrawerKind::RemoteOps,
-                                            ));
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("rcd-local", eidx))
-                                        .xsmall()
-                                        .primary()
-                                        .icon(shell::icon("rocket").size(px(12.)))
-                                        .label("构建并发布")
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            if let Some(o) = &mut v.ops {
-                                                o.cicd.active_env = eidx;
-                                                o.cicd.tab = super::cicd::CicdTab::Local;
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                        ),
-                );
+                                            .when_some(pv, |r, p| {
+                                                r.child(shell::badge(
+                                                    if p.from_conf_fallback {
+                                                        ".conf 识别"
+                                                    } else {
+                                                        "原生 SSH/SCP"
+                                                    },
+                                                    if p.from_conf_fallback {
+                                                        shell::Tone::Warning
+                                                    } else {
+                                                        shell::Tone::Primary
+                                                    },
+                                                    cx,
+                                                ))
+                                                .when(p.conf_exists, |r| {
+                                                    r.child(shell::badge(
+                                                        if p.conf_is_0600 {
+                                                            "0600"
+                                                        } else {
+                                                            "非 0600"
+                                                        },
+                                                        if p.conf_is_0600 {
+                                                            shell::Tone::Success
+                                                        } else {
+                                                            shell::Tone::Danger
+                                                        },
+                                                        cx,
+                                                    ))
+                                                })
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(t.mono_font_family.clone())
+                                            .text_color(t.muted_foreground)
+                                            .truncate()
+                                            .child(host_line),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new(("rcd-ops", eidx))
+                                            .xsmall()
+                                            .outline()
+                                            .icon(shell::icon("globe").size(px(12.)))
+                                            .label("服务器运维台")
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                if let Some(o) = &mut v.ops {
+                                                    o.cicd.active_env = eidx;
+                                                }
+                                                cx.emit(WorkspaceEvent::OpenRightDrawer(
+                                                    crate::preview::spatial::DrawerKind::RemoteOps,
+                                                ));
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("rcd-local", eidx))
+                                            .xsmall()
+                                            .primary()
+                                            .icon(shell::icon("rocket").size(px(12.)))
+                                            .label("构建并发布")
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                if let Some(o) = &mut v.ops {
+                                                    o.cicd.active_env = eidx;
+                                                    o.cicd.tab = super::cicd::CicdTab::Local;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    );
             }
             list = list.child(srv_section);
         }
@@ -401,6 +418,10 @@ impl WorkspacePreview {
                     ),
             );
         }
-        shell::panel(cx).flex_1().w_full().child(main.child(list)).into_any_element()
+        shell::panel(cx)
+            .flex_1()
+            .w_full()
+            .child(main.child(list))
+            .into_any_element()
     }
 }

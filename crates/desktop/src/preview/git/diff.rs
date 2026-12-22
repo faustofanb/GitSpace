@@ -72,7 +72,9 @@ pub(super) fn blame_gutter_cell(
 ) -> Stateful<Div> {
     let theme = cx.theme();
     let uncommitted = origin.is_some_and(LineOrigin::is_uncommitted);
-    let target_oid = origin.filter(|o| !o.is_uncommitted()).map(|o| o.oid.clone());
+    let target_oid = origin
+        .filter(|o| !o.is_uncommitted())
+        .map(|o| o.oid.clone());
     let strip_color = match origin {
         None => None,
         Some(o) if o.is_uncommitted() => Some(theme.warning.opacity(0.78)),
@@ -168,7 +170,9 @@ pub(super) fn blame_gutter_cell(
         .flex_shrink_0()
         .items_center()
         .overflow_hidden()
-        .bg(theme.muted.opacity(if theme.is_dark() { 0.34 } else { 0.42 }))
+        .bg(theme
+            .muted
+            .opacity(if theme.is_dark() { 0.34 } else { 0.42 }))
         .border_x_1()
         .border_color(theme.border.opacity(0.55))
         .when(origin.is_some() && show_meta && has_prev_visible, |e| {
@@ -183,7 +187,9 @@ pub(super) fn blame_gutter_cell(
                 })
         })
         .when(uncommitted, |e| {
-            e.bg(theme.warning.opacity(if theme.is_dark() { 0.08 } else { 0.06 }))
+            e.bg(theme
+                .warning
+                .opacity(if theme.is_dark() { 0.08 } else { 0.06 }))
         })
         .child(
             div()
@@ -615,7 +621,11 @@ impl Patch {
         if !self.note.is_empty() {
             out.extend(self.note.lines().map(str::to_owned));
         }
-        if let Some(raw) = self.raw.as_ref().filter(|s| s.as_ref() != self.note.as_str()) {
+        if let Some(raw) = self
+            .raw
+            .as_ref()
+            .filter(|s| s.as_ref() != self.note.as_str())
+        {
             out.extend(raw.lines().map(str::to_owned));
         }
         out
@@ -686,7 +696,11 @@ impl Patch {
                     .iter()
                     .enumerate()
                     .filter(|(_, l)| l.new.is_some())
-                    .map(|(idx, l)| self.tab_lines.get(&idx).map_or(l.text.as_str(), String::as_str))
+                    .map(|(idx, l)| {
+                        self.tab_lines
+                            .get(&idx)
+                            .map_or(l.text.as_str(), String::as_str)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 return Some((text, "新版本全文"));
@@ -698,7 +712,11 @@ impl Patch {
                     .iter()
                     .enumerate()
                     .filter(|(_, l)| l.old.is_some())
-                    .map(|(idx, l)| self.tab_lines.get(&idx).map_or(l.text.as_str(), String::as_str))
+                    .map(|(idx, l)| {
+                        self.tab_lines
+                            .get(&idx)
+                            .map_or(l.text.as_str(), String::as_str)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
                 return Some((text, "旧版本全文"));
@@ -724,7 +742,10 @@ impl Patch {
                 .iter()
                 .enumerate()
                 .map(|(idx, l)| {
-                    let body = self.tab_lines.get(&idx).map_or(l.text.as_str(), String::as_str);
+                    let body = self
+                        .tab_lines
+                        .get(&idx)
+                        .map_or(l.text.as_str(), String::as_str);
                     format!("{}{body}", l.sign())
                 })
                 .collect::<Vec<_>>()
@@ -746,7 +767,10 @@ impl Patch {
             .enumerate()
             .filter(|(_, l)| l.hunk == Some(hunk_id))
             .map(|(idx, l)| {
-                let body = self.tab_lines.get(&idx).map_or(l.text.as_str(), String::as_str);
+                let body = self
+                    .tab_lines
+                    .get(&idx)
+                    .map_or(l.text.as_str(), String::as_str);
                 if with_signs {
                     format!("{}{body}", l.sign())
                 } else {
@@ -920,11 +944,7 @@ impl Patch {
             return Some(sel.clone());
         }
         let diff = self.diff.as_ref()?;
-        let row_idx = self
-            .hunks
-            .get(self.cursor)
-            .map(|(_, r)| *r)
-            .unwrap_or(0);
+        let row_idx = self.hunks.get(self.cursor).map(|(_, r)| *r).unwrap_or(0);
         let candidate_cell = self.rows.get(row_idx).and_then(|r| match r {
             Row::Code(l, r) => r.as_ref().or(l.as_ref()),
             Row::Fold(..) => None,
@@ -1064,7 +1084,8 @@ impl Patch {
                             if let Some(p) = &mut v.git {
                                 let patch = &mut p.detail.patch;
                                 if let Some(h) = line_hunk
-                                    && let Some(pos) = patch.hunks.iter().position(|(id, _)| *id == h)
+                                    && let Some(pos) =
+                                        patch.hunks.iter().position(|(id, _)| *id == h)
                                 {
                                     patch.cursor = pos;
                                 }
@@ -1187,7 +1208,10 @@ impl Patch {
                                 } else {
                                     theme.success
                                 })
-                                .id(("anno-dot", row_idx.saturating_mul(2) + usize::from(!is_left_col)))
+                                .id((
+                                    "anno-dot",
+                                    row_idx.saturating_mul(2) + usize::from(!is_left_col),
+                                ))
                                 .tooltip(move |w, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new(format!(
                                         "此行有 {count} 条代码批注"
@@ -1226,8 +1250,10 @@ impl Patch {
         let mark = if marker.show_row_bg() {
             c.mark.as_ref().and_then(|r| {
                 let (start, end) = (r.start.max(c.text.start), r.end.min(c.text.end));
-                (start < end)
-                    .then_some((start - c.text.start..end - c.text.start, color.opacity(0.24)))
+                (start < end).then_some((
+                    start - c.text.start..end - c.text.start,
+                    color.opacity(0.24),
+                ))
             })
         } else {
             None
@@ -1742,8 +1768,8 @@ impl WorkspacePreview {
             w,
             cx,
             move |db, cancel| {
-                let items = LocalWorkspace::with_cancel(db, catalog, cancel)
-                    .line_origins(&h, &file)?;
+                let items =
+                    LocalWorkspace::with_cancel(db, catalog, cancel).line_origins(&h, &file)?;
                 if count > 0 && items.is_empty() {
                     return Err(io::Error::other("未获取到该文件的逐行来源信息"));
                 }
@@ -1811,11 +1837,7 @@ impl WorkspacePreview {
     }
 
     /// 复制差异视图中当前选中的文本（或指定模式携带 `+/-` 前缀）。
-    pub(super) fn copy_diff_selection(
-        &mut self,
-        with_signs: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn copy_diff_selection(&mut self, with_signs: bool, cx: &mut Context<Self>) -> bool {
         let extracted = self.git.as_ref().and_then(|p| {
             let patch = &p.detail.patch;
             if patch.has_selection() {
@@ -1885,8 +1907,14 @@ impl WorkspacePreview {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| v.end_diff_drag(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, cx| v.end_diff_drag(cx)));
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| v.end_diff_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| v.end_diff_drag(cx)),
+            );
         let Some(file) = p.detail.row.and_then(|i| p.detail.files.get(i)) else {
             return panel.child(shell::empty(
                 "file-diff",
@@ -1974,17 +2002,20 @@ impl WorkspacePreview {
                         }
                     })),
             )
-            .when(patch.diff.is_none() && patch.full_copy_text().is_some(), |bar| {
-                bar.child(
-                    Button::new("diff-fallback-copy-all")
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("clipboard-copy"))
-                        .label("全部复制")
-                        .tooltip("复制当前全部文本内容")
-                        .on_click(cx.listener(|v, _, _, cx| v.copy_diff_all(cx))),
-                )
-            })
+            .when(
+                patch.diff.is_none() && patch.full_copy_text().is_some(),
+                |bar| {
+                    bar.child(
+                        Button::new("diff-fallback-copy-all")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("clipboard-copy"))
+                            .label("全部复制")
+                            .tooltip("复制当前全部文本内容")
+                            .on_click(cx.listener(|v, _, _, cx| v.copy_diff_all(cx))),
+                    )
+                },
+            )
             .when(patch.diff.is_some(), |bar| {
                 bar.child(
                     div()
@@ -2167,8 +2198,7 @@ impl WorkspacePreview {
                                             )]
                                         })
                                         .unwrap_or_default();
-                                    let styled =
-                                        StyledText::new(disp.clone()).with_highlights(hl);
+                                    let styled = StyledText::new(disp.clone()).with_highlights(hl);
                                     let layout_down = styled.layout().clone();
                                     let layout_move = styled.layout().clone();
                                     let disp_len = disp.len();
@@ -2185,9 +2215,7 @@ impl WorkspacePreview {
                                             .font_family(theme.mono_font_family.clone())
                                             .text_size(code_size)
                                             .line_height(row_h)
-                                            .when(empty_bg, |e| {
-                                                e.bg(theme.selection.opacity(0.65))
-                                            })
+                                            .when(empty_bg, |e| e.bg(theme.selection.opacity(0.65)))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 move |ev: &MouseDownEvent, w, cx| {
@@ -2195,12 +2223,11 @@ impl WorkspacePreview {
                                                     let rel = if disp_len == 0 {
                                                         0
                                                     } else {
-                                                        let raw_ix =
-                                                            match layout_down
-                                                                .index_for_position(ev.position)
-                                                            {
-                                                                Ok(k) | Err(k) => k,
-                                                            };
+                                                        let raw_ix = match layout_down
+                                                            .index_for_position(ev.position)
+                                                        {
+                                                            Ok(k) | Err(k) => k,
+                                                        };
                                                         clamp_char_boundary(&disp_owned, raw_ix)
                                                     };
                                                     let pt = DiffPoint {
@@ -2210,7 +2237,8 @@ impl WorkspacePreview {
                                                     let _ = o_d.update(cx, |v, cx| {
                                                         w.focus(&v.focus, cx);
                                                         if let Some(p) = &mut v.git {
-                                                            let fs = &mut p.detail.patch.fallback_sel;
+                                                            let fs =
+                                                                &mut p.detail.patch.fallback_sel;
                                                             fs.selected_line = Some(i);
                                                             if ev.click_count >= 3 {
                                                                 fs.selection = Some((
@@ -2225,10 +2253,8 @@ impl WorkspacePreview {
                                                                 ));
                                                                 fs.dragging = false;
                                                             } else if ev.click_count == 2 {
-                                                                let wr = word_range_at(
-                                                                    &disp_owned,
-                                                                    rel,
-                                                                );
+                                                                let wr =
+                                                                    word_range_at(&disp_owned, rel);
                                                                 fs.selection = Some((
                                                                     DiffPoint {
                                                                         line_idx: i,
@@ -2266,9 +2292,8 @@ impl WorkspacePreview {
                                                     return;
                                                 }
                                                 if ev.pressed_button != Some(MouseButton::Left) {
-                                                    let _ = o_m.update(cx, |v, cx| {
-                                                        v.end_diff_drag(cx)
-                                                    });
+                                                    let _ =
+                                                        o_m.update(cx, |v, cx| v.end_diff_drag(cx));
                                                     return;
                                                 }
                                                 let rel = if disp_len == 0 {
@@ -2332,7 +2357,9 @@ impl WorkspacePreview {
         let open_note_count = file_notes.iter().filter(|n| !n.resolved).count();
         let mut anno_map_raw: BTreeMap<(bool, usize), (bool, usize)> = BTreeMap::new();
         for n in &file_notes {
-            let entry = anno_map_raw.entry((n.left, n.line_no)).or_insert((false, 0));
+            let entry = anno_map_raw
+                .entry((n.left, n.line_no))
+                .or_insert((false, 0));
             entry.0 |= !n.resolved;
             entry.1 += 1;
         }
@@ -2636,7 +2663,7 @@ impl WorkspacePreview {
                     .gap_1p5()
                     .flex_shrink_0()
                     .items_center()
-                    .bg(cx.theme().background)
+                    .bg(shell::pane_bg(cx))
                     .border_b_1()
                     .border_color(cx.theme().border.opacity(0.6))
                     .child(
@@ -2644,7 +2671,11 @@ impl WorkspacePreview {
                             .size(px(13.))
                             .text_color(cx.theme().muted_foreground),
                     )
-                    .child(div().w(px(220.)).child(Input::new(&p.diff_find_input).xsmall()))
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .child(Input::new(&p.diff_find_input).xsmall()),
+                    )
                     .child(
                         div()
                             .min_w(px(46.))
@@ -2858,16 +2889,15 @@ impl WorkspacePreview {
                             Row::Fold(..) => None,
                         };
                         let is_selected_line = line_target.as_ref().is_some_and(|t| {
-                            patch.selected_line.as_ref().is_some_and(|sel| {
-                                sel.index == t.index && sel.left == t.left
-                            })
+                            patch
+                                .selected_line
+                                .as_ref()
+                                .is_some_and(|sel| sel.index == t.index && sel.left == t.left)
                         });
                         let lt_click = line_target.clone();
                         let row = row
                             .id(("diff-row", i))
-                            .when(is_selected_line, |r| {
-                                r.bg(cx.theme().primary.opacity(0.08))
-                            })
+                            .when(is_selected_line, |r| r.bg(cx.theme().primary.opacity(0.08)))
                             .when_some(selected, |row, h| {
                                 let active = patch
                                     .hunks
@@ -2880,8 +2910,8 @@ impl WorkspacePreview {
                                 })
                             })
                             .when(line_target.is_some(), |row| {
-                                row.cursor_pointer().on_click(cx.listener(
-                                    move |v, _, _, cx| {
+                                row.cursor_pointer()
+                                    .on_click(cx.listener(move |v, _, _, cx| {
                                         if let Some(p) = &mut v.git {
                                             if let Some(h) = selected
                                                 && let Some(pos) = p
@@ -2896,8 +2926,7 @@ impl WorkspacePreview {
                                             p.detail.patch.selected_line = lt_click.clone();
                                             cx.notify();
                                         }
-                                    },
-                                ))
+                                    }))
                             });
                         Some(row.into_any_element())
                     })
@@ -2957,7 +2986,7 @@ impl WorkspacePreview {
                         } else {
                             cx.theme().warning.opacity(0.45)
                         })
-                        .bg(cx.theme().background)
+                        .bg(shell::pane_bg(cx))
                         .child(
                             h_flex()
                                 .gap_1()
@@ -2972,7 +3001,10 @@ impl WorkspacePreview {
                                         .font_family(cx.theme().mono_font_family.clone())
                                         .text_size(px(11.))
                                         .text_color(cx.theme().primary)
-                                        .child(format!("{file_short}:L{} ({side_lbl})", note.line_no))
+                                        .child(format!(
+                                            "{file_short}:L{} ({side_lbl})",
+                                            note.line_no
+                                        ))
                                         .on_click(cx.listener(move |v, _, w, cx| {
                                             v.jump_to_annotation(n_jump.clone(), w, cx);
                                         })),
@@ -3133,7 +3165,14 @@ impl WorkspacePreview {
                     ),
             )
             .child(notes_list);
-        panel.child(h_flex().flex_1().min_h_0().w_full().child(list).child(sidebar))
+        panel.child(
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(list)
+                .child(sidebar),
+        )
     }
 }
 
@@ -3285,7 +3324,10 @@ mod tests {
         }
         assert!(patch.select_all(true));
         // select_all 双栏默认选右栏（新版本）
-        assert_eq!(patch.selected_text(false).as_deref(), Some("new1\nkeep\nnew2"));
+        assert_eq!(
+            patch.selected_text(false).as_deref(),
+            Some("new1\nkeep\nnew2")
+        );
         // 显式切到左栏全选（旧版本）
         patch.selection = Some(DiffSelection {
             side: DiffSelSide::SplitLeft,
@@ -3299,7 +3341,10 @@ mod tests {
             },
         });
         assert!(patch.select_all(true));
-        assert_eq!(patch.selected_text(false).as_deref(), Some("old1\nkeep\nold2"));
+        assert_eq!(
+            patch.selected_text(false).as_deref(),
+            Some("old1\nkeep\nold2")
+        );
     }
 
     /// 全部复制优先新版本纯净代码（不含 `+` 与无换行提示）；全删文件回退旧版本；diff 文本保留 `+/-`。
@@ -3321,7 +3366,10 @@ mod tests {
         }
         patch.no_eof_newline = Arc::new(no_eof);
         let full = patch.full_copy_text();
-        assert_eq!(full.as_ref().map(|(s, l)| (s.as_str(), *l)), Some(("a\nc", "新版本全文")));
+        assert_eq!(
+            full.as_ref().map(|(s, l)| (s.as_str(), *l)),
+            Some(("a\nc", "新版本全文"))
+        );
         assert!(
             full.as_ref()
                 .is_some_and(|(s, _)| !s.contains("行尾无换行"))
@@ -3340,7 +3388,10 @@ mod tests {
             }
         }
         assert_eq!(
-            deleted.full_copy_text().as_ref().map(|(s, l)| (s.as_str(), *l)),
+            deleted
+                .full_copy_text()
+                .as_ref()
+                .map(|(s, l)| (s.as_str(), *l)),
             Some(("gone1\ngone2", "旧版本全文"))
         );
     }

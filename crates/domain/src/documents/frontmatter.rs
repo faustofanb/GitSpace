@@ -331,6 +331,138 @@ pub(super) fn normalize_internal_href(from_path: &Path, raw_url: &str) -> Option
     Some(combined.strip_suffix(".md").unwrap_or(&combined).to_owned())
 }
 
+/// 从 YAML Frontmatter 读取业务标签字段（优先使用 `layout.field("tags")`，默认字段名时兼容单数 `tag:`）。
+fn parse_tags(props: &Map<String, Value>, layout: &Layout) -> Vec<String> {
+    let key = layout.field("tags");
+    let val = props
+        .get(key)
+        .or_else(|| (key == "tags").then(|| props.get("tag")).flatten());
+    let Some(val) = val else {
+        return Vec::new();
+    };
+    let mut raw = Vec::new();
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    raw.push(s.to_owned());
+                }
+            }
+        }
+        Value::String(s) => raw.push(s.clone()),
+        _ => {}
+    }
+    super::normalize_tags(raw)
+}
+
+/// 在 YAML Frontmatter 中写入、替换或移除字符串数组属性（兼容行内 `[]` 与多行 `- item` 格式）。
+pub(super) fn upsert_string_list(
+    source: &str,
+    key: &str,
+    values: &[String],
+) -> Result<String, String> {
+    let rendered = if values.is_empty() {
+        None
+    } else {
+        let items = values
+            .iter()
+            .map(|v| quoted(v))
+            .collect::<Result<Vec<_>, _>>()?;
+        Some(format!("[{}]", items.join(", ")))
+    };
+    let Ok((yaml, body_start)) = split(source) else {
+        let stripped = source.trim_start_matches('\u{feff}');
+        if stripped.starts_with("---\n") || stripped.starts_with("---\r\n") {
+            return Err("文档 Frontmatter 未正确闭合，拒绝写入标签".into());
+        }
+        let Some(arr) = rendered else {
+            return Ok(source.to_owned());
+        };
+        let eol = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let bom_len = source.len() - stripped.len();
+        let (bom, rest) = source.split_at(bom_len);
+        return Ok(format!("{bom}---{eol}{key}: {arr}{eol}---{eol}{rest}"));
+    };
+    let mut expected = properties(yaml)?;
+    if values.is_empty() {
+        expected.remove(key);
+    } else {
+        expected.insert(
+            key.to_owned(),
+            Value::Array(values.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    let eol = if yaml.contains("\r\n") || (yaml.is_empty() && source.contains("\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut base_off = source.len() - source.trim_start_matches('\u{feff}').len();
+    base_off += source[base_off..].find('\n').ok_or("无起始行")? + 1;
+    let lines: Vec<&str> = yaml.split_inclusive('\n').collect();
+    let mut match_span: Option<(usize, usize)> = None;
+    let mut off = base_off;
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed_start = line.trim_start_matches([' ', '\t']);
+        let is_top_level = trimmed_start.len() == line.len();
+        if is_top_level
+            && let Some((name, _)) = line.split_once(':')
+            && name.trim_end() == key
+        {
+            let start = off;
+            let mut end = off + line.len();
+            let mut j = idx + 1;
+            while j < lines.len() {
+                let next = lines[j];
+                let only_ws = next.trim().is_empty();
+                let indented = next.starts_with(' ') || next.starts_with('\t');
+                let dash_item = next.trim_start().starts_with("- ");
+                if only_ws || indented || dash_item {
+                    end += next.len();
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            match_span = Some((start, end));
+            break;
+        }
+        off += line.len();
+        idx += 1;
+    }
+    let next = match (match_span, rendered) {
+        (Some((start, end)), Some(arr)) => {
+            format!("{}{key}: {arr}{eol}{}", &source[..start], &source[end..])
+        }
+        (Some((start, end)), None) => {
+            format!("{}{}", &source[..start], &source[end..])
+        }
+        (None, Some(arr)) => {
+            let insert_at = base_off + yaml.len();
+            format!(
+                "{}{key}: {arr}{eol}{}",
+                &source[..insert_at],
+                &source[insert_at..]
+            )
+        }
+        (None, None) => return Ok(source.to_owned()),
+    };
+    let (new_yaml, new_body_start) = split(&next)?;
+    if properties(new_yaml)? != expected {
+        return Err("更新标签不得改变其他属性".into());
+    }
+    if next[new_body_start..] != source[body_start..] {
+        return Err("更新标签不得改变正文内容".into());
+    }
+    Ok(next)
+}
+
 /// 从 YAML Frontmatter 读取 `aliases` 字段（支持数组或逗号分隔字符串）。
 fn parse_aliases(props: &Map<String, Value>) -> Vec<String> {
     let Some(val) = props.get("aliases").or_else(|| props.get("alias")) else {
@@ -726,6 +858,7 @@ impl Document {
                 format,
                 owner_requirement,
                 aliases: Vec::new(),
+                tags: Vec::new(),
             });
         }
         let is_extra = super::is_extra_path(path);
@@ -820,6 +953,7 @@ impl Document {
                     format,
                     owner_requirement,
                     aliases: parse_aliases(props),
+                    tags: parse_tags(props, layout),
                 });
             }
         }
@@ -944,6 +1078,10 @@ impl Document {
             format,
             owner_requirement,
             aliases: props.as_ref().map(parse_aliases).unwrap_or_default(),
+            tags: props
+                .as_ref()
+                .map(|p| parse_tags(p, layout))
+                .unwrap_or_default(),
         })
     }
 }

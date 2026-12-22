@@ -8,9 +8,11 @@ use crate::output_line;
 use gitspace_domain::policy::branch_name;
 use std::{
     collections::BTreeSet,
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 /// 单笔提交的精简元数据，供发布前挑选提交与线上版本对比使用。
@@ -260,6 +262,108 @@ pub struct PrimaryPullResult {
     pub updated: bool,
     /// 未更新时本地相对远端领先的提交数（仅领先且未分叉时大于 0）。
     pub ahead_count: usize,
+    /// 拉取前是否按策略自动丢弃了工作区未提交变更。
+    pub discarded_dirty: bool,
+}
+
+/// 丢弃目标工作树的已跟踪修改与未跟踪普通文件（保留 `.gitignore` 忽略的依赖、缓存与本地配置）。
+pub fn discard_worktree_changes(dir: &Path) -> io::Result<()> {
+    if !dir.join(".git").exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("目录不是有效 Git 工作树 · {}", dir.display()),
+        ));
+    }
+    let reset = cicd_git(dir, &["reset", "--hard", "HEAD"]).output()?;
+    if !reset.status.success() {
+        return Err(git_err("丢弃已跟踪变更失败", &reset));
+    }
+    // 严格禁止 `-x`，防止误删 `.gitignore` 中的 node_modules、target、.turbo 或本地 .env。
+    let clean = cicd_git(dir, &["clean", "-fd"]).output()?;
+    if !clean.status.success() {
+        return Err(git_err("清理未跟踪文件失败", &clean));
+    }
+    Ok(())
+}
+
+/// 在 Unix 上为子进程创建独立进程组，便于中止时一次性回收整个子进程树。
+fn configure_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// 终止子进程及其整个进程组，防止孙进程持续占用管道造成等待卡顿。
+fn kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 1 {
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 执行可响应取消标志的外部命令（无取消标志时直接 `output()`）。
+fn run_cmd_with_cancel(cmd: &mut Command, cancel: Option<&AtomicBool>) -> io::Result<Output> {
+    let Some(flag) = cancel else {
+        return cmd.output();
+    };
+    if flag.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+    }
+    configure_process_group(cmd);
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = stdout.map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_handle = stderr.map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let status = loop {
+        if flag.load(Ordering::Acquire) {
+            kill_process_group(&mut child);
+            if let Some(h) = out_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = err_handle {
+                let _ = h.join();
+            }
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+        }
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout_bytes = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr_bytes = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
 }
 
 /// 只读探测主检出构建前拉取将使用的目标分支、远端与脏状态，绝不触网或改写磁盘。
@@ -319,20 +423,39 @@ pub fn pull_primary_checkout(
     repo_dir: &Path,
     fallback_remote: &str,
 ) -> io::Result<PrimaryPullResult> {
+    pull_primary_checkout_with_options(repo_dir, fallback_remote, false, None)
+}
+
+/// 在主检出分支上执行快进拉取远程最新代码，支持按策略先丢弃未提交变更与响应协作取消。
+pub fn pull_primary_checkout_with_options(
+    repo_dir: &Path,
+    fallback_remote: &str,
+    discard_dirty: bool,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<PrimaryPullResult> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+    }
     let branch = current_branch_short(repo_dir).ok_or_else(|| {
         io::Error::other(
             "主检出当前处于游离 HEAD 状态，无法自动拉取远程代码；请先切换至本地分支或关闭「主检出构建前拉取」",
         )
     })?;
+    let mut discarded_dirty = false;
     if !is_worktree_clean(repo_dir)? {
-        return Err(io::Error::other(
-            "主检出存在未提交变更，为保护本地代码已阻止自动拉取；请先提交、储藏或丢弃变更，或关闭「主检出构建前拉取」",
-        ));
+        if discard_dirty {
+            discard_worktree_changes(repo_dir)?;
+            discarded_dirty = true;
+        } else {
+            return Err(io::Error::other(
+                "主检出存在未提交变更，为保护本地代码已阻止自动拉取；请先提交、储藏或丢弃变更，或调整未提交变更策略",
+            ));
+        }
     }
     let (remote, remote_branch) = resolve_pull_remote_target(repo_dir, &branch, fallback_remote)?;
     let before_oid = resolve_commit_oid(repo_dir, "HEAD")?;
     let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
-    let fetch_out = cicd_net_git(
+    let mut fetch_cmd = cicd_net_git(
         repo_dir,
         &[
             "fetch",
@@ -342,8 +465,8 @@ pub fn pull_primary_checkout(
             &remote,
             &refspec,
         ],
-    )
-    .output()?;
+    );
+    let fetch_out = run_cmd_with_cancel(&mut fetch_cmd, cancel)?;
     if !fetch_out.status.success() {
         return Err(git_err(
             &format!("拉取远端分支 {remote}/{remote_branch}"),
@@ -361,6 +484,7 @@ pub fn pull_primary_checkout(
             after_oid: before_oid,
             updated: false,
             ahead_count: 0,
+            discarded_dirty,
         });
     }
     let merge_out = cicd_git(
@@ -396,7 +520,12 @@ pub fn pull_primary_checkout(
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
             .unwrap_or(0)
     } else {
         0
@@ -409,11 +538,25 @@ pub fn pull_primary_checkout(
         after_oid,
         updated,
         ahead_count,
+        discarded_dirty,
     })
 }
 
 /// 从远端抓取指定分支到本地跟踪引用，并返回远端最新完整提交 OID。
 pub fn fetch_remote_branch(repo_dir: &Path, remote: &str, branch: &str) -> io::Result<String> {
+    fetch_remote_branch_with_cancel(repo_dir, remote, branch, None)
+}
+
+/// 从远端抓取指定分支到本地跟踪引用（支持协作式取消），并返回远端最新完整提交 OID。
+pub fn fetch_remote_branch_with_cancel(
+    repo_dir: &Path,
+    remote: &str,
+    branch: &str,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+    }
     if !is_valid_remote_name(remote) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -434,11 +577,11 @@ pub fn fetch_remote_branch(repo_dir: &Path, remote: &str, branch: &str) -> io::R
         ));
     }
     let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    let out = cicd_net_git(
+    let mut fetch_cmd = cicd_net_git(
         repo_dir,
         &["fetch", "--no-tags", "--prune", "--", remote, &refspec],
-    )
-    .output()?;
+    );
+    let out = run_cmd_with_cancel(&mut fetch_cmd, cancel)?;
     if !out.status.success() {
         return Err(git_err(
             &format!("拉取远端分支 {remote}/{branch} 失败"),
@@ -1211,14 +1354,43 @@ mod tests {
             assert!(ff.updated);
             assert_eq!(std::fs::read_to_string(dev.join("f.txt"))?, "v2\n");
 
-            // 3. 脏工作区拒绝拉取
+            // 3. 脏工作区默认拒绝拉取；允许丢弃时自动重置跟踪变更、保留忽略文件并快进拉取
+            std::fs::write(dev.join(".gitignore"), "ignored.log\n")?;
+            run_git(&dev, &["add", ".gitignore"])?;
+            run_git(&dev, &["commit", "-m", "gitignore"])?;
+            run_git(&dev, &["push", "origin", "main"])?;
+            run_git(&other, &["pull", "origin", "main"])?;
+            std::fs::write(other.join("f.txt"), "v3\n")?;
+            run_git(&other, &["add", "f.txt"])?;
+            run_git(&other, &["commit", "-m", "v3"])?;
+            run_git(&other, &["push", "origin", "main"])?;
+
             std::fs::write(dev.join("f.txt"), "dirty\n")?;
+            std::fs::write(dev.join("untracked.tmp"), "tmp\n")?;
+            std::fs::write(dev.join("ignored.log"), "keep\n")?;
             let dirty_err = pull_primary_checkout(&dev, "origin")
                 .err()
                 .map(|e| e.to_string())
                 .unwrap_or_default();
             assert!(dirty_err.contains("未提交变更"));
-            run_git(&dev, &["checkout", "--", "f.txt"])?;
+            assert!(dev.join("untracked.tmp").exists());
+            assert!(dev.join("ignored.log").exists());
+
+            let discarded_ff = pull_primary_checkout_with_options(&dev, "origin", true, None)?;
+            assert!(discarded_ff.discarded_dirty);
+            assert!(discarded_ff.updated);
+            assert_eq!(std::fs::read_to_string(dev.join("f.txt"))?, "v3\n");
+            assert!(!dev.join("untracked.tmp").exists());
+            assert!(dev.join("ignored.log").exists());
+
+            // 预取消标志应立即返回 Interrupted
+            let cancel_flag = AtomicBool::new(true);
+            let cancelled =
+                pull_primary_checkout_with_options(&dev, "origin", false, Some(&cancel_flag));
+            assert_eq!(
+                cancelled.err().map(|e| e.kind()),
+                Some(io::ErrorKind::Interrupted)
+            );
 
             // 4. 仅本地领先（未分叉）应报告 ahead_count 且不改写提交
             std::fs::write(dev.join("local.txt"), "local\n")?;

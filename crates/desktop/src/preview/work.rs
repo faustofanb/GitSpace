@@ -101,8 +101,18 @@ pub(super) fn scan_worktree_reqs(
     catalog: &gitspace_application::Catalog,
     profile: &gitspace_application::Registration,
 ) -> BTreeMap<String, DiscoveredReq> {
+    scan_worktree_reqs_and_templates(db, catalog, profile).0
+}
+
+/// 单次遍历同时聚合需求关联工作树与本地模板开发环境工作树（`.templates`）。
+pub(super) fn scan_worktree_reqs_and_templates(
+    db: &LocalRegistry,
+    catalog: &gitspace_application::Catalog,
+    profile: &gitspace_application::Registration,
+) -> (BTreeMap<String, DiscoveredReq>, Vec<WorktreeLink>) {
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
     let mut map: BTreeMap<String, DiscoveredReq> = BTreeMap::new();
+    let mut templates: Vec<WorktreeLink> = Vec::new();
     for primary in &profile.repositories {
         let repo_rel = primary.relative_path.display().to_string();
         let Ok(options) = port.repo_checkout_options(primary) else {
@@ -110,6 +120,19 @@ pub(super) fn scan_worktree_reqs(
         };
         for opt in options {
             if opt.is_primary {
+                continue;
+            }
+            if crate::preview::git::commands::is_template_worktree_path(&opt.path) {
+                if !templates.iter().any(|w| w.path == opt.path)
+                    && let Ok(checkout) = port.resolve_worktree(primary, &opt.path)
+                {
+                    templates.push(WorktreeLink {
+                        repo: repo_rel.clone(),
+                        branch: opt.branch,
+                        path: opt.path,
+                        checkout,
+                    });
+                }
                 continue;
             }
             let Some((id, title)) = extract_req_from_worktree(&opt.branch, &opt.path) else {
@@ -133,7 +156,8 @@ pub(super) fn scan_worktree_reqs(
             }
         }
     }
-    map
+    templates.sort_by(|a, b| a.repo.cmp(&b.repo).then_with(|| a.path.cmp(&b.path)));
+    (map, templates)
 }
 
 /// 后台快照，不含其他区的任务、搜索词或凭据。
@@ -143,6 +167,8 @@ pub(super) struct Snapshot {
     approved: BTreeSet<String>,
     book: Notebook,
     worktree_reqs: BTreeMap<String, DiscoveredReq>,
+    template_worktrees: Vec<WorktreeLink>,
+    worktrees_scanned: bool,
 }
 
 /// 首页只读取已绑定的主记录。通过独立凭据核实已声明状态，无需访问 Git。
@@ -150,7 +176,7 @@ pub(super) fn load(vault: LocalVault, new: bool) -> io::Result<Outcome> {
     Ok(Response::Loaded(snapshot(vault)?, new).outcome())
 }
 
-/// 读取需求主记录并同步聚合各仓库活跃关联工作树，打通需求 ↔ 工作树 ↔ 运维。
+/// 读取需求主记录并同步聚合各仓库活跃关联工作树与本地模板环境。
 fn load_with_worktrees(
     vault: LocalVault,
     new: bool,
@@ -159,7 +185,10 @@ fn load_with_worktrees(
     profile: &gitspace_application::Registration,
 ) -> io::Result<Outcome> {
     let mut data = snapshot(vault)?;
-    data.worktree_reqs = scan_worktree_reqs(db, catalog, profile);
+    let (reqs, templates) = scan_worktree_reqs_and_templates(db, catalog, profile);
+    data.worktree_reqs = reqs;
+    data.template_worktrees = templates;
+    data.worktrees_scanned = true;
     Ok(Response::Loaded(data, new).outcome())
 }
 
@@ -179,6 +208,8 @@ fn snapshot(vault: LocalVault) -> io::Result<Snapshot> {
         approved,
         book,
         worktree_reqs: BTreeMap::new(),
+        template_worktrees: Vec::new(),
+        worktrees_scanned: false,
     })
 }
 
@@ -229,6 +260,7 @@ struct Form {
     id: Entity<InputState>,
     title: Entity<InputState>,
     slug: Entity<InputState>,
+    tags: Entity<InputState>,
     body: Entity<TextareaState>,
     evidence: Entity<InputState>,
     remaining: Entity<InputState>,
@@ -264,6 +296,8 @@ impl Form {
             &draft.slug,
             "可选简短概述（如：工作树中文简述；留空按标题推导）",
         );
+        let tags_joined = draft.tags.join(", ");
+        let tags = input(&tags_joined, "业务标签（逗号分隔，如：报工, 质检, PDA）");
         let evidence = input(&draft.evidence, "材料、文件位置或复现依据");
         let remaining = input(&draft.remaining, "明确未验证项，若已核实全部请填写「无」");
         let mut rows = vec![];
@@ -305,6 +339,7 @@ impl Form {
             id,
             title,
             slug,
+            tags,
             body,
             evidence,
             remaining,
@@ -323,6 +358,13 @@ impl Form {
             if draft.action == Action::Create {
                 draft.title = self.title.read(cx).value().to_string();
                 draft.slug = self.slug.read(cx).value().trim().to_owned();
+                draft.tags = gitspace_domain::documents::normalize_tags(
+                    self.tags
+                        .read(cx)
+                        .value()
+                        .split([',', '，', ';', '；'])
+                        .map(str::to_owned),
+                );
                 draft.id = self.id.read(cx).value().trim().to_owned();
                 draft.body = self.body.read(cx).value().to_string();
             }
@@ -352,6 +394,7 @@ struct Entry {
     id: String,
     state: &'static str,
     rel_path: Option<PathBuf>,
+    tags: Vec<String>,
 }
 
 /// 需求左侧目录树投影行（供 `uniform_list` 虚拟滚动渲染）。
@@ -567,6 +610,8 @@ pub(super) struct Board {
     panes: Entity<ResizableState>,
     _sizing: Subscription,
     filter: Filter,
+    tag_filter: Option<String>,
+    available_tags: Vec<(String, usize)>,
     entries: Vec<Entry>,
     tree_mode: bool,
     folded_dirs: BTreeSet<String>,
@@ -593,6 +638,16 @@ impl Board {
     /// 只读访问当前快照的文档库（用于链接解析与会话目录文档查询）。
     pub(super) fn library(&self) -> &gitspace_application::documents::Library {
         &self.data.shelf.library
+    }
+
+    /// 只读访问本工作区检测到的全部本地开发模板工作树（`.templates`）。
+    pub(super) fn template_worktrees(&self) -> &[WorktreeLink] {
+        &self.data.template_worktrees
+    }
+
+    /// 只读访问当前需求库中已出现的业务标签及频次统计（频次降序）。
+    pub(super) fn available_tags(&self) -> &[(String, usize)] {
+        &self.available_tags
     }
 
     /// 当前列表高亮焦点（统一映射文档/草稿与工作树聚合需求）。
@@ -660,6 +715,7 @@ impl Board {
                 id: draft.id.clone(),
                 state: "草稿",
                 rel_path: None,
+                tags: draft.tags.clone(),
             });
         }
         let mut seen_ids = BTreeSet::new();
@@ -698,6 +754,7 @@ impl Board {
                 id: id.clone(),
                 state,
                 rel_path: Some(p.path.clone()),
+                tags: d.tags.clone(),
             });
         }
         // 将尚无文档的活跃工作树需求直接并入需求列表，避免 Git 跳需求报「未登记」。
@@ -711,15 +768,45 @@ impl Board {
                 id: id.clone(),
                 state: "进行中",
                 rel_path: None,
+                tags: Vec::new(),
             });
         }
         // 最新编号排在最前，方便直接继续当前需求。
         req_rows.sort_by(|a, b| b.id.cmp(&a.id));
         rows.extend(req_rows);
+        // 统计全部需求与草稿的业务标签频次（大小写不敏感合并，保留首次展示写法）。
+        let mut tag_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        for e in &rows {
+            for tag in &e.tags {
+                let norm = tag.to_lowercase();
+                tag_counts
+                    .entry(norm)
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert_with(|| (tag.clone(), 1));
+            }
+        }
+        let mut available: Vec<(String, usize)> = tag_counts.into_values().collect();
+        available.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.available_tags = available;
+        if let Some(ref tf) = self.tag_filter {
+            let tf_low = tf.to_lowercase();
+            if !self
+                .available_tags
+                .iter()
+                .any(|(t, _)| t.to_lowercase() == tf_low)
+            {
+                self.tag_filter = None;
+            }
+        }
+        let tag_key = self.tag_filter.as_deref().map(str::to_lowercase);
         rows.retain(|e| {
             (key.is_empty()
                 || e.title.to_lowercase().contains(&key)
-                || e.id.to_lowercase().contains(&key))
+                || e.id.to_lowercase().contains(&key)
+                || e.tags.iter().any(|t| t.to_lowercase().contains(&key)))
+                && tag_key
+                    .as_deref()
+                    .is_none_or(|tk| e.tags.iter().any(|t| t.to_lowercase() == tk))
                 && match self.filter {
                     Filter::All => true,
                     Filter::Pending => !matches!(e.state, "完成" | "草稿"),
@@ -1013,11 +1100,18 @@ impl WorkspacePreview {
                     .take()
                     .filter(|b| b.data.book.workspace == workspace)
                 {
+                    let prev_wt = std::mem::take(&mut b.data.worktree_reqs);
+                    let prev_tpl = std::mem::take(&mut b.data.template_worktrees);
                     b.current = b.current.or_else(|| data.book.selected.clone());
                     b.data = data;
+                    if !b.data.worktrees_scanned {
+                        b.data.worktree_reqs = prev_wt;
+                        b.data.template_worktrees = prev_tpl;
+                    }
                     b
                 } else {
-                    let search = cx.new(|cx| InputState::new(window, cx).placeholder("标题或编号"));
+                    let search =
+                        cx.new(|cx| InputState::new(window, cx).placeholder("标题、编号或标签"));
                     let events = cx.subscribe(&search, |view, source, event: &InputEvent, cx| {
                         if let Some(board) = &mut view.board
                             && board.search == source
@@ -1039,6 +1133,8 @@ impl WorkspacePreview {
                         panes,
                         _sizing: sizing,
                         filter: Filter::All,
+                        tag_filter: None,
+                        available_tags: vec![],
                         entries: vec![],
                         tree_mode: true,
                         folded_dirs: BTreeSet::new(),
@@ -1066,6 +1162,7 @@ impl WorkspacePreview {
                     b.data.book = book;
                     if changed {
                         b.filter = Filter::All;
+                        b.tag_filter = None;
                         b.search
                             .update(cx, |input, cx| input.set_value("", window, cx));
                     }
@@ -1085,9 +1182,11 @@ impl WorkspacePreview {
                         return;
                     }
                     let prev_wt = std::mem::take(&mut b.data.worktree_reqs);
+                    let prev_tpl = std::mem::take(&mut b.data.template_worktrees);
                     b.data = snapshot;
-                    if b.data.worktree_reqs.is_empty() {
+                    if !b.data.worktrees_scanned {
                         b.data.worktree_reqs = prev_wt;
+                        b.data.template_worktrees = prev_tpl;
                     }
                     b.review = panel.map(Review::Delivery);
                     b.update(cx);

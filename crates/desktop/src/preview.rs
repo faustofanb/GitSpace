@@ -31,7 +31,6 @@ use gpui_kit::{
         dialog::DialogFooter,
         h_flex,
         menu::{DropdownMenu, PopupMenuItem},
-        notification::Notification,
         resizable::ResizableState,
         spinner::Spinner,
         tooltip::Tooltip,
@@ -219,6 +218,23 @@ pub(super) enum WorkspaceEvent {
     ChromeChanged,
     /// 打开或切换壳层原生右侧抽屉（活动中心、CI/CD 历史、服务器详情、远端运维工作台）。
     OpenRightDrawer(spatial::DrawerKind),
+    /// 向壳层右上角统一信息胶囊推送一条非阻塞通知（替代所有应用内消息弹窗）。
+    Notify {
+        /// 通知级别。
+        level: spatial::NotifyLevel,
+        /// 简短标题。
+        title: String,
+        /// 完整正文。
+        message: String,
+        /// 可选跳转或复制动作。
+        action: spatial::NotifyAction,
+    },
+    /// 打开右上角下拉通知中心浮层。
+    #[allow(dead_code)]
+    OpenNotificationCenter {
+        /// 是否自动展开最新一条通知正文。
+        expand_latest: bool,
+    },
 }
 
 /// 顶栏标签页显示用的轻量状态摘要。
@@ -737,12 +753,8 @@ impl WorkspacePreview {
                                 if v.active_view == PrimaryView::Git
                                     && let Some(page) = &v.git
                                 {
-                                    let cur_rel = page
-                                        .snapshot
-                                        .checkout
-                                        .relative_path
-                                        .display()
-                                        .to_string();
+                                    let cur_rel =
+                                        page.snapshot.checkout.relative_path.display().to_string();
                                     if signals.git_repos.contains(&cur_rel) {
                                         let git_gen = v.gen_guard.next("git");
                                         if v.gen_guard.is_current("git", git_gen) {
@@ -1509,13 +1521,12 @@ impl WorkspacePreview {
             && self.policy.is_none()
             && matches!(
                 self.active_view,
-                PrimaryView::Overview
-                    | PrimaryView::Ops
-                    | PrimaryView::Mcp
-                    | PrimaryView::Settings
+                PrimaryView::Overview | PrimaryView::Ops | PrimaryView::Mcp | PrimaryView::Settings
             )
         {
-            cx.emit(WorkspaceEvent::OpenRightDrawer(spatial::DrawerKind::Activity));
+            cx.emit(WorkspaceEvent::OpenRightDrawer(
+                spatial::DrawerKind::Activity,
+            ));
             return;
         }
         if let Some(p) = &mut self.git {
@@ -1585,7 +1596,15 @@ impl WorkspacePreview {
             std::sync::atomic::Ordering::Relaxed,
         );
         shell::set_window_vibrancy(clean.window_vibrancy);
+        shell::set_frosted_content_style(&clean.frosted_content_style);
         shell::set_island_width(&clean.island_width);
+        shell::set_capsule_style(
+            &clean.capsule_shape,
+            &clean.capsule_color,
+            &clean.capsule_custom_hex,
+            &clean.capsule_surface,
+            clean.capsule_duration_secs,
+        );
         Theme::sync_base(cx);
         if let Some(w) = window {
             let rem = px(16.0 * (clean.ui_font_size as f32 / 13.0));
@@ -1726,129 +1745,37 @@ impl WorkspacePreview {
         }
     }
 
-    /// 统一弹出长文本详情对话框（供底部状态栏与 Toast 通知复用）。
-    pub(super) fn open_text_detail_dialog(
-        title: &'static str,
-        text: String,
-        is_error: bool,
-        w: &mut Window,
-        cx: &mut App,
-    ) {
-        w.open_dialog(cx, move |dialog, _, cx| {
-            let copy_val = text.clone();
-            let t = cx.theme();
-            dialog
-                .title(title)
-                .width(px(620.))
-                .child(
-                    div()
-                        .id("status-text-detail-scroll")
-                        .w_full()
-                        .max_h(px(360.))
-                        .overflow_y_scroll()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(if is_error {
-                            t.danger.opacity(0.35)
-                        } else {
-                            t.border
-                        })
-                        .bg(if is_error {
-                            t.danger.opacity(0.06)
-                        } else {
-                            t.muted.opacity(0.25)
-                        })
-                        .p_3()
-                        .text_xs()
-                        .line_height(px(19.))
-                        .when(is_error, |el| el.font_family(t.mono_font_family.clone()))
-                        .text_color(t.foreground)
-                        .whitespace_normal()
-                        .child(text.clone()),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("status-detail-copy")
-                                .small()
-                                .outline()
-                                .icon(shell::icon("copy").size(px(12.)))
-                                .label("复制详情")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_val.clone(),
-                                    ));
-                                }),
-                        )
-                        .child(
-                            Button::new("status-detail-close")
-                                .small()
-                                .primary()
-                                .label("关闭")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        ),
-                )
-        });
-    }
-
-    /// 将状态栏变更的错误/成功回执桥接到原生右上角悬浮 Toast 通知栈（去重防重复弹窗）。
-    fn sync_feedback_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 将状态栏变更的错误/成功回执桥接到右上角统一通知胶囊（去重，零弹窗）。
+    fn sync_feedback_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.error != self.last_toasted_error {
             self.last_toasted_error = self.error.clone();
             if let Some(err) = self.error.clone() {
-                let full_err = err.clone();
-                let short_err = if err.chars().count() > 96 {
-                    format!("{}…", err.chars().take(95).collect::<String>())
-                } else {
-                    err
-                };
-                window.defer(cx, move |w, cx| {
-                    let full_err = full_err.clone();
-                    w.push_notification(
-                        Notification::error(short_err)
-                            .title("操作失败")
-                            .autohide(false)
-                            .on_click(move |_, w, cx| {
-                                Self::open_text_detail_dialog(
-                                    "错误详情",
-                                    full_err.clone(),
-                                    true,
-                                    w,
-                                    cx,
-                                );
-                            }),
-                        cx,
-                    );
+                let weak = cx.weak_entity();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |_, cx| {
+                        cx.emit(WorkspaceEvent::Notify {
+                            level: spatial::NotifyLevel::Error,
+                            title: "操作失败".into(),
+                            message: err.clone(),
+                            action: spatial::NotifyAction::None,
+                        });
+                    });
                 });
             }
         }
         if self.receipt != self.last_toasted_receipt {
             self.last_toasted_receipt = self.receipt.clone();
             if let Some(msg) = self.receipt.clone() {
-                let full_msg = msg.clone();
-                let is_long = msg.chars().count() > 80;
-                let short_msg = if is_long {
-                    format!("{}…", msg.chars().take(79).collect::<String>())
-                } else {
-                    msg
-                };
-                window.defer(cx, move |w, cx| {
-                    let mut note = Notification::success(short_msg)
-                        .title("操作完成")
-                        .autohide(true);
-                    if is_long {
-                        let full = full_msg.clone();
-                        note = note.on_click(move |_, w, cx| {
-                            Self::open_text_detail_dialog(
-                                "操作提示详情",
-                                full.clone(),
-                                false,
-                                w,
-                                cx,
-                            );
+                let weak = cx.weak_entity();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |_, cx| {
+                        cx.emit(WorkspaceEvent::Notify {
+                            level: spatial::NotifyLevel::Success,
+                            title: "操作完成".into(),
+                            message: msg.clone(),
+                            action: spatial::NotifyAction::None,
                         });
-                    }
-                    w.push_notification(note, cx);
+                    });
                 });
             }
         }
@@ -2247,7 +2174,7 @@ pub(super) fn short_name(path: &Path) -> String {
 impl Render for WorkspacePreview {
     /// 渲染单个工作区的主体（左导轨 + 当前激活一级视图 + 底部状态栏）。顶栏由 `AppShell` 统一渲染。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_feedback_toasts(window, cx);
+        self.sync_feedback_notifications(window, cx);
         let owner = cx.weak_entity();
         if self.active_view == PrimaryView::Git
             && let Some(p) = &mut self.git
@@ -2421,10 +2348,8 @@ impl Render for WorkspacePreview {
             .size_full()
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
-                if let Some((start_y, start_h)) = view
-                    .ops
-                    .as_ref()
-                    .and_then(|o| o.cicd.dragging_log_split)
+                if let Some((start_y, start_h)) =
+                    view.ops.as_ref().and_then(|o| o.cicd.dragging_log_split)
                 {
                     if let Some(o) = &mut view.ops {
                         if ev.pressed_button != Some(MouseButton::Left) {
@@ -2530,10 +2455,10 @@ impl Render for WorkspacePreview {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .items_start()
+                    .items_stretch()
                     .pt_1()
                     .pr_2()
-                    .pb_1p5()
+                    .pb_1()
                     .child(shell::rail(
                         rail_index,
                         self.may_switch_view(),
@@ -2553,7 +2478,43 @@ impl Render for WorkspacePreview {
             )
             .child(shell::status_bar(
                 left_context,
-                None,
+                {
+                    let snap = self.island_snapshot(cx);
+                    if snap.cicd_running {
+                        Some(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(shell::pulse_dot("status-cicd-dot", cx.theme().primary))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().primary)
+                                        .child(format!(
+                                            "{} · {}/{}",
+                                            snap.cicd_stage.as_deref().unwrap_or("CI/CD 执行中"),
+                                            snap.cicd_done,
+                                            snap.cicd_total
+                                        )),
+                                )
+                                .into_any_element(),
+                        )
+                    } else {
+                        snap.active_task.map(|task| {
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(Spinner::new().xsmall())
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{task}…")),
+                                )
+                                .into_any_element()
+                        })
+                    }
+                },
                 right_extras,
                 hints,
                 cx,

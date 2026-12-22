@@ -1,13 +1,13 @@
 //! 首页的配置预览。沿用窗口的请求序号、取消、焦点、停靠栏和确认方式。
 
 use super::*;
-use gpui_kit::component::tooltip::Tooltip;
 use gitspace_application::policy::{PlanSnapshot, confirm_policy, preview_policy};
 use gitspace_domain::{
     Head,
     discovery::Resolution,
     policy::{Method, Pack, Placement, Timing},
 };
+use gpui_kit::component::tooltip::Tooltip;
 
 /// 每个预览只保留当前工作区的计划与列表位置。
 pub(super) struct PolicyPage {
@@ -95,7 +95,13 @@ impl WorkspacePreview {
             .policy
             .take()
             .map(|page| (page.scroll, page.only_overrides, page.collapsed))
-            .unwrap_or_else(|| (UniformListScrollHandle::default(), false, BTreeSet::from(["tech"])));
+            .unwrap_or_else(|| {
+                (
+                    UniformListScrollHandle::default(),
+                    false,
+                    BTreeSet::from(["tech"]),
+                )
+            });
         self.policy = Some(PolicyPage {
             plan,
             selected,
@@ -272,24 +278,36 @@ impl WorkspacePreview {
                             .child(
                                 shell::segmented_wrap(cx)
                                     .child(
-                                        shell::segmented_item("pol-filter-ov", page.only_overrides, cx)
-                                            .child("重点与覆写")
-                                            .on_click(cx.listener(|v, _, _, cx| {
+                                        shell::segmented_item(
+                                            "pol-filter-ov",
+                                            page.only_overrides,
+                                            cx,
+                                        )
+                                        .child("重点与覆写")
+                                        .on_click(
+                                            cx.listener(|v, _, _, cx| {
                                                 if let Some(p) = &mut v.policy {
                                                     p.only_overrides = true;
                                                     cx.notify();
                                                 }
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .child(
-                                        shell::segmented_item("pol-filter-all", !page.only_overrides, cx)
-                                            .child("全部配置")
-                                            .on_click(cx.listener(|v, _, _, cx| {
+                                        shell::segmented_item(
+                                            "pol-filter-all",
+                                            !page.only_overrides,
+                                            cx,
+                                        )
+                                        .child("全部配置")
+                                        .on_click(
+                                            cx.listener(|v, _, _, cx| {
                                                 if let Some(p) = &mut v.policy {
                                                     p.only_overrides = false;
                                                     cx.notify();
                                                 }
-                                            })),
+                                            }),
+                                        ),
                                     ),
                             ),
                     )
@@ -536,9 +554,7 @@ impl WorkspacePreview {
                     let (src_label, src_tone) = source_badge(*next);
                     let val_text = if let Some(field) = next {
                         let cur = value(field);
-                        if changed
-                            && let Some(prev) = old
-                        {
+                        if changed && let Some(prev) = old {
                             format!("{} → {cur}", short_value(&value(prev)))
                         } else {
                             short_value(&cur)
@@ -567,7 +583,8 @@ impl WorkspacePreview {
                             .gap_2()
                             .items_center()
                             .when(ri > 0, |el| {
-                                el.border_t_1().border_color(cx.theme().border.opacity(0.45))
+                                el.border_t_1()
+                                    .border_color(cx.theme().border.opacity(0.45))
                             })
                             .when(changed, |el| el.bg(cx.theme().primary.opacity(0.05)))
                             .tooltip(move |w, cx| Tooltip::new(tip_text.clone()).build(w, cx))
@@ -620,7 +637,7 @@ impl WorkspacePreview {
             .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .bg(shell::elevated_bg(cx))
             .overflow_hidden()
             .child(
                 h_flex()
@@ -660,7 +677,10 @@ impl WorkspacePreview {
             );
         if !tech_folded {
             for (i, (k, val)) in [
-                ("当前提交", row.oid.clone().unwrap_or_else(|| "尚无提交".into())),
+                (
+                    "当前提交",
+                    row.oid.clone().unwrap_or_else(|| "尚无提交".into()),
+                ),
                 ("输入摘要", row.inputs.0.clone()),
                 ("配置摘要", row.config.0.clone()),
                 ("计划摘要", plan.digest().0.clone()),
@@ -951,7 +971,11 @@ fn source_badge(field: Option<&Resolution>) -> (&'static str, shell::Tone) {
         ("工作区", shell::Tone::Primary)
     } else if r.trace.iter().any(|t| t.starts_with("预设包")) {
         ("预设包", shell::Tone::Neutral)
-    } else if r.trace.iter().any(|t| t.starts_with("提供方") || t.contains("自动")) {
+    } else if r
+        .trace
+        .iter()
+        .any(|t| t.starts_with("提供方") || t.contains("自动"))
+    {
         ("自动", shell::Tone::Success)
     } else {
         ("内置", shell::Tone::Neutral)
@@ -1054,7 +1078,7 @@ pub(super) fn details(
             .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .bg(shell::elevated_bg(cx))
             .overflow_hidden()
             .child(
                 h_flex()
@@ -1088,7 +1112,8 @@ pub(super) fn details(
                     .gap_2()
                     .items_center()
                     .when(ri > 0, |el| {
-                        el.border_t_1().border_color(cx.theme().border.opacity(0.45))
+                        el.border_t_1()
+                            .border_color(cx.theme().border.opacity(0.45))
                     })
                     .child(div().flex_shrink_0().text_xs().child(label))
                     .child(shell::badge(src_label, src_tone, cx))

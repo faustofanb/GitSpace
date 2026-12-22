@@ -165,8 +165,13 @@ impl WorkspacePreview {
                                     }
                                     Err(e) => {
                                         let error = e.to_string();
-                                        w.open_dialog(cx, move |dialog, _, _| {
-                                            dialog.title("请核对归档内容").child(error.clone())
+                                        let _ = owner.update(cx, |_, cx| {
+                                            cx.emit(WorkspaceEvent::Notify {
+                                                level: spatial::NotifyLevel::Error,
+                                                title: "请核对归档内容".into(),
+                                                message: error.clone(),
+                                                action: spatial::NotifyAction::None,
+                                            });
                                         });
                                     }
                                 }

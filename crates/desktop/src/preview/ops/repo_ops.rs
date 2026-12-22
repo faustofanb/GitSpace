@@ -55,11 +55,15 @@ impl Render for DragRepoCommandPreview {
             .rounded(px(6.))
             .border_1()
             .border_color(cx.theme().primary.opacity(0.45))
-            .bg(cx.theme().background)
+            .bg(shell::elevated_bg(cx))
             .text_xs()
             .text_color(cx.theme().foreground)
             .child(shell::badge(self.kind_label, shell::Tone::Primary, cx))
-            .child(div().font_weight(FontWeight::MEDIUM).child(self.name.clone()))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(self.name.clone()),
+            )
     }
 }
 
@@ -82,7 +86,7 @@ pub(in crate::preview) struct RepoOpsEntry {
     /// 主检出身份（供「在 Git 中查看」联动）。
     pub(super) checkout: gitspace_domain::CheckoutIdentity,
     /// 可执行目录列表：`[(标签, 绝对路径)]`（主检出 + 全部有效工作树）。
-    pub(super) checkouts: Vec<(String, PathBuf)>,
+    pub(in crate::preview) checkouts: Vec<(String, PathBuf)>,
     /// 当前选中的检出索引。
     pub(super) active_co: usize,
     /// 装配后的命令集合（已合并自动装配 + 工作区层 + 单仓层）。
@@ -491,13 +495,7 @@ impl WorkspacePreview {
         };
         let item = order.remove(from_idx);
         order.insert(to_idx, item);
-        self.commit_repo_command_order(
-            repo_rel,
-            order,
-            "已更新命令顺序并同步至快捷命令",
-            w,
-            cx,
-        );
+        self.commit_repo_command_order(repo_rel, order, "已更新命令顺序并同步至快捷命令", w, cx);
     }
 
     /// 相对移动或置顶仓库命令（`delta == isize::MIN` 表示置顶到首位）。
@@ -526,13 +524,7 @@ impl WorkspacePreview {
             }
             order.swap(pos, next as usize);
         }
-        self.commit_repo_command_order(
-            repo_rel,
-            order,
-            "已更新命令顺序并同步至快捷命令",
-            w,
-            cx,
-        );
+        self.commit_repo_command_order(repo_rel, order, "已更新命令顺序并同步至快捷命令", w, cx);
     }
 
     /// 清除指定仓库的自定义命令顺序，恢复默认分类排序。
@@ -1179,6 +1171,12 @@ impl WorkspacePreview {
                 .unwrap_or_default();
             let is_linked_wt = repo.active_co > 0;
             let active_co_idx = repo.active_co;
+            let tpl_co_idx = repo.checkouts.iter().enumerate().find_map(|(ci, (l, p))| {
+                (ci != active_co_idx
+                    && (crate::preview::git::commands::is_template_worktree_path(p)
+                        || l.starts_with("模板工作树")))
+                .then_some((ci, p.clone()))
+            });
             let checkouts_for_menu = repo.checkouts.clone();
             let owner_for_menu = cx.weak_entity();
             let co_bar = h_flex()
@@ -1213,18 +1211,43 @@ impl WorkspacePreview {
                         .label(format!("{active_co_label} ▾"))
                         .tooltip(active_co_path.display().to_string())
                         .dropdown_menu(move |mut menu, _, _| {
-                            for (ci, (label, _)) in checkouts_for_menu.iter().enumerate() {
+                            for (ci, (label, path)) in checkouts_for_menu.iter().enumerate() {
                                 let o = owner_for_menu.clone();
                                 let is_cur = ci == active_co_idx;
-                                let item_label = if is_cur {
-                                    format!("✓ {label}")
+                                let is_tpl =
+                                    crate::preview::git::commands::is_template_worktree_path(path)
+                                        || label.starts_with("模板工作树");
+                                let req_suffix = if is_tpl {
+                                    None
+                                } else {
+                                    super::super::work::extract_req_from_worktree(
+                                        label.split(" · ").nth(1).unwrap_or(label),
+                                        path,
+                                    )
+                                    .map(|(id, _)| id)
+                                };
+                                let display_label = if is_tpl && !label.contains("本地开发") {
+                                    format!("{label}（本地开发）")
+                                } else if let Some(ref id) = req_suffix {
+                                    if label.contains(id.as_str()) {
+                                        label.clone()
+                                    } else {
+                                        format!("[{id}] {label}")
+                                    }
                                 } else {
                                     label.clone()
+                                };
+                                let item_label = if is_cur {
+                                    format!("✓ {display_label}")
+                                } else {
+                                    display_label
                                 };
                                 let icon_name = if is_cur {
                                     "check"
                                 } else if ci == 0 {
                                     "folder-git-2"
+                                } else if is_tpl {
+                                    "cpu"
                                 } else {
                                     "git-branch"
                                 };
@@ -1249,6 +1272,28 @@ impl WorkspacePreview {
                             menu
                         }),
                 )
+                .when_some(tpl_co_idx, |bar, (ci, tpl_path)| {
+                    bar.child(
+                        Button::new("ops-co-template-quick")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("cpu").size(px(12.)))
+                            .label("模板环境")
+                            .tooltip(format!(
+                                "快速切换至本地开发模板工作树\n{}",
+                                tpl_path.display()
+                            ))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                if let Some(ops) = &mut v.ops
+                                    && let Some(r) =
+                                        ops.repo_ops.repos.get_mut(ops.repo_ops.active_repo)
+                                {
+                                    r.active_co = ci;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
                 .child(shell::count_badge(repo.checkouts.len(), cx))
                 .child(
                     div()
@@ -1612,10 +1657,8 @@ impl WorkspacePreview {
                         .py(px(3.))
                         .cursor_grab()
                         .tooltip(|w, cx| {
-                            Tooltip::new(
-                                "拖动调整排序（前 4 条启用命令会优先显示在快捷命令栏）",
-                            )
-                            .build(w, cx)
+                            Tooltip::new("拖动调整排序（前 4 条启用命令会优先显示在快捷命令栏）")
+                                .build(w, cx)
                         })
                         .children((0..3).map(|_| {
                             h_flex()
@@ -1894,11 +1937,8 @@ impl WorkspacePreview {
                                             } else {
                                                 Some(Override::Disable)
                                             };
-                                            let orig_mark = if clearing {
-                                                Some(None)
-                                            } else {
-                                                None
-                                            };
+                                            let orig_mark =
+                                                if clearing { Some(None) } else { None };
                                             v.update_repo_policy(
                                                 r_toggle.clone(),
                                                 true,
@@ -1988,15 +2028,13 @@ impl WorkspacePreview {
                                 .size(px(12.))
                                 .text_color(cx.theme().muted_foreground),
                             )
-                            .child(
-                                shell::icon(icon_name)
-                                    .size(px(12.))
-                                    .text_color(if origin == CommandOrigin::Ai {
-                                        cx.theme().warning
-                                    } else {
-                                        cx.theme().muted_foreground
-                                    }),
-                            )
+                            .child(shell::icon(icon_name).size(px(12.)).text_color(
+                                if origin == CommandOrigin::Ai {
+                                    cx.theme().warning
+                                } else {
+                                    cx.theme().muted_foreground
+                                },
+                            ))
                             .child(
                                 div()
                                     .text_xs()
@@ -2006,25 +2044,28 @@ impl WorkspacePreview {
                             )
                             .child(shell::count_badge(members.len(), cx))
                             .child(div().flex_1())
-                            .when(origin == CommandOrigin::Ai && !ai_targets.is_empty(), |row| {
-                                let r_clean = repo_rel.clone();
-                                let t_clean = ai_targets.clone();
-                                row.child(
-                                    Button::new("ops-grp-clean-ai")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("清理")
-                                        .on_click(cx.listener(move |v, _, w, cx| {
-                                            cx.stop_propagation();
-                                            v.confirm_clean_ai_commands(
-                                                r_clean.clone(),
-                                                t_clean.clone(),
-                                                w,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            });
+                            .when(
+                                origin == CommandOrigin::Ai && !ai_targets.is_empty(),
+                                |row| {
+                                    let r_clean = repo_rel.clone();
+                                    let t_clean = ai_targets.clone();
+                                    row.child(
+                                        Button::new("ops-grp-clean-ai")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("清理")
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                cx.stop_propagation();
+                                                v.confirm_clean_ai_commands(
+                                                    r_clean.clone(),
+                                                    t_clean.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                },
+                            );
                         cmd_list = cmd_list.child(header);
                         if !collapsed {
                             for (ci, cmd) in members {
@@ -2110,11 +2151,7 @@ impl WorkspacePreview {
                         .icon(shell::icon("copy").size(px(12.)))
                         .tooltip("复制完整输出")
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.copy_with_receipt(
-                                copy_text.clone(),
-                                "已复制命令输出",
-                                cx,
-                            );
+                            v.copy_with_receipt(copy_text.clone(), "已复制命令输出", cx);
                         })),
                 )
                 .child(

@@ -116,7 +116,7 @@ fn pane(cx: &App) -> Div {
         .min_h_0()
         .h_full()
         .overflow_hidden()
-        .bg(cx.theme().background)
+        .bg(shell::pane_bg(cx))
 }
 
 /// 每个检出位置保留同一组分隔条，缩放时优先让出侧栏。
@@ -207,7 +207,7 @@ impl Layout {
 }
 
 /// 分支泳道按列设色。双亲合并节点空心，拐弯使用平滑过渡。
-fn graph(lane: GraphLane, width: Pixels) -> impl IntoElement {
+fn graph(lane: GraphLane, width: Pixels, selected: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, w, cx| {
@@ -238,17 +238,33 @@ fn graph(lane: GraphLane, width: Pixels) -> impl IntoElement {
             for &b in &lane.parents {
                 draw(lane.node, b, 15., 30.);
             }
+            if selected {
+                w.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(x(lane.node) - px(6.5), y(15. - 6.5)),
+                            size(px(13.), px(13.)),
+                        ),
+                        t.primary.opacity(0.28),
+                    )
+                    .corner_radii(px(6.5)),
+                );
+            }
             let dot = |radius: f32| {
                 fill(
                     Bounds::new(
                         point(x(lane.node) - px(radius), y(15. - radius)),
                         size(px(radius * 2.), px(radius * 2.)),
                     ),
-                    color(lane.node),
+                    if selected {
+                        t.primary
+                    } else {
+                        color(lane.node)
+                    },
                 )
                 .corner_radii(px(radius))
             };
-            w.paint_quad(dot(3.65));
+            w.paint_quad(dot(if selected { 4.3 } else { 3.65 }));
             if lane.parents.len() > 1 {
                 w.paint_quad(
                     fill(
@@ -456,22 +472,37 @@ impl WorkspacePreview {
                             c.oid.as_str(),
                             labels
                         );
+                        let is_dark = cx.theme().is_dark();
                         let mut line = h_flex()
                             .id(("commit", i))
+                            .relative()
                             .h(px(30.))
                             .w_full()
-                            .px_1()
+                            .pl(px(if selected { 8. } else { 4. }))
+                            .pr_1()
                             .gap_1()
                             .rounded(px(5.))
-                            .border_l_2()
-                            .border_color(if selected {
-                                cx.theme().primary
-                            } else {
-                                transparent_black()
-                            })
                             .text_size(px(12.))
                             .cursor_pointer()
-                            .when(selected, |e| e.bg(cx.theme().list_active))
+                            .when(selected, |e| {
+                                e.bg(cx
+                                    .theme()
+                                    .primary
+                                    .opacity(if is_dark { 0.24 } else { 0.13 }))
+                                    .border_t_1()
+                                    .border_b_1()
+                                    .border_color(cx.theme().primary.opacity(0.28))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top(px(2.))
+                                            .bottom(px(2.))
+                                            .w(px(3.))
+                                            .rounded_full()
+                                            .bg(cx.theme().primary),
+                                    )
+                            })
                             .when(!selected, |e| e.hover(|s| s.bg(cx.theme().list_hover)));
                         if complete && let Some(lane) = p.graph.get(i) {
                             line = line.child(
@@ -481,7 +512,7 @@ impl WorkspacePreview {
                                     .flex_shrink_0()
                                     .overflow_hidden()
                                     .when(lane.node < columns, |e| {
-                                        e.child(graph(lane.clone(), graph_width))
+                                        e.child(graph(lane.clone(), graph_width, selected))
                                     })
                                     .when(lane.node >= columns, |e| {
                                         e.child(shell::icon("git-commit-horizontal").size(px(14.)))
@@ -539,13 +570,29 @@ impl WorkspacePreview {
                                 );
                             }
                         }
-                        line = line.child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .child(first_line(&c.subject).to_owned()),
-                        );
+                        line = line
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                    .child(first_line(&c.subject).to_owned()),
+                            )
+                            .when(!c.body.trim().is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .rounded(px(4.))
+                                        .px_1()
+                                        .h(px(16.))
+                                        .line_height(px(16.))
+                                        .bg(cx.theme().muted.opacity(0.85))
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("多行"),
+                                )
+                            });
                         let show_author = v.ui_state.git_show_author && room >= px(455.);
                         let show_date = v.ui_state.git_show_date && room >= px(560.);
                         let show_sha = v.ui_state.git_show_sha;
@@ -3031,58 +3078,70 @@ impl WorkspacePreview {
             let hc_author = c.author.clone();
             let hc_time = c.time.clone();
             let hc_subject = c.subject.clone();
-            header = header
-                .child(
-                    HoverCard::new("commit-sha-hc")
-                        .anchor(gpui_kit::Anchor::TopLeft)
-                        .open_delay(Duration::from_millis(260))
-                        .close_delay(Duration::from_millis(120))
-                        .trigger(
-                            Button::new("copy-sha")
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("git-commit-horizontal"))
-                                .label(id.short().to_owned())
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        id.as_str().to_owned(),
+            let hc_body = c.body.clone();
+            header =
+                header
+                    .child(
+                        HoverCard::new("commit-sha-hc")
+                            .anchor(gpui_kit::Anchor::TopLeft)
+                            .open_delay(Duration::from_millis(260))
+                            .close_delay(Duration::from_millis(120))
+                            .trigger(
+                                Button::new("copy-sha")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("git-commit-horizontal"))
+                                    .label(id.short().to_owned())
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            id.as_str().to_owned(),
+                                        ))
+                                    }),
+                            )
+                            .content(move |_, _, cx| {
+                                let t = cx.theme();
+                                v_flex()
+                                    .w(px(380.))
+                                    .p_2p5()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .whitespace_normal()
+                                            .child(hc_subject.clone()),
+                                    )
+                                    .when(!hc_body.trim().is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("commit-sha-hc-body")
+                                                .max_h(px(140.))
+                                                .overflow_y_scroll()
+                                                .text_xs()
+                                                .text_color(t.foreground.opacity(0.85))
+                                                .whitespace_normal()
+                                                .line_height(px(17.))
+                                                .child(hc_body.clone()),
+                                        )
+                                    })
+                                    .child(div().text_xs().text_color(t.muted_foreground).child(
+                                        format!("{} · {}（点击复制 SHA）", hc_author, hc_time),
                                     ))
-                                }),
-                        )
-                        .content(move |_, _, cx| {
-                            let t = cx.theme();
-                            v_flex()
-                                .w(px(360.))
-                                .p_2p5()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .whitespace_normal()
-                                        .child(hc_subject.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(t.muted_foreground)
-                                        .child(format!("{} · {}（点击复制 SHA）", hc_author, hc_time)),
-                                )
-                                .child(
-                                    div()
-                                        .p_1p5()
-                                        .rounded(px(5.))
-                                        .bg(t.muted.opacity(0.35))
-                                        .font_family(t.mono_font_family.clone())
-                                        .text_xs()
-                                        .child(hc_sha.clone()),
-                                )
-                        }),
-                )
-                .child(shell::text(
-                    "compare",
-                    format!("{}  ·  {}", c.author, first_line(&c.subject)),
-                ));
+                                    .child(
+                                        div()
+                                            .p_1p5()
+                                            .rounded(px(5.))
+                                            .bg(t.muted.opacity(0.35))
+                                            .font_family(t.mono_font_family.clone())
+                                            .text_xs()
+                                            .child(hc_sha.clone()),
+                                    )
+                            }),
+                    )
+                    .child(shell::text(
+                        "compare",
+                        format!("{}  ·  {}", c.author, first_line(&c.subject)),
+                    ));
             let parent = p.detail.parent;
             if c.parents.len() > 1 {
                 let list = c.parents.clone();
@@ -3190,6 +3249,96 @@ impl WorkspacePreview {
                     })),
             );
         panel = panel.child(header);
+        if p.detail.compare.is_none()
+            && let Some(i) = p.detail.commit
+            && let Some(c) = p.snapshot.commits.get(i)
+        {
+            let full_subject = c.subject.clone();
+            let full_body = c.body.trim_end().to_owned();
+            let has_body = !full_body.is_empty();
+            let full_msg = if has_body {
+                format!("{full_subject}\n\n{full_body}")
+            } else {
+                full_subject.clone()
+            };
+            let is_long = full_body.lines().count() > 3 || full_body.chars().count() > 180;
+            let expanded = p.commit_msg_expanded;
+            let t = cx.theme();
+            let mut msg_box = v_flex()
+                .flex_shrink_0()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .border_b_1()
+                .border_color(t.border.opacity(0.6))
+                .bg(t.muted.opacity(if t.is_dark() { 0.22 } else { 0.32 }));
+            let mut top_row = h_flex().w_full().items_start().gap_2();
+            top_row = top_row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .line_height(px(18.))
+                        .whitespace_normal()
+                        .text_color(t.foreground)
+                        .child(full_subject),
+                )
+                .when(has_body && is_long, |el| {
+                    el.child(
+                        Button::new("commit-msg-expand")
+                            .xsmall()
+                            .ghost()
+                            .label(if expanded { "收起" } else { "展开全部" })
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(p) = &mut v.git {
+                                    p.commit_msg_expanded = !p.commit_msg_expanded;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("commit-msg-copy")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("copy").size(px(12.)))
+                        .label("复制")
+                        .tooltip("复制完整提交消息（标题与正文）")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.copy_with_receipt(
+                                full_msg.clone(),
+                                "已复制完整提交消息".to_owned(),
+                                cx,
+                            );
+                        })),
+                );
+            msg_box = msg_box.child(top_row);
+            if has_body {
+                let mut body_el = v_flex()
+                    .id("commit-msg-body")
+                    .w_full()
+                    .max_h(px(if expanded { 260. } else { 88. }))
+                    .overflow_y_scroll()
+                    .gap(px(2.))
+                    .text_xs()
+                    .line_height(px(17.))
+                    .text_color(t.foreground.opacity(0.86));
+                for line_text in full_body.lines() {
+                    body_el = body_el.child(div().w_full().whitespace_normal().child(
+                        if line_text.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            line_text.to_owned()
+                        },
+                    ));
+                }
+                msg_box = msg_box.child(body_el);
+            }
+            panel = panel.child(msg_box);
+        }
         if p.detail.files.is_empty() {
             return panel.child(self.git_files(p, cx));
         }
@@ -3474,7 +3623,7 @@ impl WorkspacePreview {
                         .rounded_md()
                         .border_1()
                         .border_color(t.border.opacity(0.8))
-                        .bg(t.background)
+                        .bg(shell::elevated_bg(cx))
                         .px_3()
                         .py_2()
                         .gap_1()
@@ -3805,7 +3954,7 @@ impl WorkspacePreview {
                                 .rounded_md()
                                 .border_1()
                                 .border_color(t.border)
-                                .bg(t.background)
+                                .bg(shell::elevated_bg(cx))
                                 .child(list),
                         ),
                 );
@@ -3862,7 +4011,7 @@ impl WorkspacePreview {
                     .gap_1()
                     .border_t_1()
                     .border_color(t.border.opacity(0.6))
-                    .bg(t.background);
+                    .bg(shell::elevated_bg(cx));
                 for line in &tech_lines {
                     body = body.child(
                         div()
@@ -4147,7 +4296,7 @@ impl WorkspacePreview {
                                 .rounded_md()
                                 .border_1()
                                 .border_color(t.border)
-                                .bg(t.background)
+                                .bg(shell::elevated_bg(cx))
                                 .child(list),
                         )
                         .when_some(discard_block_reason.clone(), |v, reason| {
@@ -4587,13 +4736,14 @@ impl WorkspacePreview {
                         .child(div().w(px(date_w_u as f32)).flex_shrink_0().child("日期"))
                 })
                 .when(col_sha, |bar| {
-                    bar.child(make_col_grip("col-grip-sha", 2, sha_w_u, cx)).child(
-                        div()
-                            .w(px(sha_w_u as f32))
-                            .flex_shrink_0()
-                            .text_right()
-                            .child("提交号"),
-                    )
+                    bar.child(make_col_grip("col-grip-sha", 2, sha_w_u, cx))
+                        .child(
+                            div()
+                                .w(px(sha_w_u as f32))
+                                .flex_shrink_0()
+                                .text_right()
+                                .child("提交号"),
+                        )
                 })
                 .child(
                     Button::new("commit-columns")
@@ -4913,7 +5063,7 @@ impl WorkspacePreview {
             .rounded(px(6.))
             .border_1()
             .border_color(cx.theme().border.opacity(0.75))
-            .bg(cx.theme().background)
+            .bg(shell::elevated_bg(cx))
             .px(px(2.))
             .child(
                 Button::new("chg-req-picker")
@@ -5340,9 +5490,7 @@ impl WorkspacePreview {
                 .first()
                 .copied()
                 .filter(|v| *v >= px(300.))
-                .unwrap_or(
-                    width - px(refs_cur_w) - if docked { right } else { px(0.) },
-                )
+                .unwrap_or(width - px(refs_cur_w) - if docked { right } else { px(0.) })
         };
         let inner_group = if p.mode == GitMode::Changes {
             let right_pane = pane(cx).child(self.diff_panel(p, cx));
@@ -5945,27 +6093,22 @@ impl WorkspacePreview {
                 .child(top_bar)
                 .when_some(meta_bar, |pane, bar| pane.child(bar))
                 .child(term_body);
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(
-                    v_resizable("git-term-split")
-                        .with_state(&self.git_term_split)
-                        .child(
-                            resizable_panel()
-                                .visible(!expanded)
-                                .size_range(px(160.)..Pixels::MAX)
-                                .child(shell::pane(cx).child(group)),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size(px(260.))
-                                .size_range(px(130.)..px(720.))
-                                .child(term_pane),
-                        ),
-                )
+            div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                v_resizable("git-term-split")
+                    .with_state(&self.git_term_split)
+                    .child(
+                        resizable_panel()
+                            .visible(!expanded)
+                            .size_range(px(160.)..Pixels::MAX)
+                            .child(shell::pane(cx).child(group)),
+                    )
+                    .child(
+                        resizable_panel()
+                            .size(px(260.))
+                            .size_range(px(130.)..px(720.))
+                            .child(term_pane),
+                    ),
+            )
         } else {
             div()
                 .flex_1()

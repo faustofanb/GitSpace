@@ -259,6 +259,7 @@ fn documents_watch_conflict_and_rebuild() -> io::Result<()> {
         kind: Kind::Requirement,
         title: "中文需求".into(),
         slug: None,
+        tags: Vec::new(),
         body: "# 中文需求\n\n仓外 Excel 仅作说明\n".into(),
     };
     let page = create_document(&vault, &draft).map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -267,6 +268,7 @@ fn documents_watch_conflict_and_rebuild() -> io::Result<()> {
         kind: Kind::Knowledge,
         title: "本区知识".into(),
         slug: None,
+        tags: Vec::new(),
         body: format!("# 本区知识\n\n{}\n", page.wiki()),
     };
     create_document(&vault, &note).map_err(|e| io::Error::other(format!("{e:?}")))?;

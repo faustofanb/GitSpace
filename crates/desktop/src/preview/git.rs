@@ -1,6 +1,6 @@
 //! 单仓 Git。原生页面持有不可变快照，后台查询只使用已登记身份和完整对象。
 
-mod commands;
+pub(in crate::preview) mod commands;
 pub(super) mod diff;
 mod diff_selection;
 mod file_menu;
@@ -143,7 +143,10 @@ impl Query {
                     .collect(),
             )
         } else {
-            (false, self.anchors.iter().map(|a| a.name.as_str()).collect())
+            (
+                false,
+                self.anchors.iter().map(|a| a.name.as_str()).collect(),
+            )
         }
     }
 
@@ -268,6 +271,8 @@ pub(super) struct GitPage {
     action_target: Option<Oid>,
     /// 保留提交/修补时的完整多行说明（单行 `InputState` 会剥离换行符）。
     action_multiline: Option<String>,
+    /// 详情顶部提交消息区是否展开显示全部正文。
+    pub(super) commit_msg_expanded: bool,
     graph: Vec<GraphLane>,
     mode: GitMode,
     search: Entity<InputState>,
@@ -553,6 +558,7 @@ impl GitPage {
                     }
                     q.is_empty()
                         || c.subject.to_lowercase().contains(&q)
+                        || c.body.to_lowercase().contains(&q)
                         || c.author.to_lowercase().contains(&q)
                         || c.oid.as_str().contains(&q)
                         || self.badges.get(&c.oid).is_some_and(|names| {
@@ -636,6 +642,7 @@ pub(super) enum Response {
         max_lane: usize,
         location: Option<Location>,
         annotations: Vec<gitspace_workspace::GitLineAnnotation>,
+        silent: bool,
     },
     MoreCommits {
         checkout: CheckoutIdentity,
@@ -792,25 +799,75 @@ impl WorkspacePreview {
         cx.notify();
     }
 
-    /// 构造带持久化分支显隐筛选状态的初始查询（优先恢复黑名单隐藏配置，其次白名单）。
+    /// 解析检出所属物理仓的规范化键（主仓相对路径），使主仓与各工作树共享同一套分支显隐配置。
+    pub(super) fn canonical_repo_key(&self, checkout: &CheckoutIdentity) -> Option<String> {
+        if let Some(profile) = &self.session.profile
+            && let Some(primary) = profile
+                .repositories
+                .iter()
+                .find(|co| co.repo == checkout.repo)
+            && let Some(s) = primary.relative_path.to_str()
+        {
+            return Some(s.to_owned());
+        }
+        checkout.relative_path.to_str().map(str::to_owned)
+    }
+
+    /// 构造带持久化分支显隐筛选状态的初始查询（合并工作区默认规则与仓库级显隐配置）。
     pub(super) fn query_for_checkout(&self, checkout: CheckoutIdentity) -> Query {
         let mut q = Query::new(checkout);
-        if let Some(key) = q.checkout.relative_path.to_str() {
+        let canonical = self.canonical_repo_key(&q.checkout);
+        let legacy = q.checkout.relative_path.to_str();
+        let mut excluded: BTreeSet<String> = self
+            .ui_state
+            .git_workspace_hidden_ref_rules
+            .iter()
+            .filter(|r| !r.is_empty())
+            .cloned()
+            .collect();
+        if let Some(ref key) = canonical {
             if let Some(hidden) = self
                 .ui_state
                 .git_ref_hidden_refs
                 .get(key)
                 .filter(|v| !v.is_empty())
             {
-                q.excluded_ref_names = hidden.iter().cloned().collect();
-            } else if let Some(names) = self.ui_state.git_ref_anchors.get(key) {
+                excluded.extend(hidden.iter().cloned());
+            } else if let Some(leg) = legacy
+                && leg != key.as_str()
+                && let Some(hidden) = self
+                    .ui_state
+                    .git_ref_hidden_refs
+                    .get(leg)
+                    .filter(|v| !v.is_empty())
+            {
+                excluded.extend(hidden.iter().cloned());
+            }
+            if let Some(prefixes) = self
+                .ui_state
+                .git_ref_hidden_prefixes
+                .get(key)
+                .filter(|v| !v.is_empty())
+            {
+                excluded.extend(prefixes.iter().cloned());
+            }
+        }
+        if !excluded.is_empty() {
+            q.excluded_ref_names = excluded;
+        } else if let Some(ref key) = canonical {
+            if let Some(names) = self.ui_state.git_ref_anchors.get(key) {
+                q.pending_anchor_names = names.clone();
+            } else if let Some(leg) = legacy
+                && leg != key.as_str()
+                && let Some(names) = self.ui_state.git_ref_anchors.get(leg)
+            {
                 q.pending_anchor_names = names.clone();
             }
         }
         q
     }
 
-    /// 持久化指定检出的分支显隐筛选状态（白名单与黑名单互斥；均为空表示恢复全部引用）。
+    /// 持久化指定检出所属仓库的分支显隐筛选状态（精确引用与目录前缀分开保存，并清理旧工作树键）。
     pub(super) fn save_git_ref_filter(
         &mut self,
         checkout: &CheckoutIdentity,
@@ -818,24 +875,227 @@ impl WorkspacePreview {
         excluded: BTreeSet<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(key) = checkout.relative_path.to_str() else {
+        let Some(key) = self.canonical_repo_key(checkout) else {
             return;
         };
+        if let Some(leg) = checkout.relative_path.to_str()
+            && leg != key.as_str()
+        {
+            self.ui_state.git_ref_hidden_refs.remove(leg);
+            self.ui_state.git_ref_anchors.remove(leg);
+        }
         if !excluded.is_empty() {
-            self.ui_state.git_ref_anchors.remove(key);
-            self.ui_state
-                .git_ref_hidden_refs
-                .insert(key.to_owned(), excluded.into_iter().collect());
+            self.ui_state.git_ref_anchors.remove(&key);
+            let ws_rules: BTreeSet<String> = self
+                .ui_state
+                .git_workspace_hidden_ref_rules
+                .iter()
+                .cloned()
+                .collect();
+            let mut exact = Vec::new();
+            let mut prefixes = Vec::new();
+            for rule in excluded {
+                if ws_rules.contains(&rule) {
+                    continue;
+                }
+                if rule.ends_with('/') {
+                    prefixes.push(rule);
+                } else {
+                    exact.push(rule);
+                }
+            }
+            if exact.is_empty() {
+                self.ui_state.git_ref_hidden_refs.remove(&key);
+            } else {
+                self.ui_state.git_ref_hidden_refs.insert(key.clone(), exact);
+            }
+            if prefixes.is_empty() {
+                self.ui_state.git_ref_hidden_prefixes.remove(&key);
+            } else {
+                self.ui_state.git_ref_hidden_prefixes.insert(key, prefixes);
+            }
         } else if !included.is_empty() {
-            self.ui_state.git_ref_hidden_refs.remove(key);
-            self.ui_state
-                .git_ref_anchors
-                .insert(key.to_owned(), included);
+            self.ui_state.git_ref_hidden_refs.remove(&key);
+            self.ui_state.git_ref_hidden_prefixes.remove(&key);
+            self.ui_state.git_ref_anchors.insert(key, included);
         } else {
-            self.ui_state.git_ref_anchors.remove(key);
-            self.ui_state.git_ref_hidden_refs.remove(key);
+            self.ui_state.git_ref_anchors.remove(&key);
+            self.ui_state.git_ref_hidden_refs.remove(&key);
+            self.ui_state.git_ref_hidden_prefixes.remove(&key);
         }
         self.persist_ui_state(cx);
+    }
+
+    /// 将当前仓库生效的分支隐藏规则提升为工作区默认规则，供工作区内全部仓库继承。
+    pub(super) fn promote_ref_filter_to_workspace(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &self.git else { return };
+        let current = p.query.excluded_ref_names.clone();
+        if current.is_empty() {
+            cx.emit(WorkspaceEvent::Notify {
+                level: spatial::NotifyLevel::Warning,
+                title: "无可用隐藏规则".into(),
+                message: "请先在左侧引用栏通过眼睛图标隐藏分支或目录，再保存为工作区默认。".into(),
+                action: spatial::NotifyAction::None,
+            });
+            return;
+        }
+        let mut merged: BTreeSet<String> = self
+            .ui_state
+            .git_workspace_hidden_ref_rules
+            .iter()
+            .cloned()
+            .collect();
+        merged.extend(current);
+        let count = merged.len();
+        self.ui_state.git_workspace_hidden_ref_rules = merged.into_iter().collect();
+        self.persist_ui_state(cx);
+        self.rebuild_ref_tree(w, cx);
+        cx.emit(WorkspaceEvent::Notify {
+            level: spatial::NotifyLevel::Success,
+            title: "已保存为工作区默认".into(),
+            message: format!("共 {count} 条隐藏规则，工作区内全部仓库与工作树自动继承。"),
+            action: spatial::NotifyAction::None,
+        });
+    }
+
+    /// 切换单条工作区级分支/目录隐藏规则（存在则移除，不存在则添加），并按当前视图决定是否静默刷新历史。
+    pub(super) fn toggle_workspace_hidden_ref_rule(
+        &mut self,
+        rule: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = rule.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let silent = self.active_view != PrimaryView::Git;
+        let exists = self
+            .ui_state
+            .git_workspace_hidden_ref_rules
+            .iter()
+            .any(|r| r == &trimmed);
+        if !exists && let Some(p) = &self.git {
+            let mut trial = p.query.excluded_ref_names.clone();
+            if trimmed.ends_with('/') {
+                trial.retain(|r| !r.starts_with(&trimmed));
+            }
+            trial.insert(trimmed.clone());
+            let any_visible = p.tree.iter().any(|x| {
+                x.key.starts_with("refs/")
+                    && x.target
+                        .as_ref()
+                        .is_some_and(|a| !gitspace_workspace::ref_matches_exclusion(&a.name, &trial))
+            });
+            if !any_visible {
+                cx.emit(WorkspaceEvent::Notify {
+                    level: spatial::NotifyLevel::Warning,
+                    title: "需保留至少一个可见引用".into(),
+                    message: "当前仓库应用该规则后将无可见引用，未加入工作区隐藏规则。".into(),
+                    action: spatial::NotifyAction::None,
+                });
+                return;
+            }
+        }
+        let added = if exists {
+            self.ui_state
+                .git_workspace_hidden_ref_rules
+                .retain(|r| r != &trimmed);
+            for list in self.ui_state.git_ref_hidden_refs.values_mut() {
+                list.retain(|r| r != &trimmed);
+            }
+            self.ui_state.git_ref_hidden_refs.retain(|_, v| !v.is_empty());
+            for list in self.ui_state.git_ref_hidden_prefixes.values_mut() {
+                list.retain(|r| r != &trimmed);
+            }
+            self.ui_state
+                .git_ref_hidden_prefixes
+                .retain(|_, v| !v.is_empty());
+            false
+        } else {
+            if trimmed.ends_with('/') {
+                self.ui_state
+                    .git_workspace_hidden_ref_rules
+                    .retain(|r| !r.starts_with(&trimmed));
+            }
+            self.ui_state
+                .git_workspace_hidden_ref_rules
+                .push(trimmed.clone());
+            true
+        };
+        self.persist_ui_state(cx);
+        if let Some(p) = &self.git {
+            let mut q = p.query.clone();
+            if added {
+                if trimmed.ends_with('/') {
+                    q.excluded_ref_names.retain(|r| !r.starts_with(&trimmed));
+                }
+                q.excluded_ref_names.insert(trimmed.clone());
+                q.anchors.clear();
+                q.pending_anchor_names.clear();
+            } else {
+                q.excluded_ref_names.remove(&trimmed);
+            }
+            q.limit = 200;
+            self.open_git_with_silence(q.for_refresh(), silent, w, cx);
+        }
+        cx.emit(WorkspaceEvent::Notify {
+            level: spatial::NotifyLevel::Info,
+            title: if added {
+                "已加入工作区隐藏规则"
+            } else {
+                "已移除工作区隐藏规则"
+            }
+            .into(),
+            message: trimmed,
+            action: spatial::NotifyAction::None,
+        });
+    }
+
+    /// 清空全部工作区级分支/目录隐藏规则，并同步清理各仓库映射中遗留的同名规则与当前视图筛选。
+    pub(super) fn clear_workspace_hidden_ref_rules(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removed: BTreeSet<String> = self
+            .ui_state
+            .git_workspace_hidden_ref_rules
+            .drain(..)
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        let silent = self.active_view != PrimaryView::Git;
+        for list in self.ui_state.git_ref_hidden_refs.values_mut() {
+            list.retain(|r| !removed.contains(r));
+        }
+        self.ui_state.git_ref_hidden_refs.retain(|_, v| !v.is_empty());
+        for list in self.ui_state.git_ref_hidden_prefixes.values_mut() {
+            list.retain(|r| !removed.contains(r));
+        }
+        self.ui_state
+            .git_ref_hidden_prefixes
+            .retain(|_, v| !v.is_empty());
+        self.persist_ui_state(cx);
+        if let Some(p) = &self.git {
+            let mut q = p.query.clone();
+            for r in &removed {
+                q.excluded_ref_names.remove(r);
+            }
+            q.limit = 200;
+            self.open_git_with_silence(q.for_refresh(), silent, w, cx);
+        }
+        cx.emit(WorkspaceEvent::Notify {
+            level: spatial::NotifyLevel::Info,
+            title: "已清空工作区默认隐藏规则".into(),
+            message: "各仓库可重新按需隐藏或继承。".into(),
+            action: spatial::NotifyAction::None,
+        });
     }
 
     /// 首次进入 Git 视图时优先恢复本区上次聚焦且仍登记的检出，否则弹出选仓列表。
@@ -1027,6 +1287,7 @@ impl WorkspacePreview {
                     action_open: false,
                     action_target: None,
                     action_multiline: None,
+                    commit_msg_expanded: false,
                     graph: cached.graph,
                     mode: cached.mode,
                     search,
@@ -1290,6 +1551,7 @@ impl WorkspacePreview {
             && let Some(p) = &self.git
         {
             if Self::same_checkout(&p.query.checkout, &query.checkout) {
+                self.set_active_view(PrimaryView::Git, cx);
                 if let Some(bg_id) = self.pending_bg_run.take() {
                     let focus = self
                         .bg_run_by_id(bg_id)
@@ -1301,8 +1563,10 @@ impl WorkspacePreview {
                     if let Some(fh) = focus {
                         w.focus(&fh, cx);
                     }
-                    cx.notify();
+                } else {
+                    self.focus_if_active(w, cx);
                 }
+                cx.notify();
                 return;
             }
             if let Some(existing) = p
@@ -1326,6 +1590,17 @@ impl WorkspacePreview {
 
     /// 切仓、切换引用、刷新使用分阶段读取：先载入引用与提交图，再按需异步加载文件清单与单文件差异。
     pub(super) fn open_git(&mut self, query: Query, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_git_with_silence(query, false, w, cx);
+    }
+
+    /// 打开或刷新 Git 视图；`silent == true` 时在后台更新快照而不抢占当前主视图焦点。
+    fn open_git_with_silence(
+        &mut self,
+        query: Query,
+        silent: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.may_switch_view() {
             return;
         }
@@ -1406,6 +1681,7 @@ impl WorkspacePreview {
                     max_lane,
                     location: prev,
                     annotations,
+                    silent,
                 }
                 .outcome())
             },
@@ -1495,6 +1771,7 @@ impl WorkspacePreview {
                 max_lane,
                 location,
                 annotations,
+                silent,
             } => {
                 let query = *query;
                 let (mut tabs, mut inactive) = (vec![], vec![]);
@@ -1639,6 +1916,7 @@ impl WorkspacePreview {
                     action_open: false,
                     action_target: None,
                     action_multiline: None,
+                    commit_msg_expanded: false,
                     graph,
                     mode,
                     search,
@@ -1694,8 +1972,10 @@ impl WorkspacePreview {
                 let snap_for_bus = page.snapshot.clone();
                 self.git = Some(page);
                 self.publish_git_projection(&snap_for_bus);
-                self.set_active_view(PrimaryView::Git, cx);
-                self.focus_if_active(w, cx);
+                if !silent {
+                    self.set_active_view(PrimaryView::Git, cx);
+                    self.focus_if_active(w, cx);
+                }
                 match mode {
                     GitMode::Changes => {
                         self.refresh_changes_context(w, cx);
@@ -2176,6 +2456,9 @@ impl WorkspacePreview {
         p.mode = mode;
         p.action_open = false;
         p.action_target = None;
+        if p.detail.commit != commit {
+            p.commit_msg_expanded = false;
+        }
         p.detail.commit = commit;
         p.detail.parent = parent;
         p.detail.compare = None;
@@ -2337,21 +2620,46 @@ impl WorkspacePreview {
         else {
             return;
         };
+        self.open_repo_worktree(primary, path, w, cx);
+    }
+
+    /// 针对任意已登记主仓打开或切换其主检出或关联工作树（供空间总览等跨仓入口复用）。
+    pub(super) fn open_repo_worktree(
+        &mut self,
+        primary: CheckoutIdentity,
+        path: PathBuf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let primary_abs = self
+            .session
+            .profile
+            .as_ref()
+            .map(|prof| prof.workspace.root.path.join(&primary.relative_path));
+        if primary_abs.as_deref() == Some(path.as_path()) || primary.relative_path == path {
+            let q = self.query_for_checkout(primary);
+            self.open_or_switch_git(q, w, cx);
+            return;
+        }
         // 若目标工作树已在页签中打开则直接切换。
-        if let Some(existing) = p
-            .tabs
-            .iter()
-            .find(|co| {
-                let abs = self
-                    .session
-                    .profile
-                    .as_ref()
-                    .map(|prof| prof.workspace.root.path.join(&co.relative_path));
-                abs.as_deref() == Some(path.as_path()) || co.relative_path == path
-            })
-            .cloned()
+        if let Some(p) = &self.git
+            && let Some(existing) = p
+                .tabs
+                .iter()
+                .find(|co| {
+                    let abs = self
+                        .session
+                        .profile
+                        .as_ref()
+                        .map(|prof| prof.workspace.root.path.join(&co.relative_path));
+                    abs.as_deref() == Some(path.as_path()) || co.relative_path == path
+                })
+                .cloned()
         {
             if existing == p.query.checkout {
+                self.set_active_view(PrimaryView::Git, cx);
+                self.focus_if_active(w, cx);
+                cx.notify();
                 return;
             }
             let q = self.query_for_checkout(existing);
@@ -2568,6 +2876,7 @@ impl WorkspacePreview {
                     tree: refs,
                     location: Some(location),
                     annotations,
+                    silent: true,
                 }
                 .outcome())
             },

@@ -83,6 +83,9 @@ pub struct Proposal {
     /// 可选简短概述（用于目录、工作树与分支名）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub slug: String,
+    /// 业务标签列表（写入 YAML `tags`，便于后续搜索与同类需求关联）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// 原始诉求，用户无需手工创建标题或 YAML。
     pub body: String,
     /// 工作流。
@@ -108,6 +111,7 @@ impl Proposal {
             id: Draft::suggested_id(),
             title: String::new(),
             slug: String::new(),
+            tags: Vec::new(),
             body: String::new(),
             workflow: Workflow::default(),
             tasks: BTreeMap::new(),
@@ -127,6 +131,7 @@ impl Proposal {
         draft.id = doc.key.id.clone();
         draft.title = doc.title.clone();
         draft.slug = doc.slug.clone().unwrap_or_default();
+        draft.tags = doc.tags.clone();
         draft.base = Some(page.version.clone());
         if let Some(work) = &doc.project {
             if work.workflow != Workflow::Investigation
@@ -482,6 +487,7 @@ fn prepare(
                 kind: Kind::Requirement,
                 title: draft.title.clone(),
                 slug: resolved_slug,
+                tags: gitspace_domain::documents::normalize_tags(draft.tags.iter().cloned()),
                 body: format!("# {}\n\n{}\n", draft.title.trim(), draft.body.trim_end()),
             }
             .render_at(key, layout, store.year(), Some(store.month()))

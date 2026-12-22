@@ -50,9 +50,8 @@ use cache::{compute_build_cache_key, restore_cached_artifact, store_cached_artif
 use gitspace_domain::{WorkspaceKey, discovery::Override, policy::Policy};
 use gitspace_git::cicd::{
     ReleaseBranchOutcome, ReleaseCheckoutMode, add_detached_worktree_at_oid,
-    assemble_selective_release_branch, delete_local_branch, detach_head, fetch_remote_branch,
-    inspect_primary_pull_target, list_recent_commits, pull_primary_checkout, resolve_commit_oid,
-    sync_reusable_deploy_dir,
+    assemble_selective_release_branch, delete_local_branch, detach_head,
+    inspect_primary_pull_target, list_recent_commits, resolve_commit_oid, sync_reusable_deploy_dir,
 };
 use logs::{DeployMetaLine, RunLogWriter, prune_old_entries};
 use serde::{Deserialize, Serialize};
@@ -278,6 +277,43 @@ impl CicdSource {
     }
 }
 
+/// 构建分支存在未提交变更时的处理策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirtyBranchPolicy {
+    /// 直接构建失败并提示（默认安全策略）。
+    #[default]
+    Fail,
+    /// 自动丢弃未提交变更（`git reset --hard` + `git clean -fd`，保留 `.gitignore` 依赖缓存）后继续。
+    DiscardAndContinue,
+    /// 保留当前磁盘变更直接构建（仅在未开启构建前拉取时允许）。
+    KeepAndBuild,
+}
+
+impl DirtyBranchPolicy {
+    /// 中文短标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fail => "直接失败",
+            Self::DiscardAndContinue => "丢弃并继续",
+            Self::KeepAndBuild => "保留按磁盘构建",
+        }
+    }
+
+    /// 中文策略说明。
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Fail => "检测到未提交变更时立即报错停止，保护本地代码不被覆盖或误打包。",
+            Self::DiscardAndContinue => {
+                "自动执行 git reset --hard 与 git clean -fd（保留 .gitignore 中的依赖缓存与 .env）后继续构建。"
+            }
+            Self::KeepAndBuild => {
+                "保留本地未提交修改直接按磁盘内容打包（开启「构建前拉取」时仍会安全拦截）。"
+            }
+        }
+    }
+}
+
 /// 单个已登记仓库的 CI/CD 目标配置。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CicdTargetConfig {
@@ -368,12 +404,26 @@ pub struct CicdTargetConfig {
     /// 单仓覆写：以主检出分支构建前是否先拉取最新远程代码（`None` 继承工作区默认）。
     #[serde(default)]
     pub pull_before_primary_build: Option<bool>,
+    /// 可选前置构建命令（结构化 argv；留空时对 pnpm Monorepo 单包过滤构建自动探测 `build:deps`）。
+    #[serde(default)]
+    pub pre_build_cmd: Vec<String>,
+    /// 单仓覆写：构建分支存在未提交变更时的处理策略（`None` 继承工作区默认）。
+    #[serde(default)]
+    pub dirty_branch_policy: Option<DirtyBranchPolicy>,
 }
 
 impl CicdTargetConfig {
     /// 计算本目标以主检出分支构建前是否应先拉取最新远程代码。
     pub fn should_pull_primary(&self, workspace_default: bool) -> bool {
         self.pull_before_primary_build.unwrap_or(workspace_default)
+    }
+
+    /// 计算本目标生效的未提交变更处理策略。
+    pub fn effective_dirty_policy(
+        &self,
+        workspace_default: DirtyBranchPolicy,
+    ) -> DirtyBranchPolicy {
+        self.dirty_branch_policy.unwrap_or(workspace_default)
     }
 }
 
@@ -419,6 +469,12 @@ pub struct CicdWorkspaceConfig {
     /// 以主检出分支构建前是否默认先拉取最新远程代码（默认 `false`）。
     #[serde(default)]
     pub pull_before_primary_build: bool,
+    /// 原子整体构建：任一目标失败时自动中止其余在途与排队目标（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub fail_fast: bool,
+    /// 工作区默认脏分支处理策略（默认 `Fail`，检测到未提交变更时直接构建失败）。
+    #[serde(default)]
+    pub dirty_branch_policy: DirtyBranchPolicy,
 }
 
 impl Default for CicdWorkspaceConfig {
@@ -438,6 +494,8 @@ impl Default for CicdWorkspaceConfig {
             external_bash_scripts: Vec::new(),
             toolchain: CicdToolchainConfig::default(),
             pull_before_primary_build: false,
+            fail_fast: true,
+            dirty_branch_policy: DirtyBranchPolicy::default(),
         }
     }
 }
@@ -712,6 +770,10 @@ pub struct CicdRunContext {
     pub toolchain: CicdToolchainConfig,
     /// 以主检出分支构建前是否默认先拉取最新远程代码。
     pub pull_before_primary_build: bool,
+    /// 原子整体构建：任一目标失败时自动中止其余在途与排队目标。
+    pub fail_fast: bool,
+    /// 工作区默认脏分支处理策略。
+    pub dirty_branch_policy: DirtyBranchPolicy,
 }
 
 impl LocalRegistry {
@@ -987,6 +1049,8 @@ fn base_target_config(rel: &str, key: String) -> CicdTargetConfig {
         remote_script_args_override: Vec::new(),
         post_deploy_health_url: None,
         pull_before_primary_build: None,
+        pre_build_cmd: Vec::new(),
+        dirty_branch_policy: None,
     }
 }
 
@@ -1251,6 +1315,10 @@ pub(crate) fn summarize_command_failure(
         || (joined_lower.contains("command \"") && joined_lower.contains("\" not found"))
     {
         "（提示：当前构建目录缺少依赖，请先执行依赖安装或核对所选工作树目录）".to_owned()
+    } else if joined_lower.contains("can't find stylesheet to import")
+        || joined_lower.contains("cannot find module")
+    {
+        "（提示：Monorepo 工作区内部依赖可能尚未构建，请检查 build:deps 或在目标配置中填写前置构建命令）".to_owned()
     } else if joined_lower.contains("no such file or directory") || status.code() == Some(127) {
         "（提示：命令或文件不存在，请检查「工具链 / mise」配置与命令参数）".to_owned()
     } else if joined_lower.contains("heap out of memory")
@@ -1280,7 +1348,235 @@ pub(crate) fn summarize_command_failure(
     }
 }
 
-/// 受控执行单个外部命令并实时逐行回传输出，支持独立日志文件、工具链环境注入与协作式取消。
+/// 在 Unix 上为子进程创建独立进程组，便于中止时一次性终止整棵子进程树。
+pub(crate) fn configure_child_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// 强制终止子进程及其整个进程组，防止孙进程持续占用 stdout/stderr 管道导致等待卡顿。
+pub(crate) fn terminate_child_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 1 {
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 判断用户主动中止或原子失败快速中止标志是否已置位。
+pub(crate) fn is_aborted(cancel: &AtomicBool, fail_abort: Option<&AtomicBool>) -> bool {
+    cancel.load(Ordering::Acquire) || fail_abort.is_some_and(|f| f.load(Ordering::Acquire))
+}
+
+/// 构造组合取消标志视图（用于向 Git 原语传入单原子标志）。
+struct CombinedCancelGuard {
+    combined: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CombinedCancelGuard {
+    fn spawn(cancel: Arc<AtomicBool>, fail_abort: Arc<AtomicBool>) -> Self {
+        let combined = Arc::new(AtomicBool::new(is_aborted(&cancel, Some(&fail_abort))));
+        let done = Arc::new(AtomicBool::new(false));
+        let c_out = Arc::clone(&combined);
+        let d_flag = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            while !d_flag.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire) || fail_abort.load(Ordering::Acquire) {
+                    c_out.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        });
+        Self {
+            combined,
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    fn flag(&self) -> &AtomicBool {
+        &self.combined
+    }
+}
+
+impl Drop for CombinedCancelGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// 判定 `node_modules` 是否完整可用（避免中断/半截安装后永久跳过依赖安装）。
+fn is_node_modules_ready(work_dir: &Path) -> bool {
+    let nm = work_dir.join("node_modules");
+    if !nm.is_dir() {
+        return false;
+    }
+    let has_entry = fs::read_dir(&nm)
+        .ok()
+        .is_some_and(|mut it| it.next().is_some());
+    if !has_entry {
+        return false;
+    }
+    if work_dir.join("pnpm-lock.yaml").is_file() && !nm.join(".modules.yaml").is_file() {
+        return false;
+    }
+    if work_dir.join("package-lock.json").is_file() && !nm.join(".package-lock.json").is_file() {
+        return false;
+    }
+    true
+}
+
+/// 判断脚本内容是否包含复合 shell 运算符（复合命令不宜盲目追加子工具参数）。
+fn is_compound_shell_script(script: &str) -> bool {
+    script.contains("&&") || script.contains("||") || script.contains(';') || script.contains('|')
+}
+
+/// 探测 JS/pnpm Monorepo 构建前需要自动补齐的依赖安装或工作区预构建命令（100% 通用，零客户硬编码）。
+pub(crate) fn resolve_js_preflight_commands(
+    work_dir: &Path,
+    build_cmd: &[String],
+    pre_build_cmd: &[String],
+    workers: usize,
+) -> Vec<(String, Vec<String>)> {
+    let mut steps = Vec::new();
+    let Some(raw_prog) = build_cmd.first() else {
+        return steps;
+    };
+    let prog_name = Path::new(raw_prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw_prog.as_str())
+        .to_ascii_lowercase();
+    let prog_base = prog_name
+        .strip_suffix(".cmd")
+        .or_else(|| prog_name.strip_suffix(".exe"))
+        .unwrap_or(&prog_name);
+    let is_js_pm = matches!(prog_base, "pnpm" | "npm" | "yarn");
+    let is_yarn_pnp = work_dir.join(".pnp.cjs").is_file() || work_dir.join(".pnp.mjs").is_file();
+
+    // 1. 缺失或不完整 node_modules 时自动补齐依赖安装（跳过 Yarn PnP，保留显式包管理器路径）
+    if is_js_pm
+        && !is_yarn_pnp
+        && work_dir.join("package.json").is_file()
+        && !is_node_modules_ready(work_dir)
+    {
+        let install_argv = if work_dir.join("pnpm-lock.yaml").is_file() {
+            let bin = if prog_base == "pnpm" {
+                raw_prog.clone()
+            } else {
+                "pnpm".into()
+            };
+            vec![
+                bin,
+                "install".into(),
+                "--frozen-lockfile".into(),
+                "--prefer-offline".into(),
+            ]
+        } else if work_dir.join("yarn.lock").is_file() {
+            let bin = if prog_base == "yarn" {
+                raw_prog.clone()
+            } else {
+                "yarn".into()
+            };
+            let flag = if work_dir.join(".yarnrc.yml").is_file() {
+                "--immutable"
+            } else {
+                "--frozen-lockfile"
+            };
+            vec![bin, "install".into(), flag.into()]
+        } else if work_dir.join("package-lock.json").is_file() {
+            let bin = if prog_base == "npm" {
+                raw_prog.clone()
+            } else {
+                "npm".into()
+            };
+            vec![bin, "ci".into()]
+        } else {
+            vec![raw_prog.clone(), "install".into()]
+        };
+        steps.push(("安装缺失依赖".into(), install_argv));
+    }
+
+    // 2. 显式前置构建命令优先；否则探测 pnpm 单包过滤构建是否需要预构建 build:deps
+    if !pre_build_cmd.is_empty() {
+        steps.push(("执行前置构建".into(), pre_build_cmd.to_vec()));
+        return steps;
+    }
+
+    if prog_base == "pnpm" && work_dir.join("pnpm-workspace.yaml").is_file() {
+        let mut filters: Vec<&str> = Vec::new();
+        let mut args_iter = build_cmd[1..].iter();
+        let mut script_name: Option<&str> = None;
+        let mut saw_run = false;
+        while let Some(arg) = args_iter.next() {
+            if arg == "-F" || arg == "--filter" {
+                if let Some(val) = args_iter.next() {
+                    filters.push(val.as_str());
+                }
+            } else if let Some(rest) = arg
+                .strip_prefix("--filter=")
+                .or_else(|| arg.strip_prefix("-F="))
+            {
+                filters.push(rest);
+            } else if arg == "-C" || arg == "--dir" {
+                let _ = args_iter.next();
+            } else if arg == "run" {
+                saw_run = true;
+            } else if script_name.is_none() && (saw_run || !arg.starts_with('-')) {
+                script_name = Some(arg.as_str());
+            }
+        }
+        let targets_build_script = script_name
+            .is_some_and(|s| s != "build:deps" && s.to_ascii_lowercase().contains("build"));
+        let has_single_pkg_filter = !filters.is_empty()
+            && filters.iter().all(|f| !f.trim().is_empty())
+            && !filters.iter().any(|f| f.trim().ends_with("..."));
+        if has_single_pkg_filter
+            && targets_build_script
+            && let Ok(raw_pkg) = fs::read_to_string(work_dir.join("package.json"))
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_pkg)
+            && let Some(deps_script) = val
+                .get("scripts")
+                .and_then(|s| s.get("build:deps"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let mut argv = vec![raw_prog.clone(), "run".into(), "build:deps".into()];
+            if deps_script.contains("turbo")
+                && !deps_script.contains("--concurrency")
+                && !is_compound_shell_script(deps_script)
+            {
+                argv.push(format!("--concurrency={}", workers.clamp(1, 8)));
+            }
+            steps.push(("预构建工作区依赖".into(), argv));
+        }
+    }
+
+    steps
+}
+
+/// 受控执行单个外部命令并实时逐行回传输出，支持独立日志文件、工具链环境注入、进程组隔离与协作式取消。
 #[allow(clippy::too_many_arguments)]
 fn run_streaming_cmd(
     argv: &[String],
@@ -1293,8 +1589,12 @@ fn run_streaming_cmd(
     is_build: bool,
     scrubber: &SecretScrubber,
     cancel: &Arc<AtomicBool>,
+    fail_abort: Option<&Arc<AtomicBool>>,
     log: &dyn Fn(String),
 ) -> io::Result<()> {
+    if is_aborted(cancel, fail_abort.map(Arc::as_ref)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+    }
     let (raw_prog, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "命令为空"))?;
@@ -1451,6 +1751,7 @@ fn run_streaming_cmd(
         cmd.env(k, v);
     }
 
+    configure_child_process_group(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| io::Error::other(format!("无法启动命令「{prog}」· {e}")))?;
@@ -1505,13 +1806,17 @@ fn run_streaming_cmd(
             .unwrap_or_default()
     };
     let status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if is_aborted(cancel, fail_abort.map(Arc::as_ref)) {
+            terminate_child_process_group(&mut child);
             for h in handles {
                 let _ = h.join();
             }
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+            let msg = if cancel.load(Ordering::Acquire) {
+                "已中止"
+            } else {
+                "因其他目标失败已自动中止"
+            };
+            return Err(io::Error::new(io::ErrorKind::Interrupted, msg));
         }
         for (is_err, line) in drain_batch(&log_buf) {
             record_line(is_err, &line);
@@ -1519,7 +1824,7 @@ fn run_streaming_cmd(
         if let Some(st) = child.try_wait()? {
             break st;
         }
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::thread::sleep(std::time::Duration::from_millis(20));
     };
     for h in handles {
         let _ = h.join();
@@ -1664,6 +1969,8 @@ pub fn execute_cicd_run(
         cd_tools: CdToolOverrides::default(),
         toolchain: CicdToolchainConfig::default(),
         pull_before_primary_build: false,
+        fail_fast: true,
+        dirty_branch_policy: DirtyBranchPolicy::default(),
     };
     execute_cicd_run_with_context(ctx, env, mode, resources, requests, cancel, on_event)
 }
@@ -1973,6 +2280,24 @@ pub fn execute_cicd_run_with_context(
     let queue = Mutex::new((0..requests.len()).collect::<VecDeque<usize>>());
     let any_failed = AtomicBool::new(false);
     let any_cancelled = AtomicBool::new(false);
+    let fail_abort = Arc::new(AtomicBool::new(false));
+    let first_failed_label: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mark_target_failed = |label: &str| {
+        any_failed.store(true, Ordering::SeqCst);
+        if let Ok(mut first) = first_failed_label.lock()
+            && first.is_none()
+        {
+            *first = Some(label.to_owned());
+        }
+        if ctx.fail_fast {
+            fail_abort.store(true, Ordering::SeqCst);
+        }
+    };
+    let read_first_failed =
+        || -> Option<String> { first_failed_label.lock().ok().and_then(|g| g.clone()) };
+    let fail_abort_ref = ctx.fail_fast.then_some(&fail_abort);
+    type PreflightGuard = Arc<Mutex<BTreeSet<Vec<String>>>>;
+    let preflight_guards: Mutex<BTreeMap<PathBuf, PreflightGuard>> = Mutex::new(BTreeMap::new());
     let prepared_slot: Mutex<Vec<PreparedTarget>> = Mutex::new(Vec::new());
     let worker_count = resources.build_jobs.clamp(1, 8).min(requests.len()).max(1);
 
@@ -1996,21 +2321,21 @@ pub fn execute_cicd_run_with_context(
                         .and_then(|l| l.get(idx).cloned())
                         .unwrap_or_default();
 
-                    if cancel.load(Ordering::Relaxed) {
-                        any_cancelled.store(true, Ordering::Relaxed);
+                    if cancel.load(Ordering::Acquire) {
+                        any_cancelled.store(true, Ordering::SeqCst);
                         rec.stage = TargetStage::Cancelled;
                         rec.error = Some("用户中止".into());
                         emit_target(idx, &rec);
                         continue;
                     }
-                    if any_failed.load(Ordering::Relaxed) {
+                    if ctx.fail_fast && fail_abort.load(Ordering::Acquire) {
+                        let reason = read_first_failed()
+                            .map(|name| format!("因「{name}」失败已跳过（原子构建）"))
+                            .unwrap_or_else(|| "因其他目标构建失败已跳过".into());
                         rec.stage = TargetStage::Skipped;
-                        rec.error = Some("因其他目标构建失败已跳过".into());
+                        rec.error = Some(reason.clone());
                         emit_target(idx, &rec);
-                        emit_log(format!(
-                            "[{}] 已跳过（因其他目标构建失败）",
-                            req.config.repo_rel
-                        ));
+                        emit_log(format!("[{}] {reason}", req.config.repo_rel));
                         continue;
                     }
 
@@ -2024,6 +2349,7 @@ pub fn execute_cicd_run_with_context(
                     rec.stage = TargetStage::Preflight;
                     emit_target(idx, &rec);
 
+                    let dirty_policy = req.config.effective_dirty_policy(ctx.dirty_branch_policy);
                     let lock_key = match &req.source {
                         CicdSource::DevBranchLatest {
                             checkout_strategy:
@@ -2045,6 +2371,9 @@ pub fn execute_cicd_run_with_context(
                         let _repo_guard = repo_locks
                             .get(&lock_key)
                             .and_then(|m| m.lock().ok());
+                        if is_aborted(&cancel, fail_abort_ref.map(Arc::as_ref)) {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+                        }
                         match &req.source {
                             CicdSource::CurrentCheckout { path, label } => {
                                 emit_log(format!(
@@ -2054,13 +2383,32 @@ pub fn execute_cicd_run_with_context(
                                 ));
                                 let is_primary =
                                     path.canonicalize().ok() == req.repo_root.canonicalize().ok();
-                                if is_primary
+                                let will_pull_primary = is_primary
                                     && req
                                         .config
                                         .should_pull_primary(ctx.pull_before_primary_build)
-                                    && mode != CicdRunMode::DeployOnly
-                                {
-                                    if mode == CicdRunMode::DryRun {
+                                    && mode != CicdRunMode::DeployOnly;
+                                let (_, _, pre_dirty) = gitspace_git::head_status(path)?;
+                                if mode == CicdRunMode::DryRun {
+                                    if pre_dirty {
+                                        let hint = match dirty_policy {
+                                            DirtyBranchPolicy::Fail => {
+                                                "预演警告：检测到未提交变更，正式执行将直接构建失败"
+                                            }
+                                            DirtyBranchPolicy::DiscardAndContinue => {
+                                                "预演：检测到未提交变更，正式执行将自动丢弃变更（保留 .gitignore 缓存）并继续"
+                                            }
+                                            DirtyBranchPolicy::KeepAndBuild => {
+                                                if will_pull_primary {
+                                                    "预演警告：检测到未提交变更且开启了构建前拉取，正式执行将被拦截"
+                                                } else {
+                                                    "预演：检测到未提交变更，正式执行将保留当前磁盘改动直接打包"
+                                                }
+                                            }
+                                        };
+                                        emit_log(format!("[{}] {hint}", req.config.repo_rel));
+                                    }
+                                    if will_pull_primary {
                                         let (br, rem, rem_br, is_dirty) =
                                             inspect_primary_pull_target(
                                                 path,
@@ -2069,21 +2417,71 @@ pub fn execute_cicd_run_with_context(
                                         emit_log(format!(
                                             "[{}] 预演：构建前将尝试从 {rem}/{rem_br} 快进拉取至主检出分支「{br}」{}",
                                             req.config.repo_rel,
-                                            if is_dirty {
+                                            if is_dirty
+                                                && dirty_policy
+                                                    != DirtyBranchPolicy::DiscardAndContinue
+                                            {
                                                 "（警告：当前存在未提交变更，正式执行将被拦截）"
                                             } else {
                                                 ""
                                             }
                                         ));
-                                    } else {
+                                    }
+                                } else if mode != CicdRunMode::DeployOnly {
+                                    if pre_dirty {
+                                        match dirty_policy {
+                                            DirtyBranchPolicy::Fail => {
+                                                return Err(io::Error::other(
+                                                    "构建分支存在未提交变更，按当前策略已直接构建失败（可先提交/储藏，或在 CI/CD 配置中切换为「丢弃并继续」）",
+                                                ));
+                                            }
+                                            DirtyBranchPolicy::DiscardAndContinue => {
+                                                if is_aborted(
+                                                    &cancel,
+                                                    fail_abort_ref.map(Arc::as_ref),
+                                                ) {
+                                                    return Err(io::Error::new(
+                                                        io::ErrorKind::Interrupted,
+                                                        "已中止",
+                                                    ));
+                                                }
+                                                gitspace_git::cicd::discard_worktree_changes(path)?;
+                                                emit_log(format!(
+                                                    "[{}] 检测到未提交变更，按策略已丢弃工作区变更（保留 .gitignore 依赖缓存）并继续",
+                                                    req.config.repo_rel
+                                                ));
+                                            }
+                                            DirtyBranchPolicy::KeepAndBuild => {
+                                                if will_pull_primary {
+                                                    return Err(io::Error::other(
+                                                        "主检出存在未提交变更且开启了「构建前拉取」，当前策略为「保留按磁盘构建」，无法安全快进拉取；请关闭拉取或切换为「丢弃并继续」",
+                                                    ));
+                                                }
+                                                emit_log(format!(
+                                                    "[{}] 提示：工作树存在未提交改动，按策略保留当前磁盘内容打包（不清理、不重置）",
+                                                    req.config.repo_rel
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if will_pull_primary {
                                         emit_log(format!(
                                             "[{}] 构建前拉取主检出远程最新代码…",
                                             req.config.repo_rel
                                         ));
-                                        let pulled = pull_primary_checkout(
-                                            path,
-                                            &req.config.remote_name,
-                                        )?;
+                                        let guard = CombinedCancelGuard::spawn(
+                                            Arc::clone(&cancel),
+                                            Arc::clone(&fail_abort),
+                                        );
+                                        let pulled =
+                                            gitspace_git::cicd::pull_primary_checkout_with_options(
+                                                path,
+                                                &req.config.remote_name,
+                                                dirty_policy
+                                                    == DirtyBranchPolicy::DiscardAndContinue,
+                                                Some(guard.flag()),
+                                            )?;
+                                        drop(guard);
                                         let before_s =
                                             &pulled.before_oid[..pulled.before_oid.len().min(8)];
                                         let after_s =
@@ -2114,12 +2512,6 @@ pub fn execute_cicd_run_with_context(
                                 rec.branch = br;
                                 rec.commit_oid = oid.unwrap_or_default();
                                 rec.dirty = dirty;
-                                if dirty {
-                                    emit_log(format!(
-                                        "[{}] 提示：工作树存在未提交改动，按当前磁盘内容打包（不清理、不重置）",
-                                        req.config.repo_rel
-                                    ));
-                                }
                                 Ok((path.clone(), None, None))
                             }
                             CicdSource::LocalBranch { branch } => {
@@ -2159,7 +2551,23 @@ pub fn execute_cicd_run_with_context(
                                         "[{}] 拉取远端分支 {remote}/{branch} 最新提交…",
                                         req.config.repo_rel
                                     ));
-                                    fetch_remote_branch(target_repo, remote, branch)?
+                                    {
+                                        let guard = fail_abort_ref.map(|fa| {
+                                            CombinedCancelGuard::spawn(
+                                                Arc::clone(&cancel),
+                                                Arc::clone(fa),
+                                            )
+                                        });
+                                        let flag = guard
+                                            .as_ref()
+                                            .map_or(cancel.as_ref(), CombinedCancelGuard::flag);
+                                        gitspace_git::cicd::fetch_remote_branch_with_cancel(
+                                            target_repo,
+                                            remote,
+                                            branch,
+                                            Some(flag),
+                                        )?
+                                    }
                                 } else {
                                     resolve_commit_oid(target_repo, branch)?
                                 };
@@ -2212,6 +2620,28 @@ pub fn execute_cicd_run_with_context(
                                         Ok((tmp_dir, guard, None))
                                     }
                                     ReleaseCheckoutStrategy::InPlaceCheckout => {
+                                        if dirty_policy == DirtyBranchPolicy::DiscardAndContinue {
+                                            if is_aborted(
+                                                &cancel,
+                                                fail_abort_ref.map(Arc::as_ref),
+                                            ) {
+                                                return Err(io::Error::new(
+                                                    io::ErrorKind::Interrupted,
+                                                    "已中止",
+                                                ));
+                                            }
+                                            let (_, _, dirty) =
+                                                gitspace_git::head_status(&req.repo_root)?;
+                                            if dirty {
+                                                gitspace_git::cicd::discard_worktree_changes(
+                                                    &req.repo_root,
+                                                )?;
+                                                emit_log(format!(
+                                                    "[{}] 原地检出前按策略已丢弃工作区变更（保留 .gitignore 依赖缓存）",
+                                                    req.config.repo_rel
+                                                ));
+                                            }
+                                        }
                                         let head = sync_reusable_deploy_dir(
                                             &req.repo_root,
                                             branch,
@@ -2243,7 +2673,23 @@ pub fn execute_cicd_run_with_context(
                                         "[{}] 拉取基准开发分支 {remote}/{dev_branch}…",
                                         req.config.repo_rel
                                     ));
-                                    fetch_remote_branch(target_repo, remote, dev_branch)?
+                                    {
+                                        let guard = fail_abort_ref.map(|fa| {
+                                            CombinedCancelGuard::spawn(
+                                                Arc::clone(&cancel),
+                                                Arc::clone(fa),
+                                            )
+                                        });
+                                        let flag = guard
+                                            .as_ref()
+                                            .map_or(cancel.as_ref(), CombinedCancelGuard::flag);
+                                        gitspace_git::cicd::fetch_remote_branch_with_cancel(
+                                            target_repo,
+                                            remote,
+                                            dev_branch,
+                                            Some(flag),
+                                        )?
+                                    }
                                 } else {
                                     resolve_commit_oid(target_repo, dev_branch)?
                                 };
@@ -2263,6 +2709,28 @@ pub fn execute_cicd_run_with_context(
                                     return Ok((target_repo.to_path_buf(), None, None));
                                 }
 
+                                if matches!(
+                                    checkout_strategy,
+                                    ReleaseCheckoutStrategy::InPlaceCheckout
+                                ) && dirty_policy == DirtyBranchPolicy::DiscardAndContinue
+                                {
+                                    if is_aborted(&cancel, fail_abort_ref.map(Arc::as_ref)) {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::Interrupted,
+                                            "已中止",
+                                        ));
+                                    }
+                                    let (_, _, dirty) = gitspace_git::head_status(&req.repo_root)?;
+                                    if dirty {
+                                        gitspace_git::cicd::discard_worktree_changes(
+                                            &req.repo_root,
+                                        )?;
+                                        emit_log(format!(
+                                            "[{}] 原地创建发布分支前按策略已丢弃工作区变更（保留 .gitignore 依赖缓存）",
+                                            req.config.repo_rel
+                                        ));
+                                    }
+                                }
                                 let recent = list_recent_commits(target_repo, &dev_oid, 200)?;
                                 let tmp_dir = ctx.tmp_root.join(&run_id).join(&req.config.id);
                                 let git_mode = to_git_checkout_mode(
@@ -2329,12 +2797,34 @@ pub fn execute_cicd_run_with_context(
                         Ok(tuple) => tuple,
                         Err(e) => {
                             let msg = e.to_string();
-                            rec.stage = TargetStage::Failed;
-                            rec.error = Some(msg.clone());
+                            let is_int = e.kind() == io::ErrorKind::Interrupted;
+                            if is_int {
+                                rec.stage = TargetStage::Cancelled;
+                                if cancel.load(Ordering::Acquire) {
+                                    any_cancelled.store(true, Ordering::SeqCst);
+                                    rec.error = Some("用户中止".into());
+                                } else {
+                                    let reason = read_first_failed()
+                                        .map(|n| format!("因「{n}」失败已自动中止（原子构建）"))
+                                        .unwrap_or_else(|| "因其他目标失败已自动中止".into());
+                                    rec.error = Some(reason);
+                                }
+                            } else {
+                                rec.stage = TargetStage::Failed;
+                                rec.error = Some(msg.clone());
+                                mark_target_failed(&req.config.label);
+                            }
                             rec.elapsed_ms = started.elapsed().as_millis() as u64;
                             emit_target(idx, &rec);
-                            emit_log(format!("[{}] 源准备失败：{msg}", req.config.repo_rel));
-                            any_failed.store(true, Ordering::Relaxed);
+                            emit_log(format!(
+                                "[{}] {}",
+                                req.config.repo_rel,
+                                if is_int {
+                                    rec.error.clone().unwrap_or_else(|| "已中止".into())
+                                } else {
+                                    format!("源准备失败：{msg}")
+                                }
+                            ));
                             continue;
                         }
                     };
@@ -2353,6 +2843,7 @@ pub fn execute_cicd_run_with_context(
                         && let Ok(key) = compute_build_cache_key(
                             &work_dir,
                             &req.config.id,
+                            &req.config.pre_build_cmd,
                             &req.config.build_cmd,
                             &req.config.artifact_path,
                         )
@@ -2388,6 +2879,107 @@ pub fn execute_cicd_run_with_context(
                     {
                         rec.stage = TargetStage::Building;
                         emit_target(idx, &rec);
+                        let effective_workers = req
+                            .config
+                            .workers_override
+                            .unwrap_or(resources.build_workers)
+                            .clamp(1, 8);
+                        let preflight_steps = resolve_js_preflight_commands(
+                            &work_dir,
+                            &req.config.build_cmd,
+                            &req.config.pre_build_cmd,
+                            effective_workers,
+                        );
+                        let mut preflight_err: Option<io::Error> = None;
+                        if !preflight_steps.is_empty() {
+                            let canon_dir = work_dir
+                                .canonicalize()
+                                .unwrap_or_else(|_| work_dir.clone());
+                            let dir_guard_arc = preflight_guards
+                                .lock()
+                                .ok()
+                                .map(|mut map| {
+                                    Arc::clone(
+                                        map.entry(canon_dir)
+                                            .or_insert_with(|| Arc::new(Mutex::new(BTreeSet::new()))),
+                                    )
+                                });
+                            if let Some(dir_arc) = dir_guard_arc
+                                && let Ok(mut completed_steps) = dir_arc.lock()
+                            {
+                                for (step_label, step_argv) in preflight_steps {
+                                    if completed_steps.contains(&step_argv) {
+                                        emit_log(format!(
+                                            "[{}] 复用已完成前置步骤 · {step_label}",
+                                            req.config.repo_rel
+                                        ));
+                                        continue;
+                                    }
+                                    emit_log(format!(
+                                        "[{}] {step_label} · {}",
+                                        req.config.repo_rel,
+                                        step_argv.join(" ")
+                                    ));
+                                    if let Err(e) = run_streaming_cmd(
+                                        &step_argv,
+                                        &work_dir,
+                                        &resources,
+                                        Some(&req.config),
+                                        &ctx.toolchain,
+                                        &extra_tool_bins,
+                                        target_log_path.as_deref(),
+                                        true,
+                                        &active_scrubber,
+                                        &cancel,
+                                        fail_abort_ref,
+                                        &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
+                                    ) {
+                                        preflight_err = Some(e);
+                                        break;
+                                    }
+                                    completed_steps.insert(step_argv);
+                                }
+                            }
+                        }
+                        if let Some(e) = preflight_err {
+                            let is_int = e.kind() == io::ErrorKind::Interrupted;
+                            if is_int {
+                                rec.stage = TargetStage::Cancelled;
+                                if cancel.load(Ordering::Acquire) {
+                                    any_cancelled.store(true, Ordering::SeqCst);
+                                    rec.error = Some("用户中止".into());
+                                } else {
+                                    let reason = read_first_failed()
+                                        .map(|n| format!("因「{n}」失败已自动中止（原子构建）"))
+                                        .unwrap_or_else(|| "因其他目标失败已自动中止".into());
+                                    rec.error = Some(reason);
+                                }
+                            } else {
+                                mark_target_failed(&req.config.label);
+                                rec.stage = TargetStage::Failed;
+                                rec.error = Some(e.to_string());
+                            }
+                            rec.elapsed_ms = started.elapsed().as_millis() as u64;
+                            emit_target(idx, &rec);
+                            emit_log(format!(
+                                "[{}] {}",
+                                req.config.repo_rel,
+                                if is_int {
+                                    rec.error.clone().unwrap_or_else(|| "已中止".into())
+                                } else {
+                                    format!("前置构建未通过 · {e}")
+                                }
+                            ));
+                            cleanup_prepared(vec![PreparedTarget {
+                                idx,
+                                work_dir,
+                                artifact: None,
+                                extra_artifact: None,
+                                tmp_guard,
+                                cleanup_branch,
+                            }]);
+                            continue;
+                        }
                         emit_log(format!(
                             "[{}] 执行构建 · {}",
                             req.config.repo_rel,
@@ -2404,20 +2996,37 @@ pub fn execute_cicd_run_with_context(
                             true,
                             &active_scrubber,
                             &cancel,
+                            fail_abort_ref,
                             &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
                         ) {
                             let is_int = e.kind() == io::ErrorKind::Interrupted;
                             if is_int {
-                                any_cancelled.store(true, Ordering::Relaxed);
                                 rec.stage = TargetStage::Cancelled;
+                                if cancel.load(Ordering::Acquire) {
+                                    any_cancelled.store(true, Ordering::SeqCst);
+                                    rec.error = Some("用户中止".into());
+                                } else {
+                                    let reason = read_first_failed()
+                                        .map(|n| format!("因「{n}」失败已自动中止（原子构建）"))
+                                        .unwrap_or_else(|| "因其他目标失败已自动中止".into());
+                                    rec.error = Some(reason);
+                                }
                             } else {
-                                any_failed.store(true, Ordering::Relaxed);
+                                mark_target_failed(&req.config.label);
                                 rec.stage = TargetStage::Failed;
+                                rec.error = Some(e.to_string());
                             }
-                            rec.error = Some(e.to_string());
                             rec.elapsed_ms = started.elapsed().as_millis() as u64;
                             emit_target(idx, &rec);
-                            emit_log(format!("[{}] 构建未通过 · {e}", req.config.repo_rel));
+                            emit_log(format!(
+                                "[{}] {}",
+                                req.config.repo_rel,
+                                if is_int {
+                                    rec.error.clone().unwrap_or_else(|| "已中止".into())
+                                } else {
+                                    format!("构建未通过 · {e}")
+                                }
+                            ));
                             cleanup_prepared(vec![PreparedTarget {
                                 idx,
                                 work_dir,
@@ -2445,20 +3054,37 @@ pub fn execute_cicd_run_with_context(
                                 true,
                                 &active_scrubber,
                                 &cancel,
+                                fail_abort_ref,
                                 &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
                             ) {
                                 let is_int = e.kind() == io::ErrorKind::Interrupted;
                                 if is_int {
-                                    any_cancelled.store(true, Ordering::Relaxed);
                                     rec.stage = TargetStage::Cancelled;
+                                    if cancel.load(Ordering::Acquire) {
+                                        any_cancelled.store(true, Ordering::SeqCst);
+                                        rec.error = Some("用户中止".into());
+                                    } else {
+                                        let reason = read_first_failed()
+                                            .map(|n| format!("因「{n}」失败已自动中止（原子构建）"))
+                                            .unwrap_or_else(|| "因其他目标失败已自动中止".into());
+                                        rec.error = Some(reason);
+                                    }
                                 } else {
-                                    any_failed.store(true, Ordering::Relaxed);
+                                    mark_target_failed(&req.config.label);
                                     rec.stage = TargetStage::Failed;
+                                    rec.error = Some(e.to_string());
                                 }
-                                rec.error = Some(e.to_string());
                                 rec.elapsed_ms = started.elapsed().as_millis() as u64;
                                 emit_target(idx, &rec);
-                                emit_log(format!("[{}] 附属构建未通过 · {e}", req.config.repo_rel));
+                                emit_log(format!(
+                                    "[{}] {}",
+                                    req.config.repo_rel,
+                                    if is_int {
+                                        rec.error.clone().unwrap_or_else(|| "已中止".into())
+                                    } else {
+                                        format!("附属构建未通过 · {e}")
+                                    }
+                                ));
                                 cleanup_prepared(vec![PreparedTarget {
                                     idx,
                                     work_dir,
@@ -2532,6 +3158,7 @@ pub fn execute_cicd_run_with_context(
                                     && let Ok(after_key) = compute_build_cache_key(
                                         &work_dir,
                                         &req.config.id,
+                                        &req.config.pre_build_cmd,
                                         &req.config.build_cmd,
                                         &req.config.artifact_path,
                                     )
@@ -2559,7 +3186,7 @@ pub fn execute_cicd_run_with_context(
                                     rec.elapsed_ms = started.elapsed().as_millis() as u64;
                                     emit_target(idx, &rec);
                                     emit_log(format!("[{}] 制品校验失败 · {e}", req.config.repo_rel));
-                                    any_failed.store(true, Ordering::Relaxed);
+                                    mark_target_failed(&req.config.label);
                                     cleanup_prepared(vec![PreparedTarget {
                                         idx,
                                         work_dir,
@@ -2591,7 +3218,7 @@ pub fn execute_cicd_run_with_context(
                                     rec.error = Some(format!("附属产物校验失败 · {e}"));
                                     rec.elapsed_ms = started.elapsed().as_millis() as u64;
                                     emit_target(idx, &rec);
-                                    any_failed.store(true, Ordering::Relaxed);
+                                    mark_target_failed(&req.config.label);
                                     cleanup_prepared(vec![PreparedTarget {
                                         idx,
                                         work_dir,
@@ -2781,10 +3408,11 @@ pub fn execute_cicd_run_with_context(
                 upload_items.len(),
                 resources.upload_jobs.clamp(1, 6)
             ));
-            upload_artifacts_parallel(
+            cd::upload_artifacts_parallel_with_policy(
                 &upload_items,
                 resources.upload_jobs,
                 resources.background_nice,
+                ctx.fail_fast,
                 server,
                 &env_creds,
                 &ctx.cd_tools,
@@ -2918,6 +3546,7 @@ pub fn execute_cicd_run_with_context(
                     false,
                     &active_scrubber,
                     &cancel,
+                    None,
                     &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
                 ) {
                     Ok(()) => {
@@ -3206,6 +3835,7 @@ pub fn execute_cicd_run_with_context(
                 false,
                 &active_scrubber,
                 &cancel,
+                None,
                 &|line| emit_log(format!("[{}] {line}", req.config.repo_rel)),
             ) {
                 Ok(()) => {

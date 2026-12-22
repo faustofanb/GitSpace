@@ -36,7 +36,7 @@ impl Render for DragRefSectionPreview {
             .rounded(px(5.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .bg(shell::elevated_bg(cx))
             .text_xs()
             .text_color(cx.theme().foreground)
             .child(self.label.clone())
@@ -47,12 +47,12 @@ impl Render for DragRefSectionPreview {
 pub(in crate::preview) struct TreeRow {
     label: String,
     hint: String,
-    key: String,
+    pub(super) key: String,
     icon: &'static str,
     depth: usize,
     count: Option<usize>,
     current: bool,
-    target: Option<Anchor>,
+    pub(super) target: Option<Anchor>,
     worktree_path: Option<PathBuf>,
 }
 
@@ -76,7 +76,8 @@ impl TreeRow {
     fn shown(&self, q: &Query) -> bool {
         self.target.as_ref().is_some_and(|a| {
             if !q.excluded_ref_names.is_empty() {
-                self.key.starts_with("refs/") && !q.excluded_ref_names.contains(&a.name)
+                self.key.starts_with("refs/")
+                    && !gitspace_workspace::ref_matches_exclusion(&a.name, &q.excluded_ref_names)
             } else if q.anchors.is_empty() {
                 self.key.starts_with("refs/")
             } else {
@@ -440,34 +441,96 @@ impl WorkspacePreview {
         let use_blacklist = !query.excluded_ref_names.is_empty()
             || (query.anchors.is_empty() && r.key.starts_with("refs/"));
         if use_blacklist {
-            let ref_members: Vec<String> = members
-                .into_iter()
-                .filter(|name| name.starts_with("refs/"))
-                .map(str::to_owned)
-                .collect();
-            if ref_members.is_empty() {
-                return;
-            }
-            let all_hidden = ref_members
-                .iter()
-                .all(|name| query.excluded_ref_names.contains(name));
-            if all_hidden {
-                for name in &ref_members {
-                    query.excluded_ref_names.remove(name);
+            let is_prefix_folder =
+                r.count.is_some() && r.key.starts_with("refs/") && r.key.ends_with('/');
+            if is_prefix_folder {
+                let prefix = r.key.clone();
+                let hidden_by_parent = query.excluded_ref_names.iter().any(|rule| {
+                    rule != &prefix && prefix.starts_with(rule.as_str()) && rule.ends_with('/')
+                });
+                if hidden_by_parent {
+                    cx.emit(WorkspaceEvent::Notify {
+                        level: spatial::NotifyLevel::Info,
+                        title: "目录受上级规则隐藏".into(),
+                        message: "请点击上级目录的眼睛图标，或在「设置 → Git」中调整工作区隐藏规则。"
+                            .into(),
+                        action: spatial::NotifyAction::None,
+                    });
+                    return;
+                }
+                let currently_hidden = query.excluded_ref_names.contains(&prefix);
+                if currently_hidden {
+                    query
+                        .excluded_ref_names
+                        .retain(|rule| rule != &prefix && !rule.starts_with(&prefix));
+                    self.ui_state
+                        .git_workspace_hidden_ref_rules
+                        .retain(|rule| rule != &prefix && !rule.starts_with(&prefix));
+                } else {
+                    query
+                        .excluded_ref_names
+                        .retain(|rule| !rule.starts_with(&prefix));
+                    query.excluded_ref_names.insert(prefix);
                 }
             } else {
-                for name in &ref_members {
-                    query.excluded_ref_names.insert(name.clone());
+                let ref_members: Vec<String> = members
+                    .into_iter()
+                    .filter(|name| name.starts_with("refs/"))
+                    .map(str::to_owned)
+                    .collect();
+                if ref_members.is_empty() {
+                    return;
+                }
+                let hidden_by_prefix = ref_members.iter().any(|name| {
+                    !query.excluded_ref_names.contains(name)
+                        && gitspace_workspace::ref_matches_exclusion(
+                            name,
+                            &query.excluded_ref_names,
+                        )
+                });
+                if hidden_by_prefix {
+                    cx.emit(WorkspaceEvent::Notify {
+                        level: spatial::NotifyLevel::Info,
+                        title: "分支受目录规则隐藏".into(),
+                        message:
+                            "请点击所在目录的眼睛图标，或在「设置 → Git」中调整工作区隐藏规则。"
+                                .into(),
+                        action: spatial::NotifyAction::None,
+                    });
+                    return;
+                }
+                let all_hidden = ref_members
+                    .iter()
+                    .all(|name| query.excluded_ref_names.contains(name));
+                if all_hidden {
+                    for name in &ref_members {
+                        query.excluded_ref_names.remove(name);
+                    }
+                    self.ui_state
+                        .git_workspace_hidden_ref_rules
+                        .retain(|rule| !ref_members.contains(rule));
+                } else {
+                    for name in &ref_members {
+                        query.excluded_ref_names.insert(name.clone());
+                    }
                 }
             }
             let any_visible = p.tree.iter().any(|x| {
                 x.key.starts_with("refs/")
-                    && x.target
-                        .as_ref()
-                        .is_some_and(|a| !query.excluded_ref_names.contains(&a.name))
+                    && x.target.as_ref().is_some_and(|a| {
+                        !gitspace_workspace::ref_matches_exclusion(
+                            &a.name,
+                            &query.excluded_ref_names,
+                        )
+                    })
             });
             if !any_visible {
-                self.receipt = Some("至少需保留一个可见引用，已保留当前筛选".into());
+                cx.emit(WorkspaceEvent::Notify {
+                    level: spatial::NotifyLevel::Warning,
+                    title: "需保留至少一个可见引用".into(),
+                    message: "已保留当前分支显隐筛选。".into(),
+                    action: spatial::NotifyAction::None,
+                });
                 cx.notify();
                 return;
             }
@@ -563,6 +626,7 @@ impl WorkspacePreview {
         let current_sort = self.ui_state.git_ref_sort.clone();
         let hidden_now = self.ui_state.git_ref_hidden.clone();
         let wrap_wt = self.ui_state.git_worktree_wrap;
+        let v_ws_count = self.ui_state.git_workspace_hidden_ref_rules.len();
         let owner_wrap = owner_bar.clone();
         let bar = shell::toolbar(cx)
             .px_2()
@@ -641,6 +705,31 @@ impl WorkspacePreview {
                                     });
                                 }),
                         );
+                        let ws_rule_count = v_ws_count;
+                        let o_promote = owner_bar.clone();
+                        let o_clear_ws = owner_bar.clone();
+                        menu = menu.separator().item(
+                            PopupMenuItem::new("将当前分支显隐保存为工作区默认")
+                                .icon(shell::menu_icon("copy"))
+                                .on_click(move |_, w, cx| {
+                                    let _ = o_promote.update(cx, |v, cx| {
+                                        v.promote_ref_filter_to_workspace(w, cx);
+                                    });
+                                }),
+                        );
+                        if ws_rule_count > 0 {
+                            menu = menu.item(
+                                PopupMenuItem::new(format!(
+                                    "清空工作区默认隐藏规则（{ws_rule_count}）"
+                                ))
+                                .icon(shell::menu_icon("eye"))
+                                .on_click(move |_, w, cx| {
+                                    let _ = o_clear_ws.update(cx, |v, cx| {
+                                        v.clear_workspace_hidden_ref_rules(w, cx);
+                                    });
+                                }),
+                            );
+                        }
                         let o_reset = owner_bar.clone();
                         menu.separator().item(
                             PopupMenuItem::new("恢复默认顺序与显示")
@@ -700,7 +789,7 @@ impl WorkspacePreview {
             .min_h_0()
             .h_full()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            .bg(shell::pane_bg(cx))
             .child(bar)
             .child(
                 div().flex_shrink_0().p_2().child(
@@ -789,9 +878,12 @@ impl WorkspacePreview {
                         p.tree.iter().any(|x| {
                             x.key.starts_with(&r.key)
                                 && x.count.is_none()
-                                && x.target
-                                    .as_ref()
-                                    .is_some_and(|a| !p.query.excluded_ref_names.contains(&a.name))
+                                && x.target.as_ref().is_some_and(|a| {
+                                    !gitspace_workspace::ref_matches_exclusion(
+                                        &a.name,
+                                        &p.query.excluded_ref_names,
+                                    )
+                                })
                         })
                     } else {
                         p.query.anchors.iter().any(|a| a.name.starts_with(&r.key))
@@ -832,6 +924,13 @@ impl WorkspacePreview {
         let owner_list = cx.weak_entity();
         let ticket = self.ticket;
         let state = p.nav.scroll.clone();
+        let ws_hidden_set: Arc<BTreeSet<String>> = Arc::new(
+            self.ui_state
+                .git_workspace_hidden_ref_rules
+                .iter()
+                .cloned()
+                .collect(),
+        );
         panel.child(
             list(state, move |n, _, cx| {
                 let Some(r) = snaps.get(n) else {
@@ -966,6 +1065,7 @@ impl WorkspacePreview {
                         let drag_key = section_key.clone();
                         let drag_label = section_label.clone();
                         let drop_key = section_key.clone();
+                        let ws_hidden_top = ws_hidden_set.clone();
                         return g
                             .on_drag(
                                 DragRefSection {
@@ -993,9 +1093,13 @@ impl WorkspacePreview {
                                 let o_up = owner_sec.clone();
                                 let o_down = owner_sec.clone();
                                 let o_hide = owner_sec.clone();
+                                let o_ws = owner_sec.clone();
                                 let k_up = section_key.clone();
                                 let k_down = section_key.clone();
                                 let k_hide = section_key.clone();
+                                let k_ws = section_key.clone();
+                                let is_ref_prefix =
+                                    section_key.starts_with("refs/") && section_key.ends_with('/');
                                 menu.item(
                                     PopupMenuItem::new("上移分组")
                                         .icon(shell::menu_icon("arrow-up"))
@@ -1028,12 +1132,76 @@ impl WorkspacePreview {
                                             });
                                         }),
                                 )
+                                .when(is_ref_prefix, |m| {
+                                    let already_hidden = ws_hidden_top.contains(&k_ws);
+                                    m.item(
+                                        PopupMenuItem::new(if already_hidden {
+                                            "取消工作区隐藏此目录"
+                                        } else {
+                                            "在工作区全部仓库隐藏此目录"
+                                        })
+                                        .icon(shell::menu_icon(if already_hidden {
+                                            "eye"
+                                        } else {
+                                            "eye-off"
+                                        }))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_ws.update(cx, |v, cx| {
+                                                v.toggle_workspace_hidden_ref_rule(
+                                                    k_ws.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                    )
+                                })
+                            })
+                            .into_any_element();
+                    }
+                    if section_key.starts_with("refs/") && section_key.ends_with('/') {
+                        let o_ws = owner_sec.clone();
+                        let k_ws = section_key.clone();
+                        let already_hidden = ws_hidden_set.contains(&k_ws);
+                        return g
+                            .context_menu(move |menu, _, _| {
+                                let o = o_ws.clone();
+                                let k = k_ws.clone();
+                                menu.item(
+                                    PopupMenuItem::new(if already_hidden {
+                                        "取消工作区隐藏此目录"
+                                    } else {
+                                        "在工作区全部仓库隐藏此目录"
+                                    })
+                                    .icon(shell::menu_icon(if already_hidden {
+                                        "eye"
+                                    } else {
+                                        "eye-off"
+                                    }))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o.update(cx, |v, cx| {
+                                            v.toggle_workspace_hidden_ref_rule(
+                                                k.clone(),
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
                             })
                             .into_any_element();
                     }
                     return g.into_any_element();
                 }
                 if let Some(wt_path) = r.worktree_path.clone() {
+                    let is_tpl = super::commands::is_template_worktree_path(&wt_path);
+                    let req_badge = if is_tpl {
+                        None
+                    } else {
+                        let fake_branch = r.label.split('·').nth(1).map(str::trim).unwrap_or("");
+                        super::super::work::extract_req_from_worktree(fake_branch, &wt_path)
+                            .map(|(id, _)| id)
+                    };
                     let open_click = wt_path.clone();
                     let open_btn = wt_path.clone();
                     let open_menu = wt_path.clone();
@@ -1054,8 +1222,18 @@ impl WorkspacePreview {
                             shell::icon(r.icon)
                                 .size(px(15.))
                                 .when(wrap_wt, |e| e.mt(px(2.)))
-                                .text_color(cx.theme().link),
+                                .text_color(if is_tpl {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().link
+                                }),
                         )
+                        .when(is_tpl, |e| {
+                            e.child(shell::badge("模板", shell::Tone::Primary, cx))
+                        })
+                        .when_some(req_badge, |e, id| {
+                            e.child(shell::badge(id, shell::Tone::Success, cx))
+                        })
                         .child(label_el)
                         .child(
                             Button::new(("open-wt", i))
@@ -1091,6 +1269,20 @@ impl WorkspacePreview {
                                         let _ = o.update(cx, |v, cx| {
                                             v.open_worktree(p_open.clone(), w, cx);
                                         });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("在运维中执行命令 / 启动服务")
+                                    .icon(shell::menu_icon("play"))
+                                    .on_click({
+                                        let o = o_menu.clone();
+                                        let dir = wt_path.clone();
+                                        move |_, w, cx| {
+                                            let _ = o.update(cx, |v, cx| {
+                                                let rel = v.repo_rel_for_dir(&dir);
+                                                v.open_ops_for_checkout(rel, dir.clone(), w, cx);
+                                            });
+                                        }
                                     }),
                             )
                             .item(
@@ -1235,15 +1427,39 @@ impl WorkspacePreview {
                     );
                 let anchor = a.clone();
                 let owner_ctx = owner_list.clone();
+                let ws_hidden_row = ws_hidden_set.clone();
                 row.context_menu(move |menu, _, cx| {
-                    super::commands::object_menu(
+                    let mut m = super::commands::object_menu(
                         menu,
                         owner_ctx.clone(),
                         ticket,
                         anchor.oid.clone(),
                         Some(anchor.name.clone()),
                         cx,
-                    )
+                    );
+                    if anchor.name.starts_with("refs/") {
+                        let o_ws = owner_ctx.clone();
+                        let name_ws = anchor.name.clone();
+                        let already_hidden = ws_hidden_row.contains(&name_ws);
+                        m = m.separator().item(
+                            PopupMenuItem::new(if already_hidden {
+                                "取消工作区隐藏此分支"
+                            } else {
+                                "在工作区全部仓库隐藏此分支"
+                            })
+                            .icon(shell::menu_icon(if already_hidden {
+                                "eye"
+                            } else {
+                                "eye-off"
+                            }))
+                            .on_click(move |_, w, cx| {
+                                let _ = o_ws.update(cx, |v, cx| {
+                                    v.toggle_workspace_hidden_ref_rule(name_ws.clone(), w, cx);
+                                });
+                            }),
+                        );
+                    }
+                    m
                 })
                 .into_any_element()
             })

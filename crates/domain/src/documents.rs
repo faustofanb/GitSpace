@@ -681,6 +681,7 @@ impl Layout {
             "closure",
             "delivery",
             "history",
+            "tags",
         ];
         let mut seen = BTreeSet::new();
         if !safe_name(&self.requirements)
@@ -929,6 +930,41 @@ pub struct Document {
     pub owner_requirement: Option<String>,
     /// Frontmatter 中声明的别名列表（用于双链解析）。
     pub aliases: Vec<String>,
+    /// Frontmatter 中声明的业务标签列表（归一化、去重，用于检索与业务关联）。
+    pub tags: Vec<String>,
+}
+
+/// 归一化业务标签列表：按逗号/分号拆分、去除首尾空白与 `#`、过滤控制字符、忽略大小写去重并限制数量。
+pub fn normalize_tags(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in raw {
+        for part in entry.split([',', '，', ';', '；']) {
+            let cleaned: String = part
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .take(32)
+                .collect::<String>()
+                .trim_end()
+                .to_owned();
+            if cleaned.is_empty() {
+                continue;
+            }
+            let key = cleaned.to_lowercase();
+            if seen.insert(key) {
+                out.push(cleaned);
+                if out.len() >= 16 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 新建文档只接受初始内容。状态与验收声明不由编辑器提供。
@@ -942,6 +978,8 @@ pub struct Draft {
     pub title: String,
     /// 可选简短概述（留空时从标题推导）。
     pub slug: Option<String>,
+    /// 业务标签列表（写入 YAML `tags` 数组，便于检索与同类需求关联）。
+    pub tags: Vec<String>,
     /// Markdown 正文，必须有且仅有一个一级标题。
     pub body: String,
 }
@@ -1013,6 +1051,14 @@ impl Draft {
         put("id", frontmatter::quoted(&self.id)?);
         put("workspace", frontmatter::quoted(&workspace.0.to_string())?);
         put("title", frontmatter::quoted(self.title.trim())?);
+        let tags = normalize_tags(self.tags.iter().cloned());
+        if !tags.is_empty() {
+            let quoted_tags = tags
+                .iter()
+                .map(|t| frontmatter::quoted(t))
+                .collect::<Result<Vec<_>, _>>()?;
+            put("tags", format!("[{}]", quoted_tags.join(", ")));
+        }
         let stem = layout.stem(&self.id, &slug, year);
         if !safe_name(&stem) {
             return Err("展开后的文档命名包含非法字符".into());
@@ -1135,6 +1181,22 @@ impl Document {
             return Err("属性不能为空或包含控制字符".into());
         }
         frontmatter::replace(source, layout.field(key), value)
+    }
+
+    /// 写入或更新顶层业务标签列表（归一化、去重；空数组则移除 `tags` 键），保留受管工作流与正文。
+    /// 当字段映射为默认 `"tags"` 且原文含单数 `tag:` 键时一并清理，防止旧键在清空后复活。
+    pub fn upsert_tags(source: &str, layout: &Layout, tags: &[String]) -> Result<String, String> {
+        let normalized = normalize_tags(tags.iter().cloned());
+        let key = layout.field("tags");
+        let updated = frontmatter::upsert_string_list(source, key, &normalized)?;
+        if key == "tags"
+            && let Ok((yaml, _)) = frontmatter::split(&updated)
+            && let Ok(props) = frontmatter::properties(yaml)
+            && props.contains_key("tag")
+        {
+            return frontmatter::upsert_string_list(&updated, "tag", &[]);
+        }
+        Ok(updated)
     }
 
     /// 写入或更新顶层状态属性；若现有 frontmatter 缺少该键则追加，无 frontmatter 时补齐最小头。

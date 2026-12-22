@@ -7,8 +7,8 @@ use gitspace_application::Registry;
 use gitspace_workspace::{
     CdToolOverrides, CheckoutOption, CicdEvent, CicdResources, CicdRunContext, CicdRunMode,
     CicdRunRecord, CicdSource, CicdTargetRequest, CicdWorkspaceConfig, DeployEnv,
-    EnvServerCredentials, EnvServerPreview, ParsedBashScript, RemoteOpKind, ServerSshConfig,
-    SshAuthMode, TargetRunRecord, TargetStage, discover_bash_deploy_scripts,
+    DirtyBranchPolicy, EnvServerCredentials, EnvServerPreview, ParsedBashScript, RemoteOpKind,
+    ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage, discover_bash_deploy_scripts,
     execute_cicd_run_with_context, extract_cicd_config_from_deploy_dir, format_bytes,
     load_env_from_conf, normalize_conf_prefix, read_log_tail_lines, reconcile_cicd_targets,
     resolve_env_server_preview, seed_cicd_targets, sync_env_to_conf, validate_server_ssh_config,
@@ -104,6 +104,8 @@ pub(in crate::preview) struct CicdState {
     pub(super) remote_ops_exit: Option<i32>,
     pub(in crate::preview) war_room: bool,
     pub(in crate::preview) running: bool,
+    /// 用户是否已点击「立即中止」，用于防止重复点击并即时呈现中止中反馈。
+    pub(super) cancelling: bool,
     pub(super) cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -171,6 +173,7 @@ impl CicdState {
         choices: BTreeMap<String, RepoSourceChoices>,
         runs: Vec<CicdRunRecord>,
         bash_scripts: Vec<ParsedBashScript>,
+        dismissed_run_id: Option<&str>,
         _cx: &mut Context<WorkspacePreview>,
     ) -> Self {
         let mut sources = BTreeMap::new();
@@ -195,7 +198,14 @@ impl CicdState {
                 );
             }
         }
-        let active_run = runs.first().cloned();
+        let hide_latest = dismissed_run_id
+            .zip(runs.first())
+            .is_some_and(|(d, r)| d == r.run_id);
+        let active_run = if hide_latest {
+            None
+        } else {
+            runs.first().cloned()
+        };
         let live_targets = active_run
             .as_ref()
             .map(|r| r.targets.clone())
@@ -236,6 +246,7 @@ impl CicdState {
             remote_ops_exit: None,
             war_room: false,
             running: false,
+            cancelling: false,
             cancel: None,
         }
     }
@@ -487,6 +498,8 @@ impl WorkspacePreview {
             keep_logs: old_cfg.keep_logs,
             cache_enabled: old_cfg.cache_enabled,
             pull_before_primary_build: old_cfg.pull_before_primary_build,
+            fail_fast: old_cfg.fail_fast,
+            dirty_branch_policy: old_cfg.dirty_branch_policy,
             external_bash_scripts: old_cfg.external_bash_scripts,
             toolchain: old_cfg.toolchain,
         };
@@ -638,6 +651,12 @@ impl WorkspacePreview {
             .collect();
         let env_preview = ops.cicd.current_env_preview().cloned();
         let is_prod_deploy = env.production && is_real_deploy;
+        let fail_fast = ops.cicd.config.fail_fast;
+        let any_discard_dirty = requests.iter().any(|r| {
+            r.config
+                .effective_dirty_policy(ops.cicd.config.dirty_branch_policy)
+                == DirtyBranchPolicy::DiscardAndContinue
+        });
         w.open_alert_dialog(cx, move |dialog, _, cx| {
             let owner = owner.clone();
             let reqs = requests.clone();
@@ -740,6 +759,44 @@ impl WorkspacePreview {
                 .border_1()
                 .border_color(cx.theme().border)
                 .overflow_hidden();
+            let policy_badges = v_flex()
+                .w_full()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .items_center()
+                        .child(shell::badge(
+                            if fail_fast {
+                                "原子整体构建 · 失败全停"
+                            } else {
+                                "独立并行构建"
+                            },
+                            if fail_fast {
+                                shell::Tone::Primary
+                            } else {
+                                shell::Tone::Neutral
+                            },
+                            cx,
+                        ))
+                        .when(any_discard_dirty, |row| {
+                            row.child(shell::badge(
+                                "脏工作区将自动丢弃",
+                                shell::Tone::Warning,
+                                cx,
+                            ))
+                        }),
+                )
+                .when(any_discard_dirty, |col| {
+                    col.child(shell::dialog_notice(
+                        "triangle-alert",
+                        "部分目标已设置为「丢弃未提交变更并继续」，执行前将运行 git reset --hard 与 git clean -fd（保留 .gitignore 依赖与 .env）。",
+                        shell::Tone::Warning,
+                        cx,
+                    ))
+                });
             for (idx, (label, src, isolated, will_pull)) in summary.iter().enumerate() {
                 body = body.child(
                     h_flex()
@@ -796,6 +853,7 @@ impl WorkspacePreview {
                         .w_full()
                         .gap_2p5()
                         .when_some(target_card, |v, c| v.child(c))
+                        .child(policy_badges)
                         .child(body),
                 )
                 .footer(
@@ -820,12 +878,16 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.ops.as_ref().is_none_or(|o| o.cicd.running) {
+            return;
+        }
+        if self.ui_state.cicd_dismissed_run_id.is_some() {
+            self.ui_state.cicd_dismissed_run_id = None;
+            self.persist_ui_state(cx);
+        }
         let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
             return;
         };
-        if ops.cicd.running {
-            return;
-        }
         let key = ops.key;
         let (log_root, artifact_root, cache_root) = db.resolve_cicd_dirs(key, &ops.cicd.config);
         let ctx = CicdRunContext {
@@ -840,11 +902,14 @@ impl WorkspacePreview {
             cd_tools: CdToolOverrides::default(),
             toolchain: ops.cicd.config.toolchain.clone(),
             pull_before_primary_build: ops.cicd.config.pull_before_primary_build,
+            fail_fast: ops.cicd.config.fail_fast,
+            dirty_branch_policy: ops.cicd.config.dirty_branch_policy,
         };
         let resources = ops.cicd.config.resources.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<CicdEvent>();
         ops.cicd.running = true;
+        ops.cicd.cancelling = false;
         let run_env_name = env.name.clone();
         self.runtime
             .publish(crate::preview::runtime::DomainEvent::CicdStageUpdated {
@@ -911,7 +976,7 @@ impl WorkspacePreview {
                 if has_update {
                     let fin = finished.clone();
                     let alive = cx
-                        .update(|window, cx| {
+                        .update(|_window, cx| {
                             owner.update(cx, |v, cx| {
                                 if let Some(ops) = &mut v.ops {
                                     for l in logs_batch {
@@ -932,6 +997,7 @@ impl WorkspacePreview {
                                     }
                                     let save_pair = if let Some(rec) = fin {
                                         ops.cicd.running = false;
+                                        ops.cicd.cancelling = false;
                                         ops.cicd.cancel = None;
                                         ops.cicd.live_targets = rec.targets.clone();
                                         ops.cicd.live_logs = rec.log_tail.clone();
@@ -956,24 +1022,24 @@ impl WorkspacePreview {
                                             v.receipt = Some(msg.clone());
                                             v.last_toasted_error = None;
                                             v.last_toasted_receipt = v.receipt.clone();
-                                            window.push_notification(
-                                                Notification::success(msg)
-                                                    .title("CI/CD 执行通过")
-                                                    .in_app_and_system(),
-                                                cx,
-                                            );
+                                            cx.emit(WorkspaceEvent::Notify {
+                                                level: spatial::NotifyLevel::Success,
+                                                title: "CI/CD 执行通过".into(),
+                                                message: msg,
+                                                action: spatial::NotifyAction::OpenCicd,
+                                            });
                                         } else if rec.cancelled {
                                             let msg = "CI/CD 执行已中止".to_owned();
                                             v.error = None;
                                             v.receipt = Some(msg.clone());
                                             v.last_toasted_error = None;
                                             v.last_toasted_receipt = v.receipt.clone();
-                                            window.push_notification(
-                                                Notification::warning(msg)
-                                                    .title("CI/CD 已中止")
-                                                    .in_app_and_system(),
-                                                cx,
-                                            );
+                                            cx.emit(WorkspaceEvent::Notify {
+                                                level: spatial::NotifyLevel::Warning,
+                                                title: "CI/CD 已中止".into(),
+                                                message: msg,
+                                                action: spatial::NotifyAction::OpenCicd,
+                                            });
                                         } else if let Some(failed) = rec
                                             .targets
                                             .iter()
@@ -992,47 +1058,32 @@ impl WorkspacePreview {
                                                 .error
                                                 .as_deref()
                                                 .unwrap_or("请查看右侧目标日志");
-                                            let err_msg = format!(
-                                                "CI/CD 失败 · {}：{reason}",
-                                                failed.label
-                                            );
+                                            let err_msg =
+                                                format!("CI/CD 失败 · {}：{reason}", failed.label);
                                             v.receipt = None;
                                             v.error = Some(err_msg.clone());
                                             v.last_toasted_receipt = None;
                                             v.last_toasted_error = v.error.clone();
-                                            let click_owner = owner.clone();
-                                            window.push_notification(
-                                                Notification::error(err_msg)
-                                                    .title(format!("CI/CD 失败 · {}", failed.label))
-                                                    .autohide(false)
-                                                    .in_app_and_system()
-                                                    .on_click(move |_, w, cx| {
-                                                        let _ = click_owner.update(cx, |v, cx| {
-                                                            v.open_ops_cicd(w, cx);
-                                                        });
-                                                    }),
-                                                cx,
-                                            );
+                                            cx.emit(WorkspaceEvent::Notify {
+                                                level: spatial::NotifyLevel::Error,
+                                                title: format!("CI/CD 失败 · {}", failed.label),
+                                                message: err_msg,
+                                                action: spatial::NotifyAction::OpenCicd,
+                                            });
                                         } else {
                                             let err_msg =
-                                                "CI/CD 执行失败，请查看右侧总日志诊断汇总".to_owned();
+                                                "CI/CD 执行失败，请查看右侧总日志诊断汇总"
+                                                    .to_owned();
                                             v.receipt = None;
                                             v.error = Some(err_msg.clone());
                                             v.last_toasted_receipt = None;
                                             v.last_toasted_error = v.error.clone();
-                                            let click_owner = owner.clone();
-                                            window.push_notification(
-                                                Notification::error(err_msg)
-                                                    .title("CI/CD 执行失败")
-                                                    .autohide(false)
-                                                    .in_app_and_system()
-                                                    .on_click(move |_, w, cx| {
-                                                        let _ = click_owner.update(cx, |v, cx| {
-                                                            v.open_ops_cicd(w, cx);
-                                                        });
-                                                    }),
-                                                cx,
-                                            );
+                                            cx.emit(WorkspaceEvent::Notify {
+                                                level: spatial::NotifyLevel::Error,
+                                                title: "CI/CD 执行失败".into(),
+                                                message: err_msg,
+                                                action: spatial::NotifyAction::OpenCicd,
+                                            });
                                         }
                                         Some((ops.key, rec))
                                     } else {
@@ -1067,6 +1118,78 @@ impl WorkspacePreview {
         .detach();
     }
 
+    /// 立即向所有在途 CI/CD 构建与传输进程组发送中止信号并给予即时界面反馈。
+    pub(in crate::preview) fn abort_cicd_run(&mut self, cx: &mut Context<Self>) {
+        let Some(ops) = &mut self.ops else { return };
+        if !ops.cicd.running || ops.cicd.cancelling {
+            return;
+        }
+        if let Some(flag) = &ops.cicd.cancel {
+            flag.store(true, Ordering::SeqCst);
+        }
+        ops.cicd.cancelling = true;
+        if ops.cicd.live_logs.len() >= 1000 {
+            let drop_n = ops.cicd.live_logs.len() - 999;
+            ops.cicd.live_logs.drain(..drop_n);
+        }
+        ops.cicd
+            .live_logs
+            .push("[GitSpace] 已发送中止指令，正在强制终止所有在途构建进程组…".to_owned());
+        cx.emit(WorkspaceEvent::Notify {
+            level: spatial::NotifyLevel::Warning,
+            title: "正在中止 CI/CD".into(),
+            message: "已发送中止指令，正在强制终止所有在途构建进程组…".into(),
+            action: spatial::NotifyAction::OpenCicd,
+        });
+        cx.notify();
+    }
+
+    /// 清除面板上保留的上一次 CI/CD 执行结果态（持久化忽略当前记录 ID，历史记录完整保留）。
+    pub(in crate::preview) fn clear_cicd_status(&mut self, cx: &mut Context<Self>) {
+        let latest_id = {
+            let Some(ops) = &mut self.ops else { return };
+            if ops.cicd.running {
+                return;
+            }
+            let id = ops
+                .cicd
+                .runs
+                .first()
+                .or(ops.cicd.active_run.as_ref())
+                .map(|r| r.run_id.clone());
+            ops.cicd.live_targets.clear();
+            ops.cicd.live_logs.clear();
+            ops.cicd.tab_log_lines.clear();
+            ops.cicd.active_run = None;
+            ops.cicd.log_tab = LogViewTab::Summary;
+            ops.cicd.log_maximized = false;
+            ops.cicd.war_room = false;
+            ops.cicd.summary_height = None;
+            ops.cicd.cancelling = false;
+            id
+        };
+        if let Some(id) = latest_id {
+            self.ui_state.cicd_dismissed_run_id = Some(id);
+            self.persist_ui_state(cx);
+        }
+        if self
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("CI/CD"))
+        {
+            self.error = None;
+            self.last_toasted_error = None;
+        }
+        self.runtime.clear_cicd_status();
+        cx.emit(WorkspaceEvent::Notify {
+            level: spatial::NotifyLevel::Info,
+            title: "已清除 CI/CD 状态".into(),
+            message: "已清理当前面板状态，历史记录仍保留在「历史」抽屉中。".into(),
+            action: spatial::NotifyAction::OpenCicd,
+        });
+        cx.notify();
+    }
+
     /// 打开单仓 CI/CD 构建与产物配置弹窗。
     fn edit_cicd_target(&self, idx: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self
@@ -1078,6 +1201,13 @@ impl WorkspacePreview {
             return;
         };
         let label_in = cx.new(|cx| InputState::new(w, cx).default_value(target.label.clone()));
+        let pre_build_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.pre_build_cmd.join(" "))
+                .placeholder(
+                    "可选前置命令，如 pnpm run build:deps（留空自动识别 monorepo build:deps）",
+                )
+        });
         let build_in = cx.new(|cx| {
             InputState::new(w, cx)
                 .default_value(target.build_cmd.join(" "))
@@ -1164,6 +1294,7 @@ impl WorkspacePreview {
         let nosym_state = std::rc::Rc::new(std::cell::Cell::new(target.forbid_symlinks));
         let cache_state = std::rc::Rc::new(std::cell::Cell::new(target.use_build_cache));
         let pull_state = std::rc::Rc::new(std::cell::Cell::new(target.pull_before_primary_build));
+        let dirty_state = std::rc::Rc::new(std::cell::Cell::new(target.dirty_branch_policy));
         let owner = cx.weak_entity();
         let repo_rel = target.repo_rel.clone();
         let repo_label = match self.workspace_root_path() {
@@ -1196,7 +1327,7 @@ impl WorkspacePreview {
             })
             .unwrap_or_else(|| "当前环境尚未配置原生 SSH/SCP 服务器信息".into());
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (owner, verify_s, req_s, zip_s, nosym_s, cache_s, pull_s) = (
+            let (owner, verify_s, req_s, zip_s, nosym_s, cache_s, pull_s, dirty_s) = (
                 owner.clone(),
                 verify_state.clone(),
                 req_pri_state.clone(),
@@ -1204,9 +1335,11 @@ impl WorkspacePreview {
                 nosym_state.clone(),
                 cache_state.clone(),
                 pull_state.clone(),
+                dirty_state.clone(),
             );
-            let (l, b, a, el, ec, ea, k, d) = (
+            let (l, pb, b, a, el, ec, ea, k, d) = (
                 label_in.clone(),
+                pre_build_in.clone(),
                 build_in.clone(),
                 art_in.clone(),
                 extra_label_in.clone(),
@@ -1251,6 +1384,14 @@ impl WorkspacePreview {
             let pull_cur = pull_s.get();
             let (pull_c1, pull_c2, pull_c3) = (pull_s.clone(), pull_s.clone(), pull_s.clone());
             let (o_pull1, o_pull2, o_pull3) = (owner.clone(), owner.clone(), owner.clone());
+            let dirty_cur = dirty_s.get();
+            let (dc0, dc1, dc2, dc3) = (
+                dirty_s.clone(),
+                dirty_s.clone(),
+                dirty_s.clone(),
+                dirty_s.clone(),
+            );
+            let (od0, od1, od2, od3) = (owner.clone(), owner.clone(), owner.clone(), owner.clone());
             let body = v_flex()
                 .id("cicd-target-form")
                 .w_full()
@@ -1259,6 +1400,10 @@ impl WorkspacePreview {
                 .pr_2()
                 .gap_2p5()
                 .child(field("显示名称", &label_in))
+                .child(field(
+                    "前置构建命令（可选，如 pnpm run build:deps）",
+                    &pre_build_in,
+                ))
                 .child(field("主构建命令（空格分隔参数，不经 shell）", &build_in))
                 .child(
                     h_flex()
@@ -1390,6 +1535,71 @@ impl WorkspacePreview {
                         ),
                 )
                 .child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("未提交变更处理（单仓覆写）"),
+                        )
+                        .child(
+                            shell::segmented_wrap(cx)
+                                .child(
+                                    shell::segmented_item(
+                                        "cicd-t-dirty-inherit",
+                                        dirty_cur.is_none(),
+                                        cx,
+                                    )
+                                    .child("继承工作区默认")
+                                    .on_click(move |_, w, cx| {
+                                        dc0.set(None);
+                                        let _ = od0.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
+                                    }),
+                                )
+                                .child(
+                                    shell::segmented_item(
+                                        "cicd-t-dirty-fail",
+                                        dirty_cur == Some(DirtyBranchPolicy::Fail),
+                                        cx,
+                                    )
+                                    .child("直接失败")
+                                    .on_click(move |_, w, cx| {
+                                        dc1.set(Some(DirtyBranchPolicy::Fail));
+                                        let _ = od1.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
+                                    }),
+                                )
+                                .child(
+                                    shell::segmented_item(
+                                        "cicd-t-dirty-discard",
+                                        dirty_cur == Some(DirtyBranchPolicy::DiscardAndContinue),
+                                        cx,
+                                    )
+                                    .child("丢弃继续")
+                                    .on_click(move |_, w, cx| {
+                                        dc2.set(Some(DirtyBranchPolicy::DiscardAndContinue));
+                                        let _ = od2.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
+                                    }),
+                                )
+                                .child(
+                                    shell::segmented_item(
+                                        "cicd-t-dirty-keep",
+                                        dirty_cur == Some(DirtyBranchPolicy::KeepAndBuild),
+                                        cx,
+                                    )
+                                    .child("保留构建")
+                                    .on_click(move |_, w, cx| {
+                                        dc3.set(Some(DirtyBranchPolicy::KeepAndBuild));
+                                        let _ = od3.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
+                                    }),
+                                ),
+                        ),
+                )
+                .child(
                     h_flex()
                         .w_full()
                         .gap_2()
@@ -1510,8 +1720,9 @@ impl WorkspacePreview {
                                 .primary()
                                 .label("保存配置")
                                 .on_click(move |_, w, cx| {
-                                    let (lb, bd, ar, exl, exc, exa, ky, dp) = (
+                                    let (lb, pre_bd, bd, ar, exl, exc, exa, ky, dp) = (
                                         l.read(cx).value().trim().to_owned(),
+                                        split_argv(&pb.read(cx).value()),
                                         split_argv(&b.read(cx).value()),
                                         a.read(cx).value().trim().to_owned(),
                                         el.read(cx).value().trim().to_owned(),
@@ -1537,6 +1748,7 @@ impl WorkspacePreview {
                                     let nosym = nosym_s.get();
                                     let ucache = cache_s.get();
                                     let pull_override = pull_s.get();
+                                    let dirty_override = dirty_s.get();
                                     w.close_dialog(cx);
                                     let _ = owner.update(cx, |v, cx| {
                                         if let Some(ops) = &mut v.ops
@@ -1545,6 +1757,7 @@ impl WorkspacePreview {
                                             if !lb.is_empty() {
                                                 t.label = lb;
                                             }
+                                            t.pre_build_cmd = pre_bd;
                                             t.build_cmd = bd;
                                             t.artifact_path = ar;
                                             t.extra_label = (!exl.is_empty()).then_some(exl);
@@ -1558,6 +1771,7 @@ impl WorkspacePreview {
                                             t.forbid_symlinks = nosym;
                                             t.use_build_cache = ucache;
                                             t.pull_before_primary_build = pull_override;
+                                            t.dirty_branch_policy = dirty_override;
                                             t.dev_branch = (!dev_br.is_empty()).then_some(dev_br);
                                             t.remote_name = if rname.is_empty() {
                                                 "origin".into()
@@ -1588,11 +1802,7 @@ impl WorkspacePreview {
 
     /// 打开环境配置弹窗（支持修改发布脚本、外部 `.conf` 0600 同步以及服务器 SSH/CD 配置）。
     pub(in crate::preview) fn edit_cicd_env(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let idx = self
-            .ops
-            .as_ref()
-            .map(|o| o.cicd.active_env)
-            .unwrap_or(0);
+        let idx = self.ops.as_ref().map(|o| o.cicd.active_env).unwrap_or(0);
         self.edit_cicd_env_at(idx, w, cx);
     }
 
@@ -2646,14 +2856,18 @@ impl WorkspacePreview {
 
     /// 打开本机构建资源预算与日志/产物/部署仓库目录弹窗。
     pub(in crate::preview) fn edit_cicd_resources(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some((res, log_dir, artifact_dir, repos_root)) = self.ops.as_ref().map(|o| {
-            (
-                o.cicd.config.resources.clone(),
-                o.cicd.config.log_dir.clone(),
-                o.cicd.config.artifact_dir.clone(),
-                o.cicd.config.deploy_repos_root.clone(),
-            )
-        }) else {
+        let Some((res, log_dir, artifact_dir, repos_root, fail_fast_init, dirty_init)) =
+            self.ops.as_ref().map(|o| {
+                (
+                    o.cicd.config.resources.clone(),
+                    o.cicd.config.log_dir.clone(),
+                    o.cicd.config.artifact_dir.clone(),
+                    o.cicd.config.deploy_repos_root.clone(),
+                    o.cicd.config.fail_fast,
+                    o.cicd.config.dirty_branch_policy,
+                )
+            })
+        else {
             return;
         };
         let jobs_in = cx.new(|cx| InputState::new(w, cx).default_value(res.build_jobs.to_string()));
@@ -2680,10 +2894,21 @@ impl WorkspacePreview {
                 .placeholder("可选独立部署仓库根目录（如 deploy/repos）")
         });
         let bg_nice = std::rc::Rc::new(std::cell::Cell::new(res.background_nice));
+        let fail_fast_state = std::rc::Rc::new(std::cell::Cell::new(fail_fast_init));
+        let dirty_state = std::rc::Rc::new(std::cell::Cell::new(dirty_init));
         let owner = cx.weak_entity();
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (owner, bg_s) = (owner.clone(), bg_nice.clone());
+            let (owner, bg_s, ff_s, dr_s) = (
+                owner.clone(),
+                bg_nice.clone(),
+                fail_fast_state.clone(),
+                dirty_state.clone(),
+            );
             let (o_pk1, o_pk2, o_pk3) = (owner.clone(), owner.clone(), owner.clone());
+            let (od1, od2, od3) = (owner.clone(), owner.clone(), owner.clone());
+            let (dr_c1, dr_c2, dr_c3) = (dr_s.clone(), dr_s.clone(), dr_s.clone());
+            let ff_c = ff_s.clone();
+            let dirty_cur = dr_s.get();
             let (jb, ujb, wk, nd, jv, ld, ad, rd) = (
                 jobs_in.clone(),
                 upload_jobs_in.clone(),
@@ -2843,9 +3068,91 @@ impl WorkspacePreview {
                                 .child(
                                     Switch::new("cicd-res-nice")
                                         .checked(bg_s.get())
-                                        .on_click(move |checked, _, _| b_c.set(*checked)),
+                                        .on_click(move |checked, w, _| {
+                                            b_c.set(*checked);
+                                            w.refresh();
+                                        }),
                                 )
                                 .child(div().text_xs().child("后台低优先级调度（nice -n 10）")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Switch::new("cicd-res-fail-fast")
+                                        .checked(ff_s.get())
+                                        .on_click(move |checked, w, _| {
+                                            ff_c.set(*checked);
+                                            w.refresh();
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .child("原子整体构建（失败即自动中止其余目标）"),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("构建分支未提交变更处理（工作区默认）"),
+                                )
+                                .child(
+                                    shell::segmented_wrap(cx)
+                                        .child(
+                                            shell::segmented_item(
+                                                "cicd-res-dirty-fail",
+                                                dirty_cur == DirtyBranchPolicy::Fail,
+                                                cx,
+                                            )
+                                            .child("直接失败")
+                                            .on_click(move |_, w, cx| {
+                                                dr_c1.set(DirtyBranchPolicy::Fail);
+                                                let _ = od1.update(cx, |_, cx| cx.notify());
+                                                w.refresh();
+                                            }),
+                                        )
+                                        .child(
+                                            shell::segmented_item(
+                                                "cicd-res-dirty-discard",
+                                                dirty_cur == DirtyBranchPolicy::DiscardAndContinue,
+                                                cx,
+                                            )
+                                            .child("丢弃变更继续")
+                                            .on_click(move |_, w, cx| {
+                                                dr_c2.set(DirtyBranchPolicy::DiscardAndContinue);
+                                                let _ = od2.update(cx, |_, cx| cx.notify());
+                                                w.refresh();
+                                            }),
+                                        )
+                                        .child(
+                                            shell::segmented_item(
+                                                "cicd-res-dirty-keep",
+                                                dirty_cur == DirtyBranchPolicy::KeepAndBuild,
+                                                cx,
+                                            )
+                                            .child("保留按磁盘构建")
+                                            .on_click(move |_, w, cx| {
+                                                dr_c3.set(DirtyBranchPolicy::KeepAndBuild);
+                                                let _ = od3.update(cx, |_, cx| cx.notify());
+                                                w.refresh();
+                                            }),
+                                        ),
+                                )
+                                .when(dirty_cur == DirtyBranchPolicy::DiscardAndContinue, |col| {
+                                    col.child(shell::dialog_notice(
+                                        "triangle-alert",
+                                        "选择「丢弃变更继续」将在构建前执行 git reset --hard 与 git clean -fd（保留 .gitignore 文件与 .env）。",
+                                        shell::Tone::Warning,
+                                        cx,
+                                    ))
+                                }),
                         ),
                 )
                 .footer(
@@ -2901,6 +3208,8 @@ impl WorkspacePreview {
                                     let art_dir_val = ad.read(cx).value().trim().to_owned();
                                     let repos_dir_val = rd.read(cx).value().trim().to_owned();
                                     let nice = bg_s.get();
+                                    let fail_fast = ff_s.get();
+                                    let dirty_pol = dr_s.get();
                                     w.close_dialog(cx);
                                     let _ = owner.update(cx, |v, cx| {
                                         if let Some(ops) = &mut v.ops {
@@ -2913,6 +3222,8 @@ impl WorkspacePreview {
                                                 background_nice: nice,
                                                 use_cache: res.use_cache,
                                             };
+                                            ops.cicd.config.fail_fast = fail_fast;
+                                            ops.cicd.config.dirty_branch_policy = dirty_pol;
                                             ops.cicd.config.log_dir =
                                                 (!log_dir_val.is_empty()).then_some(log_dir_val);
                                             ops.cicd.config.artifact_dir =
@@ -3033,11 +3344,7 @@ impl WorkspacePreview {
                                         .truncate()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(format!(
-                                            "{} · {}",
-                                            rec.env_name,
-                                            rec.mode.label()
-                                        )),
+                                        .child(format!("{} · {}", rec.env_name, rec.mode.label())),
                                 )
                                 .child(
                                     div()
@@ -3315,7 +3622,11 @@ impl WorkspacePreview {
                             )),
                     )
                     .child(shell::badge(
-                        if pv.conf_is_0600 { "0600" } else { "待核权限" },
+                        if pv.conf_is_0600 {
+                            "0600"
+                        } else {
+                            "待核权限"
+                        },
                         if pv.conf_is_0600 {
                             shell::Tone::Success
                         } else {
@@ -3365,12 +3676,7 @@ impl WorkspacePreview {
                 .w_full()
                 .gap_2()
                 .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child("模块"),
-                )
+                .child(div().text_xs().text_color(t.muted_foreground).child("模块"))
                 .child(
                     shell::segmented_wrap(cx).children(
                         [("jar", "JAR"), ("frontend", "前端"), ("service", "服务")]
@@ -3435,28 +3741,26 @@ impl WorkspacePreview {
                                 )
                             }),
                     )
-                    .child(
-                        h_flex().w_full().gap_1().flex_wrap().children(
-                            target_suggestions.into_iter().enumerate().map(|(ti, tid)| {
-                                let selected = target_arg == tid;
-                                let o = owner.clone();
-                                let tid_set = tid.clone();
-                                Button::new(("rops-tgt", ti))
-                                    .xsmall()
-                                    .when(selected, |b| b.primary())
-                                    .when(!selected, |b| b.outline())
-                                    .label(tid)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = o.update(cx, |v, cx| {
-                                            if let Some(ops) = &mut v.ops {
-                                                ops.cicd.remote_ops_target = tid_set.clone();
-                                                cx.notify();
-                                            }
-                                        });
-                                    })
-                            }),
-                        ),
-                    ),
+                    .child(h_flex().w_full().gap_1().flex_wrap().children(
+                        target_suggestions.into_iter().enumerate().map(|(ti, tid)| {
+                            let selected = target_arg == tid;
+                            let o = owner.clone();
+                            let tid_set = tid.clone();
+                            Button::new(("rops-tgt", ti))
+                                .xsmall()
+                                .when(selected, |b| b.primary())
+                                .when(!selected, |b| b.outline())
+                                .label(tid)
+                                .on_click(move |_, _, cx| {
+                                    let _ = o.update(cx, |v, cx| {
+                                        if let Some(ops) = &mut v.ops {
+                                            ops.cicd.remote_ops_target = tid_set.clone();
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                        }),
+                    )),
             );
         }
 
@@ -3793,9 +4097,9 @@ impl WorkspacePreview {
         let env = state.current_env();
         let is_prod = env.is_some_and(|e| e.production);
 
-        // 动作工具栏：环境选择 + 紧凑工具组 + 执行按钮
-        let env_pills = shell::segmented_wrap(cx).children(
-            state.config.environments.iter().enumerate().map(|(i, e)| {
+        // 动作工具栏：环境选择（内嵌设置按钮）+ 模式切换 + 紧凑工具组 + 执行按钮
+        let env_pills = shell::segmented_wrap(cx)
+            .children(state.config.environments.iter().enumerate().map(|(i, e)| {
                 let active = i == state.active_env;
                 let prod = e.production;
                 shell::segmented_item(("cicd-env", i), active, cx)
@@ -3819,8 +4123,17 @@ impl WorkspacePreview {
                             }
                         }))
                     })
-            }),
-        );
+            }))
+            .child(div().px(px(2.)).child(shell::divider_v(cx)))
+            .child(
+                Button::new("cicd-env-edit")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("settings").size(px(12.)))
+                    .tooltip("配置当前环境发布脚本与 0600 校验")
+                    .disabled(busy)
+                    .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
+            );
         let failed_only_ids: BTreeSet<String> = state
             .live_targets
             .iter()
@@ -3833,14 +4146,17 @@ impl WorkspacePreview {
             .filter(|t| t.stage == TargetStage::Skipped)
             .map(|t| t.id.clone())
             .collect();
+        let has_clearable_status = !state.live_targets.is_empty() || state.active_run.is_some();
         let mut tools_group = h_flex()
+            .h(px(29.))
             .flex_shrink_0()
             .items_center()
             .gap(px(2.))
-            .px(px(2.))
-            .py(px(2.))
-            .rounded(px(6.))
-            .bg(cx.theme().muted.opacity(0.32))
+            .px(px(3.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(cx.theme().border.opacity(0.60))
+            .bg(cx.theme().muted.opacity(0.42))
             .child(
                 Button::new("cicd-res-edit")
                     .xsmall()
@@ -3861,6 +4177,7 @@ impl WorkspacePreview {
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_resources(w, cx))),
             )
+            .child(shell::divider_v(cx))
             .child(
                 Button::new("cicd-toolchain")
                     .xsmall()
@@ -3871,6 +4188,7 @@ impl WorkspacePreview {
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.open_toolchain_dialog(w, cx))),
             )
+            .child(shell::divider_v(cx))
             .child(
                 Button::new("cicd-bash-scripts")
                     .xsmall()
@@ -3882,7 +4200,7 @@ impl WorkspacePreview {
                     .on_click(cx.listener(|v, _, w, cx| v.open_bash_scripts_dialog(w, cx))),
             );
         if state.current_env_preview().is_some() {
-            tools_group = tools_group.child(
+            tools_group = tools_group.child(shell::divider_v(cx)).child(
                 Button::new("cicd-remote-ops")
                     .xsmall()
                     .ghost()
@@ -3900,19 +4218,32 @@ impl WorkspacePreview {
         let mut right_actions = h_flex().flex_shrink_0().gap_1p5().items_center();
 
         if busy {
-            let cancel_flag = state.cancel.clone();
             right_actions = right_actions.child(Spinner::new().xsmall()).child(
                 Button::new("cicd-stop")
                     .small()
                     .danger()
-                    .label("中止")
-                    .on_click(move |_, _, _| {
-                        if let Some(f) = &cancel_flag {
-                            f.store(true, Ordering::Relaxed);
-                        }
-                    }),
+                    .icon(shell::icon("square").size(px(11.)))
+                    .label(if state.cancelling {
+                        "正在中止…"
+                    } else {
+                        "立即中止"
+                    })
+                    .disabled(state.cancelling)
+                    .tooltip("强制终止所有在途构建与传输进程组")
+                    .on_click(cx.listener(|v, _, _, cx| v.abort_cicd_run(cx))),
             );
         } else {
+            if has_clearable_status {
+                right_actions = right_actions.child(
+                    Button::new("cicd-clear-status-bar")
+                        .small()
+                        .ghost()
+                        .icon(shell::icon("eraser").size(px(12.)))
+                        .label("清除状态")
+                        .tooltip("清除当前面板上保留的上次运行结果（历史记录仍保留）")
+                        .on_click(cx.listener(|v, _, _, cx| v.clear_cicd_status(cx))),
+                );
+            }
             if !failed_only_ids.is_empty() {
                 let retry_set = failed_only_ids.clone();
                 right_actions = right_actions.child(
@@ -4054,16 +4385,9 @@ impl WorkspacePreview {
             .child(div().flex_shrink_0().child(tab_bar))
             .child(shell::divider_v(cx))
             .child(div().flex_shrink_0().child(env_pills))
-            .child(
-                Button::new("cicd-env-edit")
-                    .xsmall()
-                    .ghost()
-                    .icon(shell::icon("settings").size(px(12.)))
-                    .tooltip("配置当前环境发布脚本与 0600 校验")
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
-            )
+            .child(shell::divider_v(cx))
             .child(div().flex_shrink_0().child(mode_switch))
+            .child(shell::divider_v(cx))
             .child(tools_group);
         let action_bar = shell::toolbar(cx)
             .gap_2()
@@ -4163,6 +4487,52 @@ impl WorkspacePreview {
                         })),
                 )
                 .child(div().flex_1().min_w_0())
+                .child(
+                    div()
+                        .id("cicd-policy-atomic-pill")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .tooltip(|w, cx| Tooltip::new("点击修改原子构建与脏分支策略").build(w, cx))
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            if !v.ops.as_ref().is_some_and(|o| o.cicd.running) {
+                                v.edit_cicd_resources(w, cx);
+                            }
+                        }))
+                        .child(shell::badge(
+                            if state.config.fail_fast {
+                                "原子构建"
+                            } else {
+                                "独立构建"
+                            },
+                            if state.config.fail_fast {
+                                shell::Tone::Primary
+                            } else {
+                                shell::Tone::Neutral
+                            },
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("cicd-policy-dirty-pill")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .tooltip(|w, cx| Tooltip::new("点击修改未提交变更默认策略").build(w, cx))
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            if !v.ops.as_ref().is_some_and(|o| o.cicd.running) {
+                                v.edit_cicd_resources(w, cx);
+                            }
+                        }))
+                        .child(shell::badge(
+                            format!("脏变更: {}", state.config.dirty_branch_policy.label()),
+                            match state.config.dirty_branch_policy {
+                                DirtyBranchPolicy::DiscardAndContinue => shell::Tone::Warning,
+                                DirtyBranchPolicy::KeepAndBuild => shell::Tone::Primary,
+                                DirtyBranchPolicy::Fail => shell::Tone::Neutral,
+                            },
+                            cx,
+                        )),
+                )
                 .child(
                     div()
                         .id("cicd-pull-primary-tip")
@@ -4669,19 +5039,13 @@ impl WorkspacePreview {
                     r.bg(cx.theme().primary.opacity(0.025))
                 })
                 .hover(|s| s.bg(cx.theme().list_hover.opacity(0.55)))
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(3.))
-                        .bg(if war_room && target_log_active {
-                            cx.theme().primary
-                        } else {
-                            strip_color
-                        }),
-                )
+                .child(div().absolute().left_0().top_0().bottom_0().w(px(3.)).bg(
+                    if war_room && target_log_active {
+                        cx.theme().primary
+                    } else {
+                        strip_color
+                    },
+                ))
                 .child(if war_room {
                     h_flex()
                         .w_full()
@@ -4689,24 +5053,20 @@ impl WorkspacePreview {
                         .gap_1p5()
                         .items_center()
                         .when(is_running_row, |h| {
-                            h.child(shell::pulse_dot(("cicd-war-dot", idx), cx.theme().primary))
+                            h.child(shell::pulse_dot(("cicd-war-row-dot", idx), cx.theme().primary))
                         })
                         .when(!is_running_row, |h| {
-                            h.child(
-                                div()
-                                    .size(px(6.))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(if is_failed {
-                                        cx.theme().danger
-                                    } else if is_passed_row {
-                                        cx.theme().success
-                                    } else if is_skipped_row {
-                                        cx.theme().warning
-                                    } else {
-                                        cx.theme().muted_foreground.opacity(0.35)
-                                    }),
-                            )
+                            h.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(
+                                if is_failed {
+                                    cx.theme().danger
+                                } else if is_passed_row {
+                                    cx.theme().success
+                                } else if is_skipped_row {
+                                    cx.theme().warning
+                                } else {
+                                    cx.theme().muted_foreground.opacity(0.35)
+                                },
+                            ))
                         })
                         .child(
                             div()
@@ -4718,11 +5078,7 @@ impl WorkspacePreview {
                                 .child(t.label.clone()),
                         )
                         .when_some(live, |h, rec| {
-                            h.child(shell::badge(
-                                rec.stage.label(),
-                                stage_tone(rec.stage),
-                                cx,
-                            ))
+                            h.child(shell::badge(rec.stage.label(), stage_tone(rec.stage), cx))
                         })
                         .when_some(live.and_then(|r| r.artifact_bytes), |h, sz| {
                             h.child(
@@ -4790,8 +5146,9 @@ impl WorkspacePreview {
                                 if let (Some(o), Some((tab, path))) = (&mut v.ops, &tab_opt) {
                                     o.cicd.log_tab = tab.clone();
                                     o.cicd.tab_log_lines =
-                                        read_log_tail_lines(Path::new(path), 1500)
-                                            .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
+                                        read_log_tail_lines(Path::new(path), 1500).unwrap_or_else(
+                                            |e| vec![format!("读取日志失败 · {e}")],
+                                        );
                                     cx.notify();
                                 }
                             }))
@@ -4824,9 +5181,8 @@ impl WorkspacePreview {
                         if let Some(o) = &mut v.ops {
                             if let Some((tab, path)) = &war_jump {
                                 o.cicd.log_tab = tab.clone();
-                                o.cicd.tab_log_lines =
-                                    read_log_tail_lines(Path::new(path), 1500)
-                                        .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
+                                o.cicd.tab_log_lines = read_log_tail_lines(Path::new(path), 1500)
+                                    .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
                             } else {
                                 o.cicd.log_tab = LogViewTab::Summary;
                                 o.cicd.tab_log_lines.clear();
@@ -4852,7 +5208,7 @@ impl WorkspacePreview {
             .h_full()
             .min_h_0()
             .overflow_hidden()
-            .bg(cx.theme().background)
+            .bg(shell::pane_bg(cx))
             .child(list_header)
             .child(target_list);
 
@@ -4961,19 +5317,48 @@ impl WorkspacePreview {
                 });
             progress_bar = progress_bar.child(pill);
         }
-        let progress_bar = progress_bar.child(div().flex_1()).child(
-            Button::new("cicd-toggle-hist")
-                .xsmall()
-                .ghost()
-                .icon(shell::icon("clock").size(px(12.)))
-                .label(format!("历史 ({})", state.runs.len()))
-                .tooltip("展开右侧运行历史抽屉")
-                .on_click(cx.listener(|_, _, _, cx| {
-                    cx.emit(WorkspaceEvent::OpenRightDrawer(
-                        spatial::DrawerKind::CicdHistory,
-                    ));
-                })),
-        );
+        let progress_bar = progress_bar
+            .child(div().flex_1())
+            .when(busy, |bar| {
+                bar.child(
+                    Button::new("cicd-step-stop")
+                        .xsmall()
+                        .danger()
+                        .icon(shell::icon("square").size(px(10.)))
+                        .label(if state.cancelling {
+                            "正在中止…"
+                        } else {
+                            "立即中止"
+                        })
+                        .disabled(state.cancelling)
+                        .tooltip("强制终止所有在途构建与传输进程组")
+                        .on_click(cx.listener(|v, _, _, cx| v.abort_cicd_run(cx))),
+                )
+            })
+            .when(!busy && has_clearable_status, |bar| {
+                bar.child(
+                    Button::new("cicd-step-clear")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("eraser").size(px(12.)))
+                        .label("清除状态")
+                        .tooltip("清除当前面板上保留的上次运行状态（历史记录仍保留）")
+                        .on_click(cx.listener(|v, _, _, cx| v.clear_cicd_status(cx))),
+                )
+            })
+            .child(
+                Button::new("cicd-toggle-hist")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("clock").size(px(12.)))
+                    .label(format!("历史 ({})", state.runs.len()))
+                    .tooltip("展开右侧运行历史抽屉")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(WorkspaceEvent::OpenRightDrawer(
+                            spatial::DrawerKind::CicdHistory,
+                        ));
+                    })),
+            );
 
         let shown_logs = if state.log_tab == LogViewTab::Summary {
             &state.live_logs
@@ -4981,8 +5366,11 @@ impl WorkspacePreview {
             &state.tab_log_lines
         };
         let copy_logs = shown_logs.join("\n");
-        let default_sum_h = if state.war_room { 128.0 } else { 196.0 };
-        let summary_h = state.summary_height.unwrap_or(default_sum_h).clamp(64.0, 520.0);
+        let default_sum_h = if state.war_room { 152.0 } else { 196.0 };
+        let summary_h = state
+            .summary_height
+            .unwrap_or(default_sum_h)
+            .clamp(64.0, 520.0);
         let has_summary_split = !state.live_targets.is_empty() && !state.log_maximized;
         let log_bar = h_flex()
             .flex_shrink_0()
@@ -5139,6 +5527,11 @@ impl WorkspacePreview {
                     .iter()
                     .filter(|r| r.stage == TargetStage::Skipped)
                     .count();
+                let cancelled_cnt = state
+                    .live_targets
+                    .iter()
+                    .filter(|r| r.stage == TargetStage::Cancelled)
+                    .count();
                 let first_fail_jump = state
                     .live_targets
                     .iter()
@@ -5169,17 +5562,14 @@ impl WorkspacePreview {
                         div()
                             .id("cicd-war-kpi-fail")
                             .cursor_pointer()
-                            .tooltip(|w, cx| {
-                                Tooltip::new("点击定位首个失败目标日志").build(w, cx)
-                            })
+                            .tooltip(|w, cx| Tooltip::new("点击定位首个失败目标日志").build(w, cx))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if let Some(o) = &mut v.ops {
                                     o.cicd.log_tab = tab.clone();
                                     o.cicd.tab_log_lines =
-                                        read_log_tail_lines(Path::new(&path), 1500)
-                                            .unwrap_or_else(|e| {
-                                                vec![format!("读取日志失败 · {e}")]
-                                            });
+                                        read_log_tail_lines(Path::new(&path), 1500).unwrap_or_else(
+                                            |e| vec![format!("读取日志失败 · {e}")],
+                                        );
                                     cx.notify();
                                 }
                             }))
@@ -5197,7 +5587,14 @@ impl WorkspacePreview {
                         format!("已跳过 {skipped_cnt}"),
                         shell::Tone::Warning,
                         cx,
-                    ));
+                    ))
+                    .when(cancelled_cnt > 0, |bar| {
+                        bar.child(shell::badge(
+                            format!("已中止 {cancelled_cnt}"),
+                            shell::Tone::Warning,
+                            cx,
+                        ))
+                    });
                 let mut cards = h_flex().w_full().flex_wrap().gap_2().items_stretch();
                 for (sidx, rec) in state.live_targets.iter().enumerate() {
                     let short_oid = if rec.commit_oid.len() >= 8 {
@@ -5207,6 +5604,14 @@ impl WorkspacePreview {
                     };
                     let is_fail = rec.stage == TargetStage::Failed;
                     let is_skip = rec.stage == TargetStage::Skipped;
+                    let is_active = matches!(
+                        rec.stage,
+                        TargetStage::Preflight
+                            | TargetStage::Building
+                            | TargetStage::Verifying
+                            | TargetStage::Uploading
+                            | TargetStage::Deploying
+                    );
                     let jump_opt = preferred_log_tab_for(rec);
                     let card_active = matches!(
                         &state.log_tab,
@@ -5218,8 +5623,8 @@ impl WorkspacePreview {
                     let card = v_flex()
                         .id(("cicd-war-card", sidx))
                         .flex_grow_1()
-                        .min_w(px(188.))
-                        .max_w(px(280.))
+                        .min_w(px(200.))
+                        .max_w(px(320.))
                         .p_2()
                         .gap_1()
                         .rounded_md()
@@ -5260,11 +5665,13 @@ impl WorkspacePreview {
                                 .min_w_0()
                                 .gap_1p5()
                                 .items_center()
-                                .child(shell::badge(
-                                    rec.stage.label(),
-                                    stage_tone(rec.stage),
-                                    cx,
-                                ))
+                                .when(is_active, |row| {
+                                    row.child(shell::pulse_dot(
+                                        ("cicd-war-card-dot", sidx),
+                                        cx.theme().primary,
+                                    ))
+                                })
+                                .child(shell::badge(rec.stage.label(), stage_tone(rec.stage), cx))
                                 .child(
                                     div()
                                         .flex_1()
@@ -5302,14 +5709,29 @@ impl WorkspacePreview {
                                     .child(err.clone()),
                             )
                         })
-                        .when(jump_opt.is_some(), |c| {
+                        .when(jump_opt.is_some() || rec.artifact_bytes.is_some(), |c| {
                             c.child(
                                 h_flex()
                                     .w_full()
-                                    .justify_end()
-                                    .text_size(px(10.5))
-                                    .text_color(cx.theme().primary)
-                                    .child("看日志 →"),
+                                    .items_center()
+                                    .when_some(rec.artifact_bytes, |row, bytes| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format_bytes(bytes)),
+                                        )
+                                    })
+                                    .child(div().flex_1())
+                                    .when(jump_opt.is_some(), |row| {
+                                        row.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(cx.theme().primary)
+                                                .child("看日志 →"),
+                                        )
+                                    }),
                             )
                         });
                     cards = cards.child(card);
@@ -5553,7 +5975,11 @@ impl WorkspacePreview {
             .font_family(cx.theme().mono_font_family.clone())
             .text_xs()
             .line_height(px(18.))
-            .bg(cx.theme().muted.opacity(0.2));
+            .bg(if shell::is_content_frosted() {
+                cx.theme().muted.opacity(0.12)
+            } else {
+                cx.theme().muted.opacity(0.2)
+            });
         if shown_logs.is_empty() {
             log_el = log_el.child(
                 div()
@@ -5657,20 +6083,22 @@ impl WorkspacePreview {
             right_pane.child(log_section)
         };
 
-        let target_left_w = if state.war_room { 232.0 } else { 580.0 };
+        let target_left_w = if state.war_room { 0.0 } else { 580.0 };
         let left_w = shell::spring_f32("cicd-left-w", target_left_w, 260, 0.90, 0.5, window, cx);
         let group = h_flex()
             .w_full()
             .h_full()
             .min_h_0()
-            .child(
-                left_pane
-                    .w(px(left_w))
-                    .flex_grow_0()
-                    .flex_shrink_0()
-                    .border_r_1()
-                    .border_color(cx.theme().border),
-            )
+            .when(left_w > 1.0, |row| {
+                row.child(
+                    left_pane
+                        .w(px(left_w))
+                        .flex_grow_0()
+                        .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(cx.theme().border),
+                )
+            })
             .child(right_pane.flex_1().min_w_0());
 
         // 当前环境部署目标信息条（紧凑元数据条，点击打开右侧详情抽屉）
@@ -5893,7 +6321,7 @@ impl WorkspacePreview {
             .child(server_banner)
             .child(shell::enter_fade(
                 ("cicd-stage", stage_key),
-                div().flex_1().min_h_0().w_full().child(group),
+                h_flex().flex_1().min_h_0().w_full().h_full().child(group),
             ))
             .into_any_element()
     }

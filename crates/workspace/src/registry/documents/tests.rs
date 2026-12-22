@@ -38,6 +38,7 @@ fn draft(id: &str, kind: Kind, content: &str) -> Draft {
         kind,
         title: format!("示例{id}"),
         slug: None,
+        tags: Vec::new(),
         body: format!("# 示例{id}\n\n{content}\n"),
     }
 }
@@ -675,7 +676,8 @@ fn save_documents_settings_syncs_vault_binding_and_extra_dirs() -> io::Result<()
 fn handoff_compacts_under_120_lines_and_overwrites() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let vault = setup(temp.path())?;
-    let _page = create_document(&vault, &draft("R10", Kind::Requirement, "甲区")).map_err(failed)?;
+    let _page =
+        create_document(&vault, &draft("R10", Kind::Requirement, "甲区")).map_err(failed)?;
     let many: Vec<String> = (1..=60).map(|i| format!("完成项 {i}")).collect();
     let digest = HandoffDigest {
         req_id: "R10".into(),
@@ -719,11 +721,11 @@ fn handoff_compacts_under_120_lines_and_overwrites() -> io::Result<()> {
         shelf.library.issues
     );
     assert!(
-        shelf
-            .library
-            .requirement_docs("R10")
-            .iter()
-            .any(|p| p.path.file_name().and_then(|s| s.to_str()) == Some("handoff.md"))
+        shelf.library.requirement_docs("R10").iter().any(|p| p
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("handoff.md"))
     );
     Ok(())
 }
@@ -732,7 +734,8 @@ fn handoff_compacts_under_120_lines_and_overwrites() -> io::Result<()> {
 fn append_original_requirement_copies_images_and_rejects_bad_inputs() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let vault = setup(temp.path())?;
-    let _page = create_document(&vault, &draft("R11", Kind::Requirement, "甲区")).map_err(failed)?;
+    let _page =
+        create_document(&vault, &draft("R11", Kind::Requirement, "甲区")).map_err(failed)?;
     let img_src = temp.path().join("screen shot.png");
     fs::write(&img_src, b"\x89PNG\r\n\x1a\nfake")?;
     let bad_ext = temp.path().join("payload.sh");
@@ -770,11 +773,11 @@ fn append_original_requirement_copies_images_and_rejects_bad_inputs() -> io::Res
         shelf.library.issues
     );
     assert!(
-        shelf
-            .library
-            .requirement_docs("R11")
-            .iter()
-            .any(|p| p.path.file_name().and_then(|s| s.to_str()) == Some("原始需求.md"))
+        shelf.library.requirement_docs("R11").iter().any(|p| p
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("原始需求.md"))
     );
     Ok(())
 }
@@ -783,7 +786,8 @@ fn append_original_requirement_copies_images_and_rejects_bad_inputs() -> io::Res
 fn promote_requirement_knowledge_creates_linked_doc() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let vault = setup(temp.path())?;
-    let _page = create_document(&vault, &draft("R12", Kind::Requirement, "甲区")).map_err(failed)?;
+    let _page =
+        create_document(&vault, &draft("R12", Kind::Requirement, "甲区")).map_err(failed)?;
     let path = vault.promote_requirement_knowledge(
         "R12",
         "Handoff 规范",

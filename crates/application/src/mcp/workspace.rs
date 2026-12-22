@@ -1,5 +1,5 @@
 //! 工作区级常驻 MCP 协议层（纯逻辑、零 I/O）。
-//! 提供工作区发现、需求建档/状态流转/立项草案/会话目录子文档与滚动 Handoff/附件管理、文档配置与检索/读写、隔离工作树管理、仓库只读同步/差异/日志查询、运维命令管理/受控执行及 CI/CD 状态/脱敏日志共 28 项工具。
+//! 提供工作区发现、需求建档/状态流转/业务标签/立项草案/会话目录子文档与滚动 Handoff/附件管理、文档配置与检索/读写、隔离工作树管理、仓库只读同步/差异/日志查询、运维命令管理/受控执行及 CI/CD 状态/脱敏日志共 29 项工具。
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -69,6 +69,15 @@ const fn p_opt_str_array(name: &'static str, description: &'static str) -> Param
     }
 }
 
+const fn p_req_str_array(name: &'static str, description: &'static str) -> ParamSpec {
+    ParamSpec {
+        name,
+        description,
+        kind: ParamKind::OptStrArray,
+        required: true,
+    }
+}
+
 const fn p_bool(name: &'static str, description: &'static str) -> ParamSpec {
     ParamSpec {
         name,
@@ -129,7 +138,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_list",
-        description: "列出工作区需求，支持按状态与关键词筛选。",
+        description: "列出工作区需求，支持按状态、业务标签与关键词筛选，并汇总工作区已有标签词频。",
         write: false,
         params: &[
             p_str(
@@ -138,7 +147,8 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_str("state", "筛选状态：new / active / review / done", false),
-            p_str("query", "按编号或标题模糊筛选", false),
+            p_str("tag", "按单个业务标签筛选（忽略大小写）", false),
+            p_str("query", "按编号、标题或业务标签模糊筛选", false),
         ],
     },
     WsTool {
@@ -176,6 +186,10 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "初始状态：new / active / review / done（默认 new）",
                 false,
             ),
+            p_opt_str_array(
+                "tags",
+                "业务标签数组（建议先用 requirement_list 查看 available_tags 并填写 1–4 个简短业务模块/域标签，便于搜索与同类需求关联）",
+            ),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -190,6 +204,20 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("id", "需求编号", true),
             p_str("state", "目标状态：new / active / review / done", true),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
+    WsTool {
+        name: "requirement_set_tags",
+        description: "更新或清空指定需求的业务标签列表（忽略大小写去重；已结案/完成的受管需求拒绝修改）。",
+        write: true,
+        params: &[
+            p_str("id", "需求编号", true),
+            p_req_str_array("tags", "完整业务标签数组（传空数组清空全部标签）"),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -543,8 +571,15 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: true,
         params: &[
             p_str("req_id", "需求 ID", true),
-            p_body("text", "用户原始需求文本（可选，与 image_paths 至少填一项）", false),
-            p_opt_str_array("image_paths", "待归档本地图片绝对路径列表（png/jpg/jpeg/webp/gif，可选）"),
+            p_body(
+                "text",
+                "用户原始需求文本（可选，与 image_paths 至少填一项）",
+                false,
+            ),
+            p_opt_str_array(
+                "image_paths",
+                "待归档本地图片绝对路径列表（png/jpg/jpeg/webp/gif，可选）",
+            ),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -557,7 +592,11 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         description: "只读查询工作区单个或全部已登记仓库的当前分支、脏文件数、领先/落后提交数及工作树数量。",
         write: false,
         params: &[
-            p_str("repo", "可选仓库相对路径键（留空则返回本区全部已登记仓库）", false),
+            p_str(
+                "repo",
+                "可选仓库相对路径键（留空则返回本区全部已登记仓库）",
+                false,
+            ),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -611,8 +650,16 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("run_id", "可选运行 ID（留空则读取最近一次）", false),
-            p_str("target_id", "可选目标 ID（读取分目标构建/上传/CD 日志时使用）", false),
-            p_str("kind", "日志类型：summary / build / upload / cd（默认 summary）", false),
+            p_str(
+                "target_id",
+                "可选目标 ID（读取分目标构建/上传/CD 日志时使用）",
+                false,
+            ),
+            p_str(
+                "kind",
+                "日志类型：summary / build / upload / cd（默认 summary）",
+                false,
+            ),
             p_int_range("tail", "最多返回末尾行数（1..=1000，默认 200）", 1, 1000),
             p_str(
                 "workspace",
@@ -762,10 +809,7 @@ impl WsTool {
                             return Err(format!("参数 {} 的元素必须全是字符串", spec.name));
                         };
                         if s.len() > MAX_STR_LEN || s.chars().any(char::is_control) {
-                            return Err(format!(
-                                "参数 {} 包含超长项或非法控制字符",
-                                spec.name
-                            ));
+                            return Err(format!("参数 {} 包含超长项或非法控制字符", spec.name));
                         }
                     }
                 }
@@ -901,7 +945,7 @@ impl WorkspaceSession {
                         "name": "gitspace",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "GitSpace 工作区级 MCP：先调用 workspace_list 与 doc_config_get 确认工作区与文档规范。每个需求（会话）对应一个目录，请通过 requirement_doc_upsert 将会话中产生的调研、方案、SQL 等有价值文档/脚本按数字编号前缀存入对应需求目录（并用 requirement_doc_list 查询已有文档与 next_seq）。同时支持 requirement_*、doc_*、worktree_*、repo_status 与 ops_command_*，不提供自动提交、推送或合并。",
+                    "instructions": "GitSpace 工作区级 MCP：先调用 workspace_list 与 doc_config_get 确认工作区与文档规范。新建需求前请先调用 requirement_list 查看 available_tags，并在 requirement_create 时为需求打上 1–4 个简短业务标签（tags）以便后续检索与同业务需求关联（已有需求可用 requirement_set_tags 维护）。每个需求（会话）对应一个目录，请通过 requirement_doc_upsert 将调研、方案、SQL 等有价值文档/脚本按数字编号前缀存入对应需求目录（并用 requirement_doc_list 查询已有文档与 next_seq）。同时支持 requirement_*、doc_*、worktree_*、repo_status 与 ops_command_*，不提供自动提交、推送或合并。",
                 })
             }
             _ if !self.initialized => return err_reply(-32002, "Server not initialized"),
@@ -1009,7 +1053,7 @@ mod tests {
                 .is_none()
         );
 
-        // tools/list 完整导出 28 项工具
+        // tools/list 完整导出 29 项工具
         let listed = session.handle(
             &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
             &handler,
@@ -1018,9 +1062,12 @@ mod tests {
             .as_ref()
             .and_then(|v| v["result"]["tools"].as_array())
             .map(Vec::len);
-        assert_eq!(count, Some(28));
-        assert_eq!(tool_names().len(), 28);
-        assert!(WorkspaceSession::is_write_tool("requirement_handoff_compact"));
+        assert_eq!(count, Some(29));
+        assert_eq!(tool_names().len(), 29);
+        assert!(WorkspaceSession::is_write_tool("requirement_set_tags"));
+        assert!(WorkspaceSession::is_write_tool(
+            "requirement_handoff_compact"
+        ));
         assert!(WorkspaceSession::is_write_tool("requirement_asset_attach"));
         for ro in [
             "requirement_handoff_get",
@@ -1030,7 +1077,10 @@ mod tests {
             "cicd_status",
             "cicd_run_logs",
         ] {
-            assert!(!WorkspaceSession::is_write_tool(ro), "{ro} should be read-only");
+            assert!(
+                !WorkspaceSession::is_write_tool(ro),
+                "{ro} should be read-only"
+            );
         }
         // OptStrArray 允许空数组
         let empty_opt = session.handle(

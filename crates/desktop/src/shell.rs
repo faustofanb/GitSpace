@@ -19,11 +19,100 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{
+    OnceLock, RwLock,
+    atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
+};
 use std::time::Duration;
 
 static ACTIVE_WINDOW_VIBRANCY: AtomicBool = AtomicBool::new(cfg!(target_os = "macos"));
+static ACTIVE_FROSTED_CONTENT_STYLE: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_ISLAND_WIDTH_PX: AtomicU16 = AtomicU16::new(270);
+static ACTIVE_CAPSULE_STYLE: OnceLock<RwLock<CapsuleStyleConfig>> = OnceLock::new();
+
+/// 右上角信息胶囊外观与动效偏好快照。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapsuleStyleConfig {
+    /// 形状：`pill`（圆形胶囊）或 `square`（方形胶囊）。
+    pub shape: String,
+    /// 配色键：`auto` | `obsidian` | `ocean` | `violet` | `emerald` | `amber` | `rose` | `custom`。
+    pub color: String,
+    /// 自定义 6 位十六进制颜色（如 `#6366f1`）。
+    pub custom_hex: String,
+    /// 表面材质：`glass` | `tinted` | `solid`。
+    pub surface: String,
+    /// 高亮播报自动收起秒数（`0` 常驻）。
+    pub duration_secs: u8,
+}
+
+impl Default for CapsuleStyleConfig {
+    /// 返回默认圆形毛玻璃自动配色胶囊配置。
+    fn default() -> Self {
+        Self {
+            shape: "pill".to_owned(),
+            color: "auto".to_owned(),
+            custom_hex: String::new(),
+            surface: "glass".to_owned(),
+            duration_secs: 5,
+        }
+    }
+}
+
+fn capsule_store() -> &'static RwLock<CapsuleStyleConfig> {
+    ACTIVE_CAPSULE_STYLE.get_or_init(|| RwLock::new(CapsuleStyleConfig::default()))
+}
+
+/// 更新进程级通知胶囊外观与播报时长配置。
+pub fn set_capsule_style(
+    shape: &str,
+    color: &str,
+    custom_hex: &str,
+    surface: &str,
+    duration_secs: u8,
+) {
+    let mut guard = capsule_store()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.shape = if shape.trim() == "square" {
+        "square".to_owned()
+    } else {
+        "pill".to_owned()
+    };
+    guard.color = match color.trim() {
+        "obsidian" | "ocean" | "violet" | "emerald" | "amber" | "rose" | "custom" => {
+            color.trim().to_owned()
+        }
+        _ => "auto".to_owned(),
+    };
+    guard.custom_hex = custom_hex.trim().to_owned();
+    guard.surface = match surface.trim() {
+        "tinted" | "solid" => surface.trim().to_owned(),
+        _ => "glass".to_owned(),
+    };
+    guard.duration_secs = if duration_secs == 0 {
+        0
+    } else {
+        duration_secs.clamp(3, 15)
+    };
+}
+
+/// 读取当前进程级通知胶囊配置快照。
+pub fn capsule_style() -> CapsuleStyleConfig {
+    capsule_store()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// 解析 `#RRGGBB` 或 `RRGGBB` 为 24 位 RGB 数值。
+pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let digits = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(digits, 16).ok()
+    } else {
+        None
+    }
+}
 
 /// 设置进程级窗口毛玻璃材质开关，立即作用于壳层底托、标题栏与底栏背景函数。
 pub fn set_window_vibrancy(enabled: bool) {
@@ -33,6 +122,30 @@ pub fn set_window_vibrancy(enabled: bool) {
 /// 读取当前是否启用了窗口毛玻璃半透明外框材质。
 pub fn window_vibrancy() -> bool {
     ACTIVE_WINDOW_VIBRANCY.load(Ordering::Relaxed)
+}
+
+/// 设置中部内容区透明材质档位（`translucent` | `balanced` | `solid`）。
+pub fn set_frosted_content_style(style: &str) {
+    let code = match style.trim() {
+        "translucent" => 1,
+        "solid" => 2,
+        _ => 0,
+    };
+    ACTIVE_FROSTED_CONTENT_STYLE.store(code, Ordering::Relaxed);
+}
+
+/// 读取当前中部内容区透明材质档位字符串。
+pub fn frosted_content_style() -> &'static str {
+    match ACTIVE_FROSTED_CONTENT_STYLE.load(Ordering::Relaxed) {
+        1 => "translucent",
+        2 => "solid",
+        _ => "balanced",
+    }
+}
+
+/// 判断当前是否处于「中部内容区启用半透明毛玻璃」状态。
+pub fn is_content_frosted() -> bool {
+    window_vibrancy() && ACTIVE_FROSTED_CONTENT_STYLE.load(Ordering::Relaxed) != 2
 }
 
 /// 设置顶部灵动状态胶囊目标宽度档位（`compact` | `standard` | `wide`）。
@@ -55,22 +168,74 @@ pub fn chrome_bg(cx: &App) -> Hsla {
     if window_vibrancy() {
         cx.theme()
             .sidebar
-            .opacity(if cx.theme().is_dark() { 0.46 } else { 0.54 })
+            .opacity(if cx.theme().is_dark() { 0.42 } else { 0.50 })
     } else {
         cx.theme().sidebar
     }
 }
 
-/// 返回浮层面板（灵动状态胶囊、悬浮命令中心）使用的磨砂表面底色。
+/// 返回中部主画布面板背景色；开启毛玻璃时按 `translucent` / `balanced` / `solid` 分档透出壁纸模糊。
+pub fn panel_bg(cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    if !window_vibrancy() {
+        return cx.theme().background;
+    }
+    match frosted_content_style() {
+        "translucent" => cx
+            .theme()
+            .background
+            .opacity(if dark { 0.46 } else { 0.54 }),
+        "solid" => cx.theme().background,
+        _ => cx
+            .theme()
+            .background
+            .opacity(if dark { 0.68 } else { 0.72 }),
+    }
+}
+
+/// 返回主面板内部拆分栏位背景色；毛玻璃透明态下保持完全透明，避免在 `panel` 之上重复叠加底色。
+pub fn pane_bg(cx: &App) -> Hsla {
+    if is_content_frosted() {
+        transparent_black()
+    } else {
+        cx.theme().background
+    }
+}
+
+/// 返回卡片、活动标签与分段控件选中态背景色；毛玻璃透明态下使用轻盈半透明亮面层次。
+pub fn elevated_bg(cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    if !is_content_frosted() {
+        return cx.theme().background;
+    }
+    let alpha = match (frosted_content_style(), dark) {
+        ("translucent", true) => 0.38,
+        ("translucent", false) => 0.48,
+        (_, true) => 0.54,
+        (_, false) => 0.68,
+    };
+    cx.theme().background.opacity(alpha)
+}
+
+/// 返回视图内次级侧栏（设置左栏、引用树等）背景色；毛玻璃透明态下透出柔和材质对比。
+pub fn sidebar_inner_bg(cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    if !is_content_frosted() {
+        return cx.theme().sidebar;
+    }
+    cx.theme().sidebar.opacity(if dark { 0.28 } else { 0.34 })
+}
+
+/// 返回浮层面板（灵动状态胶囊、悬浮命令中心、通知中心）使用的磨砂表面底色。
 pub fn glass_surface(cx: &App) -> Hsla {
     if window_vibrancy() {
         cx.theme()
             .background
-            .opacity(if cx.theme().is_dark() { 0.78 } else { 0.84 })
+            .opacity(if cx.theme().is_dark() { 0.72 } else { 0.78 })
     } else {
         cx.theme()
             .background
-            .opacity(if cx.theme().is_dark() { 0.92 } else { 0.96 })
+            .opacity(if cx.theme().is_dark() { 0.94 } else { 0.97 })
     }
 }
 
@@ -214,6 +379,31 @@ pub fn pulse_dot(id: impl Into<ElementId>, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// 双层同心涟漪脉冲圆点（实心核心 + 外环平滑扩张淡出），用于通知胶囊与活跃告警。
+pub fn pulse_ring(id: impl Into<ElementId>, color: Hsla) -> AnyElement {
+    div()
+        .relative()
+        .size(px(10.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div().absolute().rounded_full().bg(color).with_animation(
+                id,
+                Animation::new(Duration::from_millis(1500))
+                    .repeat()
+                    .with_easing(ease_out_cubic),
+                |el, t| {
+                    let sz = 6.0 + 9.0 * t;
+                    el.size(px(sz)).opacity((1.0 - t) * 0.55)
+                },
+            ),
+        )
+        .child(div().size(px(6.)).rounded_full().bg(color))
+        .into_any_element()
+}
+
 /// 切换工作区或视图时的轻淡入上浮过渡（160ms，ease-out-cubic）。
 pub fn enter_fade(id: impl Into<ElementId>, element: Div) -> AnyElement {
     EffectTransition::new(Duration::from_millis(160))
@@ -309,8 +499,8 @@ pub fn stagger_enter(
     if index >= 10 {
         return element.into_any_element();
     }
-    let delay = Stagger::new(Duration::from_millis(20), StaggerOrigin::First)
-        .delay(index, count.min(10));
+    let delay =
+        Stagger::new(Duration::from_millis(20), StaggerOrigin::First).delay(index, count.min(10));
     let base_ms = 180.0_f32;
     let delay_ms = delay.as_secs_f32() * 1000.0;
     let total_ms = base_ms + delay_ms;
@@ -508,7 +698,13 @@ pub fn rail(
     cx: &mut App,
 ) -> Div {
     let switch = std::rc::Rc::new(switch);
-    let mut rail = v_flex().w(px(56.)).flex_shrink_0().items_center().gap_1();
+    let mut rail = v_flex()
+        .w(px(56.))
+        .h_full()
+        .min_h_0()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1();
     let mut top_group = v_flex().relative().w_full().items_center().gap_1();
     for (i, (name, glyph)) in [
         ("总览", "layout-grid"),
@@ -589,66 +785,63 @@ pub fn rail(
     }
     let settings_selected = current == 6;
     let settings_enabled = !settings_selected && available;
-    rail = rail
-        .child(top_group)
-        .child(div().flex_1().min_h_0())
-        .child(
-            v_flex()
-                .id(("view", 6usize))
-                .relative()
-                .mb_1p5()
-                .items_center()
-                .justify_center()
-                .w(px(46.))
-                .h(px(46.))
-                .gap(px(2.))
-                .rounded(px(8.))
-                .text_size(px(11.))
-                .text_color(cx.theme().muted_foreground)
-                .when(settings_selected, |e| {
-                    e.bg(cx.theme().sidebar_accent)
-                        .text_color(cx.theme().sidebar_accent_foreground)
-                        .font_weight(FontWeight::MEDIUM)
+    rail = rail.child(top_group).child(div().flex_1().min_h_0()).child(
+        v_flex()
+            .id(("view", 6usize))
+            .relative()
+            .mb_1p5()
+            .items_center()
+            .justify_center()
+            .w(px(46.))
+            .h(px(46.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .text_size(px(11.))
+            .text_color(cx.theme().muted_foreground)
+            .when(settings_selected, |e| {
+                e.bg(cx.theme().sidebar_accent)
+                    .text_color(cx.theme().sidebar_accent_foreground)
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .when(settings_enabled, |e| {
+                e.cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(move |_, window, cx| switch(6, window, cx))
+            })
+            .when(!settings_selected && !settings_enabled, |e| e.opacity(0.65))
+            .tooltip(move |window, cx| {
+                Tooltip::new(if settings_selected || settings_enabled {
+                    "设置   ⌘,".to_owned()
+                } else {
+                    "请先完成登记或当前操作".to_owned()
                 })
-                .when(settings_enabled, |e| {
-                    e.cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().list_hover))
-                        .on_click(move |_, window, cx| switch(6, window, cx))
-                })
-                .when(!settings_selected && !settings_enabled, |e| e.opacity(0.65))
-                .tooltip(move |window, cx| {
-                    Tooltip::new(if settings_selected || settings_enabled {
-                        "设置   ⌘,".to_owned()
-                    } else {
-                        "请先完成登记或当前操作".to_owned()
-                    })
-                    .build(window, cx)
-                })
-                .when(settings_selected, |e| {
-                    e.child(
-                        div()
-                            .absolute()
-                            .left(px(0.))
-                            .w(px(3.))
-                            .rounded_r(px(2.))
-                            .bg(cx.theme().primary)
-                            .with_animation(
-                                ("rail-pill", 6usize),
-                                Animation::new(Duration::from_millis(150))
-                                    .with_easing(ease_out_cubic),
-                                |bar, t| bar.h(px(6. + 14. * t)).opacity(0.4 + 0.6 * t),
-                            ),
-                    )
-                })
-                .child(icon("settings").size(px(17.)))
-                .child("设置"),
-        );
+                .build(window, cx)
+            })
+            .when(settings_selected, |e| {
+                e.child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .w(px(3.))
+                        .rounded_r(px(2.))
+                        .bg(cx.theme().primary)
+                        .with_animation(
+                            ("rail-pill", 6usize),
+                            Animation::new(Duration::from_millis(150)).with_easing(ease_out_cubic),
+                            |bar, t| bar.h(px(6. + 14. * t)).opacity(0.4 + 0.6 * t),
+                        ),
+                )
+            })
+            .child(icon("settings").size(px(17.)))
+            .child("设置"),
+    );
     rail
 }
 
-/// 悬浮主画布面板：四边圆角、柔和阴影与自适应深浅描边，形成清晰景深层次。
+/// 悬浮主画布面板：四边圆角、柔和阴影与自适应深浅描边，开启毛玻璃时透出柔和半透明材质。
 pub fn panel(cx: &App) -> Div {
     let dark = cx.theme().is_dark();
+    let frosted = is_content_frosted();
     v_flex()
         .h_full()
         .min_h_0()
@@ -657,11 +850,17 @@ pub fn panel(cx: &App) -> Div {
         .rounded(px(12.))
         .border_1()
         .border_color(if dark {
-            rgba(0xffffff1a).into()
+            if frosted {
+                rgba(0xffffff24).into()
+            } else {
+                rgba(0xffffff1a).into()
+            }
+        } else if frosted {
+            cx.theme().border.opacity(0.68)
         } else {
             cx.theme().border.opacity(0.92)
         })
-        .bg(cx.theme().background)
+        .bg(panel_bg(cx))
         .shadow_sm()
 }
 
@@ -673,7 +872,7 @@ pub fn pane(cx: &App) -> Div {
         .min_h_0()
         .h_full()
         .overflow_hidden()
-        .bg(cx.theme().background)
+        .bg(pane_bg(cx))
 }
 
 /// 根据文件路径扩展名返回已验证存在于 `gpui-kit-assets` 的 SVG 图标名。
@@ -906,7 +1105,7 @@ pub fn segmented_item(id: impl Into<ElementId>, active: bool, cx: &App) -> State
         .rounded(px(5.))
         .text_xs()
         .when(active, |e| {
-            e.bg(cx.theme().background)
+            e.bg(elevated_bg(cx))
                 .border_1()
                 .border_color(cx.theme().border.opacity(0.85))
                 .text_color(cx.theme().foreground)
@@ -970,7 +1169,7 @@ pub fn tool(id: &'static str, glyph: &'static str, hint: &'static str) -> Button
 }
 
 /// 胶囊的激活态与普通态使用同一套语义色。
-pub fn pill(id: &'static str, text: String, active: bool) -> Button {
+pub fn pill(id: impl Into<ElementId>, text: String, active: bool) -> Button {
     let button = Button::new(id).small().rounded(px(14.)).label(text);
     if active {
         button.primary()
@@ -1089,7 +1288,7 @@ pub fn feedback(message: String, error: bool, cx: &App) -> Div {
         })
 }
 
-/// 窗口底部状态栏，采用全宽分区布局：左侧常驻上下文、可关闭反馈胶囊、右侧工具胶囊与键盘提示。
+/// 窗口底部状态栏，采用全宽分区布局：左侧常驻上下文、中部轻状态位、右侧工具胶囊与键盘提示。
 pub fn status_bar(
     left_context: AnyElement,
     feedback: Option<AnyElement>,
@@ -1100,7 +1299,7 @@ pub fn status_bar(
     let t = cx.theme();
     let has_right_tools = !right_extras.is_empty();
     h_flex()
-        .h(px(28.))
+        .h(px(24.))
         .w_full()
         .flex_shrink_0()
         .px_3()
@@ -1115,18 +1314,30 @@ pub fn status_bar(
                 .min_w_0()
                 .gap_2()
                 .items_center()
-                .child(left_context)
-                .when_some(feedback, |row, el| row.child(el)),
+                .child(left_context),
         )
+        .when_some(feedback, |row, el| {
+            row.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .px_2()
+                    .items_center()
+                    .justify_center()
+                    .child(el),
+            )
+        })
         .when(has_right_tools, |bar| {
             bar.child(
                 h_flex()
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
                     .gap_1p5()
                     .items_center()
                     .children(right_extras),
             )
         })
+        .when(!has_right_tools, |bar| bar.child(div().flex_1().min_w_0()))
         .when(has_right_tools && !hints.is_empty(), |bar| {
             bar.child(
                 div()

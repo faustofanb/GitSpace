@@ -2,6 +2,12 @@
 use super::*;
 use GitAction::*;
 
+/// 判断路径是否位于工作区 `.templates` 目录下（本地开发模板工作树）。
+pub(in crate::preview) fn is_template_worktree_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new(".templates"))
+}
+
 /// 固定操作与工具栏、菜单使用同一组图标。
 fn glyph(a: GitAction) -> &'static str {
     match a {
@@ -760,7 +766,7 @@ impl WorkspacePreview {
                                 .rounded_md()
                                 .border_1()
                                 .border_color(t.border)
-                                .bg(t.background)
+                                .bg(shell::elevated_bg(cx))
                                 .child(list),
                         ),
                 )
@@ -964,6 +970,273 @@ impl WorkspacePreview {
             .child(mode_switch)
             .child(shell::divider_v(cx))
             .child(branch_pill);
+        let worktree_items: Vec<(PathBuf, String, Option<String>, bool, bool)> = p
+            .snapshot
+            .occupied
+            .iter()
+            .filter(|wt| !wt.prunable)
+            .enumerate()
+            .map(|(idx, wt)| {
+                let is_tpl = is_template_worktree_path(&wt.path);
+                let is_cur = self
+                    .session
+                    .profile
+                    .as_ref()
+                    .map(|prof| {
+                        prof.workspace
+                            .root
+                            .path
+                            .join(&p.snapshot.checkout.relative_path)
+                    })
+                    .is_some_and(|abs| abs == wt.path)
+                    || p.snapshot.checkout.relative_path == wt.path;
+                let branch_string = wt
+                    .head
+                    .as_ref()
+                    .map(head)
+                    .unwrap_or_else(|| "分离 HEAD".to_owned());
+                let branch_label = branch_string.as_str();
+                let req_tag = if is_tpl {
+                    None
+                } else {
+                    super::super::work::extract_req_from_worktree(branch_label, &wt.path).map(
+                        |(id, extracted_title)| {
+                            let title = self
+                                .board
+                                .as_ref()
+                                .and_then(|b| {
+                                    b.pages()
+                                        .find(|pg| pg.document.key.id == id)
+                                        .map(|pg| pg.document.title.clone())
+                                })
+                                .unwrap_or(extracted_title);
+                            if title.is_empty() {
+                                id
+                            } else {
+                                let short_title = title.lines().next().unwrap_or(&title);
+                                format!("{id} · {short_title}")
+                            }
+                        },
+                    )
+                };
+                let label = if idx == 0 {
+                    format!("主检出 · {branch_label}")
+                } else if is_tpl {
+                    format!("模板环境 · {branch_label}")
+                } else if let Some(ref rt) = req_tag {
+                    format!("{rt} ({branch_label})")
+                } else {
+                    let dir = wt
+                        .path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("工作树");
+                    format!("{dir} · {branch_label}")
+                };
+                (wt.path.clone(), label, req_tag, is_tpl, is_cur)
+            })
+            .collect();
+        let template_wt = worktree_items
+            .iter()
+            .find(|(_, _, _, is_tpl, is_cur)| *is_tpl && !*is_cur)
+            .map(|(path, _, _, _, _)| path.clone());
+        if !worktree_items.is_empty() {
+            let owner_wt = cx.weak_entity();
+            let wt_count = worktree_items.len();
+            let wt_menu_items = worktree_items.clone();
+            let wt_primary_rel = self
+                .session
+                .profile
+                .as_ref()
+                .and_then(|prof| {
+                    prof.repositories
+                        .iter()
+                        .find(|co| co.repo == p.snapshot.checkout.repo)
+                        .map(|co| co.relative_path.display().to_string())
+                })
+                .unwrap_or_else(|| p.snapshot.checkout.relative_path.display().to_string());
+            let wt_primary_co = self
+                .session
+                .profile
+                .as_ref()
+                .and_then(|prof| {
+                    prof.repositories
+                        .iter()
+                        .find(|co| co.repo == p.snapshot.checkout.repo)
+                        .cloned()
+                })
+                .unwrap_or_else(|| p.snapshot.checkout.clone());
+            bar = bar.child(
+                Button::new("git-wt-dropdown")
+                    .xsmall()
+                    .ghost()
+                    .disabled(busy)
+                    .icon(shell::icon("folder-open").size(px(12.)))
+                    .label(format!("工作树 {wt_count}"))
+                    .child(shell::icon("chevron-down").size(px(10.)))
+                    .tooltip("快速跳转主检出、本地模板环境或需求关联工作树")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let primary_item = wt_menu_items.first();
+                        let templates: Vec<_> = wt_menu_items
+                            .iter()
+                            .skip(1)
+                            .filter(|(_, _, _, is_tpl, _)| *is_tpl)
+                            .collect();
+                        let req_wts: Vec<_> = wt_menu_items
+                            .iter()
+                            .skip(1)
+                            .filter(|(_, _, req, is_tpl, _)| !*is_tpl && req.is_some())
+                            .collect();
+                        let other_wts: Vec<_> = wt_menu_items
+                            .iter()
+                            .skip(1)
+                            .filter(|(_, _, req, is_tpl, _)| !*is_tpl && req.is_none())
+                            .collect();
+                        if let Some((path, label, _, _, is_cur)) = primary_item {
+                            let o = owner_wt.clone();
+                            let p_open = path.clone();
+                            menu = menu.label("主检出").item(
+                                PopupMenuItem::new(label.clone())
+                                    .icon(shell::menu_icon("folder-git-2"))
+                                    .checked(*is_cur)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o.update(cx, |v, cx| {
+                                            v.open_worktree(p_open.clone(), w, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        if !templates.is_empty() {
+                            menu = menu.separator().label("模板工作树（本地开发）");
+                            for (path, label, _, _, is_cur) in templates {
+                                let o_git = owner_wt.clone();
+                                let p_git = path.clone();
+                                let o_ops = owner_wt.clone();
+                                let p_ops = path.clone();
+                                let o_term = owner_wt.clone();
+                                let p_term = path.clone();
+                                let rel_ops = wt_primary_rel.clone();
+                                let co_term = wt_primary_co.clone();
+                                menu = menu
+                                    .item(
+                                        PopupMenuItem::new(label.clone())
+                                            .icon(shell::menu_icon("folder-open"))
+                                            .checked(*is_cur)
+                                            .on_click(move |_, w, cx| {
+                                                let _ = o_git.update(cx, |v, cx| {
+                                                    v.open_worktree(p_git.clone(), w, cx);
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("   ↳ 在运维中启动 / 执行命令")
+                                            .icon(shell::menu_icon("play"))
+                                            .on_click(move |_, w, cx| {
+                                                let _ = o_ops.update(cx, |v, cx| {
+                                                    v.open_ops_for_checkout(
+                                                        rel_ops.clone(),
+                                                        p_ops.clone(),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("   ↳ 打开模板环境终端")
+                                            .icon(shell::menu_icon("square-terminal"))
+                                            .on_click(move |_, w, cx| {
+                                                let _ = o_term.update(cx, |v, cx| {
+                                                    let id = v.start_terminal_session(
+                                                        co_term.clone(),
+                                                        p_term.clone(),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                    v.focus_bg_run(id, w, cx);
+                                                });
+                                            }),
+                                    );
+                            }
+                        }
+                        if !req_wts.is_empty() {
+                            menu = menu.separator().label("需求关联工作树");
+                            for (path, label, _, _, is_cur) in req_wts {
+                                let o = owner_wt.clone();
+                                let p_open = path.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label.clone())
+                                        .icon(shell::menu_icon("link"))
+                                        .checked(*is_cur)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o.update(cx, |v, cx| {
+                                                v.open_worktree(p_open.clone(), w, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                        }
+                        if !other_wts.is_empty() {
+                            menu = menu.separator().label("其他工作树");
+                            for (path, label, _, _, is_cur) in other_wts {
+                                let o = owner_wt.clone();
+                                let p_open = path.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label.clone())
+                                        .icon(shell::menu_icon("folder-open"))
+                                        .checked(*is_cur)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o.update(cx, |v, cx| {
+                                                v.open_worktree(p_open.clone(), w, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                        }
+                        let o_pick = owner_wt.clone();
+                        let o_add = owner_wt.clone();
+                        menu.separator()
+                            .item(
+                                PopupMenuItem::new("切换其他仓库…")
+                                    .icon(shell::menu_icon("git-branch"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_pick.update(cx, |v, cx| {
+                                            v.pick_checkout(w, cx);
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("新建工作树…")
+                                    .icon(shell::menu_icon("folder-plus"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_add.update(cx, |v, cx| {
+                                            v.choose_action(
+                                                GitAction::WorktreeAdd,
+                                                None,
+                                                None,
+                                                w,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                    }),
+            );
+        }
+        if let Some(tpl_path) = template_wt {
+            bar = bar.child(
+                Button::new("open-template-wt")
+                    .xsmall()
+                    .ghost()
+                    .disabled(busy)
+                    .icon(shell::icon("cpu").size(px(12.)))
+                    .label("模板环境")
+                    .tooltip("打开本仓本地开发模板工作树（.templates）")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.open_worktree(tpl_path.clone(), w, cx);
+                    })),
+            );
+        }
         if !p.primary()
             && let Some(primary) = self
                 .session

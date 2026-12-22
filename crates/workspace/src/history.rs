@@ -22,6 +22,19 @@ pub struct CheckoutOption {
     pub is_primary: bool,
 }
 
+/// 判断引用全名是否命中排除规则集合（精确匹配或以 `/` 结尾的目录前缀匹配）。
+pub fn ref_matches_exclusion(
+    ref_name: &str,
+    excluded: &std::collections::BTreeSet<String>,
+) -> bool {
+    if excluded.contains(ref_name) {
+        return true;
+    }
+    excluded
+        .iter()
+        .any(|rule| rule.ends_with('/') && ref_name.starts_with(rule.as_str()))
+}
+
 impl LocalWorkspace {
     /// 单仓原始比较与 Git 补丁共用未跟踪文件的读取上限和路径规则。
     pub(crate) fn check_preview_path(root: &Path, change: &Change) -> io::Result<()> {
@@ -102,9 +115,14 @@ impl LocalWorkspace {
         Ok(root)
     }
 
-    /// 快速列出指定主检出及其全部有效关联工作树，供运维命令按仓/树联动执行。
+    /// 列出指定仓库的主检出及全部有效工作树（模板工作树标记并紧随主检出排列）。
     pub fn repo_checkouts(&self, co: &CheckoutIdentity) -> io::Result<Vec<(String, PathBuf)>> {
         let root = self.checkout_root(co)?;
+        let ws_root = self
+            .catalog
+            .find(co.repo.workspace)
+            .ok()
+            .map(|w| w.root.path.clone());
         let label = |h: &gitspace_domain::Head| match h {
             gitspace_domain::Head::Branch(name) => name.clone(),
             gitspace_domain::Head::Detached(oid) => format!("游离 {}", &oid[..oid.len().min(8)]),
@@ -113,6 +131,8 @@ impl LocalWorkspace {
             return Ok(vec![(co.relative_path.display().to_string(), root)]);
         };
         let mut out = vec![(format!("主检出 · {}", label(&snap.head)), snap.main)];
+        let mut templates = Vec::new();
+        let mut others = Vec::new();
         for wt in snap.occupied {
             if wt.prunable {
                 continue;
@@ -122,14 +142,30 @@ impl LocalWorkspace {
                 .as_ref()
                 .map(label)
                 .unwrap_or_else(|| "未知引用".into());
-            out.push((format!("工作树 · {head}"), wt.path));
+            let rel_path = ws_root
+                .as_deref()
+                .and_then(|wr| wt.path.strip_prefix(wr).ok())
+                .unwrap_or(wt.path.as_path());
+            let is_tpl = rel_path.components().any(|c| c.as_os_str() == ".templates");
+            if is_tpl {
+                templates.push((format!("模板工作树 · {head}"), wt.path));
+            } else {
+                others.push((format!("工作树 · {head}"), wt.path));
+            }
         }
+        out.extend(templates);
+        out.extend(others);
         Ok(out)
     }
 
-    /// 列出指定仓库的主检出及全部有效关联工作树（带分支名和主检出标记）。
+    /// 列出指定仓库的主检出及全部有效关联工作树（带分支名和主检出标记；模板工作树紧随主检出）。
     pub fn repo_checkout_options(&self, co: &CheckoutIdentity) -> io::Result<Vec<CheckoutOption>> {
         let root = self.checkout_root(co)?;
+        let ws_root = self
+            .catalog
+            .find(co.repo.workspace)
+            .ok()
+            .map(|w| w.root.path.clone());
         let branch_name = |h: &gitspace_domain::Head| match h {
             gitspace_domain::Head::Branch(name) => name.clone(),
             gitspace_domain::Head::Detached(oid) => format!("游离 {}", &oid[..oid.len().min(8)]),
@@ -149,6 +185,8 @@ impl LocalWorkspace {
             branch: primary_branch,
             is_primary: true,
         }];
+        let mut templates = Vec::new();
+        let mut others = Vec::new();
         for wt in snap.occupied {
             if wt.prunable {
                 continue;
@@ -158,13 +196,29 @@ impl LocalWorkspace {
                 .as_ref()
                 .map(branch_name)
                 .unwrap_or_else(|| "未知引用".into());
-            out.push(CheckoutOption {
-                label: format!("工作树 · {br}"),
+            let rel_path = ws_root
+                .as_deref()
+                .and_then(|wr| wt.path.strip_prefix(wr).ok())
+                .unwrap_or(wt.path.as_path());
+            let is_tpl = rel_path.components().any(|c| c.as_os_str() == ".templates");
+            let opt = CheckoutOption {
+                label: if is_tpl {
+                    format!("模板工作树 · {br}")
+                } else {
+                    format!("工作树 · {br}")
+                },
                 path: wt.path,
                 branch: br,
                 is_primary: false,
-            });
+            };
+            if is_tpl {
+                templates.push(opt);
+            } else {
+                others.push(opt);
+            }
         }
+        out.extend(templates);
+        out.extend(others);
         Ok(out)
     }
 
@@ -198,7 +252,8 @@ impl LocalWorkspace {
         })
     }
 
-    /// 读取当前全部 `refs/*` 引用并排除黑名单集合，返回 `(保留引用, 是否实际排除了至少一条现有引用)`。
+    /// 读取当前全部 `refs/*` 引用并排除黑名单规则（精确引用名或以 `/` 结尾的目录前缀），
+    /// 返回 `(保留引用, 是否实际排除了至少一条现有引用)`。
     pub fn resolve_all_refs_excluding(
         &self,
         co: &CheckoutIdentity,
@@ -212,7 +267,7 @@ impl LocalWorkspace {
                 if !name.starts_with("refs/") {
                     continue;
                 }
-                if excluded.contains(&name) {
+                if ref_matches_exclusion(&name, excluded) {
                     actually_excluded = true;
                 } else {
                     kept.push((name, oid));
@@ -486,5 +541,30 @@ impl HistoryReader for LocalWorkspace {
     /// 不把 Git 的失败解释为未合入。
     fn ancestor(&self, checkout: &CheckoutIdentity, base: &Oid, tip: &Oid) -> io::Result<bool> {
         self.with_checkout(checkout, |root| history::ancestor(root, base, tip))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ref_matches_exclusion;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn ref_matches_exclusion_handles_exact_and_prefix_rules() {
+        let excluded = BTreeSet::from([
+            "refs/heads/archive".to_owned(),
+            "refs/heads/tmp/".to_owned(),
+            "refs/remotes/origin/old/".to_owned(),
+        ]);
+        assert!(ref_matches_exclusion("refs/heads/archive", &excluded));
+        assert!(!ref_matches_exclusion("refs/heads/archive-2", &excluded));
+        assert!(ref_matches_exclusion("refs/heads/tmp/exp-1", &excluded));
+        assert!(ref_matches_exclusion("refs/heads/tmp/nested/a", &excluded));
+        assert!(!ref_matches_exclusion("refs/heads/tmp2/exp-1", &excluded));
+        assert!(ref_matches_exclusion(
+            "refs/remotes/origin/old/v1",
+            &excluded
+        ));
+        assert!(!ref_matches_exclusion("refs/heads/main", &excluded));
     }
 }

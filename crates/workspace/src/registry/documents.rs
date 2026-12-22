@@ -1574,26 +1574,18 @@ pub fn inspect_requirement_dir_artifacts(req_id: &str, req_dir: &Path) -> Requir
         ..RequirementArtifacts::default()
     };
     let original_path = req_dir.join("原始需求.md");
-    if original_path
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file())
-    {
+    if original_path.symlink_metadata().is_ok_and(|m| m.is_file()) {
         info.has_original = true;
     }
     let handoff_path = req_dir.join("handoff.md");
-    if handoff_path
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file())
-    {
+    if handoff_path.symlink_metadata().is_ok_and(|m| m.is_file()) {
         info.has_handoff = true;
         if let Ok(raw) = read_regular(&handoff_path, 128 * 1024) {
             info.handoff_lines = String::from_utf8_lossy(&raw).lines().count();
         }
     }
     let assets_dir = req_dir.join("assets");
-    if assets_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir())
+    if assets_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
         && let Ok(rd) = fs::read_dir(&assets_dir)
     {
         for entry in rd.flatten() {
@@ -1647,37 +1639,49 @@ pub fn inspect_requirement_dir_artifacts(req_id: &str, req_dir: &Path) -> Requir
 /// 将 `HandoffDigest` 渲染为固定五段结构的 Markdown，硬性裁剪至 `<= 120` 行防止膨胀。
 pub fn format_handoff_markdown(digest: &HandoffDigest) -> String {
     let ts = if digest.updated_at.trim().is_empty() {
-        jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %z").to_string()
+        jiff::Zoned::now()
+            .strftime("%Y-%m-%d %H:%M:%S %z")
+            .to_string()
     } else {
         digest.updated_at.trim().to_owned()
     };
     let clean_inline = |s: &str| s.replace('\r', "").replace('\n', " ").trim().to_owned();
-    let push_section = |lines: &mut Vec<String>, title: &str, items: &[String], max_items: usize| {
-        lines.push(format!("## {title}"));
-        let kept: Vec<String> = items
-            .iter()
-            .map(|s| clean_inline(s))
-            .filter(|s| !s.is_empty())
-            .take(max_items)
-            .collect();
-        if kept.is_empty() {
-            lines.push("- （暂无）".into());
-        } else {
-            for item in kept {
-                lines.push(format!("- {item}"));
+    let push_section =
+        |lines: &mut Vec<String>, title: &str, items: &[String], max_items: usize| {
+            lines.push(format!("## {title}"));
+            let kept: Vec<String> = items
+                .iter()
+                .map(|s| clean_inline(s))
+                .filter(|s| !s.is_empty())
+                .take(max_items)
+                .collect();
+            if kept.is_empty() {
+                lines.push("- （暂无）".into());
+            } else {
+                for item in kept {
+                    lines.push(format!("- {item}"));
+                }
+                let omitted = items
+                    .iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .count()
+                    .saturating_sub(max_items);
+                if omitted > 0 {
+                    lines.push(format!("- …（已压缩省略 {omitted} 条旧条目）"));
+                }
             }
-            let omitted = items.iter().filter(|s| !s.trim().is_empty()).count().saturating_sub(max_items);
-            if omitted > 0 {
-                lines.push(format!("- …（已压缩省略 {omitted} 条旧条目）"));
-            }
-        }
-        lines.push(String::new());
-    };
+            lines.push(String::new());
+        };
 
     let mut lines: Vec<String> = Vec::with_capacity(64);
-    lines.push(format!("# {} · Handoff 交接摘要", clean_inline(&digest.req_id)));
+    lines.push(format!(
+        "# {} · Handoff 交接摘要",
+        clean_inline(&digest.req_id)
+    ));
     lines.push(String::new());
-    lines.push(format!("> 更新时间：{ts}  |  覆盖式滚动摘要（上限 {MAX_HANDOFF_LINES} 行）"));
+    lines.push(format!(
+        "> 更新时间：{ts}  |  覆盖式滚动摘要（上限 {MAX_HANDOFF_LINES} 行）"
+    ));
     lines.push(String::new());
     lines.push("## 1. 目标".into());
     let goal = clean_inline(&digest.goal);
@@ -1752,11 +1756,7 @@ fn atomic_write_regular(path: &Path, content: &[u8]) -> io::Result<()> {
 
 fn validate_req_id_token(req_id: &str) -> io::Result<&str> {
     let id = req_id.trim();
-    if id.is_empty()
-        || id.contains('/')
-        || id.contains('\\')
-        || id.contains("..")
-        || id.len() > 128
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") || id.len() > 128
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1885,7 +1885,9 @@ impl LocalVault {
         let dir = self.resolve_requirement_dir(id)?;
         let vault_canon = self.root().canonicalize()?;
         let ts_slug = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
-        let ts_human = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %z").to_string();
+        let ts_human = jiff::Zoned::now()
+            .strftime("%Y-%m-%d %H:%M:%S %z")
+            .to_string();
 
         // 先完整校验所有图片，避免半写入。
         let mut validated: Vec<(PathBuf, String)> = Vec::with_capacity(image_sources.len());
@@ -2042,19 +2044,21 @@ impl LocalVault {
             kind: Kind::Knowledge,
             title: title_clean.to_owned(),
             slug: (!slug.trim().is_empty()).then(|| slug.trim().to_owned()),
+            tags: Vec::new(),
             body: full_body,
         };
-        let page = gitspace_application::documents::create_document(self, &draft).map_err(|e| {
-            match e {
-                SaveError::Conflict(_) => io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "创建知识文档失败 · 目标文件已存在或发生并发冲突",
-                ),
-                SaveError::Refused(err) => {
-                    io::Error::new(err.kind(), format!("创建知识文档失败 · {err}"))
-                }
-            }
-        })?;
+        let page =
+            gitspace_application::documents::create_document(self, &draft).map_err(
+                |e| match e {
+                    SaveError::Conflict(_) => io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "创建知识文档失败 · 目标文件已存在或发生并发冲突",
+                    ),
+                    SaveError::Refused(err) => {
+                        io::Error::new(err.kind(), format!("创建知识文档失败 · {err}"))
+                    }
+                },
+            )?;
         Ok(self.root().join(&page.path))
     }
 }

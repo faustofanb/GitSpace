@@ -70,6 +70,7 @@ fn collect_local_configs(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
 pub(super) fn compute_build_cache_key(
     work_dir: &Path,
     target_id: &str,
+    pre_build_cmd: &[String],
     build_cmd: &[String],
     artifact_path: &str,
 ) -> io::Result<String> {
@@ -81,6 +82,7 @@ pub(super) fn compute_build_cache_key(
 
     let mut hasher = Sha256Hasher::new();
     feed(&mut hasher, "target", target_id.as_bytes());
+    feed(&mut hasher, "pre_cmd", pre_build_cmd.join("\0").as_bytes());
     feed(&mut hasher, "cmd", build_cmd.join("\0").as_bytes());
     feed(&mut hasher, "artifact", artifact_path.as_bytes());
 

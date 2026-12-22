@@ -15,7 +15,7 @@ use gitspace_application::{
     Registry, WorkspaceRef,
     documents::{
         Library, Page, SaveError, create_document, create_file_document, save_document, save_raw,
-        set_requirement_state,
+        set_requirement_state, set_requirement_tags,
     },
     mcp::workspace::{WorkspaceHandler, WorkspaceSession},
     policy::{PolicyStore, Source},
@@ -26,8 +26,8 @@ use gitspace_domain::{
     discovery::{Evidence, Layer, Override},
     documents::{
         Changes, DocFormat, DocKey, Draft, EXTRA_PREFIX, Kind, Layout, Workflow, is_extra_path,
-        is_project_path, is_sensitive_doc_name, parse_numeric_prefix, strip_project_prefix,
-        valid_extension,
+        is_project_path, is_sensitive_doc_name, normalize_tags, parse_numeric_prefix,
+        strip_project_prefix, valid_extension,
     },
     history::Side,
     policy::{Effective, Pack, Policy, branch_name},
@@ -300,14 +300,25 @@ impl WorkspaceMcpHandler<'_> {
         let state_filter = opt_str(args, "state")
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let tag_filter = opt_str(args, "tag")
+            .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+            .filter(|s| !s.is_empty());
         let query = opt_str(args, "query")
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
+        let mut available_tags_map: BTreeMap<String, (String, usize)> = BTreeMap::new();
         let mut items = Vec::new();
         for page in library.pages.values() {
             let doc = &page.document;
             if doc.kind != Kind::Requirement {
                 continue;
+            }
+            for tag in &doc.tags {
+                let folded = tag.to_lowercase();
+                available_tags_map
+                    .entry(folded)
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert_with(|| (tag.clone(), 1));
             }
             let st = doc.state.as_deref().unwrap_or("new");
             if let Some(want) = state_filter
@@ -315,9 +326,15 @@ impl WorkspaceMcpHandler<'_> {
             {
                 continue;
             }
+            if let Some(ref want_tag) = tag_filter
+                && !doc.tags.iter().any(|t| t.to_lowercase() == *want_tag)
+            {
+                continue;
+            }
             if let Some(ref q) = query
                 && !doc.key.id.to_lowercase().contains(q)
                 && !doc.title.to_lowercase().contains(q)
+                && !doc.tags.iter().any(|t| t.to_lowercase().contains(q))
             {
                 continue;
             }
@@ -325,6 +342,7 @@ impl WorkspaceMcpHandler<'_> {
                 "id": doc.key.id,
                 "title": doc.title,
                 "slug": doc.slug,
+                "tags": doc.tags,
                 "state": st,
                 "round": doc.round.unwrap_or(1),
                 "managed": doc.project.is_some(),
@@ -336,9 +354,12 @@ impl WorkspaceMcpHandler<'_> {
             let bi = b["id"].as_str().unwrap_or("");
             bi.cmp(ai)
         });
+        let available_tags: BTreeMap<String, usize> =
+            available_tags_map.into_values().collect();
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "requirements": items,
+            "available_tags": available_tags,
             "total": items.len(),
         }))
     }
@@ -364,11 +385,54 @@ impl WorkspaceMcpHandler<'_> {
             .into_iter()
             .map(|p| session_doc_json(&vault, &p, id))
             .collect();
+        let my_tags: std::collections::BTreeSet<String> = page
+            .document
+            .tags
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect();
+        let mut related: Vec<(usize, Value)> = Vec::new();
+        if !my_tags.is_empty() {
+            for other in library.pages.values() {
+                let od = &other.document;
+                if od.kind != Kind::Requirement || od.key.id == page.document.key.id {
+                    continue;
+                }
+                let shared: Vec<String> = od
+                    .tags
+                    .iter()
+                    .filter(|t| my_tags.contains(&t.to_lowercase()))
+                    .cloned()
+                    .collect();
+                if !shared.is_empty() {
+                    related.push((
+                        shared.len(),
+                        json!({
+                            "id": od.key.id,
+                            "title": od.title,
+                            "state": od.state.as_deref().unwrap_or("new"),
+                            "shared_tags": shared,
+                        }),
+                    ));
+                }
+            }
+            related.sort_by(|a, b| {
+                b.0.cmp(&a.0).then_with(|| {
+                    let ai = a.1["id"].as_str().unwrap_or("");
+                    let bi = b.1["id"].as_str().unwrap_or("");
+                    bi.cmp(ai)
+                })
+            });
+            related.truncate(5);
+        }
+        let related_by_tags: Vec<Value> = related.into_iter().map(|(_, v)| v).collect();
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "id": page.document.key.id,
             "title": page.document.title,
             "slug": page.document.slug,
+            "tags": page.document.tags,
+            "related_by_tags": related_by_tags,
             "state": page.document.state.as_deref().unwrap_or("new"),
             "round": page.document.round.unwrap_or(1),
             "managed": page.document.project.is_some(),
@@ -419,12 +483,21 @@ impl WorkspaceMcpHandler<'_> {
                 Some(custom) => custom.to_owned(),
                 None => next_requirement_id(&library, &layout),
             };
+            let tags = normalize_tags(
+                args.get("tags")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
             let body = ensure_single_h1(title, raw_body);
             let draft = Draft {
                 id: id.clone(),
                 kind: Kind::Requirement,
                 title: title.to_owned(),
                 slug: draft_slug,
+                tags,
                 body,
             };
             let created = create_document(&vault, &draft).map_err(format_save_error)?;
@@ -472,6 +545,7 @@ impl WorkspaceMcpHandler<'_> {
                 "id": final_page.document.key.id,
                 "title": final_page.document.title,
                 "slug": final_page.document.slug,
+                "tags": final_page.document.tags,
                 "state": final_page.document.state.as_deref().unwrap_or(want_state),
                 "path": final_page.path.display().to_string(),
                 "disk_path": vault.disk_path(&final_page).display().to_string(),
@@ -522,6 +596,51 @@ impl WorkspaceMcpHandler<'_> {
             entry.key,
             client,
             "requirement_set_state",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    fn tool_requirement_set_tags(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let id = req_str(args, "id")?;
+        let raw_tags = args
+            .get("tags")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "参数 tags 必须是字符串数组（传空数组可清空全部标签）".to_owned())?;
+        let tags = normalize_tags(
+            raw_tags
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, library) = self.open_vault_and_library(&entry)?;
+            let page = library
+                .find(&DocKey {
+                    workspace: entry.key,
+                    id: id.to_owned(),
+                })
+                .filter(|p| p.document.kind == Kind::Requirement)
+                .cloned()
+                .ok_or_else(|| format!("未找到需求：{id}"))?;
+            let prev = page.document.tags.clone();
+            let updated = set_requirement_tags(&vault, page, &tags).map_err(format_save_error)?;
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "id": updated.document.key.id,
+                "previous_tags": prev,
+                "tags": updated.document.tags,
+                "path": updated.path.display().to_string(),
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_set_tags",
             if res.is_ok() { "ok" } else { "error" },
             started.elapsed().as_millis(),
         );
@@ -598,8 +717,8 @@ impl WorkspaceMcpHandler<'_> {
                 if draft.tasks.contains_key(&repo_rel) {
                     return Err(format!("分工仓重复：{repo_rel}"));
                 }
-                let mut task = TaskInput::for_checkout(co)
-                    .map_err(|e| format!("构造仓库身份失败 · {e}"))?;
+                let mut task =
+                    TaskInput::for_checkout(co).map_err(|e| format!("构造仓库身份失败 · {e}"))?;
                 task.item = if desc.is_empty() {
                     format!("{} · {repo_rel} 实现", page.document.title)
                 } else {
@@ -1164,6 +1283,7 @@ impl WorkspaceMcpHandler<'_> {
                 kind,
                 title: title.to_owned(),
                 slug: None,
+                tags: Vec::new(),
                 body,
             };
             let created = create_document(&vault, &draft).map_err(format_save_error)?;
@@ -1959,6 +2079,7 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "requirement_get" => self.tool_requirement_get(args),
             "requirement_create" => self.tool_requirement_create(client, args),
             "requirement_set_state" => self.tool_requirement_set_state(client, args),
+            "requirement_set_tags" => self.tool_requirement_set_tags(client, args),
             "requirement_plan_draft" => self.tool_requirement_plan_draft(client, args),
             "doc_config_get" => self.tool_doc_config_get(args),
             "requirement_doc_list" => self.tool_requirement_doc_list(args),
@@ -2012,7 +2133,11 @@ impl WorkspaceMcpHandler<'_> {
         }))
     }
 
-    fn tool_requirement_handoff_compact(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    fn tool_requirement_handoff_compact(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let req_id = req_str(args, "req_id")?;
         let goal = req_str(args, "goal")?;
@@ -2111,10 +2236,7 @@ impl WorkspaceMcpHandler<'_> {
                 continue;
             }
             let target_dir = ws_root.join(&co.relative_path);
-            let wt_count = port
-                .repo_checkout_options(co)
-                .map(|v| v.len())
-                .unwrap_or(1);
+            let wt_count = port.repo_checkout_options(co).map(|v| v.len()).unwrap_or(1);
             match (
                 gitspace_git::inspect(&target_dir),
                 gitspace_git::inspect_linked(&target_dir),
@@ -2149,7 +2271,10 @@ impl WorkspaceMcpHandler<'_> {
             }
         }
         if filter_repo.is_some() && repos_out.is_empty() {
-            return Err(format!("未找到已登记仓库：{}", filter_repo.unwrap_or_default()));
+            return Err(format!(
+                "未找到已登记仓库：{}",
+                filter_repo.unwrap_or_default()
+            ));
         }
         Ok(json!({
             "workspace": entry.key.0.to_string(),
@@ -2196,8 +2321,7 @@ impl WorkspaceMcpHandler<'_> {
         let mut total_files = 0usize;
         for line in stdout.lines() {
             let mut cols = line.splitn(3, '\t');
-            let (Some(add_s), Some(del_s), Some(path)) =
-                (cols.next(), cols.next(), cols.next())
+            let (Some(add_s), Some(del_s), Some(path)) = (cols.next(), cols.next(), cols.next())
             else {
                 continue;
             };
@@ -2320,7 +2444,9 @@ impl WorkspaceMcpHandler<'_> {
                     "repo_rel": t.repo_rel,
                     "enabled": t.enabled,
                     "artifact_path": t.artifact_path,
+                    "pre_build_cmd": t.pre_build_cmd,
                     "pull_before_primary_build": t.pull_before_primary_build,
+                    "dirty_branch_policy": t.dirty_branch_policy,
                 })
             })
             .collect();
@@ -2348,6 +2474,8 @@ impl WorkspaceMcpHandler<'_> {
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "pull_before_primary_build": cfg.pull_before_primary_build,
+            "fail_fast": cfg.fail_fast,
+            "dirty_branch_policy": cfg.dirty_branch_policy,
             "resources": {
                 "build_jobs": cfg.resources.build_jobs,
                 "upload_jobs": cfg.resources.upload_jobs,
@@ -2982,7 +3110,7 @@ mod tests {
         assert_eq!(replies.len(), 18);
         assert_eq!(
             replies[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(28)
+            Some(29)
         );
 
         let ws_list = call_payload(&replies[2]).map_err(io::Error::other)?;
@@ -3549,7 +3677,11 @@ mod tests {
             active: Some(ws_key),
             workspaces: vec![entry.clone()],
         };
-        db.publish(&gitspace_application::Catalog::default(), &catalog, Some(&profile))?;
+        db.publish(
+            &gitspace_application::Catalog::default(),
+            &catalog,
+            Some(&profile),
+        )?;
         let plan = match db.inspect_vault(&entry)? {
             VaultStatus::Proposed(p) => p,
             VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
@@ -3583,7 +3715,9 @@ mod tests {
         let shelf = vault.refresh(None, false)?;
         let page = &shelf.library.pages[&req_id];
         assert!(page.document.project.is_none());
-        assert!(!gitspace_application::work::WorkStore::approved(&vault, page)?);
+        assert!(!gitspace_application::work::WorkStore::approved(
+            &vault, page
+        )?);
         Ok(())
     }
 
@@ -3625,7 +3759,11 @@ mod tests {
             active: Some(ws_key),
             workspaces: vec![entry.clone()],
         };
-        db.publish(&gitspace_application::Catalog::default(), &catalog, Some(&profile))?;
+        db.publish(
+            &gitspace_application::Catalog::default(),
+            &catalog,
+            Some(&profile),
+        )?;
         let plan = match db.inspect_vault(&entry)? {
             VaultStatus::Proposed(p) => p,
             VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
@@ -3709,6 +3847,109 @@ mod tests {
         assert!(!log_str.contains(secret_pw), "secret leaked: {log_str}");
         assert!(!log_str.contains("\\u001b"), "ANSI leaked: {log_str}");
         assert!(log_str.contains("OK"));
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_requirement_business_tags_create_filter_relate_and_update() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("ws");
+        fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
+        let app = root.join("app");
+        fs::create_dir_all(&app)?;
+        run_git(&app, &["init", "-b", "main"])?;
+        run_git(&app, &["config", "user.email", "t@example.com"])?;
+        run_git(&app, &["config", "user.name", "Tester"])?;
+        fs::write(app.join("README.md"), "hello\n")?;
+        run_git(&app, &["add", "."])?;
+        run_git(&app, &["commit", "-m", "init"])?;
+
+        let db = LocalRegistry::at(temp.path().join("native"));
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: crate::identity(&root)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = gitspace_application::Registration {
+            workspace: entry.clone(),
+            repositories: vec![CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: ws_key,
+                    common: crate::identity(&app.join(".git"))?,
+                },
+                git_dir: app.join(".git"),
+                relative_path: "app".into(),
+            }],
+        };
+        let catalog = gitspace_application::Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        db.publish(
+            &gitspace_application::Catalog::default(),
+            &catalog,
+            Some(&profile),
+        )?;
+        let plan = match db.inspect_vault(&entry)? {
+            VaultStatus::Proposed(p) => p,
+            VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
+        };
+        let _vault = db.enable_vault(plan)?;
+        let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies = send(
+            &db,
+            &[
+                init_msg,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"质检报工防重","slug":"质检防重","tags":["质检","报工"],"body":"内容一"}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"质检看板筛选","slug":"质检看板","tags":["质检"],"body":"内容二"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_list","arguments":{"tag":"质检"}}}),
+            ],
+        )?;
+        let c1 = call_payload(&replies[1]).map_err(io::Error::other)?;
+        let c2 = call_payload(&replies[2]).map_err(io::Error::other)?;
+        let r1_id = c1["id"].as_str().unwrap_or("").to_owned();
+        let r2_id = c2["id"].as_str().unwrap_or("").to_owned();
+        assert_eq!(c1["tags"], json!(["质检", "报工"]));
+        let list = call_payload(&replies[3]).map_err(io::Error::other)?;
+        assert_eq!(list["total"], 2);
+        assert_eq!(list["available_tags"]["质检"], 2);
+        assert_eq!(list["available_tags"]["报工"], 1);
+
+        let init2 = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies2 = send(
+            &db,
+            &[
+                init2,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_get","arguments":{"id":r1_id}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_set_tags","arguments":{"id":r2_id,"tags":["库存","盘点"]}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_list","arguments":{"tag":"库存"}}}),
+            ],
+        )?;
+        let detail = call_payload(&replies2[1]).map_err(io::Error::other)?;
+        assert_eq!(detail["related_by_tags"][0]["id"], r2_id);
+        let upd = call_payload(&replies2[2]).map_err(io::Error::other)?;
+        assert_eq!(upd["tags"], json!(["库存", "盘点"]));
+        let inv = call_payload(&replies2[3]).map_err(io::Error::other)?;
+        assert_eq!(inv["total"], 1);
+        assert_eq!(inv["requirements"][0]["id"], r2_id);
+
+        // 省略 tags 或传 null 必须被拒绝，不能误清空既有标签；空数组可显式清空。
+        let init3 = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies3 = send(
+            &db,
+            &[
+                init3,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_set_tags","arguments":{"id":r2_id}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_set_tags","arguments":{"id":r2_id,"tags":null}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_set_tags","arguments":{"id":r2_id,"tags":[]}}}),
+            ],
+        )?;
+        assert_eq!(replies3[1]["result"]["isError"], true);
+        assert_eq!(replies3[2]["result"]["isError"], true);
+        let cleared = call_payload(&replies3[3]).map_err(io::Error::other)?;
+        assert_eq!(cleared["tags"], json!([]));
         Ok(())
     }
 }

@@ -208,6 +208,9 @@ pub struct Commit {
     pub parents: Vec<Oid>,
     /// 提交主题。
     pub subject: String,
+    /// 提交正文（首行主题之后的完整多行说明，无正文时为空字符串）。
+    #[serde(default)]
+    pub body: String,
     /// 作者显示名。
     pub author: String,
     /// 带时区的作者时间。

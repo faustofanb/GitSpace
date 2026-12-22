@@ -283,6 +283,7 @@ pub fn archive(
         id,
         title,
         slug: None,
+        tags: Vec::new(),
         body,
         kind: Kind::Knowledge,
     };
