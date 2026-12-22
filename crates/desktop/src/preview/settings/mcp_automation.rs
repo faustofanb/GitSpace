@@ -751,40 +751,29 @@ impl WorkspacePreview {
                 "构建分支未提交变更处理",
                 "可全局配置直接失败、丢弃变更继续或保留按磁盘构建（单仓可覆写）。",
                 {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (pol, id, lbl) in [
-                        (
-                            gitspace_workspace::DirtyBranchPolicy::Fail,
-                            "set-cicd-dirty-fail",
-                            "直接失败",
-                        ),
-                        (
-                            gitspace_workspace::DirtyBranchPolicy::DiscardAndContinue,
-                            "set-cicd-dirty-discard",
-                            "丢弃继续",
-                        ),
-                        (
-                            gitspace_workspace::DirtyBranchPolicy::KeepAndBuild,
-                            "set-cicd-dirty-keep",
-                            "保留构建",
-                        ),
-                    ] {
-                        let enabled = self.ops.is_some();
-                        seg = seg.child(
-                            shell::segmented_item(id, dirty_pol == pol, cx)
-                                .when(!enabled, |el| el.opacity(0.5))
-                                .child(lbl)
-                                .when(enabled, |el| {
-                                    el.on_click(cx.listener(move |v, _, _, cx| {
-                                        if let Some(ops) = &mut v.ops {
-                                            ops.cicd.config.dirty_branch_policy = pol;
-                                        }
-                                        v.persist_cicd_config("已更新脏分支构建策略", cx);
-                                    }))
-                                }),
-                        );
-                    }
-                    seg
+                    let pols = [
+                        gitspace_workspace::DirtyBranchPolicy::Fail,
+                        gitspace_workspace::DirtyBranchPolicy::DiscardAndContinue,
+                        gitspace_workspace::DirtyBranchPolicy::KeepAndBuild,
+                    ];
+                    let cur_idx = pols.iter().position(|&p| p == dirty_pol).unwrap_or(0);
+                    let enabled = self.ops.is_some();
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar(
+                        "set-cicd-dirty-seg",
+                        &["直接失败", "丢弃继续", "保留构建"],
+                        cur_idx,
+                        move |ix, _, cx| {
+                            let pol = pols[ix];
+                            let _ = owner.update(cx, |v, cx| {
+                                if let Some(ops) = &mut v.ops {
+                                    ops.cicd.config.dirty_branch_policy = pol;
+                                }
+                                v.persist_cicd_config("已更新脏分支构建策略", cx);
+                            });
+                        },
+                    )
+                    .disabled(!enabled)
                 },
                 true,
                 cx,

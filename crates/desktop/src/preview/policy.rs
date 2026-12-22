@@ -275,41 +275,23 @@ impl WorkspacePreview {
                                 self.repo_display_name(&row.checkout.relative_path)
                             )))
                             .child(div().flex_1())
-                            .child(
-                                shell::segmented_wrap(cx)
-                                    .child(
-                                        shell::segmented_item(
-                                            "pol-filter-ov",
-                                            page.only_overrides,
-                                            cx,
-                                        )
-                                        .child("重点与覆写")
-                                        .on_click(
-                                            cx.listener(|v, _, _, cx| {
-                                                if let Some(p) = &mut v.policy {
-                                                    p.only_overrides = true;
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        shell::segmented_item(
-                                            "pol-filter-all",
-                                            !page.only_overrides,
-                                            cx,
-                                        )
-                                        .child("全部配置")
-                                        .on_click(
-                                            cx.listener(|v, _, _, cx| {
-                                                if let Some(p) = &mut v.policy {
-                                                    p.only_overrides = false;
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    ),
-                            ),
+                            .child({
+                                let owner = cx.weak_entity();
+                                shell::segmented_bar(
+                                    "pol-filter-seg",
+                                    &["重点与覆写", "全部配置"],
+                                    usize::from(!page.only_overrides),
+                                    move |ix, _, cx| {
+                                        let only_ov = ix == 0;
+                                        let _ = owner.update(cx, |v, cx| {
+                                            if let Some(p) = &mut v.policy {
+                                                p.only_overrides = only_ov;
+                                                cx.notify();
+                                            }
+                                        });
+                                    },
+                                )
+                            }),
                     )
                     .child(self.policy_details(page, row, cx)),
             );
@@ -603,7 +585,7 @@ impl WorkspacePreview {
                                     .truncate()
                                     .text_right()
                                     .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(11.))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(if next.is_some_and(|r| r.conflict.is_some()) {
                                         cx.theme().danger
                                     } else {
@@ -1124,7 +1106,7 @@ pub(super) fn details(
                             .truncate()
                             .text_right()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_size(px(11.))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .text_color(cx.theme().muted_foreground)
                             .child(val_text),
                     ),

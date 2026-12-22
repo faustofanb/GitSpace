@@ -31,8 +31,7 @@ use gpui_kit::component::{
 };
 pub(super) use log_view::{CicdLogEvent, CicdLogView};
 pub(super) use remote_console::RemoteOpsConsoleView;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet},

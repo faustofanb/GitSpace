@@ -2377,27 +2377,17 @@ impl WorkspacePreview {
             let plan_res = resolve_deploy_plan(&target_refs, enforce_val);
             let can_save = plan_res.is_ok();
 
-            let (o_t0, o_t1) = (owner.clone(), owner.clone());
-            let (t_c0, t_c1) = (active_tab.clone(), active_tab.clone());
-            let tab_bar = shell::segmented_wrap(cx)
-                .child(
-                    shell::segmented_item("cicd-orch-tab-dag", tab_val == 0, cx)
-                        .child("原生依赖编排")
-                        .on_click(move |_, w, cx| {
-                            t_c0.set(0);
-                            let _ = o_t0.update(cx, |_, cx| cx.notify());
-                            w.refresh();
-                        }),
-                )
-                .child(
-                    shell::segmented_item("cicd-orch-tab-mise", tab_val == 1, cx)
-                        .child(format!("mise 任务编排 ({})", snap_now.tasks.len()))
-                        .on_click(move |_, w, cx| {
-                            t_c1.set(1);
-                            let _ = o_t1.update(cx, |_, cx| cx.notify());
-                            w.refresh();
-                        }),
-                );
+            let o_tab = owner.clone();
+            let t_cb = active_tab.clone();
+            let mise_label = format!("mise 任务编排 ({})", snap_now.tasks.len());
+            let tab_bar = shell::SegmentedControl::new("cicd-orch-tab-seg", usize::from(tab_val))
+                .option("原生依赖编排")
+                .option(mise_label)
+                .on_select(move |ix, w, cx| {
+                    t_cb.set(ix as u8);
+                    let _ = o_tab.update(cx, |_, cx| cx.notify());
+                    w.refresh();
+                });
 
             let content: AnyElement = if tab_val == 0 {
                 let ef_c = enforce_be_first.clone();
@@ -2463,25 +2453,27 @@ impl WorkspacePreview {
                 let mut rows_col = v_flex().w_full().gap_2();
                 for (tidx, tgt) in draft_now.iter().enumerate() {
                     let eff_stage = effective_deploy_stage(tgt);
-                    let mut stage_seg = shell::segmented_wrap(cx);
+                    let cur_st_idx = DeployStage::ALL
+                        .iter()
+                        .position(|&s| s == tgt.deploy_stage)
+                        .unwrap_or(0);
+                    let d_rc = targets_draft.clone();
+                    let o_st = owner.clone();
+                    let mut stage_seg = shell::SegmentedControl::new(
+                        SharedString::from(format!("cicd-orch-st-seg-{tidx}")),
+                        cur_st_idx,
+                    )
+                    .on_select(move |ix, w, cx| {
+                        if let Some(st) = DeployStage::ALL.get(ix).copied()
+                            && let Some(slot) = d_rc.borrow_mut().get_mut(tidx)
+                        {
+                            slot.deploy_stage = st;
+                        }
+                        let _ = o_st.update(cx, |_, cx| cx.notify());
+                        w.refresh();
+                    });
                     for st in DeployStage::ALL {
-                        let d_rc = targets_draft.clone();
-                        let o_st = owner.clone();
-                        stage_seg = stage_seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("cicd-orch-st-{tidx}-{}", st.rank())),
-                                tgt.deploy_stage == st,
-                                cx,
-                            )
-                            .child(st.short_label())
-                            .on_click(move |_, w, cx| {
-                                if let Some(slot) = d_rc.borrow_mut().get_mut(tidx) {
-                                    slot.deploy_stage = st;
-                                }
-                                let _ = o_st.update(cx, |_, cx| cx.notify());
-                                w.refresh();
-                            }),
-                        );
+                        stage_seg = stage_seg.option(st.short_label());
                     }
                     let d_up = targets_draft.clone();
                     let d_dn = targets_draft.clone();

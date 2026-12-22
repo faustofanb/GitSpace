@@ -214,16 +214,11 @@ impl WorkspacePreview {
             let (rr1, rr2) = (repo_root_for_pick.clone(), repo_root_for_pick.clone());
             let inh_line = inherited_summary.clone();
             let pull_cur = pull_s.get();
-            let (pull_c1, pull_c2, pull_c3) = (pull_s.clone(), pull_s.clone(), pull_s.clone());
-            let (o_pull1, o_pull2, o_pull3) = (owner.clone(), owner.clone(), owner.clone());
+            let pull_c = pull_s.clone();
+            let o_pull = owner.clone();
             let dirty_cur = dirty_s.get();
-            let (dc0, dc1, dc2, dc3) = (
-                dirty_s.clone(),
-                dirty_s.clone(),
-                dirty_s.clone(),
-                dirty_s.clone(),
-            );
-            let (od0, od1, od2, od3) = (owner.clone(), owner.clone(), owner.clone(), owner.clone());
+            let dc_s = dirty_s.clone();
+            let od_s = owner.clone();
             let body = v_flex()
                 .id("cicd-target-form")
                 .w_full()
@@ -326,45 +321,30 @@ impl WorkspacePreview {
                                 .text_color(cx.theme().muted_foreground)
                                 .child("主检出构建前拉取远程"),
                         )
-                        .child(
-                            shell::segmented_wrap(cx)
-                                .child(
-                                    shell::segmented_item(
-                                        "cicd-t-pull-inherit",
-                                        pull_cur.is_none(),
-                                        cx,
-                                    )
-                                    .child("继承工作区默认")
-                                    .on_click(move |_, _, cx| {
-                                        pull_c1.set(None);
-                                        let _ = o_pull1.update(cx, |_, cx| cx.notify());
-                                    }),
-                                )
-                                .child(
-                                    shell::segmented_item(
-                                        "cicd-t-pull-on",
-                                        pull_cur == Some(true),
-                                        cx,
-                                    )
-                                    .child("始终拉取")
-                                    .on_click(move |_, _, cx| {
-                                        pull_c2.set(Some(true));
-                                        let _ = o_pull2.update(cx, |_, cx| cx.notify());
-                                    }),
-                                )
-                                .child(
-                                    shell::segmented_item(
-                                        "cicd-t-pull-off",
-                                        pull_cur == Some(false),
-                                        cx,
-                                    )
-                                    .child("不拉取")
-                                    .on_click(move |_, _, cx| {
-                                        pull_c3.set(Some(false));
-                                        let _ = o_pull3.update(cx, |_, cx| cx.notify());
-                                    }),
-                                ),
-                        ),
+                        .child({
+                            let pull_cb = pull_c.clone();
+                            let o_cb = o_pull.clone();
+                            let cur_idx = match pull_cur {
+                                None => 0,
+                                Some(true) => 1,
+                                Some(false) => 2,
+                            };
+                            shell::segmented_bar(
+                                "cicd-t-pull-seg",
+                                &["继承工作区默认", "始终拉取", "不拉取"],
+                                cur_idx,
+                                move |ix, w, cx| {
+                                    let val = match ix {
+                                        1 => Some(true),
+                                        2 => Some(false),
+                                        _ => None,
+                                    };
+                                    pull_cb.set(val);
+                                    let _ = o_cb.update(cx, |_, cx| cx.notify());
+                                    w.refresh();
+                                },
+                            )
+                        }),
                 )
                 .child(
                     v_flex()
@@ -375,61 +355,32 @@ impl WorkspacePreview {
                                 .text_color(cx.theme().muted_foreground)
                                 .child("未提交变更处理（单仓覆写）"),
                         )
-                        .child(
-                            shell::segmented_wrap(cx)
-                                .child(
-                                    shell::segmented_item(
-                                        "cicd-t-dirty-inherit",
-                                        dirty_cur.is_none(),
-                                        cx,
-                                    )
-                                    .child("继承工作区默认")
-                                    .on_click(move |_, w, cx| {
-                                        dc0.set(None);
-                                        let _ = od0.update(cx, |_, cx| cx.notify());
-                                        w.refresh();
-                                    }),
-                                )
-                                .child(
-                                    shell::segmented_item(
-                                        "cicd-t-dirty-fail",
-                                        dirty_cur == Some(DirtyBranchPolicy::Fail),
-                                        cx,
-                                    )
-                                    .child("直接失败")
-                                    .on_click(move |_, w, cx| {
-                                        dc1.set(Some(DirtyBranchPolicy::Fail));
-                                        let _ = od1.update(cx, |_, cx| cx.notify());
-                                        w.refresh();
-                                    }),
-                                )
-                                .child(
-                                    shell::segmented_item(
-                                        "cicd-t-dirty-discard",
-                                        dirty_cur == Some(DirtyBranchPolicy::DiscardAndContinue),
-                                        cx,
-                                    )
-                                    .child("丢弃继续")
-                                    .on_click(move |_, w, cx| {
-                                        dc2.set(Some(DirtyBranchPolicy::DiscardAndContinue));
-                                        let _ = od2.update(cx, |_, cx| cx.notify());
-                                        w.refresh();
-                                    }),
-                                )
-                                .child(
-                                    shell::segmented_item(
-                                        "cicd-t-dirty-keep",
-                                        dirty_cur == Some(DirtyBranchPolicy::KeepAndBuild),
-                                        cx,
-                                    )
-                                    .child("保留构建")
-                                    .on_click(move |_, w, cx| {
-                                        dc3.set(Some(DirtyBranchPolicy::KeepAndBuild));
-                                        let _ = od3.update(cx, |_, cx| cx.notify());
-                                        w.refresh();
-                                    }),
-                                ),
-                        ),
+                        .child({
+                            let dc_cb = dc_s.clone();
+                            let o_cb = od_s.clone();
+                            let cur_idx = match dirty_cur {
+                                None => 0,
+                                Some(DirtyBranchPolicy::Fail) => 1,
+                                Some(DirtyBranchPolicy::DiscardAndContinue) => 2,
+                                Some(DirtyBranchPolicy::KeepAndBuild) => 3,
+                            };
+                            shell::segmented_bar(
+                                "cicd-t-dirty-seg",
+                                &["继承工作区默认", "直接失败", "丢弃继续", "保留构建"],
+                                cur_idx,
+                                move |ix, w, cx| {
+                                    let val = match ix {
+                                        1 => Some(DirtyBranchPolicy::Fail),
+                                        2 => Some(DirtyBranchPolicy::DiscardAndContinue),
+                                        3 => Some(DirtyBranchPolicy::KeepAndBuild),
+                                        _ => None,
+                                    };
+                                    dc_cb.set(val);
+                                    let _ = o_cb.update(cx, |_, cx| cx.notify());
+                                    w.refresh();
+                                },
+                            )
+                        }),
                 )
                 .child(
                     h_flex()
@@ -500,25 +451,26 @@ impl WorkspacePreview {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child("发布阶段角色"),
-                    ).child(
-                        shell::segmented_wrap(cx).children(DeployStage::ALL.into_iter().map(
-                            |st| {
-                                let sc = stage_s.clone();
-                                let o_st = owner.clone();
-                                shell::segmented_item(
-                                    SharedString::from(format!("cicd-t-stage-{}", st.rank())),
-                                    cur_stage == st,
-                                    cx,
-                                )
-                                .child(st.short_label())
-                                .on_click(move |_, w, cx| {
+                    ).child({
+                        let cur_idx = DeployStage::ALL
+                            .iter()
+                            .position(|&s| s == cur_stage)
+                            .unwrap_or(0);
+                        let sc = stage_s.clone();
+                        let o_st = owner.clone();
+                        let mut seg = shell::SegmentedControl::new("cicd-t-stage-seg", cur_idx)
+                            .on_select(move |ix, w, cx| {
+                                if let Some(st) = DeployStage::ALL.get(ix).copied() {
                                     sc.set(st);
                                     let _ = o_st.update(cx, |_, cx| cx.notify());
                                     w.refresh();
-                                })
-                            },
-                        )),
-                    )
+                                }
+                            });
+                        for st in DeployStage::ALL {
+                            seg = seg.option(st.short_label());
+                        }
+                        seg
+                    })
                 })
                 .child(
                     h_flex()
@@ -963,7 +915,7 @@ impl WorkspacePreview {
                     .child(div().flex_1())
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .text_color(t_dlg.muted_foreground)
                             .child(sub),
                     )
@@ -1238,40 +1190,19 @@ impl WorkspacePreview {
                                         .gap_4()
                                         .items_center()
                                         .flex_wrap()
-                                        .child(
-                                            shell::segmented_wrap(cx)
-                                                .child(
-                                                    shell::segmented_item(
-                                                        "cicd-env-auth-key",
-                                                        !req_s_val(&pw_mode_s),
-                                                        cx,
-                                                    )
-                                                    .child("SSH 密钥")
-                                                    .on_click({
-                                                        let pm = pm_c.clone();
-                                                        let o = o_sw3.clone();
-                                                        move |_, _, cx| {
-                                                            pm.set(false);
-                                                            let _ = o.update(cx, |_, cx| {
-                                                                cx.notify()
-                                                            });
-                                                        }
-                                                    }),
-                                                )
-                                                .child(
-                                                    shell::segmented_item(
-                                                        "cicd-env-auth-pw",
-                                                        req_s_val(&pw_mode_s),
-                                                        cx,
-                                                    )
-                                                    .child("SSH 密码")
-                                                    .on_click(move |_, _, cx| {
-                                                        pm_c.set(true);
-                                                        let _ =
-                                                            o_sw3.update(cx, |_, cx| cx.notify());
-                                                    }),
-                                                ),
-                                        )
+                                        .child({
+                                            let pm = pm_c.clone();
+                                            let o = o_sw3.clone();
+                                            shell::segmented_bar(
+                                                "cicd-env-auth-seg",
+                                                &["SSH 密钥", "SSH 密码"],
+                                                usize::from(req_s_val(&pw_mode_s)),
+                                                move |ix, _, cx| {
+                                                    pm.set(ix == 1);
+                                                    let _ = o.update(cx, |_, cx| cx.notify());
+                                                },
+                                            )
+                                        })
                                         .child(
                                             h_flex()
                                                 .gap_2()
@@ -1825,8 +1756,8 @@ impl WorkspacePreview {
                 dirty_state.clone(),
             );
             let (o_pk1, o_pk2, o_pk3) = (owner.clone(), owner.clone(), owner.clone());
-            let (od1, od2, od3) = (owner.clone(), owner.clone(), owner.clone());
-            let (dr_c1, dr_c2, dr_c3) = (dr_s.clone(), dr_s.clone(), dr_s.clone());
+            let od_s = owner.clone();
+            let dr_c = dr_s.clone();
             let ff_c = ff_s.clone();
             let dirty_cur = dr_s.get();
             let (jb, ujb, wk, nd, jv, ld, ad, rd) = (
@@ -2023,48 +1954,30 @@ impl WorkspacePreview {
                                         .text_color(cx.theme().muted_foreground)
                                         .child("构建分支未提交变更处理（工作区默认）"),
                                 )
-                                .child(
-                                    shell::segmented_wrap(cx)
-                                        .child(
-                                            shell::segmented_item(
-                                                "cicd-res-dirty-fail",
-                                                dirty_cur == DirtyBranchPolicy::Fail,
-                                                cx,
-                                            )
-                                            .child("直接失败")
-                                            .on_click(move |_, w, cx| {
-                                                dr_c1.set(DirtyBranchPolicy::Fail);
-                                                let _ = od1.update(cx, |_, cx| cx.notify());
-                                                w.refresh();
-                                            }),
-                                        )
-                                        .child(
-                                            shell::segmented_item(
-                                                "cicd-res-dirty-discard",
-                                                dirty_cur == DirtyBranchPolicy::DiscardAndContinue,
-                                                cx,
-                                            )
-                                            .child("丢弃变更继续")
-                                            .on_click(move |_, w, cx| {
-                                                dr_c2.set(DirtyBranchPolicy::DiscardAndContinue);
-                                                let _ = od2.update(cx, |_, cx| cx.notify());
-                                                w.refresh();
-                                            }),
-                                        )
-                                        .child(
-                                            shell::segmented_item(
-                                                "cicd-res-dirty-keep",
-                                                dirty_cur == DirtyBranchPolicy::KeepAndBuild,
-                                                cx,
-                                            )
-                                            .child("保留按磁盘构建")
-                                            .on_click(move |_, w, cx| {
-                                                dr_c3.set(DirtyBranchPolicy::KeepAndBuild);
-                                                let _ = od3.update(cx, |_, cx| cx.notify());
-                                                w.refresh();
-                                            }),
-                                        ),
-                                )
+                                .child({
+                                    let cur_idx = match dirty_cur {
+                                        DirtyBranchPolicy::Fail => 0,
+                                        DirtyBranchPolicy::DiscardAndContinue => 1,
+                                        DirtyBranchPolicy::KeepAndBuild => 2,
+                                    };
+                                    let dr_cb = dr_c.clone();
+                                    let od_cb = od_s.clone();
+                                    shell::segmented_bar(
+                                        "cicd-res-dirty-seg",
+                                        &["直接失败", "丢弃变更继续", "保留按磁盘构建"],
+                                        cur_idx,
+                                        move |ix, w, cx| {
+                                            let pol = match ix {
+                                                1 => DirtyBranchPolicy::DiscardAndContinue,
+                                                2 => DirtyBranchPolicy::KeepAndBuild,
+                                                _ => DirtyBranchPolicy::Fail,
+                                            };
+                                            dr_cb.set(pol);
+                                            let _ = od_cb.update(cx, |_, cx| cx.notify());
+                                            w.refresh();
+                                        },
+                                    )
+                                })
                                 .when(dirty_cur == DirtyBranchPolicy::DiscardAndContinue, |col| {
                                     col.child(shell::dialog_notice(
                                         "triangle-alert",

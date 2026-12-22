@@ -875,12 +875,12 @@ impl WorkspacePreview {
                         e.child(
                             div()
                                 .px(px(4.))
-                                .h(px(15.))
+                                .h((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
                                 .rounded_full()
                                 .bg(cx.theme().warning.opacity(0.18))
                                 .text_color(cx.theme().warning)
-                                .text_size(px(10.))
-                                .line_height(px(15.))
+                                .text_size(crate::themes::type_scale(cx).micro)
+                                .line_height((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
                                 .child(changes_count.to_string()),
                         )
                     })

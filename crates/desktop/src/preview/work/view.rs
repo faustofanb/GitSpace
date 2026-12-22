@@ -122,7 +122,9 @@ impl WorkspacePreview {
                     )),
             );
         }
+        let list_focus = b.list_focus.clone();
         let mut panel = shell::pane(cx)
+            .track_focus(&list_focus)
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(format!("需求  {}", b.entries.len())))
@@ -237,7 +239,7 @@ impl WorkspacePreview {
                                                 .pl(px(indent))
                                                 .pr_2()
                                                 .gap_1p5()
-                                                .text_size(px(12.))
+                                                .text_size(crate::themes::type_scale(cx).compact)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(
                                                     shell::icon(if *folded {
@@ -306,7 +308,9 @@ impl WorkspacePreview {
                                             shell::row(
                                                 ("work", *entry_idx),
                                                 selected,
-                                                selected && view.focus.is_focused(w),
+                                                selected
+                                                    && (b.list_focus.is_focused(w)
+                                                        || view.focus.is_focused(w)),
                                                 cx,
                                             )
                                             .h(px(28.))
@@ -323,11 +327,11 @@ impl WorkspacePreview {
                                                     .max_w(px(68.))
                                                     .truncate()
                                                     .px_1()
-                                                    .h(px(16.))
-                                                    .line_height(px(16.))
+                                                    .h((crate::themes::type_scale(cx).micro + px(6.)).max(px(16.)))
+                                                    .line_height((crate::themes::type_scale(cx).micro + px(6.)).max(px(16.)))
                                                     .rounded(px(4.))
                                                     .bg(cx.theme().primary.opacity(0.11))
-                                                    .text_size(px(10.))
+                                                    .text_size(crate::themes::type_scale(cx).micro)
                                                     .text_color(cx.theme().primary)
                                                     .child(tag.clone())
                                             }))
@@ -347,6 +351,9 @@ impl WorkspacePreview {
                                             .when(busy, |row| row.cursor_default().opacity(0.7))
                                             .when(!busy, |row| {
                                                 row.on_click(cx.listener(move |v, _, w, cx| {
+                                                    if let Some(b) = &v.board {
+                                                        w.focus(&b.list_focus, cx);
+                                                    }
                                                     v.pick_work(target.clone(), w, cx)
                                                 }))
                                             })

@@ -115,14 +115,14 @@ impl WorkspacePreview {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .text_color(t.muted_foreground)
                                         .child(format!("{} 仓", rec.targets.len())),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .font_family(t.mono_font_family.clone())
                                 .text_color(t.muted_foreground)
                                 .child(rec.started_at.clone()),
@@ -130,7 +130,7 @@ impl WorkspacePreview {
                         .when_some(failed_name, |v, fnm| {
                             v.child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(t.danger)
                                     .child(format!("失败目标：{fnm}")),
                             )
@@ -411,30 +411,23 @@ impl WorkspacePreview {
         }
 
         // 顶部 4 分类标签
-        body = body.child(
-            shell::segmented_wrap(cx).children(
-                [
-                    (0u8, "服务状态"),
-                    (1u8, "备份与回滚"),
-                    (2u8, "服务日志"),
-                    (3u8, "快捷启停"),
-                ]
-                .into_iter()
-                .map(|(tab_i, label)| {
-                    let o = owner.clone();
-                    shell::segmented_item(("rops-tab", tab_i as usize), active_tab == tab_i, cx)
-                        .child(label)
-                        .on_click(move |_, _, cx| {
-                            let _ = o.update(cx, |v, cx| {
-                                if let Some(ops) = &mut v.ops {
-                                    ops.cicd.remote_ops_tab = tab_i;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                }),
-            ),
-        );
+        body = body.child({
+            let o = owner.clone();
+            shell::segmented_bar(
+                "rops-tab-seg",
+                &["服务状态", "备份与回滚", "服务日志", "快捷启停"],
+                usize::from(active_tab),
+                move |ix, _, cx| {
+                    let tab_i = ix as u8;
+                    let _ = o.update(cx, |v, cx| {
+                        if let Some(ops) = &mut v.ops {
+                            ops.cicd.remote_ops_tab = tab_i;
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+        });
 
         // 模块选择：jar / frontend / service
         body = body.child(
@@ -443,30 +436,28 @@ impl WorkspacePreview {
                 .gap_2()
                 .items_center()
                 .child(div().text_xs().text_color(t.muted_foreground).child("模块"))
-                .child(
-                    shell::segmented_wrap(cx).children(
-                        [("jar", "JAR"), ("frontend", "前端"), ("service", "服务")]
-                            .into_iter()
-                            .map(|(m, label)| {
-                                let is_sel = active_mod == m;
-                                let o = owner.clone();
-                                shell::segmented_item(
-                                    SharedString::from(format!("rops-mod-{m}")),
-                                    is_sel,
-                                    cx,
-                                )
-                                .child(label)
-                                .on_click(move |_, _, cx| {
-                                    let _ = o.update(cx, |v, cx| {
-                                        if let Some(ops) = &mut v.ops {
-                                            ops.cicd.remote_ops_module = m.into();
-                                            cx.notify();
-                                        }
-                                    });
-                                })
-                            }),
-                    ),
-                ),
+                .child({
+                    let mods = ["jar", "frontend", "service"];
+                    let mod_idx = mods
+                        .iter()
+                        .position(|&m| m == active_mod.as_str())
+                        .unwrap_or(0);
+                    let o = owner.clone();
+                    shell::segmented_bar(
+                        "rops-mod-seg",
+                        &["JAR", "前端", "服务"],
+                        mod_idx,
+                        move |ix, _, cx| {
+                            let m = mods[ix].to_owned();
+                            let _ = o.update(cx, |v, cx| {
+                                if let Some(ops) = &mut v.ops {
+                                    ops.cicd.remote_ops_module = m.clone();
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    )
+                }),
         );
 
         // 快捷目标选择（供 frontend/rollback 等带目标参数的命令复用）
@@ -481,7 +472,7 @@ impl WorkspacePreview {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(t.muted_foreground)
                                     .child(if target_arg.is_empty() {
                                         "目标参数：默认全部（点选下方目标可限定）".to_owned()

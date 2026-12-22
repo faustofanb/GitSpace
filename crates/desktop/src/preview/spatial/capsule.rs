@@ -3,18 +3,7 @@
 use super::*;
 
 fn capsule_preset_accent(style: &shell::CapsuleStyleConfig, cx: &App) -> Option<Hsla> {
-    match style.color.as_str() {
-        "obsidian" => Some(rgb(0x18181b).into()),
-        "ocean" => Some(rgb(0x0284c7).into()),
-        "violet" => Some(rgb(0x7c3aed).into()),
-        "emerald" => Some(rgb(0x059669).into()),
-        "amber" => Some(rgb(0xd97706).into()),
-        "rose" => Some(rgb(0xe11d48).into()),
-        "custom" => shell::parse_hex_rgb(&style.custom_hex)
-            .map(|c| rgb(c).into())
-            .or_else(|| Some(cx.theme().primary)),
-        _ => None,
-    }
+    crate::themes::capsule_preset_accent(&style.color, &style.custom_hex, cx)
 }
 
 /// 将多行文本折叠为单行预览（仅用于顶部单行胶囊与折叠态卡片，绝不修改原始消息正文）。
@@ -75,7 +64,12 @@ pub(in crate::preview) struct IslandSnapshot {
 }
 
 /// 按工作区名与上下文估算空闲态胶囊宽度，避免无播报时出现过长空白条。
-pub(super) fn capsule_idle_width(base_w: f32, workspace: &str, context: &str, unread_count: usize) -> f32 {
+pub(super) fn capsule_idle_width(
+    base_w: f32,
+    workspace: &str,
+    context: &str,
+    unread_count: usize,
+) -> f32 {
     let text_px = |s: &str| -> f32 {
         s.chars()
             .map(|ch| if ch.is_ascii() { 6.8 } else { 11.8 })
@@ -101,29 +95,6 @@ pub(super) fn capsule_workspace_max_width(capsule_w: f32, has_unread: bool) -> f
     ((capsule_w - right_reserve) * 0.45).clamp(44.0, 96.0)
 }
 
-/// 将 `solid` 材质塑造成曜石微釉双色质感（深沉曜石底仅轻染少量强调色），保留纯净强调色点亮状态球与微胶囊。
-fn capsule_solid_pair(accent: Hsla, dark: bool) -> (Hsla, Hsla) {
-    let obsidian: Hsla = if dark {
-        rgb(0x0d1016).into()
-    } else {
-        rgb(0x14171d).into()
-    };
-    let c = accent.to_rgb();
-    let is_obsidian_tint = (c.r - c.g).abs() < 0.04 && (c.g - c.b).abs() < 0.04 && c.r < 0.25;
-    if is_obsidian_tint {
-        let top = shell::mix_hsla(
-            obsidian,
-            rgb(0xffffff).into(),
-            if dark { 0.07 } else { 0.09 },
-        );
-        (top, obsidian)
-    } else {
-        let top = shell::mix_hsla(obsidian, accent, 0.26);
-        let bottom = shell::mix_hsla(obsidian, accent, 0.15);
-        (top, bottom)
-    }
-}
-
 /// 渲染嵌于标题栏右上角的物理弹簧变形信息与通知胶囊（支持圆形/方形、多套配色/自定义 `#RRGGBB`、
 /// 玉质浅底/柔和渐变/深邃釉面材质、语义脉冲波纹、流光文字与倒计时进度条，作为全应用统一消息窗口）。
 pub(in crate::preview) fn render_dynamic_island(
@@ -135,9 +106,9 @@ pub(in crate::preview) fn render_dynamic_island(
     cx: &mut App,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let style = shell::capsule_style();
+    let style = shell::capsule_style(cx);
     let is_square = style.shape == "square";
-    let base_w = shell::island_width_px();
+    let base_w = shell::island_width_px(cx);
     let target_w = if banner.is_some() {
         (base_w + 130.0).clamp(320.0, 420.0)
     } else if snap.cicd_running {
@@ -149,9 +120,10 @@ pub(in crate::preview) fn render_dynamic_island(
     } else {
         capsule_idle_width(base_w, &snap.workspace, &snap.context, unread_count)
     };
-    let w = shell::spring_f32("dynamic-island-w", target_w, 270, 0.78, 0.4, window, cx);
+    let w = shell::spring_move_f32("dynamic-island-w", target_w, window, cx);
     let t = cx.theme();
     let dark = t.is_dark();
+    let ink = crate::themes::drop_shadow_ink(cx);
     let preset = capsule_preset_accent(&style, cx);
     let is_solid_surface = style.surface == "solid";
     let is_tinted_surface = style.surface == "tinted";
@@ -166,30 +138,29 @@ pub(in crate::preview) fn render_dynamic_island(
     } else {
         preset
     });
+    let solid_tokens = crate::themes::capsule_solid_tokens(
+        effective_accent.unwrap_or(t.foreground),
+        popover_open,
+        cx,
+    );
 
     let (bg_fill, border_final, shadows, fg_primary, fg_muted, solid_mode) = if is_solid_surface {
-        let base_accent = effective_accent.unwrap_or_else(|| rgb(0x18181b).into());
-        let (top_stop, bottom_stop) = capsule_solid_pair(base_accent, dark);
-        let border_c: Hsla = if popover_open {
-            rgba(0xffffff5c).into()
-        } else {
-            shell::mix_hsla(rgba(0xffffff26).into(), base_accent.opacity(0.42), 0.35)
-        };
+        let base_accent = effective_accent.unwrap_or(t.foreground);
         let sh = vec![
-            BoxShadow::new(px(0.), px(1.), rgba(0xffffff2e).into()).inset(),
-            BoxShadow::new(px(0.), px(2.), black().opacity(0.22)).blur_radius(px(8.)),
+            BoxShadow::new(px(0.), px(1.), solid_tokens.inset_hi).inset(),
+            BoxShadow::new(px(0.), px(2.), ink.opacity(0.22)).blur_radius(px(8.)),
             BoxShadow::new(px(0.), px(0.), base_accent.opacity(0.18)).blur_radius(px(10.)),
         ];
         (
             linear_gradient(
                 180.,
-                linear_color_stop(top_stop, 0.0),
-                linear_color_stop(bottom_stop, 1.0),
+                linear_color_stop(solid_tokens.top, 0.0),
+                linear_color_stop(solid_tokens.bottom, 1.0),
             ),
-            border_c,
+            solid_tokens.border,
             sh,
-            rgb(0xffffff).into(),
-            rgba(0xffffffbf).into(),
+            solid_tokens.fg,
+            solid_tokens.fg_muted,
             true,
         )
     } else if is_tinted_surface {
@@ -201,19 +172,11 @@ pub(in crate::preview) fn render_dynamic_island(
             BoxShadow::new(
                 px(0.),
                 px(1.),
-                if dark {
-                    rgba(0xffffff16).into()
-                } else {
-                    rgba(0xffffffd8).into()
-                },
+                crate::themes::surface_inset_highlight(cx, false),
             )
             .inset(),
-            BoxShadow::new(
-                px(0.),
-                px(1.),
-                black().opacity(if dark { 0.26 } else { 0.04 }),
-            )
-            .blur_radius(px(4.)),
+            BoxShadow::new(px(0.), px(1.), ink.opacity(if dark { 0.26 } else { 0.04 }))
+                .blur_radius(px(4.)),
         ];
         let muted = if dark {
             t.muted_foreground
@@ -234,9 +197,9 @@ pub(in crate::preview) fn render_dynamic_island(
         )
     } else {
         let top_hi = if dark {
-            shell::mix_hsla(t.popover, rgb(0xffffff).into(), 0.05)
+            shell::mix_hsla(t.popover, t.foreground, 0.05)
         } else {
-            shell::mix_hsla(t.popover, rgb(0xffffff).into(), 0.5)
+            t.popover
         };
         let bot_lo = if dark {
             t.sidebar
@@ -254,19 +217,11 @@ pub(in crate::preview) fn render_dynamic_island(
             BoxShadow::new(
                 px(0.),
                 px(1.),
-                if dark {
-                    rgba(0xffffff14).into()
-                } else {
-                    rgba(0xffffffec).into()
-                },
+                crate::themes::surface_inset_highlight(cx, false),
             )
             .inset(),
-            BoxShadow::new(
-                px(0.),
-                px(1.),
-                black().opacity(if dark { 0.28 } else { 0.05 }),
-            )
-            .blur_radius(px(4.)),
+            BoxShadow::new(px(0.), px(1.), ink.opacity(if dark { 0.28 } else { 0.05 }))
+                .blur_radius(px(4.)),
         ];
         (
             linear_gradient(
@@ -283,7 +238,7 @@ pub(in crate::preview) fn render_dynamic_island(
     };
 
     let unread_badge = |count: usize, accent_color: Hsla| -> Div {
-        let solid_lit = shell::mix_hsla(accent_color, rgb(0xffffff).into(), 0.42);
+        let solid_lit = shell::mix_hsla(accent_color, solid_tokens.fg, 0.42);
         h_flex()
             .flex_shrink_0()
             .h(px(18.))
@@ -304,7 +259,9 @@ pub(in crate::preview) fn render_dynamic_island(
             } else {
                 accent_color.opacity(if dark { 0.34 } else { 0.22 })
             })
-            .text_size(px(10.5))
+            .font_family(t.mono_font_family.clone())
+            .font_features(shell::tabular_figures())
+            .text_size(crate::themes::type_scale(cx).caption)
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if solid_mode { solid_lit } else { accent_color })
             .child(
@@ -325,7 +282,7 @@ pub(in crate::preview) fn render_dynamic_island(
         .h(px(11.))
         .flex_shrink_0()
         .bg(if solid_mode {
-            rgba(0xffffff1c).into()
+            solid_tokens.divider
         } else {
             t.border.opacity(0.55)
         });
@@ -343,7 +300,7 @@ pub(in crate::preview) fn render_dynamic_island(
     };
 
     let hover_border: Hsla = if solid_mode {
-        rgba(0xffffff44).into()
+        solid_tokens.hover_border
     } else {
         effective_accent.unwrap_or(t.link).opacity(0.62)
     };
@@ -387,48 +344,47 @@ pub(in crate::preview) fn render_dynamic_island(
 
     if let Some(notif) = banner {
         let (accent, icon_name) = notify_accent_and_icon(notif.level, cx);
-        let icon_color = if solid_mode {
-            rgb(0xffffff).into()
-        } else {
-            accent
-        };
+        let icon_color = if solid_mode { solid_tokens.fg } else { accent };
         let ring_color = if solid_mode {
-            rgba(0xffffffd9).into()
+            solid_tokens.fg.opacity(0.85)
         } else {
             accent
         };
         let summary = format!("{} · {}", notif.title, single_line_preview(&notif.message));
-        let msg_row = EffectTransition::new(Duration::from_millis(220))
-            .ease(ease_out_cubic)
-            .slide_y(px(-8.), px(0.))
-            .fade(0.0, 1.0)
-            .apply(
-                h_flex()
-                    .relative()
+        let inner_row = h_flex()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_1p5()
+            .items_center()
+            .child(shell::pulse_ring(("island-ring", notif.id), ring_color))
+            .child(
+                shell::icon(icon_name)
+                    .size(px(13.))
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .gap_1p5()
-                    .items_center()
-                    .child(shell::pulse_ring(("island-ring", notif.id), ring_color))
-                    .child(
-                        shell::icon(icon_name)
-                            .size(px(13.))
-                            .flex_shrink_0()
-                            .text_color(icon_color),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(fg_primary)
-                            .child(ShimmerText::new(summary)),
-                    ),
-                ("island-msg", notif.id),
+                    .truncate()
+                    .text_size(crate::themes::type_scale(cx).compact)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg_primary)
+                    .child(ShimmerText::new(summary)),
             );
+        let msg_row: AnyElement = if cx.reduce_motion() {
+            inner_row.into_any_element()
+        } else {
+            EffectTransition::new(cx.theme().motion_tokens().duration_fast)
+                .ease(ease_out_cubic)
+                .slide_y(px(-6.), px(0.))
+                .fade(0.0, 1.0)
+                .apply(inner_row, ("island-msg", notif.id))
+                .into_any_element()
+        };
         capsule = capsule.child(msg_row).child(right_divider);
         if unread_count > 1 {
             capsule = capsule.child(unread_badge(unread_count, accent));
@@ -444,12 +400,12 @@ pub(in crate::preview) fn render_dynamic_island(
             let secs = u64::from(notif.autohide_secs);
             let bar_inset = if is_square { px(7.) } else { px(14.) };
             let track_bg: Hsla = if solid_mode {
-                rgba(0xffffff22).into()
+                solid_tokens.track_bg
             } else {
                 accent.opacity(0.14)
             };
             let bar_color = if solid_mode {
-                rgba(0xffffffaa).into()
+                solid_tokens.bar_color
             } else {
                 accent.opacity(0.85)
             };
@@ -483,11 +439,7 @@ pub(in crate::preview) fn render_dynamic_island(
             .cicd_stage
             .clone()
             .unwrap_or_else(|| "CI/CD 执行中".into());
-        let accent = if solid_mode {
-            rgb(0xffffff).into()
-        } else {
-            t.link
-        };
+        let accent = if solid_mode { solid_tokens.fg } else { t.link };
         capsule = capsule
             .child(
                 ProgressCircle::new("island-cicd-prog")
@@ -501,7 +453,7 @@ pub(in crate::preview) fn render_dynamic_island(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(crate::themes::type_scale(cx).compact)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(accent)
                     .child(ShimmerText::new(label)),
@@ -510,30 +462,27 @@ pub(in crate::preview) fn render_dynamic_island(
                 c.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .font_family(t.mono_font_family.clone())
+                        .font_features(shell::tabular_figures())
                         .text_color(accent)
                         .child(format!("{}/{}", snap.cicd_done, snap.cicd_total)),
                 )
             });
     } else if let Some(task) = &snap.active_task {
-        let accent = if solid_mode {
-            rgb(0xffffff).into()
-        } else {
-            t.link
-        };
+        let accent = if solid_mode { solid_tokens.fg } else { t.link };
         capsule = capsule.child(Spinner::new().xsmall()).child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.))
+                .text_size(crate::themes::type_scale(cx).compact)
                 .text_color(accent)
                 .child(ShimmerText::new(format!("{task}…"))),
         );
     } else if snap.pending_approvals > 0 {
         let accent = if solid_mode {
-            rgb(0xffffff).into()
+            solid_tokens.fg
         } else {
             t.danger
         };
@@ -544,14 +493,14 @@ pub(in crate::preview) fn render_dynamic_island(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(crate::themes::type_scale(cx).compact)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(accent)
                     .child(format!("待审批 {} 项 · 点击处理", snap.pending_approvals)),
             );
     } else if snap.bg_running > 0 {
         let dot_color = if solid_mode {
-            rgb(0xffffff).into()
+            solid_tokens.fg
         } else {
             t.success
         };
@@ -562,22 +511,14 @@ pub(in crate::preview) fn render_dynamic_island(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(crate::themes::type_scale(cx).compact)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(fg_primary)
                     .child(format!("后台运行 {} 项", snap.bg_running)),
             );
     } else {
         let orb_color = if solid_mode {
-            let base = effective_accent.unwrap_or(t.success);
-            let c = base.to_rgb();
-            let is_neutral_dark =
-                (c.r - c.g).abs() < 0.04 && (c.g - c.b).abs() < 0.04 && c.r < 0.25;
-            if is_neutral_dark {
-                shell::mix_hsla(t.success, rgb(0xffffff).into(), 0.20)
-            } else {
-                shell::mix_hsla(base, rgb(0xffffff).into(), 0.35)
-            }
+            solid_tokens.icon_accent
         } else if snap.has_error {
             t.danger
         } else {
@@ -588,7 +529,7 @@ pub(in crate::preview) fn render_dynamic_island(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.))
+                .text_size(crate::themes::type_scale(cx).compact)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg_primary)
                 .child("GitSpace · 通知")
@@ -598,7 +539,7 @@ pub(in crate::preview) fn render_dynamic_island(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.))
+                .text_size(crate::themes::type_scale(cx).compact)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if snap.has_error && !solid_mode {
                     t.danger
@@ -620,7 +561,7 @@ pub(in crate::preview) fn render_dynamic_island(
                         .flex_shrink_0()
                         .max_w(px(ws_max_w))
                         .truncate()
-                        .text_size(px(12.))
+                        .text_size(crate::themes::type_scale(cx).compact)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if snap.has_error && !solid_mode {
                             t.danger
@@ -632,7 +573,7 @@ pub(in crate::preview) fn render_dynamic_island(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(fg_muted.opacity(0.55))
                         .child("·"),
                 )
@@ -641,7 +582,7 @@ pub(in crate::preview) fn render_dynamic_island(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.5))
+                        .text_size(crate::themes::type_scale(cx).compact)
                         .text_color(fg_muted)
                         .child(snap.context.clone()),
                 )
@@ -681,9 +622,9 @@ pub(in crate::preview) fn render_notification_popover(
 ) -> AnyElement {
     let t = cx.theme();
     let dark = t.is_dark();
-    let style = shell::capsule_style();
-    let is_square = style.shape == "square";
     let p = progress.clamp(0.0, 1.0);
+    let style = shell::capsule_style(cx);
+    let is_square = style.shape == "square";
     let unread = hub.unread_count();
     let msg_count = hub.items.len();
     let radius = if is_square { px(10.) } else { px(14.) };
@@ -693,8 +634,7 @@ pub(in crate::preview) fn render_notification_popover(
     let sw_read = shell_weak.clone();
     let sw_clear = shell_weak.clone();
     let sw_drawer = shell_weak.clone();
-    let sw_tab_msg = shell_weak.clone();
-    let sw_tab_live = shell_weak.clone();
+    let sw_tab = shell_weak.clone();
 
     let header = h_flex()
         .w_full()
@@ -714,7 +654,7 @@ pub(in crate::preview) fn render_notification_popover(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(13.))
+                .text_size(crate::themes::type_scale(cx).body)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.foreground)
                 .child("通知中心"),
@@ -763,12 +703,9 @@ pub(in crate::preview) fn render_notification_popover(
                     .ghost()
                     .icon(shell::icon("panel-right").size(px(12.)))
                     .tooltip("打开右侧空间活动中心抽屉")
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, w, cx| {
                         let _ = sw_drawer.update(cx, |this, cx| {
-                            this.notifications.popover_open = false;
-                            this.right_drawer = Some(DrawerKind::Activity);
-                            this.right_drawer_open = true;
-                            cx.notify();
+                            this.open_right_drawer(DrawerKind::Activity, false, w, cx);
                         });
                     }),
             )
@@ -779,14 +716,14 @@ pub(in crate::preview) fn render_notification_popover(
                 .ghost()
                 .icon(shell::icon("x").size(px(12.)))
                 .tooltip("关闭   Esc")
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, w, cx| {
                     let _ = sw_close.update(cx, |this, cx| {
-                        this.notifications.popover_open = false;
-                        cx.notify();
+                        this.close_overlay(w, cx);
                     });
                 }),
         );
 
+    let msg_label = format!("消息通知 ({msg_count})");
     let tabs = h_flex()
         .w_full()
         .px_3()
@@ -794,41 +731,22 @@ pub(in crate::preview) fn render_notification_popover(
         .gap_1()
         .border_b_1()
         .border_color(t.border.opacity(0.6))
-        .child(
-            h_flex()
-                .p(px(2.))
-                .gap(px(2.))
-                .rounded(px(7.))
-                .bg(t.muted.opacity(0.55))
-                .child(
-                    shell::segmented_item(
-                        "notify-tab-msg",
-                        hub.active_tab == NotificationTab::Messages,
-                        cx,
-                    )
-                    .child(format!("消息通知 ({msg_count})"))
-                    .on_click(move |_, _, cx| {
-                        let _ = sw_tab_msg.update(cx, |this, cx| {
-                            this.notifications.active_tab = NotificationTab::Messages;
-                            cx.notify();
-                        });
-                    }),
-                )
-                .child(
-                    shell::segmented_item(
-                        "notify-tab-live",
-                        hub.active_tab == NotificationTab::Live,
-                        cx,
-                    )
-                    .child("实时活动")
-                    .on_click(move |_, _, cx| {
-                        let _ = sw_tab_live.update(cx, |this, cx| {
-                            this.notifications.active_tab = NotificationTab::Live;
-                            cx.notify();
-                        });
-                    }),
-                ),
-        );
+        .child(shell::segmented_bar(
+            "notify-tab-seg",
+            &[msg_label.as_str(), "实时活动"],
+            usize::from(hub.active_tab == NotificationTab::Live),
+            move |ix, _, cx| {
+                let next = if ix == 0 {
+                    NotificationTab::Messages
+                } else {
+                    NotificationTab::Live
+                };
+                let _ = sw_tab.update(cx, |this, cx| {
+                    this.notifications.active_tab = next;
+                    cx.notify();
+                });
+            },
+        ));
 
     let mut content = v_flex().w_full().p_2p5().gap_2();
     match hub.active_tab {
@@ -854,14 +772,13 @@ pub(in crate::preview) fn render_notification_popover(
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .text_color(t.muted_foreground.opacity(0.8))
                                 .child("所有操作回执、构建结果与告警都会在此聚合"),
                         ),
                 );
             } else {
-                let total = hub.items.len();
-                for (idx, item) in hub.items.iter().enumerate() {
+                for item in &hub.items {
                     let (accent, icon_name) = notify_accent_and_icon(item.level, cx);
                     let expanded = hub.expanded_item_id == Some(item.id);
                     let id_toggle = item.id;
@@ -947,7 +864,7 @@ pub(in crate::preview) fn render_notification_popover(
                                                     .child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .text_size(px(10.))
+                                                            .text_size(crate::themes::type_scale(cx).micro)
                                                             .font_family(t.mono_font_family.clone())
                                                             .text_color(t.muted_foreground)
                                                             .child(item.timestamp.clone()),
@@ -958,7 +875,7 @@ pub(in crate::preview) fn render_notification_popover(
                                                     div()
                                                         .w_full()
                                                         .truncate()
-                                                        .text_size(px(11.))
+                                                        .text_size(crate::themes::type_scale(cx).caption)
                                                         .text_color(t.muted_foreground)
                                                         .child(single_line_preview(&item.message)),
                                                 )
@@ -1083,8 +1000,7 @@ pub(in crate::preview) fn render_notification_popover(
                                                     .on_click(move |_, w, cx| {
                                                         let target_entity = sw_j
                                                             .update(cx, |this, cx| {
-                                                                this.notifications.popover_open =
-                                                                    false;
+                                                                this.close_overlay(w, cx);
                                                                 let resolved =
                                                                     item_ws.and_then(|key| {
                                                                         this.activate_workspace_tab(
@@ -1115,15 +1031,11 @@ pub(in crate::preview) fn render_notification_popover(
                                         },
                                     ),
                             );
-                        card = card.child(shell::enter_slide(("notify-expand", item.id), detail));
+                        card =
+                            card.child(shell::enter_slide(("notify-expand", item.id), detail, cx));
                     }
 
-                    content = content.child(shell::stagger_enter(
-                        ("notify-stagger", item.id),
-                        idx,
-                        total,
-                        card,
-                    ));
+                    content = content.child(card);
                 }
             }
         }
@@ -1184,8 +1096,7 @@ pub(in crate::preview) fn render_notification_popover(
                                     .label("打开")
                                     .on_click(move |_, w, cx| {
                                         let _ = sw_c.update(cx, |this, cx| {
-                                            this.notifications.popover_open = false;
-                                            cx.notify();
+                                            this.close_overlay(w, cx);
                                         });
                                         let _ = o.update(cx, |v, cx| v.open_ops_cicd(w, cx));
                                     }),
@@ -1277,8 +1188,7 @@ pub(in crate::preview) fn render_notification_popover(
                                     .label("去审批")
                                     .on_click(move |_, w, cx| {
                                         let _ = sw_m.update(cx, |this, cx| {
-                                            this.notifications.popover_open = false;
-                                            cx.notify();
+                                            this.close_overlay(w, cx);
                                         });
                                         let _ = o.update(cx, |v, cx| v.open_mcp_view(w, cx));
                                     }),
@@ -1351,8 +1261,7 @@ pub(in crate::preview) fn render_notification_popover(
                                         .label("查看")
                                         .on_click(move |_, w, cx| {
                                             let _ = sw_v.update(cx, |this, cx| {
-                                                this.notifications.popover_open = false;
-                                                cx.notify();
+                                                this.close_overlay(w, cx);
                                             });
                                             let _ =
                                                 o.update(cx, |v, cx| v.focus_bg_run(bid, w, cx));
@@ -1405,10 +1314,9 @@ pub(in crate::preview) fn render_notification_popover(
                 .absolute()
                 .inset_0()
                 .occlude()
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                     let _ = sw_backdrop.update(cx, |this, cx| {
-                        this.notifications.popover_open = false;
-                        cx.notify();
+                        this.close_overlay(w, cx);
                     });
                 }),
         )
@@ -1424,27 +1332,19 @@ pub(in crate::preview) fn render_notification_popover(
                 .occlude()
                 .rounded(radius)
                 .border_1()
-                .border_color(if dark {
-                    rgba(0xffffff24).into()
-                } else {
-                    t.border.opacity(0.95)
-                })
+                .border_color(crate::themes::elevated_border(cx))
                 .bg(shell::surface_bg(cx))
                 .shadow(vec![
                     BoxShadow::new(
                         px(0.),
                         px(1.),
-                        if dark {
-                            rgba(0xffffff1a).into()
-                        } else {
-                            rgba(0xffffffe8).into()
-                        },
+                        crate::themes::surface_inset_highlight(cx, false),
                     )
                     .inset(),
                     BoxShadow::new(
                         px(0.),
                         px(10.),
-                        black().opacity(if dark { 0.45 } else { 0.12 }),
+                        crate::themes::drop_shadow_ink(cx).opacity(if dark { 0.45 } else { 0.12 }),
                     )
                     .blur_radius(px(28.))
                     .spread_radius(px(-4.)),
@@ -1467,4 +1367,3 @@ pub(in crate::preview) fn render_notification_popover(
         )
         .into_any_element()
 }
-

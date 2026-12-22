@@ -20,7 +20,7 @@ impl WorkspacePreview {
             .border_color(cx.theme().border)
             .overflow_x_scroll();
 
-        for (item_idx, item) in items.into_iter().enumerate() {
+        for item in items {
             match item {
                 TabStripItem::Group {
                     req_id,
@@ -28,6 +28,7 @@ impl WorkspacePreview {
                     members,
                 } => {
                     let color = git_tab_group_color(&req_id, cx);
+                    let grp_key = shell::stable_key(&req_id);
                     let collapsed = p.collapsed_tab_groups.contains(&req_id);
                     let contains_active = members
                         .iter()
@@ -52,7 +53,7 @@ impl WorkspacePreview {
                     let req_menu_close = req_id.clone();
                     let owner_menu = cx.weak_entity();
                     let header = h_flex()
-                        .id(("git-tab-grp", item_idx))
+                        .id(("git-tab-grp", grp_key))
                         .h_full()
                         .px(px(7.))
                         .gap(px(4.))
@@ -62,8 +63,11 @@ impl WorkspacePreview {
                         .bg(color.opacity(if dark { 0.22 } else { 0.14 }))
                         .hover(|s| s.bg(color.opacity(if dark { 0.30 } else { 0.20 })))
                         .when(!collapsed, |h| {
-                            h.border_r_1()
-                                .border_color(color.opacity(if dark { 0.38 } else { 0.26 }))
+                            h.border_r_1().border_color(color.opacity(if dark {
+                                0.38
+                            } else {
+                                0.26
+                            }))
                         })
                         .child(
                             shell::icon(if collapsed {
@@ -82,7 +86,7 @@ impl WorkspacePreview {
                             div()
                                 .max_w(px(124.))
                                 .truncate()
-                                .text_size(px(11.))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(color)
                                 .child(group_label),
@@ -91,11 +95,11 @@ impl WorkspacePreview {
                             div()
                                 .flex_shrink_0()
                                 .px(px(4.))
-                                .h(px(15.))
-                                .line_height(px(15.))
+                                .h((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
+                                .line_height((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
                                 .rounded_full()
                                 .bg(color.opacity(if dark { 0.26 } else { 0.18 }))
-                                .text_size(px(10.))
+                                .text_size(crate::themes::type_scale(cx).micro)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(color)
                                 .child(member_count.to_string()),
@@ -123,11 +127,13 @@ impl WorkspacePreview {
                                     } else {
                                         "chevron-right"
                                     }))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = o1.update(cx, |v, cx| {
-                                            v.toggle_git_tab_group(&t1, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = o1.update(cx, |v, cx| {
+                                                v.toggle_git_tab_group(&t1, cx);
+                                            });
+                                        },
+                                    ),
                                 )
                                 .item(
                                     PopupMenuItem::new("查看需求详情")
@@ -154,11 +160,13 @@ impl WorkspacePreview {
                                         "关闭整组页签"
                                     })
                                     .icon(shell::menu_icon("x"))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = o3.update(cx, |v, cx| {
-                                            v.close_git_tab_group(&t3, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = o3.update(cx, |v, cx| {
+                                                v.close_git_tab_group(&t3, cx);
+                                            });
+                                        },
+                                    ),
                                 );
                             }
                             menu
@@ -184,6 +192,11 @@ impl WorkspacePreview {
                             .flex_shrink_0();
                         for &i in &members {
                             let Some(co) = p.tabs.get(i) else { continue };
+                            let co_key = shell::stable_key(&format!(
+                                "{}:{}",
+                                co.relative_path.display(),
+                                co.git_dir.display()
+                            ));
                             let active = co == &p.query.checkout;
                             let path = self.repo_full_display(co.relative_path.as_path());
                             let label = self.repo_short_name(co.relative_path.as_path());
@@ -201,13 +214,13 @@ impl WorkspacePreview {
                             let closed_mid = co.clone();
                             members_row = members_row.child(
                                 h_flex()
-                                    .id(("checkout-tab", i))
+                                    .id(("checkout-tab", co_key))
                                     .relative()
                                     .h(px(22.))
                                     .px(px(7.))
                                     .gap_1()
                                     .rounded(px(5.))
-                                    .text_size(px(12.))
+                                    .text_size(crate::themes::type_scale(cx).compact)
                                     .flex_shrink_0()
                                     .items_center()
                                     .when(active, |e| {
@@ -224,32 +237,20 @@ impl WorkspacePreview {
                                                     .right(px(6.))
                                                     .h(px(2.))
                                                     .rounded_t(px(2.))
-                                                    .bg(color)
-                                                    .with_animation(
-                                                        ("git-tab-bar", i),
-                                                        Animation::new(Duration::from_millis(150))
-                                                            .with_easing(ease_out_cubic),
-                                                        |bar, t| bar.opacity(t),
-                                                    ),
+                                                    .bg(color),
                                             )
                                     })
                                     .when(!active, |e| {
                                         e.text_color(cx.theme().muted_foreground)
                                             .hover(|s| s.bg(color.opacity(0.14)))
                                     })
-                                    .child(
-                                        shell::icon("panels-top-left")
-                                            .size(px(12.))
-                                            .text_color(if active {
-                                                color
-                                            } else {
-                                                color.opacity(0.75)
-                                            }),
-                                    )
+                                    .child(shell::icon("panels-top-left").size(px(12.)).text_color(
+                                        if active { color } else { color.opacity(0.75) },
+                                    ))
                                     .child(div().max_w(px(184.)).truncate().child(label))
                                     .when(self.running_bg_for_checkout(co).is_some(), |e| {
                                         e.child(shell::pulse_dot(
-                                            ("git-tab-live", i),
+                                            ("git-tab-live", co_key),
                                             cx.theme().success,
                                         ))
                                     })
@@ -285,7 +286,7 @@ impl WorkspacePreview {
                                                 v.switch_git_tab(query.clone(), w, cx)
                                             }))
                                             .child(
-                                                Button::new(("close-tab", i))
+                                                Button::new(("close-tab", co_key))
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(shell::icon("x").size(px(11.)))
@@ -304,6 +305,11 @@ impl WorkspacePreview {
                 }
                 TabStripItem::Standalone(i) => {
                     let Some(co) = p.tabs.get(i) else { continue };
+                    let co_key = shell::stable_key(&format!(
+                        "{}:{}",
+                        co.relative_path.display(),
+                        co.git_dir.display()
+                    ));
                     let active = co == &p.query.checkout;
                     let path = self.repo_full_display(co.relative_path.as_path());
                     let label = self.repo_short_name(co.relative_path.as_path());
@@ -323,13 +329,13 @@ impl WorkspacePreview {
                     let closed_mid = co.clone();
                     row = row.child(
                         h_flex()
-                            .id(("checkout-tab", i))
+                            .id(("checkout-tab", co_key))
                             .relative()
                             .h(px(26.))
                             .px_2()
                             .gap_1()
                             .rounded(px(6.))
-                            .text_size(px(12.))
+                            .text_size(crate::themes::type_scale(cx).compact)
                             .flex_shrink_0()
                             .items_center()
                             .when(active, |e| {
@@ -346,13 +352,7 @@ impl WorkspacePreview {
                                             .right(px(6.))
                                             .h(px(2.))
                                             .rounded_t(px(2.))
-                                            .bg(cx.theme().primary)
-                                            .with_animation(
-                                                ("git-tab-bar", i),
-                                                Animation::new(Duration::from_millis(150))
-                                                    .with_easing(ease_out_cubic),
-                                                |bar, t| bar.opacity(t),
-                                            ),
+                                            .bg(cx.theme().primary),
                                     )
                             })
                             .when(!active, |e| {
@@ -369,7 +369,10 @@ impl WorkspacePreview {
                             )
                             .child(div().max_w(px(206.)).truncate().child(label))
                             .when(self.running_bg_for_checkout(co).is_some(), |e| {
-                                e.child(shell::pulse_dot(("git-tab-live", i), cx.theme().success))
+                                e.child(shell::pulse_dot(
+                                    ("git-tab-live", co_key),
+                                    cx.theme().success,
+                                ))
                             })
                             .when(self.is_ai_generating_for(co), |e| {
                                 e.child(gpui_kit::component::spinner::Spinner::new().xsmall())
@@ -390,11 +393,11 @@ impl WorkspacePreview {
                                 e.child(
                                     div()
                                         .px(px(4.))
-                                        .h(px(15.))
-                                        .line_height(px(15.))
+                                        .h((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
+                                        .line_height((crate::themes::type_scale(cx).micro + px(5.)).max(px(15.)))
                                         .rounded(px(4.))
                                         .bg(cx.theme().link.opacity(0.14))
-                                        .text_size(px(10.))
+                                        .text_size(crate::themes::type_scale(cx).micro)
                                         .text_color(cx.theme().link)
                                         .child("树"),
                                 )
@@ -413,7 +416,7 @@ impl WorkspacePreview {
                                         v.switch_git_tab(query.clone(), w, cx)
                                     }))
                                     .child(
-                                        Button::new(("close-tab", i))
+                                        Button::new(("close-tab", co_key))
                                             .ghost()
                                             .xsmall()
                                             .icon(shell::icon("x").size(px(11.)))
@@ -450,7 +453,7 @@ impl WorkspacePreview {
         let right = (width * 0.435).max(px(360.));
         let left = (width * 0.185).clamp(px(218.), px(304.));
         let refs_target_w = if refs && !focus { left.as_f32() } else { 0.0 };
-        let refs_cur_w = shell::spring_f32("git-refs-w", refs_target_w, 240, 0.90, 0.5, w, cx);
+        let refs_cur_w = shell::spring_move_f32("git-refs-w", refs_target_w, w, cx);
         let room = if p.layout.bottom {
             width - px(refs_cur_w)
         } else {
@@ -463,8 +466,14 @@ impl WorkspacePreview {
                 .filter(|v| *v >= px(300.))
                 .unwrap_or(width - px(refs_cur_w) - if docked { right } else { px(0.) })
         };
+        let refs_focus = p.layout.refs_focus.clone();
+        let list_focus = p.layout.list_focus.clone();
+        let detail_focus = p.layout.detail_focus.clone();
+        let list_pane_focused = list_focus.is_focused(w) || self.focus.is_focused(w);
         let inner_group = if p.mode == GitMode::Changes {
-            let right_pane = pane(cx).child(self.diff_panel(p, cx));
+            let right_pane = pane(cx)
+                .track_focus(&detail_focus)
+                .child(self.diff_panel(p, cx));
             h_resizable("git-changes-split")
                 .with_state(&p.layout.changes_split)
                 .child(
@@ -473,7 +482,12 @@ impl WorkspacePreview {
                         .size(px(340.))
                         .flex_grow_0()
                         .size_range(px(260.)..px(540.))
-                        .child(self.changes_panel(p, cx)),
+                        .child(
+                            div()
+                                .size_full()
+                                .track_focus(&list_focus)
+                                .child(self.changes_panel(p, list_pane_focused, cx)),
+                        ),
                 )
                 .child(
                     resizable_panel()
@@ -488,19 +502,30 @@ impl WorkspacePreview {
                     resizable_panel()
                         .visible(!focus)
                         .size_range(px(160.)..Pixels::MAX)
-                        .child(self.middle(p, room, cx)),
+                        .child(
+                            div()
+                                .size_full()
+                                .track_focus(&list_focus)
+                                .child(self.middle(p, room, list_pane_focused, cx)),
+                        ),
                 )
                 .child(
                     resizable_panel()
                         .visible(docked)
                         .size((w.viewport_size().height * 0.42).max(px(240.)))
                         .size_range(px(170.)..Pixels::MAX)
-                        .child(self.git_details(p, cx)),
+                        .child(
+                            div()
+                                .size_full()
+                                .track_focus(&detail_focus)
+                                .child(self.git_details(p, cx)),
+                        ),
                 );
             h_flex()
                 .size_full()
                 .min_h_0()
                 .when(refs_cur_w > 1.0, |row| {
+                    let rf = refs_focus.clone();
                     row.child(
                         div()
                             .w(px(refs_cur_w))
@@ -510,6 +535,7 @@ impl WorkspacePreview {
                             .border_r_1()
                             .border_color(cx.theme().border)
                             .opacity((refs_cur_w / left.as_f32()).clamp(0.0, 1.0))
+                            .track_focus(&rf)
                             .child(div().w(left).h_full().child(self.reference_bar(p, w, cx))),
                     )
                 })
@@ -522,19 +548,30 @@ impl WorkspacePreview {
                     resizable_panel()
                         .visible(!focus)
                         .size_range(px(316.)..Pixels::MAX)
-                        .child(self.middle(p, room, cx)),
+                        .child(
+                            div()
+                                .size_full()
+                                .track_focus(&list_focus)
+                                .child(self.middle(p, room, list_pane_focused, cx)),
+                        ),
                 )
                 .child(
                     resizable_panel()
                         .visible(docked)
                         .size(right)
                         .size_range(px(346.)..Pixels::MAX)
-                        .child(self.git_details(p, cx)),
+                        .child(
+                            div()
+                                .size_full()
+                                .track_focus(&detail_focus)
+                                .child(self.git_details(p, cx)),
+                        ),
                 );
             h_flex()
                 .size_full()
                 .min_h_0()
                 .when(refs_cur_w > 1.0, |row| {
+                    let rf = refs_focus.clone();
                     row.child(
                         div()
                             .w(px(refs_cur_w))
@@ -544,6 +581,7 @@ impl WorkspacePreview {
                             .border_r_1()
                             .border_color(cx.theme().border)
                             .opacity((refs_cur_w / left.as_f32()).clamp(0.0, 1.0))
+                            .track_focus(&rf)
                             .child(div().w(left).h_full().child(self.reference_bar(p, w, cx))),
                     )
                 })
@@ -557,10 +595,7 @@ impl WorkspacePreview {
                 )
                 .into_any_element()
         };
-        let group = shell::enter_fade(
-            ("git-mode-stage", p.mode as usize),
-            div().size_full().min_h_0().min_w_0().child(inner_group),
-        );
+        let group = div().size_full().min_h_0().min_w_0().child(inner_group);
         let main_panel = if p.term.open {
             let active_run = p
                 .term
@@ -1021,7 +1056,7 @@ impl WorkspacePreview {
                             .gap_1()
                             .items_center()
                             .cursor_pointer()
-                            .text_size(px(11.))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .text_color(cx.theme().muted_foreground)
                             .hover(|s| s.text_color(cx.theme().foreground))
                             .tooltip(move |w, cx| {
@@ -1051,7 +1086,7 @@ impl WorkspacePreview {
                                 .rounded(px(4.))
                                 .bg(cx.theme().muted.opacity(0.75))
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(px(10.5))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .line_height(px(17.))
                                 .text_color(cx.theme().foreground.opacity(0.82))
                                 .truncate()
@@ -1098,6 +1133,7 @@ impl WorkspacePreview {
                 e.child(shell::enter_slide(
                     SharedString::from(format!("action-bar-{}", p.action_modal.kind.key())),
                     self.action_bar(p, cx),
+                    cx,
                 ))
             })
             .when(p.mode == GitMode::Changes, |e| {

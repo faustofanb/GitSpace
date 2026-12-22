@@ -123,7 +123,7 @@ pub(super) fn blame_gutter_cell(
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.warning)
                         .child("本地未提交"),
@@ -136,7 +136,7 @@ pub(super) fn blame_gutter_cell(
                     div()
                         .flex_shrink_0()
                         .font_family(theme.mono_font_family.clone())
-                        .text_size(px(10.5))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(theme.primary.opacity(0.85))
                         .child(short_sha.to_owned()),
                 )
@@ -145,7 +145,7 @@ pub(super) fn blame_gutter_cell(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(theme.foreground.opacity(0.88))
                         .child(o.author.clone()),
                 )
@@ -154,7 +154,7 @@ pub(super) fn blame_gutter_cell(
                         div()
                             .flex_shrink_0()
                             .font_family(theme.mono_font_family.clone())
-                            .text_size(px(10.5))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .text_color(theme.muted_foreground.opacity(0.85))
                             .child(o.time.clone()),
                     )
@@ -1309,14 +1309,14 @@ impl Patch {
                     .items_center()
                     .gap(px(3.))
                     .cursor_pointer()
-                    .text_size(px(11.))
+                    .text_size(crate::themes::type_scale(cx).caption)
                     .text_color(theme.muted_foreground)
                     .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, w, cx| {
                         cx.stop_propagation();
                         let sn = sn_ln.clone();
                         let _ = o_ln_down.update(cx, |v, cx| {
-                            w.focus(&v.focus, cx);
                             if let Some(p) = &mut v.git {
+                                w.focus(&p.layout.detail_focus, cx);
                                 let patch = &mut p.detail.patch;
                                 if let Some(h) = line_hunk
                                     && let Some(pos) =
@@ -1586,8 +1586,8 @@ impl Patch {
                     let sn = sn_code.clone();
                     let full_line = line_text_word.clone();
                     let _ = o_code_down.update(cx, |v, cx| {
-                        w.focus(&v.focus, cx);
                         if let Some(p) = &mut v.git {
+                            w.focus(&p.layout.detail_focus, cx);
                             let patch = &mut p.detail.patch;
                             let prev_selected_idx = patch.selected_line.as_ref().map(|s| s.index);
                             if let Some(h) = line_hunk
@@ -1760,7 +1760,7 @@ impl Patch {
                         div()
                             .ml_2()
                             .flex_shrink_0()
-                            .text_size(px(10.5))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .text_color(theme.muted_foreground.opacity(0.75))
                             .child("〔行尾无换行〕"),
                     )
@@ -2502,8 +2502,8 @@ impl WorkspacePreview {
                                                         byte_offset: rel,
                                                     };
                                                     let _ = o_d.update(cx, |v, cx| {
-                                                        w.focus(&v.focus, cx);
                                                         if let Some(p) = &mut v.git {
+                                                            w.focus(&p.layout.detail_focus, cx);
                                                             let fs =
                                                                 &mut p.detail.patch.fallback_sel;
                                                             fs.selected_line = Some(i);
@@ -3309,7 +3309,7 @@ impl WorkspacePreview {
                                         .truncate()
                                         .cursor_pointer()
                                         .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .text_color(cx.theme().primary)
                                         .child(format!(
                                             "{file_short}:L{} ({side_lbl})",
@@ -3337,7 +3337,7 @@ impl WorkspacePreview {
                                     .rounded(px(4.))
                                     .bg(cx.theme().muted.opacity(0.5))
                                     .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(10.5))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
                                     .child(note.snippet.clone()),
@@ -3357,7 +3357,7 @@ impl WorkspacePreview {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .text_size(px(10.))
+                                        .text_size(crate::themes::type_scale(cx).micro)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(note.created_at.clone()),
                                 )
@@ -3450,29 +3450,23 @@ impl WorkspacePreview {
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(cx.theme().border.opacity(0.5))
-                    .child(
-                        shell::segmented_wrap(cx)
-                            .child(
-                                shell::segmented_item("anno-scope-file", !scope_all, cx)
-                                    .child("当前文件")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        if let Some(p) = &mut v.git {
-                                            p.annotations.scope_all = false;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                shell::segmented_item("anno-scope-all", scope_all, cx)
-                                    .child("全部文件")
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        if let Some(p) = &mut v.git {
-                                            p.annotations.scope_all = true;
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                    ),
+                    .child({
+                        let owner = cx.weak_entity();
+                        shell::segmented_bar(
+                            "anno-scope-seg",
+                            &["当前文件", "全部文件"],
+                            usize::from(scope_all),
+                            move |ix, _, cx| {
+                                let all = ix == 1;
+                                let _ = owner.update(cx, |v, cx| {
+                                    if let Some(p) = &mut v.git {
+                                        p.annotations.scope_all = all;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        )
+                    }),
             )
             .child(notes_list);
         panel.child(

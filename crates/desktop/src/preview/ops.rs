@@ -1050,7 +1050,7 @@ impl WorkspacePreview {
                             .border_1()
                             .border_color(t.border.opacity(0.75))
                             .font_family(t.mono_font_family.clone())
-                            .text_size(px(11.))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.foreground)
                             .child(doc.key.id.clone()),
@@ -1162,7 +1162,7 @@ impl WorkspacePreview {
                     shell::Tone::Neutral
                 };
                 card = card.child(
-                    shell::selectable_row(item.clone(), active, cx)
+                    shell::selectable_row_focused(item.clone(), active, self.focus.is_focused(w), cx)
                         .min_h(px(36.))
                         .h_auto()
                         .rounded_none()
@@ -1259,7 +1259,7 @@ impl WorkspacePreview {
                         .border_1()
                         .border_color(t.border.opacity(0.75))
                         .font_family(t.mono_font_family.clone())
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.foreground)
                         .child(lg.id.clone()),
@@ -1345,9 +1345,10 @@ impl WorkspacePreview {
                 let co_git = rt.checkout.clone();
                 let ops_rel = rt.repo_rel.clone();
                 let ops_cwd = rt.cwd.clone();
-                let mut row = shell::selectable_row(
+                let mut row = shell::selectable_row_focused(
                     SharedString::from(format!("lg-row-{li}-{ri}")),
                     row_selected,
+                    self.focus.is_focused(w),
                     cx,
                 )
                 .min_h(px(38.))
@@ -1400,7 +1401,7 @@ impl WorkspacePreview {
                                 div()
                                     .truncate()
                                     .font_family(t.mono_font_family.clone())
-                                    .text_size(px(11.))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(t.muted_foreground)
                                     .child(rt.branch.clone()),
                             ),
@@ -1751,7 +1752,7 @@ impl WorkspacePreview {
                                             div()
                                                 .truncate()
                                                 .font_family(cx.theme().mono_font_family.clone())
-                                                .text_size(px(11.))
+                                                .text_size(crate::themes::type_scale(cx).caption)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(cmd.args.join(" ")),
                                         ),

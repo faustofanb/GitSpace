@@ -541,22 +541,20 @@ impl WorkspacePreview {
                 "基础预设包",
                 "提供开箱即用的分支角色与默认命名规则，可按仓差量覆盖。",
                 {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (pk, id, label) in [
-                        (Pack::General, "pack-gen", "通用"),
-                        (Pack::Fixed, "pack-fix", "固定模板"),
-                        (Pack::GitFlow, "pack-gf", "Git Flow"),
-                        (Pack::TrunkBased, "pack-tb", "主干开发"),
-                    ] {
-                        seg = seg.child(
-                            shell::segmented_item(id, pack == pk, cx)
-                                .child(label)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, _| pol.pack = pk);
-                                })),
-                        );
-                    }
-                    seg
+                    let packs = [Pack::General, Pack::Fixed, Pack::GitFlow, Pack::TrunkBased];
+                    let cur_idx = packs.iter().position(|&p| p == pack).unwrap_or(0);
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar(
+                        "wt-pack-seg",
+                        &["通用", "固定模板", "Git Flow", "主干开发"],
+                        cur_idx,
+                        move |ix, w, cx| {
+                            let pk = packs[ix];
+                            let _ = owner.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |pol, _| pol.pack = pk);
+                            });
+                        },
+                    )
                 },
                 false,
                 cx,
@@ -565,26 +563,26 @@ impl WorkspacePreview {
                 "模板放置方式",
                 "选择仅引用、固定模板树、主目录或直取上游。",
                 {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (val, label) in [
-                        ("reference", "仅引用"),
-                        ("fixed", "固定树"),
-                        ("primary", "主目录"),
-                        ("direct", "直取"),
-                    ] {
-                        let active = matches!(cur_place, Some(Override::Use(u)) if u == val);
-                        let u = val.to_owned();
-                        seg = seg.child(
-                            shell::segmented_item(SharedString::from(format!("wt-pl-{val}")), active, cx)
-                                .child(label)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope)
-                                            .insert("template.placement".into(), Override::Use(u.clone()));
-                                    });
-                                })),
-                        );
-                    }
+                    let vals = ["reference", "fixed", "primary", "direct"];
+                    let cur_idx = match cur_place {
+                        Some(Override::Use(u)) => vals.iter().position(|&v| v == u),
+                        _ => None,
+                    };
+                    let owner = cx.weak_entity();
+                    let seg = shell::segmented_bar_opt(
+                        "wt-pl-seg",
+                        &["仅引用", "固定树", "主目录", "直取"],
+                        cur_idx,
+                        move |ix, w, cx| {
+                            let u = vals[ix].to_owned();
+                            let _ = owner.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    policy_layer_mut(pol, scope)
+                                        .insert("template.placement".into(), Override::Use(u.clone()));
+                                });
+                            });
+                        },
+                    );
                     h_flex()
                         .gap_1()
                         .child(seg)
@@ -619,26 +617,28 @@ impl WorkspacePreview {
                 "上游同步时机",
                 "何时提示预览并同步上游分支。",
                 {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (val, label) in [
-                        ("before_create", "建树前"),
-                        ("notify_only", "仅提醒"),
-                        ("per_plan", "逐仓选"),
-                    ] {
-                        let active = matches!(cur_when, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
-                        let u = val.to_owned();
-                        seg = seg.child(
-                            shell::segmented_item(SharedString::from(format!("wt-when-{val}")), active, cx)
-                                .child(label)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope)
-                                            .insert("sync.when".into(), Override::Set(vec![u.clone()]));
-                                    });
-                                })),
-                        );
-                    }
-                    seg
+                    let vals = ["before_create", "notify_only", "per_plan"];
+                    let cur_idx = match cur_when {
+                        Some(Override::Set(l)) => l
+                            .first()
+                            .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
+                        _ => None,
+                    };
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar_opt(
+                        "wt-when-seg",
+                        &["建树前", "仅提醒", "逐仓选"],
+                        cur_idx,
+                        move |ix, w, cx| {
+                            let u = vals[ix].to_owned();
+                            let _ = owner.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    policy_layer_mut(pol, scope)
+                                        .insert("sync.when".into(), Override::Set(vec![u.clone()]));
+                                });
+                            });
+                        },
+                    )
                 },
                 false,
                 cx,
@@ -647,26 +647,28 @@ impl WorkspacePreview {
                 "上游同步方式",
                 "选择合并、仅快进或获准后变基。",
                 {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (val, label) in [
-                        ("merge", "合并"),
-                        ("ff_only", "仅快进"),
-                        ("rebase", "变基"),
-                    ] {
-                        let active = matches!(cur_method, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
-                        let u = val.to_owned();
-                        seg = seg.child(
-                            shell::segmented_item(SharedString::from(format!("wt-mth-{val}")), active, cx)
-                                .child(label)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope)
-                                            .insert("sync.method".into(), Override::Set(vec![u.clone()]));
-                                    });
-                                })),
-                        );
-                    }
-                    seg
+                    let vals = ["merge", "ff_only", "rebase"];
+                    let cur_idx = match cur_method {
+                        Some(Override::Set(l)) => l
+                            .first()
+                            .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
+                        _ => None,
+                    };
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar_opt(
+                        "wt-mth-seg",
+                        &["合并", "仅快进", "变基"],
+                        cur_idx,
+                        move |ix, w, cx| {
+                            let u = vals[ix].to_owned();
+                            let _ = owner.update(cx, |v, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    policy_layer_mut(pol, scope)
+                                        .insert("sync.method".into(), Override::Set(vec![u.clone()]));
+                                });
+                            });
+                        },
+                    )
                 },
                 true,
                 cx,
@@ -684,29 +686,28 @@ impl WorkspacePreview {
             "需求简述风格",
             "配置为「简短中文」时，手填英文也会拒绝并要求调用方重新生成简短中文概述。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for (val, label) in [
-                    ("doc_slug", "沿用简称"),
-                    ("zh_short", "简短中文"),
-                    ("ascii", "英文短标"),
-                ] {
-                    let active = matches!(cur_slug_style, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
-                    let u = val.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("wt-slug-style-{val}")),
-                            active,
-                            cx,
-                        )
-                        .child(label)
-                        .on_click(cx.listener(move |v, _, w, cx| {
+                let vals = ["doc_slug", "zh_short", "ascii"];
+                let cur_idx = match cur_slug_style {
+                    Some(Override::Set(l)) => l
+                        .first()
+                        .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
+                    _ => None,
+                };
+                let owner = cx.weak_entity();
+                let seg = shell::segmented_bar_opt(
+                    "wt-slug-style-seg",
+                    &["沿用简称", "简短中文", "英文短标"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let u = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
                             v.mutate_policy(w, cx, |pol, scope| {
                                 policy_layer_mut(pol, scope)
                                     .insert("task.slug_style".into(), Override::Set(vec![u.clone()]));
                             });
-                        })),
-                    );
-                }
+                        });
+                    },
+                );
                 h_flex()
                     .gap_1()
                     .child(seg)
@@ -732,27 +733,30 @@ impl WorkspacePreview {
             "简述最大字数",
             "限制工作树与分支名中 {slug} 的字数上限（policy.json 支持 4–32）。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for val in ["8", "10", "12", "16", "24"] {
-                    let active = matches!(cur_slug_max, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
-                    let u = val.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("wt-slug-max-{val}")),
-                            active,
-                            cx,
-                        )
-                        .child(format!("{val} 字"))
-                        .on_click(cx.listener(move |v, _, w, cx| {
+                let vals = ["8", "10", "12", "16", "24"];
+                let cur_idx = match cur_slug_max {
+                    Some(Override::Set(l)) => l
+                        .first()
+                        .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
+                    _ => None,
+                };
+                let owner = cx.weak_entity();
+                let seg = shell::segmented_bar_opt(
+                    "wt-slug-max-seg",
+                    &["8 字", "10 字", "12 字", "16 字", "24 字"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let u = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
                             v.mutate_policy(w, cx, |pol, scope| {
                                 policy_layer_mut(pol, scope).insert(
                                     "task.slug_max_chars".into(),
                                     Override::Set(vec![u.clone()]),
                                 );
                             });
-                        })),
-                    );
-                }
+                        });
+                    },
+                );
                 h_flex()
                     .gap_1()
                     .child(seg)

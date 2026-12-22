@@ -187,48 +187,32 @@ impl WorkspacePreview {
         w.open_dialog(cx, move |dialog, _, cx| {
             let cur_kind = kind_state.read(cx).clone();
             let cur_repo_scope = *scope_state.read(cx);
-            let mut scope_seg = shell::segmented_wrap(cx);
-            for (is_r, id, label) in [
-                (true, "rcd-scope-repo", "仅当前仓"),
-                (false, "rcd-scope-ws", "工作区默认"),
-            ] {
-                let st = scope_state.clone();
-                scope_seg = scope_seg.child(
-                    shell::segmented_item(id, cur_repo_scope == is_r, cx)
-                        .child(label)
-                        .on_click(move |_, _, cx| {
-                            st.update(cx, |v, cx| {
-                                *v = is_r;
-                                cx.notify();
-                            });
-                        }),
-                );
-            }
-            let mut kind_seg = shell::segmented_wrap(cx);
-            for (k, label) in [
-                ("compile", "构建"),
-                ("check", "检查"),
-                ("test", "测试"),
-                ("package", "打包"),
-                ("service", "服务"),
-            ] {
-                let st = kind_state.clone();
-                let k_own = k.to_owned();
-                kind_seg = kind_seg.child(
-                    shell::segmented_item(
-                        SharedString::from(format!("rcd-kind-{k}")),
-                        cur_kind == k,
-                        cx,
-                    )
-                    .child(label)
-                    .on_click(move |_, _, cx| {
-                        st.update(cx, |v, cx| {
-                            *v = k_own.clone();
-                            cx.notify();
-                        });
-                    }),
-                );
-            }
+            let scope_state_cb = scope_state.clone();
+            let scope_seg = shell::segmented_bar(
+                "rcd-scope-seg",
+                &["仅当前仓", "工作区默认"],
+                usize::from(!cur_repo_scope),
+                move |ix, _, cx| {
+                    scope_state_cb.update(cx, |v, cx| {
+                        *v = ix == 0;
+                        cx.notify();
+                    });
+                },
+            );
+            let kinds = ["compile", "check", "test", "package", "service"];
+            let kind_idx = kinds.iter().position(|&k| k == cur_kind).unwrap_or(0);
+            let kind_state_cb = kind_state.clone();
+            let kind_seg = shell::segmented_bar(
+                "rcd-kind-seg",
+                &["构建", "检查", "测试", "打包", "服务"],
+                kind_idx,
+                move |ix, _, cx| {
+                    kind_state_cb.update(cx, |v, cx| {
+                        *v = kinds[ix].to_owned();
+                        cx.notify();
+                    });
+                },
+            );
             let id_save = id_input.clone();
             let args_save = args_input.clone();
             let kind_save = kind_state.clone();
@@ -1014,7 +998,7 @@ impl WorkspacePreview {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(crate::themes::type_scale(cx).micro)
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
                                     .child(format!("{} 个检出", r.checkouts.len())),
@@ -1410,28 +1394,26 @@ impl WorkspacePreview {
                         })),
                 );
             }
-            let view_toggle = shell::segmented_wrap(cx)
-                .child(
-                    shell::segmented_item("ops-view-grouped", group_by_origin, cx)
-                        .child("按来源分类")
-                        .on_click(cx.listener(|v, _, _, cx| {
+            let view_toggle = {
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "ops-view-seg",
+                    &["按来源分类", "快捷排序"],
+                    usize::from(!group_by_origin),
+                    move |ix, _, cx| {
+                        let grouped = ix == 0;
+                        let _ = owner.update(cx, |v, cx| {
                             if let Some(ops) = &mut v.ops {
-                                ops.repo_ops.group_by_origin = true;
+                                ops.repo_ops.group_by_origin = grouped;
+                                if !grouped {
+                                    ops.repo_ops.origin_filter = None;
+                                }
                                 cx.notify();
                             }
-                        })),
+                        });
+                    },
                 )
-                .child(
-                    shell::segmented_item("ops-view-flat", !group_by_origin, cx)
-                        .child("快捷排序")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(ops) = &mut v.ops {
-                                ops.repo_ops.group_by_origin = false;
-                                ops.repo_ops.origin_filter = None;
-                                cx.notify();
-                            }
-                        })),
-                );
+            };
             let filter_bar = h_flex()
                 .flex_shrink_0()
                 .h(px(30.))
@@ -1591,7 +1573,7 @@ impl WorkspacePreview {
                             .rounded(px(5.))
                             .bg(cx.theme().warning.opacity(0.14))
                             .text_color(cx.theme().warning)
-                            .text_size(px(11.))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .font_weight(FontWeight::MEDIUM)
                             .child(shell::icon(orig_icon).size(px(11.)))
                             .child(cmd.source.clone())
@@ -2012,7 +1994,7 @@ impl WorkspacePreview {
                                 .pb_1()
                                 .gap_1p5()
                                 .items_center()
-                                .text_size(px(11.))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(shell::icon("info").size(px(12.)))
                                 .child(
@@ -2229,7 +2211,7 @@ impl WorkspacePreview {
                                 .gap_1()
                                 .items_center()
                                 .cursor_pointer()
-                                .text_size(px(11.))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .text_color(cx.theme().muted_foreground)
                                 .hover(|s| s.text_color(cx.theme().foreground))
                                 .tooltip(move |w, cx| {
@@ -2263,7 +2245,7 @@ impl WorkspacePreview {
                                     .rounded(px(4.))
                                     .bg(cx.theme().muted.opacity(0.75))
                                     .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(10.5))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .line_height(px(17.))
                                     .text_color(cx.theme().foreground.opacity(0.82))
                                     .truncate()
