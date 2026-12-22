@@ -130,56 +130,61 @@ impl WorkspacePreview {
             )
             .child(pills)
             .when(!b.available_tags.is_empty(), |panel| {
-                let mut tag_bar = h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .px_2()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(cx.theme().border.opacity(0.55));
-                if b.tag_filter.is_some() {
-                    tag_bar = tag_bar.child(
-                        shell::pill("work-tag-clear", "全部标签".into(), false)
-                            .disabled(busy)
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                if let Some(b) = &mut v.board {
-                                    b.tag_filter = None;
-                                    b.update(cx);
-                                    cx.notify();
-                                }
-                            })),
-                    );
-                }
-                for (ti, (tag, count)) in b.available_tags.iter().take(12).enumerate() {
-                    let active = b
-                        .tag_filter
-                        .as_deref()
-                        .is_some_and(|cur| cur.eq_ignore_ascii_case(tag));
-                    let t_set = tag.clone();
-                    tag_bar = tag_bar.child(
-                        shell::pill(
-                            SharedString::from(format!("work-tag-filter-{ti}")),
-                            format!("{tag} {count}"),
-                            active,
-                        )
-                        .disabled(busy)
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                let owner_read = cx.weak_entity();
+                let owner_toggle = cx.weak_entity();
+                let owner_clear = cx.weak_entity();
+                let owner_mode = cx.weak_entity();
+                panel.child(shell::tag_filter_bar(
+                    "work-tag-filter",
+                    busy,
+                    &b.available_tags,
+                    &b.tag_filters,
+                    b.tag_match_all,
+                    move |cx| {
+                        owner_read
+                            .upgrade()
+                            .and_then(|ent| {
+                                ent.read(cx).board.as_ref().map(|b| {
+                                    (
+                                        b.available_tags.clone(),
+                                        b.tag_filters.clone(),
+                                        b.tag_match_all,
+                                    )
+                                })
+                            })
+                            .unwrap_or_default()
+                    },
+                    move |key, _, cx| {
+                        let _ = owner_toggle.update(cx, |v, cx| {
                             if let Some(b) = &mut v.board {
-                                if b.tag_filter
-                                    .as_deref()
-                                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&t_set))
-                                {
-                                    b.tag_filter = None;
-                                } else {
-                                    b.tag_filter = Some(t_set.clone());
+                                if !b.tag_filters.remove(&key) {
+                                    b.tag_filters.insert(key);
                                 }
                                 b.update(cx);
                                 cx.notify();
                             }
-                        })),
-                    );
-                }
-                panel.child(tag_bar)
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = owner_clear.update(cx, |v, cx| {
+                            if let Some(b) = &mut v.board {
+                                b.tag_filters.clear();
+                                b.update(cx);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = owner_mode.update(cx, |v, cx| {
+                            if let Some(b) = &mut v.board {
+                                b.tag_match_all = !b.tag_match_all;
+                                b.update(cx);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    cx,
+                ))
             });
         if b.tree_rows.is_empty() {
             panel = panel.child(shell::empty(
@@ -862,7 +867,7 @@ impl WorkspacePreview {
                     .on_click(cx.listener(move |v, _, w, cx| {
                         if let Some(b) = &mut v.board {
                             b.filter = Filter::All;
-                            b.tag_filter = None;
+                            b.tag_filters.clear();
                             b.search.update(cx, |s, cx| s.set_value("", w, cx));
                         }
                         v.pick_work(ItemFocus::Saved(focus.clone()), w, cx);
@@ -1537,12 +1542,10 @@ impl WorkspacePreview {
                 }
             }
             {
-                let can_edit_tags = page.document.state.as_deref() != Some("done")
-                    && page
-                        .document
-                        .project
-                        .as_ref()
-                        .is_none_or(|proj| proj.closure.is_none());
+                let is_sealed_managed = page.document.project.as_ref().is_some_and(|proj| {
+                    page.document.state.as_deref() == Some("done") || proj.closure.is_some()
+                });
+                let can_edit_tags = !is_sealed_managed;
                 let edit_id = doc.key.id.clone();
                 let mut tag_row = h_flex()
                     .w_full()
@@ -1574,12 +1577,13 @@ impl WorkspacePreview {
                             .xsmall()
                             .ghost()
                             .disabled(self.busy())
-                            .icon(shell::icon("file-text").size(px(12.)))
+                            .icon(shell::icon("tag").size(px(12.)))
                             .label(if doc.tags.is_empty() {
                                 "添加标签"
                             } else {
                                 "编辑标签"
                             })
+                            .tooltip("将业务标签写入本需求 Markdown 文档的 YAML Frontmatter (tags)")
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.edit_requirement_tags_dialog(edit_id.clone(), w, cx);
                             })),

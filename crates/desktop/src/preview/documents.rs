@@ -460,7 +460,7 @@ pub(super) enum Response {
 
 impl Response {
     /// 复用登记窗口的请求序号，在同一窗口串行发布结果。
-    fn outcome(self) -> Outcome {
+    pub(super) fn outcome(self) -> Outcome {
         Outcome::Documents(Box::new(self))
     }
 
@@ -494,6 +494,7 @@ struct Editor {
     id: Entity<InputState>,
     title: Entity<InputState>,
     slug: Entity<InputState>,
+    tags: Entity<InputState>,
     body: Entity<TextareaState>,
     raw: Entity<EditorState>,
     yaml: bool,
@@ -506,6 +507,9 @@ pub(super) struct Desk {
     opened: Opened,
     search: Entity<InputState>,
     doc_filter: DocFilter,
+    tag_filters: BTreeSet<String>,
+    tag_match_all: bool,
+    available_tags: Vec<(String, usize)>,
     show_hidden: bool,
     visible: Vec<String>,
     tree_mode: bool,
@@ -534,6 +538,37 @@ impl Desk {
     /// 返回当前文档库根目录路径。
     pub(super) fn vault_root(&self) -> PathBuf {
         self.opened.vault.root().to_path_buf()
+    }
+
+    /// 返回 `(可见篇数, 总篇数, 标签筛选数, 当前选中文档摘要(文件名, 格式徽章, 行数))`。
+    pub(super) fn status_metrics(&self) -> (usize, usize, usize, Option<(String, String, usize)>) {
+        let sel = self.page().map(|p| {
+            let fname = p
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&p.document.title)
+                .to_owned();
+            let fmt = if p.document.format.is_markdown() {
+                "MD".to_owned()
+            } else {
+                p.document.format.badge_label().to_owned()
+            };
+            let lines = p.raw.lines().count();
+            (fname, fmt, lines)
+        });
+        (
+            self.visible.len(),
+            self.opened.shelf.library.pages.len(),
+            self.tag_filters.len(),
+            sel,
+        )
+    }
+
+    /// 清空全部标签筛选条件并刷新列表。
+    pub(super) fn clear_tag_filters(&mut self, cx: &mut Context<WorkspacePreview>) {
+        self.tag_filters.clear();
+        self.filter(cx);
     }
 
     /// 返回当前已加载文档库中的 `(文档总数, 需求总数, 活跃需求数)`。
@@ -800,17 +835,59 @@ impl Desk {
         )
     }
 
+    /// 统计当前文档库全部业务标签词频并裁剪失效筛选键。
+    pub(super) fn refresh_available_tags(&mut self) {
+        let mut tag_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        for p in self.opened.shelf.library.pages.values() {
+            for tag in &p.document.tags {
+                let norm = tag.to_lowercase();
+                tag_counts
+                    .entry(norm)
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert_with(|| (tag.clone(), 1));
+            }
+        }
+        let mut available: Vec<(String, usize)> = tag_counts.into_values().collect();
+        available.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.available_tags = available;
+        let valid: BTreeSet<String> = self
+            .available_tags
+            .iter()
+            .map(|(t, _)| t.to_lowercase())
+            .collect();
+        self.tag_filters.retain(|k| valid.contains(k));
+    }
+
+    /// 判断文档是否满足当前多选标签筛选条件。
+    pub(super) fn matches_tags(&self, page: &Page) -> bool {
+        if self.tag_filters.is_empty() {
+            return true;
+        }
+        if self.tag_match_all {
+            self.tag_filters
+                .iter()
+                .all(|want| page.document.tags.iter().any(|t| t.to_lowercase() == *want))
+        } else {
+            page.document
+                .tags
+                .iter()
+                .any(|t| self.tag_filters.contains(&t.to_lowercase()))
+        }
+    }
+
     /// 搜索只改变可见集合，外部更新后优先保留同一 ID 的选择。
     fn display(&mut self, rows: Vec<String>, fallback: bool, cx: &App) {
+        self.refresh_available_tags();
         let filter = self.doc_filter;
         let pages = &self.opened.shelf.library.pages;
-        let filtered: Vec<String> = if filter == DocFilter::All {
-            rows
-        } else {
-            rows.into_iter()
-                .filter(|id| pages.get(id).is_some_and(|p| filter.matches(p)))
-                .collect()
-        };
+        let filtered: Vec<String> = rows
+            .into_iter()
+            .filter(|id| {
+                pages
+                    .get(id)
+                    .is_some_and(|p| filter.matches(p) && self.matches_tags(p))
+            })
+            .collect();
         self.visible = filtered;
         self.fallback = fallback;
         self.rebuild_tree(cx);
@@ -907,10 +984,13 @@ impl WorkspacePreview {
             && desk.opened.shelf.library.pages.contains_key(&id)
         {
             desk.push_history(&id);
-            if let Some(target_page) = desk.opened.shelf.library.pages.get(&id)
-                && !desk.doc_filter.matches(target_page)
-            {
-                desk.doc_filter = DocFilter::All;
+            if let Some(target_page) = desk.opened.shelf.library.pages.get(&id) {
+                if !desk.doc_filter.matches(target_page) {
+                    desk.doc_filter = DocFilter::All;
+                }
+                if !desk.matches_tags(target_page) {
+                    desk.tag_filters.clear();
+                }
             }
             desk.selected = Some(id.clone());
             desk.search
@@ -1349,6 +1429,9 @@ impl WorkspacePreview {
                     opened,
                     search,
                     doc_filter: DocFilter::All,
+                    tag_filters: BTreeSet::new(),
+                    tag_match_all: false,
+                    available_tags: vec![],
                     show_hidden: false,
                     visible: vec![],
                     tree_mode: true,
@@ -1535,6 +1618,10 @@ impl WorkspacePreview {
             .as_ref()
             .map(|p| p.document.title.clone())
             .unwrap_or_default();
+        let tags_default = before
+            .as_ref()
+            .map(|p| p.document.tags.join(", "))
+            .unwrap_or_default();
         let body = before
             .as_ref()
             .map(|p| p.body().replace("\r\n", "\n"))
@@ -1579,6 +1666,11 @@ impl WorkspacePreview {
             slug: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("可选简短需求概述（如：工作树中文简述；留空按标题推导）")
+            }),
+            tags: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("逗号分隔，写入文档 Frontmatter tags（如：MES, 报工）")
+                    .default_value(tags_default)
             }),
             body: cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -1673,6 +1765,10 @@ impl WorkspacePreview {
                 InputState::new(window, cx)
                     .placeholder("可选简短需求概述（如：工作树中文简述；留空按标题推导）")
             }),
+            tags: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("逗号分隔，写入文档 Frontmatter tags（如：MES, 报工）")
+            }),
             body: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .rows(12)
@@ -1727,11 +1823,14 @@ impl WorkspacePreview {
             .to_ascii_lowercase();
         let raw_script = editor.raw.read(cx).value().to_string();
         let slug_raw = editor.slug.read(cx).value().trim().to_owned();
+        let tags_raw = editor.tags.read(cx).value().to_string();
         let mut draft = Draft {
             id: editor.id.read(cx).value().trim().into(),
             title: editor.title.read(cx).value().to_string(),
             slug: (!slug_raw.is_empty()).then_some(slug_raw.clone()),
-            tags: Vec::new(),
+            tags: gitspace_domain::documents::normalize_tags(
+                tags_raw.split([',', '，', ';', '；']).map(str::to_owned),
+            ),
             body: editor.body.read(cx).value().to_string(),
             kind: editor.kind,
         };
@@ -1788,12 +1887,24 @@ impl WorkspacePreview {
                     };
                     let content = if mode == EditorMode::Script {
                         raw_script
-                    } else if draft.body.trim_start().starts_with('#')
-                        || draft.title.trim().is_empty()
-                    {
-                        draft.body
                     } else {
-                        format!("# {}\n\n{}", draft.title.trim(), draft.body)
+                        let base = if draft.body.trim_start().starts_with('#')
+                            || draft.title.trim().is_empty()
+                        {
+                            draft.body.clone()
+                        } else {
+                            format!("# {}\n\n{}", draft.title.trim(), draft.body)
+                        };
+                        if draft.tags.is_empty() {
+                            base
+                        } else {
+                            gitspace_domain::documents::Document::upsert_tags(
+                                &base,
+                                vault.layout(),
+                                &draft.tags,
+                            )
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                        }
                     };
                     create_file_document(&vault, rel_path, content)
                 }

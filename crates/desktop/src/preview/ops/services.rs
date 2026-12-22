@@ -14,6 +14,8 @@ use std::{collections::BTreeMap, time::Duration};
 pub(in crate::preview) struct Console {
     inputs: BTreeMap<String, Entity<InputState>>,
     tabs: BTreeMap<String, [Option<String>; 2]>,
+    scrolls: BTreeMap<String, ScrollHandle>,
+    follow: BTreeMap<String, bool>,
     monitor: Option<Task<()>>,
 }
 impl Console {
@@ -25,15 +27,18 @@ impl Console {
                 .iter()
                 .any(|v| v.instance.id.to_string() == *id && v.owned)
         });
+        self.scrolls
+            .retain(|id, _| ops.live.iter().any(|v| v.instance.id.to_string() == *id));
+        self.follow
+            .retain(|id, _| ops.live.iter().any(|v| v.instance.id.to_string() == *id));
         for v in &ops.live {
+            let sid = v.instance.id.to_string();
+            self.scrolls.entry(sid.clone()).or_default();
+            self.follow.entry(sid.clone()).or_insert(true);
             if v.instance.terminal && v.owned {
-                self.inputs
-                    .entry(v.instance.id.to_string())
-                    .or_insert_with(|| {
-                        cx.new(|cx| {
-                            InputState::new(w, cx).placeholder("本终端单行输入 · 勿输入凭据")
-                        })
-                    });
+                self.inputs.entry(sid).or_insert_with(|| {
+                    cx.new(|cx| InputState::new(w, cx).placeholder("本终端单行输入 · 勿输入凭据"))
+                });
             }
         }
         if ops.live.iter().any(|v| v.owned) {
@@ -81,6 +86,18 @@ impl Console {
                                     if let Some(old) = p.live.iter_mut().find(|v| v.instance == it)
                                         && old.lines != lines
                                     {
+                                        let sid = it.id.to_string();
+                                        let should_follow =
+                                            v.console.follow.get(&sid).copied().unwrap_or(true);
+                                        if should_follow
+                                            && let Some(sh) = v.console.scrolls.get(&sid)
+                                        {
+                                            if shell::is_scroll_near_bottom(sh) {
+                                                sh.scroll_to_bottom();
+                                            } else {
+                                                v.console.follow.insert(sid, false);
+                                            }
+                                        }
                                         old.lines = lines;
                                         cx.notify();
                                     }
@@ -457,8 +474,9 @@ impl WorkspacePreview {
             .min_h_0()
             .overflow_y_scroll();
 
-        let bg_header = shell::section_header("快捷命令与终端会话", Some(bg_items.len()), cx)
-            .when(has_finished_bg, |hdr| {
+        let bg_header = shell::section_header("快捷命令与终端会话", Some(bg_items.len()), cx).when(
+            has_finished_bg,
+            |hdr| {
                 hdr.child(
                     Button::new("svc-clear-finished-bg")
                         .xsmall()
@@ -468,7 +486,8 @@ impl WorkspacePreview {
                             v.clear_finished_bg_runs(cx);
                         })),
                 )
-            });
+            },
+        );
         left_scroll = left_scroll.child(bg_header);
 
         if !bg_items.is_empty() {
@@ -519,10 +538,7 @@ impl WorkspacePreview {
                         .into_any_element()
                 };
                 let status_txt = if *is_active_cmd {
-                    format!(
-                        "运行中 {}",
-                        crate::preview::bg_jobs::format_bg_elapsed(*ms)
-                    )
+                    format!("运行中 {}", crate::preview::bg_jobs::format_bg_elapsed(*ms))
                 } else if *is_shell && *is_run {
                     "终端就绪".into()
                 } else if *is_cancel {
@@ -726,18 +742,21 @@ impl WorkspacePreview {
                                 ),
                             ))
                             .child(
-                                div().text_xs().text_color(cx.theme().muted_foreground).child(
-                                    if !s.permitted {
-                                        "策略未授权"
-                                    } else if !root.ready {
-                                        "待安装"
-                                    } else if s.terminal {
-                                        "PTY"
-                                    } else {
-                                        &s.probe
-                                    }
-                                    .to_owned(),
-                                ),
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        if !s.permitted {
+                                            "策略未授权"
+                                        } else if !root.ready {
+                                            "待安装"
+                                        } else if s.terminal {
+                                            "PTY"
+                                        } else {
+                                            &s.probe
+                                        }
+                                        .to_owned(),
+                                    ),
                             )
                             .child(
                                 Button::new(("launch-spec", id))
@@ -816,24 +835,27 @@ impl WorkspacePreview {
                                         cx.notify();
                                     })),
                             )
-                            .when(primary.is_some() && primary.as_ref() != Some(&other), |row| {
-                                row.child(
-                                    Button::new(("split-session", i))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("分屏")
-                                        .on_click(cx.listener(move |v, _, _, cx| {
-                                            if let Some(o) = &mut v.ops {
-                                                o.selected_bg_run = None;
-                                            }
-                                            v.console.tabs.insert(
-                                                scope.clone(),
-                                                [primary.clone(), Some(other.clone())],
-                                            );
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                            .when(
+                                primary.is_some() && primary.as_ref() != Some(&other),
+                                |row| {
+                                    row.child(
+                                        Button::new(("split-session", i))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("分屏")
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                if let Some(o) = &mut v.ops {
+                                                    o.selected_bg_run = None;
+                                                }
+                                                v.console.tabs.insert(
+                                                    scope.clone(),
+                                                    [primary.clone(), Some(other.clone())],
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            ),
                     );
                 }
                 left_scroll = left_scroll.child(tabs);
@@ -973,14 +995,11 @@ impl WorkspacePreview {
                                 .text_color(cx.theme().muted_foreground)
                                 .hover(|s| s.text_color(cx.theme().foreground))
                                 .tooltip(move |w, cx| {
-                                    Tooltip::new(format!("{cwd_tip}\n点击复制完整路径")).build(w, cx)
+                                    Tooltip::new(format!("{cwd_tip}\n点击复制完整路径"))
+                                        .build(w, cx)
                                 })
                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.copy_with_receipt(
-                                        cwd_copy.clone(),
-                                        "已复制终端工作目录",
-                                        cx,
-                                    );
+                                    v.copy_with_receipt(cwd_copy.clone(), "已复制终端工作目录", cx);
                                 }))
                                 .child(shell::icon("folder-open").size(px(11.)).flex_shrink_0())
                                 .child(
@@ -1084,6 +1103,37 @@ impl WorkspacePreview {
             .and_then(|g| g.board.roots.get(&it.owner.repo))
             .filter(|r| r.binding.receipt == it.owner.receipt)
             .map(|r| r.cwd.display().to_string());
+        let sid = it.id.to_string();
+        let scroll_handle = self.console.scrolls.get(&sid).cloned().unwrap_or_default();
+        let sid_jump = sid.clone();
+        let sid_wheel = sid.clone();
+        let scroll_jump = scroll_handle.clone();
+        let scroll_wheel = scroll_handle.clone();
+        let log_div = div()
+            .id(SharedString::from(format!("log-{}", it.id)))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&scroll_handle)
+            .on_scroll(cx.listener(move |v, ev: &ScrollEvent, _, cx| {
+                let dy = ev.delta.pixel_delta(px(18.)).y;
+                if dy > px(0.) {
+                    if v.console.follow.get(&sid_wheel).copied().unwrap_or(true) {
+                        v.console.follow.insert(sid_wheel.clone(), false);
+                        cx.notify();
+                    }
+                } else if dy < px(0.)
+                    && !v.console.follow.get(&sid_wheel).copied().unwrap_or(true)
+                    && shell::is_scroll_near_bottom(&scroll_wheel)
+                {
+                    v.console.follow.insert(sid_wheel.clone(), true);
+                    cx.notify();
+                }
+            }))
+            .p_2()
+            .pr(px(16.))
+            .text_sm()
+            .whitespace_normal()
+            .child(v.lines.join("\n"));
         let mut panel = v_flex()
             .flex_1()
             .min_w_0()
@@ -1093,6 +1143,19 @@ impl WorkspacePreview {
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(format!("{label} · {}", it.name)))
+                    .child(
+                        Button::new(("svc-log-latest", i))
+                            .small()
+                            .ghost()
+                            .icon(shell::icon("arrow-down").size(px(12.)))
+                            .label("最新")
+                            .tooltip("跳转到最新日志并恢复自动跟随")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.console.follow.insert(sid_jump.clone(), true);
+                                scroll_jump.scroll_to_bottom();
+                                cx.notify();
+                            })),
+                    )
                     .when_some(it.port, |bar, port| {
                         bar.child(
                             Button::new(("svc-open-url", i))
@@ -1174,16 +1237,11 @@ impl WorkspacePreview {
                 ("instance-dir", i),
                 cwd.clone().unwrap_or_else(|| "原检出待核对".into()),
             ))
-            .child(
-                div()
-                    .id(SharedString::from(format!("log-{}", it.id)))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .text_sm()
-                    .child(v.lines.join("\n")),
-            );
+            .child(shell::log_scroll_box(
+                SharedString::from(format!("svc-log-vbar-{}", it.id)),
+                &scroll_handle,
+                log_div,
+            ));
         if let Some(input) = self.console.inputs.get(&it.id.to_string())
             && it.terminal
             && v.owned

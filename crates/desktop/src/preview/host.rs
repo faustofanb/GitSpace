@@ -1280,16 +1280,15 @@ impl AppShell {
             },
             spatial::CommandEntry {
                 group: "快捷操作",
-                label: if shell::window_vibrancy() {
-                    "关闭窗口毛玻璃材质".into()
-                } else {
-                    "开启窗口毛玻璃材质".into()
-                },
-                subtitle: "即时切换半透明壳层景深效果".into(),
-                icon: "sparkles",
-                shortcut: "",
-                keywords: "vibrancy blur glass translucent material".into(),
-                action: spatial::CommandAction::ToggleVibrancy,
+                label: "切换主题与外观设置".into(),
+                subtitle: format!(
+                    "当前主题：{} · 内置 12 套浅色/深色主题",
+                    crate::themes::active_preset().name
+                ),
+                icon: "palette",
+                shortcut: "⌘,",
+                keywords: "theme palette appearance color preset light dark".into(),
+                action: spatial::CommandAction::OpenAppearanceSettings,
             },
             spatial::CommandEntry {
                 group: "快捷操作",
@@ -1406,12 +1405,15 @@ impl AppShell {
                 }
             }
             spatial::CommandAction::ToggleTheme => WorkspacePreview::theme(window, cx),
-            spatial::CommandAction::ToggleVibrancy => {
-                if let Ok(db) = &self.registry {
-                    let mut cfg = db.load_appearance().unwrap_or_default();
-                    cfg.window_vibrancy = !cfg.window_vibrancy;
-                    let _ = db.save_appearance(&cfg);
-                    WorkspacePreview::apply_appearance(&cfg, Some(window), cx);
+            spatial::CommandAction::OpenAppearanceSettings => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| {
+                        v.open_settings_section(
+                            crate::preview::settings::SettingsSection::Appearance,
+                            window,
+                            cx,
+                        );
+                    });
                 }
             }
             spatial::CommandAction::ToggleSidebar => {
@@ -1951,7 +1953,12 @@ impl AppShell {
         let owner_cancel = owner.clone();
         let owner_mcp = owner.clone();
         let owner_dock = owner.clone();
-        let owner_search = owner.clone();
+        let owner_cmd = owner.clone();
+        let owner_ctx = owner.clone();
+        let header_ctx = active_entity.and_then(|e| e.read(cx).header_context_summary());
+        let show_center_ctx = header_ctx.is_some() && window.viewport_size().width >= px(1180.);
+        let active_theme_id = crate::themes::active_preset_id();
+        let active_theme_name = crate::themes::active_preset().name;
 
         let owner_island = owner.clone();
         let active_banner = self.notifications.active_banner().cloned();
@@ -1987,10 +1994,134 @@ impl AppShell {
                 });
             },
         );
+        let cmd_bar = h_flex()
+            .id("header-cmd-bar")
+            .h(px(26.))
+            .w(if window.viewport_size().width >= px(1240.) {
+                px(280.)
+            } else {
+                px(200.)
+            })
+            .px_2p5()
+            .gap_2()
+            .flex_shrink_0()
+            .items_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .cursor_pointer()
+            .hover(|s| s.border_color(cx.theme().list_active_border.opacity(0.75)))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                let _ = owner_cmd.update(cx, |this, cx| {
+                    this.open_command_center(false, window, cx);
+                });
+            })
+            .child(
+                shell::icon("search")
+                    .size(px(12.5))
+                    .flex_shrink_0()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("搜索工作区、需求、文档或命令…"),
+            )
+            .child(gpui_kit::component::kbd::Kbd::label("⌘K"));
+
+        let center_ctx_el =
+            header_ctx
+                .filter(|_| show_center_ctx)
+                .map(|(summary, glyph, target_view)| {
+                    h_flex()
+                        .id("header-ctx-pill")
+                        .h(px(26.))
+                        .max_w(px(180.))
+                        .px_2()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .items_center()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.85))
+                        .bg(cx.theme().muted.opacity(0.55))
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            let _ = owner_ctx.update(cx, |this, cx| {
+                                if let Some(entity) = this.active_entity().cloned() {
+                                    entity.update(cx, |v, cx| {
+                                        v.navigate_view(target_view.index(), window, cx)
+                                    });
+                                }
+                            });
+                        })
+                        .child(
+                            shell::icon(glyph)
+                                .size(px(12.))
+                                .flex_shrink_0()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(div().min_w_0().truncate().child(summary))
+                });
+
+        let theme_menu_btn = Button::new("header-theme-picker")
+            .xsmall()
+            .ghost()
+            .icon(shell::icon("palette").size(px(13.)))
+            .tooltip(format!("切换主题（当前：{active_theme_name}）"))
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.label("浅色主题");
+                for preset in crate::themes::all_presets()
+                    .iter()
+                    .filter(|p| p.mode == ThemeMode::Light)
+                {
+                    let pid = preset.id;
+                    menu = menu.item(
+                        PopupMenuItem::new(preset.name)
+                            .checked(active_theme_id == pid)
+                            .on_click(move |_, w, cx| {
+                                WorkspacePreview::select_theme_preset(pid, Some(w), cx);
+                            }),
+                    );
+                }
+                menu = menu.separator().label("深色主题");
+                for preset in crate::themes::all_presets()
+                    .iter()
+                    .filter(|p| p.mode == ThemeMode::Dark)
+                {
+                    let pid = preset.id;
+                    menu = menu.item(
+                        PopupMenuItem::new(preset.name)
+                            .checked(active_theme_id == pid)
+                            .on_click(move |_, w, cx| {
+                                WorkspacePreview::select_theme_preset(pid, Some(w), cx);
+                            }),
+                    );
+                }
+                menu
+            });
+
         TitleBar::new()
             .h(px(38.))
-            .border_b_0()
-            .bg(transparent_black())
+            .border_b_1()
+            .border_color(cx.theme().title_bar_border.opacity(0.65))
+            .bg(cx.theme().title_bar)
             .child(
                 h_flex()
                     .flex_1()
@@ -1999,7 +2130,7 @@ impl AppShell {
                     .pr_2()
                     .gap_2()
                     .items_center()
-                    // 左区：所有工作区标签在单一横向可滚动容器内连续排布，`+` 与标签垂直居中对齐。
+                    // 左区：工作区标签页与 `+` 按钮，多余宽度保留自然窗口拖动空白。
                     .child(
                         h_flex()
                             .flex_1()
@@ -2011,10 +2142,21 @@ impl AppShell {
                             .child(tab_row)
                             .child(add_btn),
                     )
-                    // 右区：右侧固定灵动状态胶囊 + 取消/审批 + 窗口级工具按钮，永不被标签挤压或覆盖。
+                    // 中区：可点击全局命令搜索条（⌘K）与轻量实时上下文胶囊。
                     .child(
                         h_flex()
                             .flex_shrink_0()
+                            .h_full()
+                            .gap_1p5()
+                            .items_center()
+                            .child(cmd_bar)
+                            .when_some(center_ctx_el, |row, el| row.child(el)),
+                    )
+                    // 右区：状态通知胶囊 + 取消/审批 + 主题下拉 + 详情停靠 + 明暗切换。
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w(px(16.))
                             .h_full()
                             .gap_1p5()
                             .items_center()
@@ -2065,19 +2207,7 @@ impl AppShell {
                                 )
                             })
                             .child(shell::divider_v(cx))
-                            .child(
-                                shell::tool(
-                                    "header-launcher",
-                                    "search",
-                                    "命令中心   ⌘K / 工作区   ⌘T",
-                                )
-                                .xsmall()
-                                .on_click(move |_, window, cx| {
-                                    let _ = owner_search.update(cx, |this, cx| {
-                                        this.open_command_center(false, window, cx);
-                                    });
-                                }),
-                            )
+                            .child(theme_menu_btn)
                             .when(has_details, |bar| {
                                 bar.child(
                                     shell::tool(

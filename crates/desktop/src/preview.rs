@@ -26,7 +26,7 @@ use gitspace_domain::{Preview, WorkspaceKey};
 use gitspace_workspace::{CancelToken, LocalRegistry, LocalWorkspace, WorkspaceUiState};
 use gpui_kit::{
     component::{
-        ActiveTheme, Disableable, Sizable, Theme, ThemeMode, WindowExt,
+        ActiveTheme, Disableable, Sizable, ThemeMode, WindowExt,
         button::{Button, ButtonVariants},
         dialog::DialogFooter,
         h_flex,
@@ -1552,51 +1552,17 @@ impl WorkspacePreview {
         }
     }
 
-    /// 将页面字体/字号、代码字体/字号、文字清晰度与字重应用至全局主题与当前窗口根 `rem`。
+    /// 将内置主题预设、字体/字号、文字清晰度与字重应用至全局主题与当前窗口根 `rem`（统一实色无毛玻璃）。
     pub(super) fn apply_appearance(
         cfg: &gitspace_workspace::AppearanceConfig,
         window: Option<&mut Window>,
         cx: &mut App,
     ) {
         let clean = cfg.normalized();
-        let theme = Theme::global_mut(cx);
-        theme.font_family = if clean.ui_font_family.is_empty() {
-            #[cfg(target_os = "macos")]
-            {
-                "PingFang SC".into()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                ".SystemUIFont".into()
-            }
-        } else {
-            clean.ui_font_family.clone().into()
-        };
-        theme.font_size = px(clean.ui_font_size as f32);
-        theme.mono_font_family = if clean.code_font_family.is_empty() {
-            "Menlo".into()
-        } else {
-            clean.code_font_family.clone().into()
-        };
-        theme.mono_font_size = px(clean.code_font_size as f32);
-        let dark = theme.is_dark();
-        let (fg, muted_fg, border) = match (dark, clean.text_clarity.as_str()) {
-            (false, "standard") => (rgb(0x18181b), rgb(0x71717a), rgb(0xe4e4e7)),
-            (false, "high") => (rgb(0x09090b), rgb(0x3f3f46), rgb(0xb4b4bc)),
-            (false, _) => (rgb(0x0f172a), rgb(0x52525b), rgb(0xd4d4d8)),
-            (true, "standard") => (rgb(0xfafafa), rgb(0xa1a1aa), rgb(0x27272a)),
-            (true, "high") => (rgb(0xffffff), rgb(0xd4d4d8), rgb(0x44444c)),
-            (true, _) => (rgb(0xf8fafc), rgb(0xb4b4be), rgb(0x323238)),
-        };
-        theme.foreground = fg.into();
-        theme.muted_foreground = muted_fg.into();
-        theme.border = border.into();
         ACTIVE_UI_FONT_MEDIUM.store(
             clean.ui_font_weight == "medium",
             std::sync::atomic::Ordering::Relaxed,
         );
-        shell::set_window_vibrancy(clean.window_vibrancy);
-        shell::set_frosted_content_style(&clean.frosted_content_style);
         shell::set_island_width(&clean.island_width);
         shell::set_capsule_style(
             &clean.capsule_shape,
@@ -1605,24 +1571,24 @@ impl WorkspacePreview {
             &clean.capsule_surface,
             clean.capsule_duration_secs,
         );
-        Theme::sync_base(cx);
+        // `Theme::change` 与 `Theme::update` 会在内部重建 Base 投影并刷新全部窗口。
+        crate::themes::apply_theme_preset(
+            &clean.theme_preset,
+            &clean.text_clarity,
+            &clean.ui_font_family,
+            clean.ui_font_size,
+            &clean.code_font_family,
+            clean.code_font_size,
+            None,
+            cx,
+        );
         if let Some(w) = window {
             let rem = px(16.0 * (clean.ui_font_size as f32 / 13.0));
             w.set_rem_size(rem);
-            w.set_background_appearance(if clean.window_vibrancy {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            });
-            // `WindowStateHost::style` 默认给 `base::Root` 绘制不透明 `background`，
-            // 开启毛玻璃时需将 `Root` 背景设为透明，否则会完全遮挡 macOS `NSVisualEffectView`。
+            w.set_background_appearance(WindowBackgroundAppearance::Opaque);
             if let Some(root) = w.root::<gpui_kit::base::Root>().flatten() {
                 root.update(cx, |root, cx| {
-                    root.style().background = if clean.window_vibrancy {
-                        Some(transparent_black().into())
-                    } else {
-                        None
-                    };
+                    root.style().background = None;
                     cx.notify();
                 });
             }
@@ -1630,7 +1596,20 @@ impl WorkspacePreview {
         cx.refresh_windows();
     }
 
-    /// 读取已持久化的全局字体配置并重新应用（用于启动与主题模式切换后防止被默认值覆盖）。
+    /// 切换并持久化指定内置主题预设，立即在全部工作区生效。
+    pub(super) fn select_theme_preset(preset_id: &str, window: Option<&mut Window>, cx: &mut App) {
+        let mut cfg = LocalRegistry::for_user()
+            .ok()
+            .and_then(|db| db.load_appearance().ok())
+            .unwrap_or_default();
+        cfg.theme_preset = crate::themes::find_preset(preset_id).id.to_owned();
+        if let Ok(db) = LocalRegistry::for_user() {
+            let _ = db.save_appearance(&cfg);
+        }
+        Self::apply_appearance(&cfg, window, cx);
+    }
+
+    /// 读取已持久化的全局外观与字体配置并重新应用。
     pub(super) fn reapply_persisted_appearance(window: Option<&mut Window>, cx: &mut App) {
         let cfg = LocalRegistry::for_user()
             .ok()
@@ -1639,15 +1618,10 @@ impl WorkspacePreview {
         Self::apply_appearance(&cfg, window, cx);
     }
 
-    /// 所有控件读取 Kit 主题，切换不重建工作区。
+    /// 快速切换当前主题配对的浅色 / 深色主题（`⌘⇧L`），不重建工作区。
     pub(super) fn theme(window: &mut Window, cx: &mut App) {
-        let next = if cx.theme().is_dark() {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
-        };
-        Theme::change(next, Some(window), cx);
-        Self::reapply_persisted_appearance(Some(window), cx);
+        let next_id = crate::themes::paired_opposite(crate::themes::active_preset_id());
+        Self::select_theme_preset(next_id, Some(window), cx);
     }
 
     /// 是否正在执行目录扫描。
@@ -1938,7 +1912,37 @@ impl WorkspacePreview {
         body.into_any_element()
     }
 
-    /// 渲染底部状态栏左侧常驻上下文（Git 结构化分支/变更片段，其余视图图标 + 摘要）。
+    /// 返回顶栏中部上下文胶囊用的轻量只读摘要（零磁盘/Git I/O）。
+    pub(super) fn header_context_summary(&self) -> Option<(String, &'static str, PrimaryView)> {
+        if self.active_view == PrimaryView::Git
+            && let Some(p) = &self.git
+        {
+            let repo = self.repo_display_name(&p.snapshot.checkout.relative_path);
+            let branch = crate::repositories::head(&p.snapshot.head);
+            return Some((format!("{repo} · {branch}"), "git-branch", PrimaryView::Git));
+        }
+        let prof = self.session.profile.as_ref()?;
+        let repo_count = prof.repositories.len();
+        if let Some(b) = &self.board {
+            let (total, _, _) = b.summary_counts();
+            Some((
+                format!("{repo_count} 仓 · {total} 需求"),
+                "layers",
+                PrimaryView::Overview,
+            ))
+        } else if let Some(d) = &self.desk {
+            let (docs, _, _) = d.doc_counts();
+            Some((
+                format!("{repo_count} 仓 · {docs} 文档"),
+                "layers",
+                PrimaryView::Overview,
+            ))
+        } else {
+            Some((format!("{repo_count} 仓"), "layers", PrimaryView::Overview))
+        }
+    }
+
+    /// 渲染底部状态栏左侧结构化上下文（按视图呈现指标、选中项、可清空标签筛选与可复制路径）。
     fn context_status_el(&self, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
         if self.selection.is_none()
@@ -1946,9 +1950,11 @@ impl WorkspacePreview {
             && self.active_view == PrimaryView::Git
             && let Some(p) = &self.git
         {
+            let repo = self.repo_display_name(&p.snapshot.checkout.relative_path);
             let branch = crate::repositories::head(&p.snapshot.head);
             let ahead_behind = p.snapshot.status.ahead_behind;
             let changes_len = p.snapshot.status.changes.len();
+            let commits_len = p.snapshot.commits.len();
             let op = p.snapshot.status.operation.clone();
             let is_primary = p.snapshot.checkout.git_dir == p.snapshot.checkout.repo.common.path;
             let tip = p.status();
@@ -1956,9 +1962,16 @@ impl WorkspacePreview {
                 .id("status-git-ctx")
                 .flex_shrink_1()
                 .min_w_0()
-                .gap_2()
+                .gap_1p5()
                 .items_center()
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.foreground)
+                        .child(repo),
+                )
                 .child(
                     h_flex()
                         .min_w_0()
@@ -1972,9 +1985,8 @@ impl WorkspacePreview {
                         )
                         .child(
                             div()
-                                .max_w(px(220.))
+                                .max_w(px(180.))
                                 .truncate()
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.foreground)
                                 .child(branch),
                         ),
@@ -1996,13 +2008,6 @@ impl WorkspacePreview {
                 .when(changes_len > 0, |row| {
                     row.child(shell::badge(
                         format!("{changes_len} 变更"),
-                        shell::Tone::Neutral,
-                        cx,
-                    ))
-                })
-                .when_some(op, |row, op_name| {
-                    row.child(shell::badge(
-                        format!("{op_name}中"),
                         shell::Tone::Warning,
                         cx,
                     ))
@@ -2011,9 +2016,190 @@ impl WorkspacePreview {
                     div()
                         .flex_shrink_0()
                         .text_size(px(11.))
-                        .text_color(t.muted_foreground.opacity(0.85))
+                        .text_color(t.muted_foreground)
+                        .child(format!("{commits_len} 提交")),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(t.muted_foreground)
                         .child(if is_primary { "主检出" } else { "工作树" }),
                 )
+                .when_some(op, |row, op_name| {
+                    row.child(shell::badge(
+                        format!("{op_name}中"),
+                        shell::Tone::Warning,
+                        cx,
+                    ))
+                })
+                .into_any_element();
+        }
+
+        if self.selection.is_none()
+            && self.policy.is_none()
+            && self.active_view == PrimaryView::Work
+            && let Some(b) = &self.board
+        {
+            let (total, active, drafts) = b.summary_counts();
+            let tag_cnt = b.tag_filter_count();
+            let selected = b.selected_summary();
+            let root_full = b.vault_root_path().display().to_string();
+            let root_copy = root_full.clone();
+            let root_short = {
+                let mut parts = root_full.rsplit('/').take(2).collect::<Vec<_>>();
+                parts.reverse();
+                parts.join("/")
+            };
+            return h_flex()
+                .id("status-work-ctx")
+                .flex_shrink_1()
+                .min_w_0()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    shell::icon("list-checks")
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(t.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(t.foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("{total} 需求")),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(format!("· {active} 进行中 · {drafts} 草稿")),
+                )
+                .when_some(selected, |row, (sid, st)| {
+                    row.child(div().flex_shrink_0().child("·"))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(t.mono_font_family.clone())
+                                .text_color(t.foreground)
+                                .child(sid),
+                        )
+                        .child(shell::badge(
+                            st,
+                            match st {
+                                "完成" => shell::Tone::Success,
+                                "草稿" | "验收中" => shell::Tone::Warning,
+                                "待核实" => shell::Tone::Danger,
+                                _ => shell::Tone::Primary,
+                            },
+                            cx,
+                        ))
+                })
+                .when(tag_cnt > 0, |row| {
+                    row.child(
+                        shell::status_chip(
+                            "status-clear-work-tags",
+                            "tag",
+                            format!("已选 {tag_cnt} 标签 ×"),
+                            Some(shell::Tone::Primary),
+                            cx,
+                        )
+                        .tooltip(|w, cx| Tooltip::new("点击清空标签筛选").build(w, cx))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(b) = &mut v.board {
+                                b.clear_tag_filters(cx);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .id("status-copy-vault")
+                        .min_w_0()
+                        .gap_1()
+                        .px_1()
+                        .h(px(20.))
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.list_hover).text_color(t.foreground))
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(format!("点击复制文档库路径：\n{root_full}")).build(w, cx)
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.copy_with_receipt(
+                                root_copy.clone(),
+                                "已复制文档库路径".to_owned(),
+                                cx,
+                            );
+                        }))
+                        .child(
+                            shell::icon("folder")
+                                .size(px(11.))
+                                .flex_shrink_0()
+                                .text_color(t.muted_foreground),
+                        )
+                        .child(div().min_w_0().truncate().child(root_short)),
+                )
+                .into_any_element();
+        }
+
+        if self.selection.is_none()
+            && self.policy.is_none()
+            && self.active_view == PrimaryView::Documents
+            && let Some(d) = &self.desk
+        {
+            let (vis, total, tag_cnt, sel) = d.status_metrics();
+            return h_flex()
+                .id("status-doc-ctx")
+                .flex_shrink_1()
+                .min_w_0()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    shell::icon("book-open")
+                        .size(px(12.))
+                        .flex_shrink_0()
+                        .text_color(t.muted_foreground),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(t.foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("{vis} / {total} 篇")),
+                )
+                .when_some(sel, |row, (fname, fmt, lines)| {
+                    row.child(div().flex_shrink_0().child("·"))
+                        .child(shell::badge(fmt, shell::Tone::Neutral, cx))
+                        .child(
+                            div()
+                                .max_w(px(200.))
+                                .truncate()
+                                .text_color(t.foreground)
+                                .child(fname),
+                        )
+                        .child(div().flex_shrink_0().child(format!("{lines} 行")))
+                })
+                .when(tag_cnt > 0, |row| {
+                    row.child(
+                        shell::status_chip(
+                            "status-clear-doc-tags",
+                            "tag",
+                            format!("已选 {tag_cnt} 标签 ×"),
+                            Some(shell::Tone::Primary),
+                            cx,
+                        )
+                        .tooltip(|w, cx| Tooltip::new("点击清空标签筛选").build(w, cx))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(d) = &mut v.desk {
+                                d.clear_tag_filters(cx);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                })
                 .into_any_element();
         }
 
@@ -2286,11 +2472,122 @@ impl Render for WorkspacePreview {
         } else {
             self.active_view.index()
         };
-        let hints: &[(&'static str, &'static str)] = if self.active_view == PrimaryView::Git {
-            &[("⌘K", "命令中心"), ("⌘B", "引用栏"), ("⌘P", "文件")]
+        let mut center_items: Vec<AnyElement> = Vec::new();
+        let snap = self.island_snapshot(cx);
+        if snap.cicd_running {
+            center_items.push(
+                h_flex()
+                    .id("status-cicd-live")
+                    .gap_1p5()
+                    .px_1p5()
+                    .h(px(20.))
+                    .items_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .on_click(cx.listener(|v, _, w, cx| v.open_cicd_env(None, w, cx)))
+                    .child(shell::pulse_dot("status-cicd-dot", cx.theme().primary))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().primary)
+                            .child(format!(
+                                "{} · {}/{}",
+                                snap.cicd_stage.as_deref().unwrap_or("CI/CD 执行中"),
+                                snap.cicd_done,
+                                snap.cicd_total
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        } else if let Some(task) = snap.active_task {
+            center_items.push(
+                h_flex()
+                    .gap_1p5()
+                    .px_1p5()
+                    .h(px(20.))
+                    .items_center()
+                    .child(Spinner::new().xsmall())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!("{task}…")),
+                    )
+                    .into_any_element(),
+            );
         } else {
-            &[("⌘K", "命令中心"), ("⌘0", "总览"), ("⌘R", "刷新")]
-        };
+            if let Some(prof) = &self.session.profile {
+                let repos = prof.repositories.len();
+                center_items.push(
+                    shell::status_chip(
+                        "status-repos-chip",
+                        "folder-git-2",
+                        format!("{repos} 仓"),
+                        None,
+                        cx,
+                    )
+                    .tooltip(|w, cx| Tooltip::new("跳转至空间总览").build(w, cx))
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.navigate_view(PrimaryView::Overview.index(), w, cx)
+                    }))
+                    .into_any_element(),
+                );
+            }
+            if let Some(run) = self.ops.as_ref().and_then(|o| o.cicd.runs.first()) {
+                let (lbl, tone) = if run.passed {
+                    ("CI 通过", shell::Tone::Success)
+                } else if run.cancelled {
+                    ("CI 中止", shell::Tone::Warning)
+                } else {
+                    ("CI 失败", shell::Tone::Danger)
+                };
+                center_items.push(
+                    shell::status_chip("status-ci-chip", "rocket", lbl, Some(tone), cx)
+                        .tooltip(|w, cx| Tooltip::new("查看 CI/CD 流水线").build(w, cx))
+                        .on_click(cx.listener(|v, _, w, cx| v.open_cicd_env(None, w, cx)))
+                        .into_any_element(),
+                );
+            }
+        }
+        let active_theme_name = crate::themes::active_preset().name;
+        center_items.push(
+            shell::status_chip("status-theme-chip", "palette", active_theme_name, None, cx)
+                .tooltip(|w, cx| Tooltip::new("打开主题与外观设置").build(w, cx))
+                .on_click(cx.listener(|v, _, w, cx| {
+                    v.open_settings_section(settings::SettingsSection::Appearance, w, cx)
+                }))
+                .into_any_element(),
+        );
+
+        let mut right_actions: Vec<AnyElement> = vec![
+            shell::status_action("status-act-cmd", "⌘K", "命令中心", cx)
+                .on_click(|_, w, cx| w.dispatch_action(Box::new(OpenCommandCenter), cx))
+                .into_any_element(),
+        ];
+        if self.active_view == PrimaryView::Git {
+            right_actions.push(
+                shell::status_action("status-act-refs", "⌘B", "引用栏", cx)
+                    .on_click(cx.listener(|v, _, w, cx| v.toggle_sidebar(w, cx)))
+                    .into_any_element(),
+            );
+            right_actions.push(
+                shell::status_action("status-act-files", "⌘P", "文件", cx)
+                    .on_click(cx.listener(|v, _, w, cx| v.trigger_git_palette(true, w, cx)))
+                    .into_any_element(),
+            );
+        } else {
+            right_actions.push(
+                shell::status_action("status-act-overview", "⌘0", "总览", cx)
+                    .on_click(cx.listener(|v, _, w, cx| v.toggle_overview(w, cx)))
+                    .into_any_element(),
+            );
+            right_actions.push(
+                shell::status_action("status-act-refresh", "⌘R", "刷新", cx)
+                    .on_click(cx.listener(|v, _, w, cx| v.refresh(w, cx)))
+                    .into_any_element(),
+            );
+        }
         let mut right_extras: Vec<AnyElement> = Vec::new();
         if self.active_view == PrimaryView::Git
             && let Some(p) = &self.git
@@ -2478,45 +2775,9 @@ impl Render for WorkspacePreview {
             )
             .child(shell::status_bar(
                 left_context,
-                {
-                    let snap = self.island_snapshot(cx);
-                    if snap.cicd_running {
-                        Some(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(shell::pulse_dot("status-cicd-dot", cx.theme().primary))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(cx.theme().primary)
-                                        .child(format!(
-                                            "{} · {}/{}",
-                                            snap.cicd_stage.as_deref().unwrap_or("CI/CD 执行中"),
-                                            snap.cicd_done,
-                                            snap.cicd_total
-                                        )),
-                                )
-                                .into_any_element(),
-                        )
-                    } else {
-                        snap.active_task.map(|task| {
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(Spinner::new().xsmall())
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!("{task}…")),
-                                )
-                                .into_any_element()
-                        })
-                    }
-                },
+                center_items,
                 right_extras,
-                hints,
+                right_actions,
                 cx,
             ))
     }

@@ -120,6 +120,8 @@ pub(in crate::preview) struct RepoOpsState {
     pub(super) cancel: Option<Arc<AtomicBool>>,
     pub(super) run: Option<RunSnapshot>,
     pub(super) log_scroll: ScrollHandle,
+    pub(super) log_follow: bool,
+    pub(super) log_just_jumped: bool,
     pub(super) panes: Entity<ResizableState>,
     pub(super) _sizing: Subscription,
 }
@@ -965,6 +967,9 @@ impl WorkspacePreview {
         ops.repo_ops.running = true;
         ops.repo_ops.cancel = Some(cancel);
         ops.repo_ops.selected_key = Some(cmd.key.clone());
+        ops.repo_ops.log_follow = true;
+        ops.repo_ops.log_just_jumped = true;
+        ops.repo_ops.log_scroll.scroll_to_bottom();
         ops.repo_ops.run = Some(RunSnapshot {
             repo_rel: repo_rel.clone(),
             key: cmd.key.clone(),
@@ -1011,11 +1016,22 @@ impl WorkspacePreview {
                             let elapsed = started.elapsed().as_millis() as u64;
                             run.elapsed_ms = Some(elapsed);
                             if rev != last_rev {
+                                if ops.repo_ops.log_follow {
+                                    if ops.repo_ops.log_just_jumped {
+                                        ops.repo_ops.log_just_jumped = false;
+                                    } else if !shell::is_scroll_near_bottom(
+                                        &ops.repo_ops.log_scroll,
+                                    ) {
+                                        ops.repo_ops.log_follow = false;
+                                    }
+                                }
                                 let (chunk, _) = live_poll.snapshot();
                                 let mut combined = header_poll.clone();
                                 combined.extend(chunk);
                                 run.lines = combined;
-                                ops.repo_ops.log_scroll.scroll_to_bottom();
+                                if ops.repo_ops.log_follow {
+                                    ops.repo_ops.log_scroll.scroll_to_bottom();
+                                }
                                 last_rev = rev;
                             }
                             cx.notify();
@@ -1060,7 +1076,9 @@ impl WorkspacePreview {
                                     run.lines.push(format!("启动失败 · {e}"));
                                 }
                             }
-                            ops.repo_ops.log_scroll.scroll_to_bottom();
+                            if ops.repo_ops.log_follow {
+                                ops.repo_ops.log_scroll.scroll_to_bottom();
+                            }
                         }
                     }
                     cx.notify();
@@ -2143,7 +2161,46 @@ impl WorkspacePreview {
         if let Some(snap) = run_snap {
             let copy_text = snap.lines.join("\n");
             let ext_cwd = snap.cwd.clone();
+            let following = state.log_follow;
             r_bar = r_bar
+                .child(
+                    Button::new("ops-rcmd-follow")
+                        .xsmall()
+                        .when(following, |b| b.outline())
+                        .when(!following, |b| b.ghost())
+                        .label(if following {
+                            "跟随中"
+                        } else {
+                            "自动滚底"
+                        })
+                        .tooltip("切换输出自动跟随最新行")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.log_follow = !ops.repo_ops.log_follow;
+                                if ops.repo_ops.log_follow {
+                                    ops.repo_ops.log_just_jumped = true;
+                                    ops.repo_ops.log_scroll.scroll_to_bottom();
+                                }
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("ops-rcmd-latest")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("arrow-down").size(px(12.)))
+                        .label("最新")
+                        .tooltip("跳转到最新一行并恢复自动跟随")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(ops) = &mut v.ops {
+                                ops.repo_ops.log_follow = true;
+                                ops.repo_ops.log_just_jumped = true;
+                                ops.repo_ops.log_scroll.scroll_to_bottom();
+                                cx.notify();
+                            }
+                        })),
+                )
                 .child(
                     Button::new("ops-rcmd-copy")
                         .xsmall()
@@ -2225,11 +2282,26 @@ impl WorkspacePreview {
             let code_px = f32::from(cx.theme().mono_font_size).clamp(10.0, 20.0);
             let mut log = v_flex()
                 .id("ops-rcmd-log")
-                .flex_1()
-                .min_h_0()
+                .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&state.log_scroll)
+                .on_scroll(cx.listener(|v, ev: &ScrollEvent, _, cx| {
+                    if let Some(ops) = &mut v.ops {
+                        let dy = ev.delta.pixel_delta(px(18.)).y;
+                        if dy > px(0.) && ops.repo_ops.log_follow {
+                            ops.repo_ops.log_follow = false;
+                            cx.notify();
+                        } else if dy < px(0.)
+                            && !ops.repo_ops.log_follow
+                            && shell::is_scroll_near_bottom(&ops.repo_ops.log_scroll)
+                        {
+                            ops.repo_ops.log_follow = true;
+                            cx.notify();
+                        }
+                    }
+                }))
                 .p_3()
+                .pr(px(16.))
                 .gap(px(2.))
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(px(code_px))
@@ -2293,7 +2365,11 @@ impl WorkspacePreview {
                 }
                 right_pane = right_pane.child(loc_bar);
             }
-            right_pane = right_pane.child(log);
+            right_pane = right_pane.child(shell::log_scroll_box(
+                "ops-rcmd-log-vbar",
+                &state.log_scroll,
+                log,
+            ));
         } else {
             right_pane = right_pane.child(shell::empty(
                 "terminal",

@@ -333,13 +333,7 @@ pub(super) fn render_dynamic_island(
                 } else {
                     rgb(0xffffff).into()
                 };
-                (
-                    accent.opacity(0.94),
-                    accent,
-                    ink,
-                    ink.opacity(0.84),
-                    true,
-                )
+                (accent.opacity(0.94), accent, ink, ink.opacity(0.84), true)
             } else if is_tinted_surface {
                 (
                     accent.opacity(if dark { 0.30 } else { 0.16 }),
@@ -376,13 +370,11 @@ pub(super) fn render_dynamic_island(
             )
         } else {
             (
-                shell::glass_surface(cx),
+                shell::surface_bg(cx),
                 if popover_open {
-                    t.primary.opacity(0.55)
-                } else if dark {
-                    rgba(0xffffff1f).into()
+                    t.primary.opacity(0.65)
                 } else {
-                    t.border.opacity(0.9)
+                    t.border
                 },
                 t.foreground,
                 t.muted_foreground,
@@ -1066,13 +1058,12 @@ pub(super) fn render_notification_popover(
                                                             .update(cx, |this, cx| {
                                                                 this.notifications.popover_open =
                                                                     false;
-                                                                let resolved = item_ws.and_then(
-                                                                    |key| {
+                                                                let resolved =
+                                                                    item_ws.and_then(|key| {
                                                                         this.activate_workspace_tab(
                                                                             key, w, cx,
                                                                         )
-                                                                    },
-                                                                );
+                                                                    });
                                                                 cx.notify();
                                                                 resolved
                                                             })
@@ -1398,7 +1389,7 @@ pub(super) fn render_notification_popover(
                 } else {
                     t.border.opacity(0.95)
                 })
-                .bg(shell::glass_surface(cx))
+                .bg(shell::surface_bg(cx))
                 .shadow_lg()
                 .opacity(p)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1443,7 +1434,7 @@ pub(super) enum CommandAction {
     /// 切换深浅外观主题。
     ToggleTheme,
     /// 切换窗口毛玻璃半透明外框材质。
-    ToggleVibrancy,
+    OpenAppearanceSettings,
     /// 收起或展开当前视图主侧栏。
     ToggleSidebar,
     /// 打开右侧空间活动中心抽屉。
@@ -1675,7 +1666,7 @@ pub(super) fn render_command_center_overlay(
         } else {
             t.border.opacity(0.95)
         })
-        .bg(shell::glass_surface(cx))
+        .bg(shell::surface_bg(cx))
         .shadow_lg()
         .opacity(progress)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {

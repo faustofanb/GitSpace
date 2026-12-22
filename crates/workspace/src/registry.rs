@@ -134,15 +134,12 @@ pub struct AppearanceConfig {
     /// 页面基准字重（`normal` | `medium`，默认 `normal`；外接低分屏可选 `medium` 抗发虚）。
     #[serde(default = "default_ui_font_weight")]
     pub ui_font_weight: String,
-    /// 是否启用窗口毛玻璃半透明外框材质（macOS 默认开启，修改后即时生效）。
-    #[serde(default = "default_window_vibrancy")]
-    pub window_vibrancy: bool,
+    /// 界面主题预设 ID（内置 4 套浅色 + 8 套深色，默认 `default-light`）。
+    #[serde(default = "default_theme_preset")]
+    pub theme_preset: String,
     /// 顶部灵动状态胶囊宽度档位（`compact` | `standard` | `wide`，默认 `standard`）。
     #[serde(default = "default_island_width")]
     pub island_width: String,
-    /// 毛玻璃开启时中部内容区透明材质档位（`translucent` | `balanced` | `solid`，默认 `balanced`）。
-    #[serde(default = "default_frosted_content_style")]
-    pub frosted_content_style: String,
     /// 右上角通知胶囊形状（`pill` | `square`，默认 `pill`）。
     #[serde(default = "default_capsule_shape")]
     pub capsule_shape: String,
@@ -152,7 +149,7 @@ pub struct AppearanceConfig {
     /// 右上角通知胶囊自定义 6 位十六进制颜色（如 `#6366f1`）。
     #[serde(default)]
     pub capsule_custom_hex: String,
-    /// 右上角通知胶囊表面材质（`glass` | `tinted` | `solid`，默认 `glass`）。
+    /// 右上角通知胶囊表面材质（`subtle` | `tinted` | `solid`，默认 `subtle`）。
     #[serde(default = "default_capsule_surface")]
     pub capsule_surface: String,
     /// 通知在右上角胶囊高亮播报自动收起时长（秒，`0` 表示常驻，有效范围 `3..=15`，默认 `5`）。
@@ -180,16 +177,12 @@ fn default_ui_font_weight() -> String {
     "normal".to_owned()
 }
 
-fn default_window_vibrancy() -> bool {
-    cfg!(target_os = "macos")
+fn default_theme_preset() -> String {
+    "default-light".to_owned()
 }
 
 fn default_island_width() -> String {
     "standard".to_owned()
-}
-
-fn default_frosted_content_style() -> String {
-    "balanced".to_owned()
 }
 
 fn default_capsule_shape() -> String {
@@ -201,7 +194,7 @@ fn default_capsule_color() -> String {
 }
 
 fn default_capsule_surface() -> String {
-    "glass".to_owned()
+    "subtle".to_owned()
 }
 
 fn default_capsule_duration_secs() -> u8 {
@@ -223,7 +216,7 @@ fn normalize_hex_color(raw: &str) -> String {
 }
 
 impl Default for AppearanceConfig {
-    /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px，清晰锐利对比度，标准字重，macOS 默认开启毛玻璃外框）。
+    /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px，清晰锐利对比度，标准字重，默认浅色主题）。
     fn default() -> Self {
         Self {
             schema_version: 1,
@@ -233,9 +226,8 @@ impl Default for AppearanceConfig {
             code_font_size: default_code_font_size(),
             text_clarity: default_text_clarity(),
             ui_font_weight: default_ui_font_weight(),
-            window_vibrancy: default_window_vibrancy(),
+            theme_preset: default_theme_preset(),
             island_width: default_island_width(),
-            frosted_content_style: default_frosted_content_style(),
             capsule_shape: default_capsule_shape(),
             capsule_color: default_capsule_color(),
             capsule_custom_hex: String::new(),
@@ -246,7 +238,7 @@ impl Default for AppearanceConfig {
 }
 
 impl AppearanceConfig {
-    /// 裁剪字体名称首尾空白并将字号、清晰度与字重钳制/回退到合法范围内。
+    /// 裁剪字体名称首尾空白并将字号、清晰度、字重与主题预设钳制/回退到合法范围内。
     pub fn normalized(&self) -> Self {
         let text_clarity = match self.text_clarity.trim() {
             "standard" => "standard",
@@ -259,16 +251,17 @@ impl AppearanceConfig {
             _ => "normal",
         }
         .to_owned();
+        let theme_preset = match self.theme_preset.trim() {
+            "default-light" | "github-light" | "catppuccin-latte" | "solarized-light"
+            | "default-dark" | "github-dark" | "one-dark" | "tokyo-night" | "dracula" | "nord"
+            | "catppuccin-mocha" | "gruvbox-dark" => self.theme_preset.trim(),
+            _ => "default-light",
+        }
+        .to_owned();
         let island_width = match self.island_width.trim() {
             "compact" => "compact",
             "wide" => "wide",
             _ => "standard",
-        }
-        .to_owned();
-        let frosted_content_style = match self.frosted_content_style.trim() {
-            "translucent" => "translucent",
-            "solid" => "solid",
-            _ => "balanced",
         }
         .to_owned();
         let capsule_shape = match self.capsule_shape.trim() {
@@ -291,7 +284,7 @@ impl AppearanceConfig {
         let capsule_surface = match self.capsule_surface.trim() {
             "tinted" => "tinted",
             "solid" => "solid",
-            _ => "glass",
+            _ => "subtle",
         }
         .to_owned();
         let capsule_duration_secs = if self.capsule_duration_secs == 0 {
@@ -307,9 +300,8 @@ impl AppearanceConfig {
             code_font_size: self.code_font_size.clamp(10, 20),
             text_clarity,
             ui_font_weight,
-            window_vibrancy: self.window_vibrancy,
+            theme_preset,
             island_width,
-            frosted_content_style,
             capsule_shape,
             capsule_color,
             capsule_custom_hex,
@@ -1848,9 +1840,8 @@ mod tests {
             code_font_size: 4,
             text_clarity: "high".into(),
             ui_font_weight: "medium".into(),
-            window_vibrancy: false,
+            theme_preset: "tokyo-night".into(),
             island_width: "wide".into(),
-            frosted_content_style: "translucent".into(),
             capsule_shape: "square".into(),
             capsule_color: "violet".into(),
             capsule_custom_hex: " #6366F1 ".into(),
@@ -1865,21 +1856,20 @@ mod tests {
         assert_eq!(loaded.code_font_size, 10);
         assert_eq!(loaded.text_clarity, "high");
         assert_eq!(loaded.ui_font_weight, "medium");
-        assert!(!loaded.window_vibrancy);
+        assert_eq!(loaded.theme_preset, "tokyo-night");
         assert_eq!(loaded.island_width, "wide");
-        assert_eq!(loaded.frosted_content_style, "translucent");
         assert_eq!(loaded.capsule_shape, "square");
         assert_eq!(loaded.capsule_color, "violet");
         assert_eq!(loaded.capsule_custom_hex, "#6366f1");
         assert_eq!(loaded.capsule_surface, "solid");
         assert_eq!(loaded.capsule_duration_secs, 15);
 
-        // 非法清晰度/字重/胶囊宽度/材质/配色回退到默认值。
+        // 非法清晰度/字重/主题/胶囊宽度/材质/配色回退到默认值。
         let invalid = AppearanceConfig {
             text_clarity: "ultra-sharp".into(),
             ui_font_weight: "heavy".into(),
+            theme_preset: "unknown-theme".into(),
             island_width: "giant".into(),
-            frosted_content_style: "mirror".into(),
             capsule_shape: "triangle".into(),
             capsule_color: "neon".into(),
             capsule_custom_hex: "not-a-hex".into(),
@@ -1890,26 +1880,26 @@ mod tests {
         .normalized();
         assert_eq!(invalid.text_clarity, "crisp");
         assert_eq!(invalid.ui_font_weight, "normal");
+        assert_eq!(invalid.theme_preset, "default-light");
         assert_eq!(invalid.island_width, "standard");
-        assert_eq!(invalid.frosted_content_style, "balanced");
         assert_eq!(invalid.capsule_shape, "pill");
         assert_eq!(invalid.capsule_color, "auto");
         assert_eq!(invalid.capsule_custom_hex, "");
-        assert_eq!(invalid.capsule_surface, "glass");
+        assert_eq!(invalid.capsule_surface, "subtle");
         assert_eq!(invalid.capsule_duration_secs, 3);
 
-        // 旧版 JSON（缺少新增字段）向后兼容反序列化。
-        let legacy_json = r#"{"schema_version":1,"ui_font_family":"PingFang SC","ui_font_size":14,"code_font_family":"Menlo","code_font_size":13}"#;
+        // 旧版 JSON（含已移除的毛玻璃字段及 `glass` 材质）向后兼容反序列化并自动回退为 `subtle`。
+        let legacy_json = r#"{"schema_version":1,"ui_font_family":"PingFang SC","ui_font_size":14,"code_font_family":"Menlo","code_font_size":13,"window_vibrancy":true,"frosted_content_style":"translucent","capsule_surface":"glass"}"#;
         let legacy: AppearanceConfig = serde_json::from_str(legacy_json)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let legacy = legacy.normalized();
         assert_eq!(legacy.text_clarity, "crisp");
         assert_eq!(legacy.ui_font_weight, "normal");
-        assert_eq!(legacy.window_vibrancy, cfg!(target_os = "macos"));
+        assert_eq!(legacy.theme_preset, "default-light");
         assert_eq!(legacy.island_width, "standard");
-        assert_eq!(legacy.frosted_content_style, "balanced");
         assert_eq!(legacy.capsule_shape, "pill");
         assert_eq!(legacy.capsule_color, "auto");
-        assert_eq!(legacy.capsule_surface, "glass");
+        assert_eq!(legacy.capsule_surface, "subtle");
         assert_eq!(legacy.capsule_duration_secs, 5);
         Ok(())
     }

@@ -239,17 +239,19 @@ fn graph(lane: GraphLane, width: Pixels, selected: bool) -> impl IntoElement {
                 draw(lane.node, b, 15., 30.);
             }
             if selected {
+                let accent = shell::selection_accent(cx);
                 w.paint_quad(
                     fill(
                         Bounds::new(
                             point(x(lane.node) - px(6.5), y(15. - 6.5)),
                             size(px(13.), px(13.)),
                         ),
-                        t.primary.opacity(0.28),
+                        accent.opacity(0.24),
                     )
                     .corner_radii(px(6.5)),
                 );
             }
+            let dot_accent = shell::selection_accent(cx);
             let dot = |radius: f32| {
                 fill(
                     Bounds::new(
@@ -257,7 +259,7 @@ fn graph(lane: GraphLane, width: Pixels, selected: bool) -> impl IntoElement {
                         size(px(radius * 2.), px(radius * 2.)),
                     ),
                     if selected {
-                        t.primary
+                        dot_accent
                     } else {
                         color(lane.node)
                     },
@@ -473,37 +475,41 @@ impl WorkspacePreview {
                             labels
                         );
                         let is_dark = cx.theme().is_dark();
+                        let sel_accent = shell::selection_accent(cx);
                         let mut line = h_flex()
                             .id(("commit", i))
                             .relative()
                             .h(px(30.))
                             .w_full()
-                            .pl(px(if selected { 8. } else { 4. }))
+                            .pl(px(6.))
                             .pr_1()
                             .gap_1()
                             .rounded(px(5.))
+                            .border_1()
                             .text_size(px(12.))
                             .cursor_pointer()
                             .when(selected, |e| {
-                                e.bg(cx
-                                    .theme()
-                                    .primary
-                                    .opacity(if is_dark { 0.24 } else { 0.13 }))
-                                    .border_t_1()
-                                    .border_b_1()
-                                    .border_color(cx.theme().primary.opacity(0.28))
+                                e.bg(cx.theme().list_active)
+                                    .border_color(sel_accent.opacity(if is_dark {
+                                        0.40
+                                    } else {
+                                        0.32
+                                    }))
                                     .child(
                                         div()
                                             .absolute()
                                             .left_0()
-                                            .top(px(2.))
-                                            .bottom(px(2.))
+                                            .top(px(5.))
+                                            .bottom(px(5.))
                                             .w(px(3.))
-                                            .rounded_full()
-                                            .bg(cx.theme().primary),
+                                            .rounded_r(px(2.))
+                                            .bg(sel_accent),
                                     )
                             })
-                            .when(!selected, |e| e.hover(|s| s.bg(cx.theme().list_hover)));
+                            .when(!selected, |e| {
+                                e.border_color(transparent_black())
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                            });
                         if complete && let Some(lane) = p.graph.get(i) {
                             line = line.child(
                                 div()
@@ -570,29 +576,14 @@ impl WorkspacePreview {
                                 );
                             }
                         }
-                        line = line
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
-                                    .child(first_line(&c.subject).to_owned()),
-                            )
-                            .when(!c.body.trim().is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .rounded(px(4.))
-                                        .px_1()
-                                        .h(px(16.))
-                                        .line_height(px(16.))
-                                        .bg(cx.theme().muted.opacity(0.85))
-                                        .text_size(px(10.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("多行"),
-                                )
-                            });
+                        line = line.child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                .child(first_line(&c.subject).to_owned()),
+                        );
                         let show_author = v.ui_state.git_show_author && room >= px(455.);
                         let show_date = v.ui_state.git_show_date && room >= px(560.);
                         let show_sha = v.ui_state.git_show_sha;
@@ -3256,24 +3247,48 @@ impl WorkspacePreview {
             let full_subject = c.subject.clone();
             let full_body = c.body.trim_end().to_owned();
             let has_body = !full_body.is_empty();
+            let body_lines = full_body.lines().count();
             let full_msg = if has_body {
                 format!("{full_subject}\n\n{full_body}")
             } else {
                 full_subject.clone()
             };
-            let is_long = full_body.lines().count() > 3 || full_body.chars().count() > 180;
             let expanded = p.commit_msg_expanded;
             let t = cx.theme();
             let mut msg_box = v_flex()
                 .flex_shrink_0()
                 .w_full()
                 .px_3()
-                .py_2()
+                .py_1p5()
                 .gap_1()
                 .border_b_1()
-                .border_color(t.border.opacity(0.6))
-                .bg(t.muted.opacity(if t.is_dark() { 0.22 } else { 0.32 }));
-            let mut top_row = h_flex().w_full().items_start().gap_2();
+                .border_color(t.border.opacity(0.75))
+                .bg(t.muted.opacity(if t.is_dark() { 0.25 } else { 0.35 }));
+            let mut top_row = h_flex()
+                .id("commit-msg-header")
+                .w_full()
+                .items_center()
+                .gap_1p5()
+                .when(has_body, |el| {
+                    el.cursor_pointer().on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(p) = &mut v.git {
+                            p.commit_msg_expanded = !p.commit_msg_expanded;
+                            cx.notify();
+                        }
+                    }))
+                });
+            if has_body {
+                top_row = top_row.child(
+                    shell::icon(if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    })
+                    .size(px(13.))
+                    .flex_shrink_0()
+                    .text_color(t.muted_foreground),
+                );
+            }
             top_row = top_row
                 .child(
                     div()
@@ -3282,17 +3297,23 @@ impl WorkspacePreview {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .line_height(px(18.))
-                        .whitespace_normal()
+                        .when(!has_body || expanded, |d| d.whitespace_normal())
+                        .when(has_body && !expanded, |d| d.truncate())
                         .text_color(t.foreground)
                         .child(full_subject),
                 )
-                .when(has_body && is_long, |el| {
+                .when(has_body, |el| {
                     el.child(
                         Button::new("commit-msg-expand")
                             .xsmall()
                             .ghost()
-                            .label(if expanded { "收起" } else { "展开全部" })
+                            .label(if expanded {
+                                "收起".to_owned()
+                            } else {
+                                format!("展开正文 ({body_lines} 行)")
+                            })
                             .on_click(cx.listener(|v, _, _, cx| {
+                                cx.stop_propagation();
                                 if let Some(p) = &mut v.git {
                                     p.commit_msg_expanded = !p.commit_msg_expanded;
                                     cx.notify();
@@ -3308,6 +3329,7 @@ impl WorkspacePreview {
                         .label("复制")
                         .tooltip("复制完整提交消息（标题与正文）")
                         .on_click(cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
                             v.copy_with_receipt(
                                 full_msg.clone(),
                                 "已复制完整提交消息".to_owned(),
@@ -3316,16 +3338,17 @@ impl WorkspacePreview {
                         })),
                 );
             msg_box = msg_box.child(top_row);
-            if has_body {
+            if has_body && expanded {
                 let mut body_el = v_flex()
                     .id("commit-msg-body")
                     .w_full()
-                    .max_h(px(if expanded { 260. } else { 88. }))
+                    .pl(px(19.))
+                    .max_h(px(260.))
                     .overflow_y_scroll()
                     .gap(px(2.))
                     .text_xs()
                     .line_height(px(17.))
-                    .text_color(t.foreground.opacity(0.86));
+                    .text_color(t.foreground.opacity(0.88));
                 for line_text in full_body.lines() {
                     body_el = body_el.child(div().w_full().whitespace_normal().child(
                         if line_text.is_empty() {

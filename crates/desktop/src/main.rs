@@ -3,6 +3,7 @@
 mod preview;
 mod repositories;
 mod shell;
+mod themes;
 
 use gpui_kit::{
     AppContext, Bounds, TaskExt, WindowBackgroundAppearance, WindowBounds, WindowOptions,
@@ -78,11 +79,7 @@ fn main() {
                 is_resizable: true,
                 window_min_size: Some(size(px(840.), px(540.))),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_background: if cfg!(target_os = "macos") {
-                    WindowBackgroundAppearance::Blurred
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                },
+                window_background: WindowBackgroundAppearance::Opaque,
                 ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

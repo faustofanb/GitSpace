@@ -3,7 +3,7 @@
 //! `repos.lock` 类 URL 中的内嵌认证信息在返回前统一脱敏。
 
 use super::{
-    CicdWorkspaceConfig,
+    CicdTargetConfig, CicdWorkspaceConfig,
     conf::{SecretScrubber, load_env_from_conf, normalize_conf_prefix},
     logs::{RunLogWriter, prune_old_entries},
     now_stamp,
@@ -11,7 +11,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -818,13 +818,870 @@ fn collect_scripts_in_dir(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// 从工作区 `deploy/` 中的本地与服务端 Bash 脚本静态提取的通用 CD 调用蓝图。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExtractedCdBlueprint {
+    /// 识别到的非交互确认标志（如 `-y` 或 `--yes`）。
+    non_interactive_flag: Option<String>,
+    /// 远端脚本是否采用 `<模块> <动作>` 分层 CLI（如 `jar`/`frontend`/`service`）。
+    modular_cli: bool,
+    /// 单层非模块化远端脚本的默认参数模板（模块化脚本保持 `None`）。
+    default_remote_args: Option<Vec<String>>,
+    /// 后端 JAR 目标的远端脚本参数模板。
+    jar_args_template: Option<Vec<String>>,
+    /// 后端 JAR 目标的远端落盘路径模板（可选）。
+    jar_dest_template: Option<String>,
+    /// 前端 ZIP 目标的远端脚本参数模板。
+    frontend_args_template: Option<Vec<String>>,
+    /// 前端 ZIP 目标的远端落盘路径模板（可选）。
+    frontend_dest_template: Option<String>,
+    /// 从数组、`usage` 列表或 `case` 分支提取的前端项目键清单。
+    frontend_projects: Vec<String>,
+    /// 显式提取的仓库名/路径 → 部署项目键映射。
+    repo_to_deploy_key: BTreeMap<String, String>,
+}
+
+impl ExtractedCdBlueprint {
+    /// 是否提取到了可安全回填到目标或环境的真实 CD 调用规则。
+    fn has_actionable_rules(&self) -> bool {
+        self.modular_cli
+            || self.default_remote_args.is_some()
+            || self.jar_args_template.is_some()
+            || self.frontend_args_template.is_some()
+            || self.jar_dest_template.is_some()
+            || self.frontend_dest_template.is_some()
+    }
+}
+
+/// 判断参数模板是否仍为旧版硬编码错误默认 `["deploy", "{target}", "{remote_artifact}"]`。
+fn is_legacy_default_remote_args(args: &[String]) -> bool {
+    args.len() == 3
+        && args[0] == "deploy"
+        && args[1] == "{target}"
+        && args[2] == "{remote_artifact}"
+}
+
+/// 安全读取不超过解析上限的常规脚本正文。
+fn read_script_text_bounded(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_SCRIPT_BYTES {
+        return None;
+    }
+    let mut raw = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_SCRIPT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    Some(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// 校验候选前端项目键格式并排除通用动作/服务关键词。
+fn is_valid_project_key(raw: &str) -> bool {
+    let tok = raw.trim().trim_matches(['"', '\'', '`', ',', ';']);
+    if tok.len() < 2 || tok.len() > 32 {
+        return false;
+    }
+    if !tok
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
+    !matches!(
+        tok,
+        "start"
+            | "stop"
+            | "restart"
+            | "status"
+            | "logs"
+            | "app"
+            | "nginx"
+            | "deploy"
+            | "rollback"
+            | "list-backups"
+            | "jar"
+            | "frontend"
+            | "backend"
+            | "service"
+            | "web"
+            | "test"
+            | "prod"
+            | "production"
+            | "dev"
+            | "staging"
+            | "uat"
+            | "pre"
+            | "help"
+            | "all"
+            | "none"
+    )
+}
+
+/// 将字符串按常见分隔符拆分为小写分词列表，用于通用项目键匹配。
+fn tokenize_identifier(raw: &str) -> Vec<String> {
+    raw.split(['/', '-', '_', '.'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// 归一化标识符（去除 `-`/`_`/`/` 并转小写）。
+fn normalize_identifier(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 将脚本中常见的远端应用目录变量替换为 `{remote_app_dir}`。
+fn replace_remote_app_dir_vars(raw: &str) -> String {
+    let mut s = raw.to_owned();
+    for var in [
+        "${REMOTE_APP_DIR}",
+        "$REMOTE_APP_DIR",
+        "${APP_DIR}",
+        "$APP_DIR",
+        "${DEPLOY_DIR}",
+        "$DEPLOY_DIR",
+        "${REMOTE_DIR}",
+        "$REMOTE_DIR",
+    ] {
+        s = s.replace(var, "{remote_app_dir}");
+    }
+    s
+}
+
+/// 规范化 `frontend/<占位>/temp/<zip>` 落盘路径模板。
+fn extract_frontend_temp_dest_from_line(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let idx = lower.find("frontend/")?;
+    let after = &line[idx + "frontend/".len()..];
+    let (seg_raw, rest) = after.split_once('/')?;
+    let rest_lower = rest.to_ascii_lowercase();
+    if !rest_lower.starts_with("temp") {
+        return None;
+    }
+    let after_temp = &rest["temp".len()..];
+    if !after_temp.is_empty()
+        && !after_temp.starts_with('/')
+        && !after_temp.starts_with([' ', '"', '\'', ')'])
+    {
+        return None;
+    }
+    let seg_valid = seg_raw.starts_with('$')
+        || seg_raw.starts_with('<')
+        || seg_raw.starts_with('{')
+        || is_valid_project_key(seg_raw);
+    if !seg_valid {
+        return None;
+    }
+    let file_name = if let Some(zip_pos) = rest_lower.find(".zip") {
+        let before_zip = &rest[..zip_pos + 4];
+        before_zip
+            .rsplit('/')
+            .next()
+            .filter(|n| {
+                n.ends_with(".zip")
+                    && n.len() <= 48
+                    && n.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
+            .unwrap_or("dist.zip")
+    } else if let Some(zip_pos) = lower.find(".zip") {
+        let slice = &line[..zip_pos + 4];
+        slice
+            .rsplit(['/', ' ', '"', '\'', '='])
+            .next()
+            .filter(|n| {
+                n.ends_with(".zip")
+                    && n.len() <= 48
+                    && n.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            })
+            .unwrap_or("dist.zip")
+    } else {
+        "dist.zip"
+    };
+    Some(format!(
+        "{{remote_app_dir}}/frontend/{{target}}/temp/{file_name}"
+    ))
+}
+
+/// 从本地 `scp` 行静态提取 JAR 远端落盘路径模板。
+fn extract_jar_dest_from_scp_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') || !trimmed.to_ascii_lowercase().contains("scp ") {
+        return None;
+    }
+    for tok in trimmed.split_whitespace() {
+        let clean = tok.trim_matches(['"', '\'', ';', ')']);
+        let Some((_, remote_part)) = clean.split_once(':') else {
+            continue;
+        };
+        let lower_rem = remote_part.to_ascii_lowercase();
+        if !lower_rem.contains("temp_jar") && !lower_rem.ends_with(".jar") {
+            continue;
+        }
+        let normalized = replace_remote_app_dir_vars(remote_part);
+        if !normalized.starts_with("{remote_app_dir}") && !normalized.starts_with('/') {
+            continue;
+        }
+        let result = if normalized.ends_with('/') {
+            format!("{normalized}{{artifact_name}}")
+        } else if normalized.contains('$') {
+            let parent = normalized
+                .rsplit_once('/')
+                .map(|(p, _)| p)
+                .unwrap_or("{remote_app_dir}");
+            if parent.contains('$') {
+                continue;
+            }
+            format!("{parent}/{{artifact_name}}")
+        } else {
+            normalized
+        };
+        if !result.contains('$') {
+            return Some(result);
+        }
+    }
+    None
+}
+
+/// 静态解析 `usage` / 注释行中的 `:` 后 `|` 分隔前端项目列表。
+fn extract_project_list_from_line(line: &str, out: &mut BTreeSet<String>) {
+    let clean = line.trim().trim_start_matches('#').trim();
+    let lower = clean.to_ascii_lowercase();
+    let has_label = clean.contains("项目列表")
+        || clean.contains("前端项目")
+        || lower.contains("projects:")
+        || lower.contains("projects：")
+        || lower.contains("targets:")
+        || lower.contains("targets：");
+    if !has_label || !clean.contains('|') {
+        return;
+    }
+    let after_colon = clean
+        .split_once(':')
+        .or_else(|| clean.split_once('：'))
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(clean);
+    for raw in after_colon.split('|') {
+        let tok = raw
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches(['"', '\'', '`', ',', ';', ')', '(', ']', '[']);
+        if is_valid_project_key(tok) {
+            out.insert(tok.to_owned());
+        }
+    }
+}
+
+/// 静态解析脚本中的显式仓库名 → 前端部署键映射（关联数组、管道数组、`case` 分支）。
+fn extract_repo_key_mappings(
+    text: &str,
+    known_projects: &BTreeSet<String>,
+    map: &mut BTreeMap<String, String>,
+) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut in_project_case = false;
+    let mut current_patterns: Vec<String> = Vec::new();
+    for raw in &lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // 1. Bash 关联数组条目：`[demo-web]="pc"` 或 `["demo-web"]=mes_pad`
+        if let Some(after_lb) = trimmed.strip_prefix('[')
+            && let Some((k_raw, v_raw)) = after_lb.split_once("]=")
+        {
+            let k = k_raw.trim().trim_matches(['"', '\'']);
+            let v = v_raw
+                .trim()
+                .trim_matches(['"', '\'', ';', ')'])
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            if !k.is_empty() && !k.contains('$') && is_valid_project_key(v) {
+                map.insert(k.to_owned(), v.to_owned());
+            }
+            continue;
+        }
+        // 2. 管道分隔映射：`'pc|frontend/demo-web|...'` 或 `'frontend/demo-web|pc|...'`
+        let unquoted = trimmed.trim_matches(['\'', '"', ',']).trim();
+        if unquoted.contains('|') && !unquoted.contains("case ") && !unquoted.contains(";;") {
+            let parts: Vec<&str> = unquoted.split('|').map(str::trim).collect();
+            if parts.len() >= 2
+                && !parts[0].contains(' ')
+                && !parts[1].contains(' ')
+                && !parts[0].contains('$')
+                && !parts[1].contains('$')
+            {
+                let (p0, p1) = (parts[0], parts[1]);
+                let p0_is_proj = is_valid_project_key(p0)
+                    && (known_projects.contains(p0) || (!p0.contains('/') && p1.contains('/')));
+                let p1_is_proj = is_valid_project_key(p1)
+                    && (known_projects.contains(p1) || (!p1.contains('/') && p0.contains('/')));
+                if p0_is_proj && !p1_is_proj && p1.contains('/') {
+                    let leaf = p1.rsplit('/').next().unwrap_or(p1);
+                    map.entry(p1.to_owned()).or_insert_with(|| p0.to_owned());
+                    map.entry(leaf.to_owned()).or_insert_with(|| p0.to_owned());
+                } else if p1_is_proj && !p0_is_proj && p0.contains('/') {
+                    let leaf = p0.rsplit('/').next().unwrap_or(p0);
+                    map.entry(p0.to_owned()).or_insert_with(|| p1.to_owned());
+                    map.entry(leaf.to_owned()).or_insert_with(|| p1.to_owned());
+                }
+            }
+        }
+        // 3. `case` 映射块：`demo-mes-pad)` 后跟 `PROJECT=mes_pad` 或 `frontend deploy mes_pad`
+        if trimmed.starts_with("case ") {
+            in_project_case = true;
+            current_patterns.clear();
+            continue;
+        }
+        if trimmed == "esac" {
+            in_project_case = false;
+            current_patterns.clear();
+            continue;
+        }
+        if in_project_case {
+            if let Some((pat_raw, rest)) = trimmed.split_once(')') {
+                if !pat_raw.contains('$') && !pat_raw.contains('(') && pat_raw.len() <= 64 {
+                    current_patterns = pat_raw
+                        .split('|')
+                        .map(|s| s.trim().trim_matches(['"', '\'']).to_owned())
+                        .filter(|s| !s.is_empty() && *s != "*")
+                        .collect();
+                }
+                if !rest.trim().is_empty() {
+                    record_case_mapping_target(rest.trim(), &current_patterns, map);
+                }
+            } else {
+                record_case_mapping_target(trimmed, &current_patterns, map);
+            }
+            if trimmed.ends_with(";;") {
+                current_patterns.clear();
+            }
+        }
+    }
+}
+
+/// 从 `case` 分支体中提取目标项目键赋值或 `frontend deploy <key>` 调用。
+fn record_case_mapping_target(stmt: &str, patterns: &[String], map: &mut BTreeMap<String, String>) {
+    if patterns.is_empty() {
+        return;
+    }
+    let body = stmt.trim_end_matches(";;").trim();
+    let assigned = [
+        "PROJECT=",
+        "FRONTEND_PROJECT=",
+        "TARGET_KEY=",
+        "DEPLOY_KEY=",
+    ]
+    .iter()
+    .find_map(|prefix| body.strip_prefix(prefix))
+    .map(|rhs| {
+        rhs.trim()
+            .trim_matches(['"', '\''])
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+    });
+    let invoked = body
+        .find("frontend deploy ")
+        .or_else(|| body.find("web deploy "))
+        .and_then(|pos| {
+            body[pos..]
+                .split_whitespace()
+                .nth(2)
+                .map(|t| t.trim_matches(['"', '\'']))
+        });
+    if let Some(val) = assigned.or(invoked)
+        && !val.contains('$')
+        && is_valid_project_key(val)
+    {
+        for pat in patterns {
+            let leaf = pat.rsplit('/').next().unwrap_or(pat);
+            map.entry(pat.clone()).or_insert_with(|| val.to_owned());
+            map.entry(leaf.to_owned()).or_insert_with(|| val.to_owned());
+        }
+    }
+}
+
+/// 从一组已发现的外部 Bash 部署脚本中通用静态提取 CD 部署蓝图。
+fn extract_cd_blueprint_from_scripts(scripts: &[ParsedBashScript]) -> ExtractedCdBlueprint {
+    let mut bp = ExtractedCdBlueprint::default();
+    let mut projects: BTreeSet<String> = BTreeSet::new();
+    let mut non_interactive: Option<String> = None;
+    let mut jar_mod: Option<&'static str> = None;
+    let mut jar_supports_path = false;
+    let mut jar_called_without_path = false;
+    let mut frontend_mod: Option<&'static str> = None;
+    let mut frontend_supports_path = false;
+    let mut has_top_level_deploy_branch = false;
+    let mut single_level_deploy_usage = false;
+    let mut raw_texts: Vec<(BashScriptRole, String)> = Vec::new();
+
+    for sc in scripts {
+        let Some(text) = read_script_text_bounded(&sc.path) else {
+            continue;
+        };
+        // 提取项目数组变量
+        for arr_item in extract_bash_arrays(
+            &text,
+            &[
+                "FRONTEND_PROJECTS",
+                "WEB_PROJECTS",
+                "PROJECTS",
+                "VALID_PROJECTS",
+                "FRONTEND_TARGETS",
+                "FE_TARGETS",
+            ],
+        ) {
+            if is_valid_project_key(&arr_item) {
+                projects.insert(arr_item);
+            }
+        }
+        let mut in_frontend_ctx = false;
+        for raw in text.lines() {
+            let trimmed = raw.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            // 1. 识别非交互标志 `-y` / `--yes`
+            if non_interactive.is_none()
+                && (lower.contains("[-y]")
+                    || trimmed.starts_with("-y)")
+                    || trimmed.starts_with("-y|")
+                    || lower.contains("deploy.sh -y")
+                    || lower.contains("deploy.sh\" -y")
+                    || lower.contains("getopts") && trimmed.contains('y'))
+            {
+                non_interactive = Some("-y".into());
+            } else if non_interactive.is_none()
+                && (lower.contains("[--yes]") || trimmed.starts_with("--yes)"))
+            {
+                non_interactive = Some("--yes".into());
+            }
+            // 2. 识别 JAR / Frontend 模块及调用签名
+            if lower.contains("jar deploy") || lower.contains("backend deploy") {
+                if jar_mod.is_none() {
+                    jar_mod = Some(if lower.contains("jar deploy") {
+                        "jar"
+                    } else {
+                        "backend"
+                    });
+                }
+                if lower.contains("jar deploy [")
+                    || lower.contains("jar deploy <")
+                    || lower.contains("jar deploy \"$")
+                    || lower.contains("jar deploy $")
+                    || lower.contains("backend deploy [")
+                    || lower.contains("backend deploy <")
+                    || lower.contains("backend deploy \"$")
+                {
+                    jar_supports_path = true;
+                } else if !trimmed.starts_with('#')
+                    && (lower.contains("ssh ") || lower.contains("deploy.sh"))
+                {
+                    jar_called_without_path = true;
+                }
+            }
+            if lower.contains("frontend deploy") || lower.contains("web deploy") {
+                if frontend_mod.is_none() {
+                    frontend_mod = Some(if lower.contains("frontend deploy") {
+                        "frontend"
+                    } else {
+                        "web"
+                    });
+                }
+                if lower.contains("frontend deploy <")
+                    && (lower.matches('[').count() > 0 || lower.matches('<').count() >= 2)
+                {
+                    frontend_supports_path = true;
+                }
+            }
+            // 3. 识别 `case` 顶层分支（仅针对服务器 CD 脚本避免误判）
+            if sc.role == BashScriptRole::ServerDeploy
+                && !trimmed.starts_with('#')
+                && let Some((pat_raw, _)) = trimmed.split_once(')')
+                && !pat_raw.contains('$')
+                && !pat_raw.contains('(')
+                && pat_raw.len() <= 40
+            {
+                for tok in pat_raw
+                    .split('|')
+                    .map(|s| s.trim().trim_matches(['"', '\'']))
+                {
+                    match tok {
+                        "jar" if jar_mod.is_none() => jar_mod = Some("jar"),
+                        "backend" if jar_mod.is_none() => jar_mod = Some("backend"),
+                        "frontend" if frontend_mod.is_none() => frontend_mod = Some("frontend"),
+                        "web" if frontend_mod.is_none() => frontend_mod = Some("web"),
+                        "deploy" => has_top_level_deploy_branch = true,
+                        _ => {}
+                    }
+                    if in_frontend_ctx && is_valid_project_key(tok) {
+                        projects.insert(tok.to_owned());
+                    }
+                }
+            }
+            if lower.contains("frontend") || lower.contains("project") {
+                in_frontend_ctx = true;
+            } else if trimmed == "esac" {
+                in_frontend_ctx = false;
+            }
+            // 4. 识别单层 `deploy <target> <artifact>` 用法
+            if sc.role == BashScriptRole::ServerDeploy
+                && lower.contains("deploy ")
+                && !lower.contains("jar deploy")
+                && !lower.contains("frontend deploy")
+                && !lower.contains("backend deploy")
+                && !lower.contains("web deploy")
+                && (lower.contains("<target>")
+                    || lower.contains("<模块>")
+                    || lower.contains("<service>"))
+                && (lower.contains("<artifact>")
+                    || lower.contains("<jar>")
+                    || lower.contains("<path>")
+                    || lower.contains("artifact"))
+            {
+                single_level_deploy_usage = true;
+            }
+            // 5. 提取前端 `frontend/<proj>/temp/*.zip` 落盘约定
+            if bp.frontend_dest_template.is_none()
+                && let Some(dest) = extract_frontend_temp_dest_from_line(trimmed)
+            {
+                bp.frontend_dest_template = Some(dest);
+            }
+            // 6. 提取 JAR `scp ... temp_jar/...` 落盘约定
+            if bp.jar_dest_template.is_none()
+                && let Some(dest) = extract_jar_dest_from_scp_line(trimmed)
+            {
+                bp.jar_dest_template = Some(dest);
+            }
+            // 7. 提取 usage / 注释里的项目列表
+            extract_project_list_from_line(trimmed, &mut projects);
+        }
+        raw_texts.push((sc.role, text));
+    }
+
+    for (_, text) in &raw_texts {
+        extract_repo_key_mappings(text, &projects, &mut bp.repo_to_deploy_key);
+    }
+
+    bp.non_interactive_flag = non_interactive;
+    bp.frontend_projects = projects.into_iter().collect();
+
+    let has_server_module = jar_mod.is_some() || frontend_mod.is_some();
+    bp.modular_cli = has_server_module && !has_top_level_deploy_branch;
+
+    if let Some(jmod) = jar_mod {
+        let mut args = Vec::new();
+        if let Some(ref fl) = bp.non_interactive_flag {
+            args.push(fl.clone());
+        }
+        args.push(jmod.to_owned());
+        args.push("deploy".into());
+        if !(jar_called_without_path && bp.jar_dest_template.is_some())
+            && (jar_supports_path || bp.jar_dest_template.is_none())
+        {
+            args.push("{remote_artifact}".into());
+        }
+        bp.jar_args_template = Some(args);
+    }
+    if let Some(fmod) = frontend_mod {
+        let mut args = Vec::new();
+        if let Some(ref fl) = bp.non_interactive_flag {
+            args.push(fl.clone());
+        }
+        args.push(fmod.to_owned());
+        args.push("deploy".into());
+        args.push("{target}".into());
+        // 当存在 `frontend/<proj>/temp/dist.zip` 约定，远端脚本从 temp/ 解压而非接收 zip 文件作目录参数
+        if bp.frontend_dest_template.is_none() && frontend_supports_path {
+            args.push("{remote_artifact}".into());
+        }
+        bp.frontend_args_template = Some(args);
+    }
+    if !bp.modular_cli && (has_top_level_deploy_branch || single_level_deploy_usage) {
+        let mut args = Vec::new();
+        if let Some(ref fl) = bp.non_interactive_flag {
+            args.push(fl.clone());
+        }
+        args.push("deploy".into());
+        args.push("{target}".into());
+        args.push("{remote_artifact}".into());
+        bp.default_remote_args = Some(args);
+    }
+    bp
+}
+
+/// 判断目标是否为 JVM JAR/WAR 后端构建目标。
+fn is_jar_target(t: &CicdTargetConfig) -> bool {
+    let art = t.artifact_path.trim().to_ascii_lowercase();
+    if art.ends_with(".jar") || art.ends_with(".war") {
+        return true;
+    }
+    let bin = t
+        .build_cmd
+        .first()
+        .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(bin.as_str(), "mvn" | "mvnw" | "gradle" | "gradlew")
+}
+
+/// 判断目标是否为前端静态产物或 ZIP 包构建目标。
+fn is_frontend_target(t: &CicdTargetConfig) -> bool {
+    if is_jar_target(t) {
+        return false;
+    }
+    let art = t.artifact_path.trim().to_ascii_lowercase();
+    let bin = t
+        .build_cmd
+        .first()
+        .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    t.package_as_zip
+        || art.contains("dist")
+        || art.contains("build")
+        || art.contains("out")
+        || art.contains("unpackage")
+        || art.ends_with(".zip")
+        || matches!(bin.as_str(), "pnpm" | "npm" | "yarn" | "vite")
+}
+
+/// 将仓库目标泛型匹配至前端部署项目键（优先显式映射，次选精确/最长后缀/唯一子序列，最后 web→pc）。
+fn match_frontend_project_key(t: &CicdTargetConfig, bp: &ExtractedCdBlueprint) -> Option<String> {
+    let repo_leaf = Path::new(&t.repo_rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&t.repo_rel);
+    for key in [t.repo_rel.as_str(), repo_leaf, t.id.as_str()] {
+        if let Some(mapped) = bp.repo_to_deploy_key.get(key) {
+            return Some(mapped.clone());
+        }
+    }
+    if bp.frontend_projects.is_empty() {
+        return None;
+    }
+    let norm_leaf = normalize_identifier(repo_leaf);
+    let norm_id = normalize_identifier(&t.id);
+    if let Some(exact) = bp
+        .frontend_projects
+        .iter()
+        .find(|p| {
+            let np = normalize_identifier(p);
+            np == norm_leaf || np == norm_id
+        })
+        .cloned()
+    {
+        return Some(exact);
+    }
+
+    let tokens = tokenize_identifier(repo_leaf);
+    // 最长连续后缀 token 匹配
+    let mut best_suffix: Option<(usize, &str)> = None;
+    let mut suffix_tied = false;
+    for proj in &bp.frontend_projects {
+        let ptoks = tokenize_identifier(proj);
+        if !ptoks.is_empty() && tokens.ends_with(&ptoks) {
+            let len = ptoks.len();
+            match best_suffix {
+                None => {
+                    best_suffix = Some((len, proj.as_str()));
+                    suffix_tied = false;
+                }
+                Some((blen, _)) if len > blen => {
+                    best_suffix = Some((len, proj.as_str()));
+                    suffix_tied = false;
+                }
+                Some((blen, _)) if len == blen => {
+                    suffix_tied = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some((_, proj)) = best_suffix
+        && !suffix_tied
+    {
+        return Some(proj.to_owned());
+    }
+
+    // 唯一最长连续子序列匹配（至少 2 个 token）
+    let mut best_sub: Option<(usize, &str)> = None;
+    let mut sub_tied = false;
+    for proj in &bp.frontend_projects {
+        let ptoks = tokenize_identifier(proj);
+        if ptoks.len() < 2 || ptoks.len() > tokens.len() {
+            continue;
+        }
+        if tokens.windows(ptoks.len()).any(|w| w == ptoks.as_slice()) {
+            let len = ptoks.len();
+            match best_sub {
+                None => {
+                    best_sub = Some((len, proj.as_str()));
+                    sub_tied = false;
+                }
+                Some((blen, _)) if len > blen => {
+                    best_sub = Some((len, proj.as_str()));
+                    sub_tied = false;
+                }
+                Some((blen, _)) if len == blen => {
+                    sub_tied = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some((_, proj)) = best_sub
+        && !sub_tied
+    {
+        return Some(proj.to_owned());
+    }
+
+    // 通用 web → pc 兜底（不含 pad / pda / mobile / app 且清单包含 pc）
+    let is_web_pc = tokens.iter().any(|tk| tk == "web")
+        && !tokens
+            .iter()
+            .any(|tk| matches!(tk.as_str(), "pad" | "pda" | "mobile" | "app"));
+    if is_web_pc && bp.frontend_projects.iter().any(|p| p == "pc") {
+        return Some("pc".into());
+    }
+    None
+}
+
+/// 将提取到的 CD 蓝图非破坏性地应用到单个环境（仅修补空值或旧版错误默认）。
+fn apply_blueprint_to_env(env: &mut super::DeployEnv, bp: &ExtractedCdBlueprint) -> bool {
+    let Some(ref mut srv) = env.server else {
+        return false;
+    };
+    if srv.remote_script.trim().is_empty() {
+        return false;
+    }
+    let needs_fix =
+        srv.remote_script_args.is_empty() || is_legacy_default_remote_args(&srv.remote_script_args);
+    if !needs_fix {
+        return false;
+    }
+    if bp.modular_cli {
+        if !srv.remote_script_args.is_empty() {
+            srv.remote_script_args.clear();
+            return true;
+        }
+        return false;
+    }
+    if let Some(ref def_args) = bp.default_remote_args {
+        if srv.remote_script_args != *def_args {
+            srv.remote_script_args = def_args.clone();
+            return true;
+        }
+        return false;
+    }
+    if srv.remote_script_args.is_empty() {
+        srv.remote_script_args = vec![
+            "deploy".into(),
+            "{target}".into(),
+            "{remote_artifact}".into(),
+        ];
+        return true;
+    }
+    false
+}
+
+/// 将提取到的 CD 蓝图非破坏性地应用到单个目标（保留用户手写非默认覆写）。
+fn apply_blueprint_to_target(t: &mut CicdTargetConfig, bp: &ExtractedCdBlueprint) -> bool {
+    let mut changed = false;
+    let can_replace_args = t.remote_script_args_override.is_empty()
+        || is_legacy_default_remote_args(&t.remote_script_args_override);
+    let can_replace_dest = t
+        .remote_dest_path
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty());
+
+    if is_jar_target(t) {
+        if can_replace_args
+            && let Some(ref tpl) = bp.jar_args_template
+            && t.remote_script_args_override != *tpl
+        {
+            t.remote_script_args_override = tpl.clone();
+            changed = true;
+        }
+        if can_replace_dest && let Some(ref dest) = bp.jar_dest_template {
+            t.remote_dest_path = Some(dest.clone());
+            changed = true;
+        }
+    } else if is_frontend_target(t) {
+        let repo_leaf = Path::new(&t.repo_rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&t.repo_rel);
+        let key_is_default = t.deploy_target_key.trim().is_empty()
+            || t.deploy_target_key == t.id
+            || t.deploy_target_key == repo_leaf;
+        if key_is_default
+            && let Some(mapped) = match_frontend_project_key(t, bp)
+            && t.deploy_target_key != mapped
+        {
+            t.deploy_target_key = mapped;
+            changed = true;
+        }
+        if can_replace_args
+            && let Some(ref tpl) = bp.frontend_args_template
+            && t.remote_script_args_override != *tpl
+        {
+            t.remote_script_args_override = tpl.clone();
+            changed = true;
+        }
+        if can_replace_dest && let Some(ref dest) = bp.frontend_dest_template {
+            t.remote_dest_path = Some(dest.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 在工作区加载/对齐时，若 `deploy/` 存在可解析 CD 蓝图，非破坏性地修复旧默认 CD 参数。
+pub(crate) fn backfill_cd_rules_from_deploy_dir(
+    workspace_root: &Path,
+    cfg: &mut CicdWorkspaceConfig,
+) -> usize {
+    let scripts = discover_bash_deploy_scripts(workspace_root, &cfg.external_bash_scripts);
+    let bp = extract_cd_blueprint_from_scripts(&scripts);
+    if !bp.has_actionable_rules() {
+        return 0;
+    }
+    let mut updated = 0usize;
+    for env in &mut cfg.environments {
+        if apply_blueprint_to_env(env, &bp) {
+            updated += 1;
+        }
+    }
+    for t in &mut cfg.targets {
+        if apply_blueprint_to_target(t, &bp) {
+            updated += 1;
+        }
+    }
+    updated
+}
+
 /// 在工作区常规目录与用户自定义路径中发现并静态解析外部 Bash 部署脚本。
 pub fn discover_bash_deploy_scripts(
     workspace_root: &Path,
     extra_paths: &[String],
 ) -> Vec<ParsedBashScript> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    for rel in ["deploy", "deploy/shell", "scripts/deploy", "scripts"] {
+    for rel in [
+        "deploy",
+        "deploy/shell",
+        "deploy/server",
+        "deploy/scripts",
+        "scripts/deploy",
+        "scripts",
+    ] {
         let dir = workspace_root.join(rel);
         if dir.is_dir() {
             collect_scripts_in_dir(&dir, &mut candidates);
@@ -1244,6 +2101,8 @@ pub struct ConfigExtractSummary {
     pub environments_updated: usize,
     /// 填充了分支/目录/打包建议的目标数量。
     pub targets_updated: usize,
+    /// 提取并填充了远端 CD 参数/落盘路径/部署键的目标数量。
+    pub cd_targets_updated: usize,
     /// 是否更新了日志/产物/部署仓库根目录。
     pub dirs_updated: bool,
     /// 发现并关联的外部 `.conf` 路径（若有）。
@@ -1260,6 +2119,7 @@ pub fn extract_cicd_config_from_deploy_dir(
 ) -> ConfigExtractSummary {
     let mut summary = ConfigExtractSummary::default();
     let scripts = discover_bash_deploy_scripts(workspace_root, &cfg.external_bash_scripts);
+    let blueprint = extract_cd_blueprint_from_scripts(&scripts);
 
     // 1. 探测候选 `.conf`（优先环境已配置的 config_path，次选脚本引用，兜底 deploy/deploy.conf）
     let mut conf_candidate: Option<PathBuf> = cfg
@@ -1325,19 +2185,15 @@ pub fn extract_cicd_config_from_deploy_dir(
             && let Some(cp_str) = env.config_path.as_deref()
         {
             let prefix = normalize_conf_prefix("", &env.id);
-            if let Ok((mut srv, _creds)) = load_env_from_conf(Path::new(cp_str), &prefix, false)
+            if let Ok((srv, _creds)) = load_env_from_conf(Path::new(cp_str), &prefix, false)
                 && !srv.host.trim().is_empty()
             {
-                if srv.remote_script_args.is_empty() && !srv.remote_script.trim().is_empty() {
-                    srv.remote_script_args = vec![
-                        "deploy".into(),
-                        "{target}".into(),
-                        "{remote_artifact}".into(),
-                    ];
-                }
                 env.server = Some(srv);
                 changed = true;
             }
+        }
+        if apply_blueprint_to_env(env, &blueprint) {
+            changed = true;
         }
         if changed {
             summary.environments_updated += 1;
@@ -1467,6 +2323,10 @@ pub fn extract_cicd_config_from_deploy_dir(
         }
         if !t.use_build_cache && !t.build_cmd.is_empty() {
             t.use_build_cache = true;
+            t_changed = true;
+        }
+        if apply_blueprint_to_target(t, &blueprint) {
+            summary.cd_targets_updated += 1;
             t_changed = true;
         }
         if t_changed {

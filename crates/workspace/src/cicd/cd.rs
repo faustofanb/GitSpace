@@ -253,8 +253,9 @@ pub fn describe_remote_failure(stage: &str, code: i32, tail: &[String]) -> Strin
         255 => "SSH 连接中断或认证被拒绝（请检查主机、端口、网络与 SSH 凭据）",
         _ => "",
     };
-    let mut key_lines: Vec<String> = Vec::new();
-    for raw in tail.iter().rev() {
+    let mut high_signal: Vec<String> = Vec::new();
+    let mut fallback_lines: Vec<String> = Vec::new();
+    for raw in tail {
         let clean = gitspace_domain::strip_ansi_and_control(raw)
             .trim()
             .to_owned();
@@ -265,12 +266,35 @@ pub fn describe_remote_failure(stage: &str, code: i32, tail: &[String]) -> Strin
         if lower.contains("permanently added") && lower.contains("known hosts") {
             continue;
         }
-        key_lines.push(clean);
-        if key_lines.len() >= 2 {
-            break;
+        let is_usage_line = clean.starts_with("用法:")
+            || clean.starts_with("用法：")
+            || lower.starts_with("usage:")
+            || clean.starts_with("./");
+        let is_error_signal = !is_usage_line
+            && (clean.contains("[ERROR]")
+                || clean.contains("[ERR]")
+                || clean.contains("ERROR:")
+                || lower.contains("error:")
+                || lower.contains("fatal:")
+                || clean.contains("FATAL")
+                || clean.contains("未知模块")
+                || clean.contains("不存在")
+                || clean.contains("失败")
+                || lower.contains("permission denied")
+                || lower.contains("no such file")
+                || lower.contains("command not found")
+                || lower.contains("syntax error"));
+        if is_error_signal && high_signal.len() < 2 {
+            high_signal.push(clean.clone());
         }
+        fallback_lines.push(clean);
     }
-    key_lines.reverse();
+    let key_lines: Vec<String> = if !high_signal.is_empty() {
+        high_signal
+    } else {
+        let keep_from = fallback_lines.len().saturating_sub(2);
+        fallback_lines.into_iter().skip(keep_from).collect()
+    };
     let detail = if !key_lines.is_empty() {
         let joined = key_lines.join(" | ");
         let max_bytes = 280;
@@ -414,7 +438,7 @@ fn run_remote_transport_cmd(
     }
 
     let mut drained = 0usize;
-    let mut tail: VecDeque<String> = VecDeque::with_capacity(40);
+    let mut tail: VecDeque<String> = VecDeque::with_capacity(80);
     let status = loop {
         if super::is_aborted(cancel, fail_abort.map(Arc::as_ref)) {
             super::terminate_child_process_group(&mut child);
@@ -436,7 +460,7 @@ fn run_remote_transport_cmd(
                     let _ = writeln!(f, "{safe}");
                 }
                 if !safe.trim().is_empty() {
-                    if tail.len() >= 40 {
+                    if tail.len() >= 80 {
                         tail.pop_front();
                     }
                     tail.push_back(safe.clone());
@@ -460,7 +484,7 @@ fn run_remote_transport_cmd(
                 let _ = writeln!(f, "{safe}");
             }
             if !safe.trim().is_empty() {
-                if tail.len() >= 40 {
+                if tail.len() >= 80 {
                     tail.pop_front();
                 }
                 tail.push_back(safe.clone());
@@ -843,6 +867,217 @@ pub(crate) fn upload_artifacts_parallel_with_policy(
     (all_ok, cancelled, map)
 }
 
+/// 规范化 POSIX 远端目录前缀（去除末尾多余 `/`，根目录保留 `/`）。
+fn trim_remote_dir_slash(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        "/"
+    } else {
+        trimmed.trim_end_matches('/')
+    }
+}
+
+/// 折叠路径中连续出现的 `/`。
+fn collapse_slashes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+/// 展开并严格校验目标远端落盘路径模板（支持 `{remote_app_dir}`、`{env}`、`{target}`、`{artifact_name}`）。
+pub fn resolve_remote_dest_path(
+    template: &str,
+    env_id: &str,
+    target_key: &str,
+    remote_app_dir: &str,
+    artifact_name: &str,
+) -> io::Result<String> {
+    let raw = template.trim();
+    if raw.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "目标远端落盘路径不能为空",
+        ));
+    }
+    let app_dir = trim_remote_dir_slash(remote_app_dir);
+    if raw.contains("{remote_app_dir}") && app_dir.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "目标远端落盘路径引用了 {remote_app_dir}，但当前环境服务器未配置 remote_app_dir",
+        ));
+    }
+    let expanded = raw
+        .replace("{remote_app_dir}", app_dir)
+        .replace("{env}", env_id.trim())
+        .replace("{target}", target_key.trim())
+        .replace("{artifact_name}", artifact_name.trim());
+    if expanded.contains('{') || expanded.contains('}') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("目标远端落盘路径存在未识别或未展开的占位符 · {expanded}"),
+        ));
+    }
+    let collapsed = collapse_slashes(&expanded);
+    validate_posix_remote_path(&collapsed, "目标远端落盘路径")?;
+    Ok(collapsed)
+}
+
+/// 预检期解析后的单个目标远端 CD 执行计划。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedRemoteCdPlan {
+    /// 展开校验后的目标落盘路径（若有）。
+    pub(crate) resolved_dest: Option<String>,
+    /// 展开校验后的远端部署命令预览（若有）。
+    pub(crate) command_preview: Option<String>,
+}
+
+/// 在构建与上传之前校验单个目标的远端 CD 合约（路径、脚本、占位符与参数完整性）。
+pub(crate) fn validate_cd_target_plan(
+    server: &ServerSshConfig,
+    env_id: &str,
+    target: &super::CicdTargetConfig,
+) -> io::Result<ResolvedRemoteCdPlan> {
+    validate_server_ssh_config(server)?;
+    let hint_name = Path::new(target.artifact_path.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !s.contains('*'))
+        .unwrap_or("artifact");
+    let resolved_dest = target
+        .remote_dest_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|tpl| {
+            resolve_remote_dest_path(
+                tpl,
+                env_id,
+                &target.deploy_target_key,
+                &server.remote_app_dir,
+                hint_name,
+            )
+        })
+        .transpose()?;
+    let script = target
+        .remote_script_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = server.remote_script.trim();
+            (!s.is_empty()).then_some(s)
+        });
+    if let Some(s) = script {
+        validate_posix_remote_path(s, "目标远端部署脚本")?;
+    }
+    if resolved_dest.is_none() && script.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "目标「{}」未配置远端部署脚本或目标落盘路径，无法执行远端发布",
+                target.label
+            ),
+        ));
+    }
+    let command_preview = if let Some(script_path) = script {
+        let raw_args = if !target.remote_script_args_override.is_empty() {
+            &target.remote_script_args_override
+        } else {
+            &server.remote_script_args
+        };
+        if raw_args.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "目标「{}」缺少有效的远端 CD 参数模板，请在 CI/CD 配置中点击「提取部署配置（deploy/）」或为该目标配置远端参数覆写",
+                    target.label
+                ),
+            ));
+        }
+        let target_key = target.deploy_target_key.trim();
+        let app_dir = trim_remote_dir_slash(&server.remote_app_dir);
+        let mut preview_args = Vec::with_capacity(raw_args.len());
+        for item in raw_args {
+            if item.contains('\0') || item.contains('\n') || item.contains('\r') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("目标「{}」的远端参数包含非法换行或空字符", target.label),
+                ));
+            }
+            if item.contains("{target}")
+                && (target_key.is_empty()
+                    || target_key
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control()))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "目标「{}」的远端参数引用了 {{target}}，但 deploy_target_key 为空或含非法字符",
+                        target.label
+                    ),
+                ));
+            }
+            if item.contains("{remote_app_dir}") && app_dir.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "目标「{}」的远端参数引用了 {{remote_app_dir}}，但当前环境服务器未配置 remote_app_dir",
+                        target.label
+                    ),
+                ));
+            }
+            let effective_art = resolved_dest.as_deref().unwrap_or("<remote_staged>");
+            let replaced = item
+                .replace("{env}", env_id)
+                .replace("{target}", target_key)
+                .replace("{artifact}", effective_art)
+                .replace("{remote_artifact}", effective_art)
+                .replace("{remote_staged}", "<remote_staged>")
+                .replace("{remote_app_dir}", app_dir)
+                .replace("{artifact_name}", hint_name)
+                .replace("{branch}", "<branch>")
+                .replace("{commit}", "<commit>")
+                .replace("{dry_run_flag}", "");
+            if replaced.contains('{') || replaced.contains('}') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "目标「{}」的远端参数存在未识别占位符 · {item}",
+                        target.label
+                    ),
+                ));
+            }
+            if item == "{dry_run_flag}" && replaced.is_empty() {
+                continue;
+            }
+            preview_args.push(replaced);
+        }
+        if preview_args.is_empty() {
+            Some(script_path.to_owned())
+        } else {
+            Some(format!("{script_path} {}", preview_args.join(" ")))
+        }
+    } else {
+        None
+    };
+    Ok(ResolvedRemoteCdPlan {
+        resolved_dest,
+        command_preview,
+    })
+}
+
 /// 替换远端部署脚本参数占位符并逐项执行 POSIX 单引号转义。
 #[allow(clippy::too_many_arguments)]
 fn expand_remote_args(
@@ -852,11 +1087,13 @@ fn expand_remote_args(
     artifact_effective: &str,
     staged_path: &str,
     remote_app_dir: &str,
+    artifact_name: &str,
     branch: &str,
     commit: &str,
     dry_run: bool,
 ) -> Vec<String> {
     let flag = if dry_run { "--dry-run" } else { "" };
+    let app_dir = trim_remote_dir_slash(remote_app_dir);
     let mut out = Vec::new();
     for item in args {
         let replaced = item
@@ -865,7 +1102,8 @@ fn expand_remote_args(
             .replace("{artifact}", artifact_effective)
             .replace("{remote_artifact}", artifact_effective)
             .replace("{remote_staged}", staged_path)
-            .replace("{remote_app_dir}", remote_app_dir)
+            .replace("{remote_app_dir}", app_dir)
+            .replace("{artifact_name}", artifact_name)
             .replace("{branch}", branch)
             .replace("{commit}", commit)
             .replace("{dry_run_flag}", flag);
@@ -936,10 +1174,24 @@ pub fn deploy_remote_target_with_tail(
     on_line: &dyn Fn(String),
 ) -> io::Result<(i32, Vec<String>)> {
     validate_server_ssh_config(server)?;
-    let dest = remote_dest_path.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(d) = dest {
-        validate_posix_remote_path(d, "目标远端落盘路径")?;
-    }
+    let artifact_name = Path::new(staged_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("artifact");
+    let resolved_dest = remote_dest_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|tpl| {
+            resolve_remote_dest_path(
+                tpl,
+                env_id,
+                target_key,
+                &server.remote_app_dir,
+                artifact_name,
+            )
+        })
+        .transpose()?;
     let script = remote_script_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -950,7 +1202,7 @@ pub fn deploy_remote_target_with_tail(
     if let Some(s) = script {
         validate_posix_remote_path(s, "目标远端部署脚本")?;
     }
-    if dest.is_none() && script.is_none() {
+    if resolved_dest.is_none() && script.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "未配置远端部署脚本或目标落盘路径，无法执行远端发布",
@@ -959,28 +1211,38 @@ pub fn deploy_remote_target_with_tail(
 
     let sp = sudo_prefix(server, creds);
     let mut parts: Vec<String> = vec!["set -e".into()];
+    let tmp_dest = resolved_dest
+        .as_deref()
+        .map(|d| format!("{d}.gitspace-tmp"));
+    let mut cleanup_items: Vec<String> = Vec::new();
     if !server.keep_uploaded_artifact {
-        parts.push(format!("trap 'rm -f -- {}' EXIT", shell_quote(staged_path)));
+        cleanup_items.push(shell_quote(staged_path));
     }
-    let effective_artifact = if let Some(d) = dest {
+    if let Some(ref td) = tmp_dest {
+        cleanup_items.push(shell_quote(td));
+    }
+    if !cleanup_items.is_empty() {
+        parts.push(format!("trap 'rm -f -- {}' EXIT", cleanup_items.join(" ")));
+    }
+    let effective_artifact = if let Some(ref d) = resolved_dest {
         let parent = Path::new(d)
             .parent()
             .and_then(|p| p.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("/");
-        let tmp_dest = format!("{d}.gitspace-tmp");
+        let td = tmp_dest.as_deref().unwrap_or(d.as_str());
         parts.push(format!("{sp}mkdir -p -- {}", shell_quote(parent)));
         parts.push(format!(
             "{sp}cp -f -- {} {}",
             shell_quote(staged_path),
-            shell_quote(&tmp_dest)
+            shell_quote(td)
         ));
         parts.push(format!(
             "{sp}mv -f -- {} {}",
-            shell_quote(&tmp_dest),
+            shell_quote(td),
             shell_quote(d)
         ));
-        d
+        d.as_str()
     } else {
         staged_path
     };
@@ -998,6 +1260,7 @@ pub fn deploy_remote_target_with_tail(
             effective_artifact,
             staged_path,
             server.remote_app_dir.trim(),
+            artifact_name,
             branch,
             commit,
             false,

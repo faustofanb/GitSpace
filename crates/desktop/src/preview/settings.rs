@@ -1869,7 +1869,6 @@ impl WorkspacePreview {
 
     /// 通用与外观设置（原生 Switch + 分段控件 + 分组白底卡片 + 字体与字号定制）。
     fn settings_appearance(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let dark = cx.theme().is_dark();
         let cur_view = self.ui_state.default_view.clone();
         let cur_mb = self.ui_state.cache_budget_mb;
         let cur_c = self.ui_state.read_concurrency;
@@ -1887,116 +1886,172 @@ impl WorkspacePreview {
         let code_font_input = self.settings.as_ref().map(|s| s.inputs.code_font.clone());
         let capsule_hex_input = self.settings.as_ref().map(|s| s.inputs.capsule_hex.clone());
 
-        let theme_card = card("外观", None, None, cx)
-            .child(card_row(
-                "界面主题",
-                "切换浅色或深色主题，全部工作区同步生效。",
-                shell::segmented_wrap(cx)
-                    .child(
-                        shell::segmented_item("set-theme-light", !dark, cx)
-                            .child(shell::icon("sun").size(px(13.)))
-                            .child("浅色")
-                            .on_click(cx.listener(|_, _, w, cx| {
-                                Theme::change(ThemeMode::Light, Some(w), cx);
-                                Self::reapply_persisted_appearance(Some(w), cx);
-                            })),
-                    )
-                    .child(
-                        shell::segmented_item("set-theme-dark", dark, cx)
-                            .child(shell::icon("moon").size(px(13.)))
-                            .child("深色")
-                            .on_click(cx.listener(|_, _, w, cx| {
-                                Theme::change(ThemeMode::Dark, Some(w), cx);
-                                Self::reapply_persisted_appearance(Some(w), cx);
-                            })),
-                    ),
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "默认首页",
-                "打开或恢复工作区时优先进入的一级视图。",
-                {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (k, label) in [
-                        ("overview", "总览"),
-                        ("work", "需求"),
-                        ("git", "Git"),
-                        ("ops", "运维"),
-                        ("documents", "文档"),
-                        ("mcp", "MCP"),
-                    ] {
-                        let key = k.to_owned();
-                        seg = seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("dv-{k}")),
-                                cur_view == k,
-                                cx,
-                            )
-                            .child(label)
-                            .on_click(cx.listener(
-                                move |v, _, _, cx| {
-                                    v.ui_state.default_view = key.clone();
-                                    v.persist_ui_state(cx);
-                                    cx.notify();
-                                },
-                            )),
-                        );
-                    }
-                    seg
-                },
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "窗口毛玻璃材质",
-                "启用壳层（顶栏、导轨、状态栏）半透明磨砂景深效果，关闭后恢复实色底托。",
-                {
-                    let cfg_v = app_cfg.clone();
-                    Switch::new("set-window-vibrancy")
-                        .checked(app_cfg.window_vibrancy)
-                        .on_click(cx.listener(move |v, checked: &bool, w, cx| {
-                            let mut next = cfg_v.clone();
-                            next.window_vibrancy = *checked;
+        let active_preset_id = crate::themes::active_preset_id();
+        let build_theme_group = |mode: ThemeMode, title: &'static str, cx: &Context<Self>| -> Div {
+            let mut grid = h_flex().w_full().flex_wrap().gap_2();
+            for preset in crate::themes::all_presets()
+                .iter()
+                .filter(|p| p.mode == mode)
+            {
+                let selected = active_preset_id == preset.id;
+                let preset_id = preset.id.to_owned();
+                let c_theme = app_cfg.clone();
+                let border_c = if selected {
+                    cx.theme().list_active_border
+                } else {
+                    cx.theme().border
+                };
+                grid = grid.child(
+                    v_flex()
+                        .id(SharedString::from(format!("theme-preset-{}", preset.id)))
+                        .w(px(148.))
+                        .p_2()
+                        .gap_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border_c)
+                        .bg(if selected {
+                            cx.theme().list_active
+                        } else {
+                            cx.theme().background
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(cx.theme().list_active_border.opacity(0.75)))
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            let mut next = c_theme.clone();
+                            next.theme_preset = preset_id.clone();
                             v.save_and_apply_appearance(next, false, w, cx);
                         }))
-                },
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "中部内容区透明材质",
-                "控制开启毛玻璃时中部工作区的通透程度，消除多余不透明遮挡层。",
-                {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (val, lbl) in [
-                        ("translucent", "通透毛玻璃"),
-                        ("balanced", "均衡磨砂"),
-                        ("solid", "实色底托"),
-                    ] {
-                        let c = app_cfg.clone();
-                        let v_str = val.to_owned();
-                        seg = seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("frosted-content-{val}")),
-                                app_cfg.frosted_content_style == val,
-                                cx,
-                            )
-                            .child(lbl)
-                            .on_click(cx.listener(
-                                move |v, _, w, cx| {
-                                    let mut next = c.clone();
-                                    next.frosted_content_style = v_str.clone();
-                                    v.save_and_apply_appearance(next, false, w, cx);
-                                },
-                            )),
-                        );
-                    }
-                    seg
-                },
-                true,
-                cx,
-            ));
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .h(px(28.))
+                                .rounded(px(5.))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(rgb(preset.border))
+                                .child(div().w(px(14.)).h_full().bg(rgb(preset.sidebar)))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .h_full()
+                                        .px_1p5()
+                                        .gap_1()
+                                        .items_center()
+                                        .bg(rgb(preset.bg))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(rgb(preset.muted)),
+                                        )
+                                        .child(
+                                            div()
+                                                .size(px(10.))
+                                                .rounded_full()
+                                                .bg(rgb(preset.accent)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .child(preset.name),
+                                )
+                                .when(selected, |r| {
+                                    r.child(
+                                        shell::icon("check")
+                                            .size(px(12.))
+                                            .flex_shrink_0()
+                                            .text_color(cx.theme().list_active_border),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(preset.subtitle),
+                        ),
+                );
+            }
+            v_flex()
+                .w_full()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(title),
+                )
+                .child(grid)
+        };
+        let theme_card = card(
+            "外观与主题",
+            Some("纯实色清晰界面（已移除毛玻璃透明效果），支持 12 套常见浅色与深色主题，全部工作区同步生效。"),
+            None,
+            cx,
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .px_4()
+                .py_3()
+                .gap_3()
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .child(build_theme_group(ThemeMode::Light, "浅色主题 (4)", cx))
+                .child(build_theme_group(ThemeMode::Dark, "深色主题 (8)", cx)),
+        )
+        .child(card_row(
+            "默认首页",
+            "打开或恢复工作区时优先进入的一级视图。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for (k, label) in [
+                    ("overview", "总览"),
+                    ("work", "需求"),
+                    ("git", "Git"),
+                    ("ops", "运维"),
+                    ("documents", "文档"),
+                    ("mcp", "MCP"),
+                ] {
+                    let key = k.to_owned();
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("dv-{k}")),
+                            cur_view == k,
+                            cx,
+                        )
+                        .child(label)
+                        .on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                v.ui_state.default_view = key.clone();
+                                v.persist_ui_state(cx);
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                seg
+            },
+            true,
+            cx,
+        ));
 
         let capsule_card = card(
             "通知胶囊与动效",
@@ -2037,7 +2092,7 @@ impl WorkspacePreview {
             {
                 let mut seg = shell::segmented_wrap(cx);
                 for (val, lbl) in [
-                    ("glass", "毛玻璃"),
+                    ("subtle", "简洁浅底"),
                     ("tinted", "柔和着色"),
                     ("solid", "高对比实色"),
                 ] {
@@ -2393,9 +2448,8 @@ impl WorkspacePreview {
         let code_sz = app_cfg.code_font_size;
         let cur_clarity = app_cfg.text_clarity.clone();
         let cur_weight = app_cfg.ui_font_weight.clone();
-        let cur_vibrancy = app_cfg.window_vibrancy;
+        let cur_theme_preset = app_cfg.theme_preset.clone();
         let cur_island_width = app_cfg.island_width.clone();
-        let cur_frosted = app_cfg.frosted_content_style.clone();
         let cur_cap_shape = app_cfg.capsule_shape.clone();
         let cur_cap_color = app_cfg.capsule_color.clone();
         let cur_cap_hex = app_cfg.capsule_custom_hex.clone();
@@ -2441,8 +2495,8 @@ impl WorkspacePreview {
                     let code_fam = best_mono.clone();
                     let cl = clarity.to_owned();
                     let wt = weight.to_owned();
+                    let tp = cur_theme_preset.clone();
                     let iw = cur_island_width.clone();
-                    let fr = cur_frosted.clone();
                     let cs = cur_cap_shape.clone();
                     let cc = cur_cap_color.clone();
                     let ch = cur_cap_hex.clone();
@@ -2462,8 +2516,7 @@ impl WorkspacePreview {
                                     code_font_size: c_sz,
                                     text_clarity: cl.clone(),
                                     ui_font_weight: wt.clone(),
-                                    window_vibrancy: cur_vibrancy,
-                                    frosted_content_style: fr.clone(),
+                                    theme_preset: tp.clone(),
                                     island_width: iw.clone(),
                                     capsule_shape: cs.clone(),
                                     capsule_color: cc.clone(),

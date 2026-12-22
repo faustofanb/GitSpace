@@ -1096,7 +1096,11 @@ impl WorkspacePreview {
     }
 
     /// 打开外部独立 Bash CI/CD 脚本发现、解析、查看/编辑、新建、重扫与受控运行弹窗。
-    pub(in crate::preview) fn open_bash_scripts_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn open_bash_scripts_dialog(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ops) = &self.ops else { return };
         let scripts: Vec<ParsedBashScript> = ops.cicd.bash_scripts.clone();
         let registered: Vec<String> = ops.cicd.config.external_bash_scripts.clone();
@@ -1488,7 +1492,11 @@ impl WorkspacePreview {
     }
 
     /// 打开构建工具链状态与 `mise` 安装管理弹窗。
-    pub(in crate::preview) fn open_toolchain_dialog(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn open_toolchain_dialog(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
             return;
         };
@@ -2063,8 +2071,13 @@ impl WorkspacePreview {
             let t_go = target.clone();
             let is_prod = env.production;
             dialog
-                .title(format!("模块回滚 · {} ({mod_title} / {tgt_desc})", env.name))
-                .description("将通过 SSH 调用远端部署脚本的模块化 rollback 子命令，请核对目标与版本。")
+                .title(format!(
+                    "模块回滚 · {} ({mod_title} / {tgt_desc})",
+                    env.name
+                ))
+                .description(
+                    "将通过 SSH 调用远端部署脚本的模块化 rollback 子命令，请核对目标与版本。",
+                )
                 .width(px(520.))
                 .child(
                     v_flex()
@@ -2230,11 +2243,15 @@ impl WorkspacePreview {
         ops.cicd.remote_ops_exit = None;
         ops.cicd.remote_ops_output.clear();
         ops.cicd.remote_ops_output.push(header_line.clone());
+        ops.cicd.remote_ops_scroll.scroll_to_bottom();
         ops.cicd.cancel = Some(Arc::clone(&cancel));
         ops.cicd.log_tab = LogViewTab::Summary;
         ops.cicd.tab_log_lines.clear();
         ops.cicd.live_logs.clear();
         ops.cicd.live_logs.push(header_line);
+        ops.cicd.log_follow = true;
+        ops.cicd.log_just_jumped = true;
+        ops.cicd.log_scroll.scroll_to_bottom();
         cx.notify();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<io::Result<(i32, Vec<String>)>>();
@@ -2272,12 +2289,17 @@ impl WorkspacePreview {
                                         let err_msg = (code != 0).then(|| {
                                             describe_remote_failure(&op_label, code, &cleaned)
                                         });
-                                        let end_line = format!("=== 远端运维结束 · 退出码 {code} ===");
+                                        let end_line =
+                                            format!("=== 远端运维结束 · 退出码 {code} ===");
                                         ops.cicd.remote_ops_exit = Some(code);
                                         ops.cicd.remote_ops_output.extend(cleaned.iter().cloned());
                                         ops.cicd.remote_ops_output.push(end_line.clone());
+                                        ops.cicd.remote_ops_scroll.scroll_to_bottom();
                                         ops.cicd.live_logs.extend(cleaned);
                                         ops.cicd.live_logs.push(end_line);
+                                        if ops.cicd.log_follow {
+                                            ops.cicd.log_scroll.scroll_to_bottom();
+                                        }
                                         if let Some(msg) = err_msg {
                                             v.receipt = None;
                                             v.error = Some(msg);
@@ -2290,7 +2312,11 @@ impl WorkspacePreview {
                                         let err_line = format!("[错误] {e}");
                                         ops.cicd.remote_ops_exit = Some(-1);
                                         ops.cicd.remote_ops_output.push(err_line.clone());
+                                        ops.cicd.remote_ops_scroll.scroll_to_bottom();
                                         ops.cicd.live_logs.push(err_line);
+                                        if ops.cicd.log_follow {
+                                            ops.cicd.log_scroll.scroll_to_bottom();
+                                        }
                                         v.error = Some(format!("{op_label} 失败 · {e}"));
                                     }
                                 }

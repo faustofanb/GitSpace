@@ -375,3 +375,114 @@ fn resolves_extended_links_and_orders_session_docs() -> Result<(), String> {
     ));
     Ok(())
 }
+
+/// 验证 `set_document_tags` 可写入知识文档与普通已完成需求，并拦截只读项目文档及已封口受管需求。
+#[test]
+fn sets_document_tags_on_knowledge_and_plain_done_requirement() -> Result<(), String> {
+    struct MemStore {
+        key: WorkspaceKey,
+        layout: Layout,
+        saved: std::sync::Mutex<Option<WritePlan>>,
+    }
+    impl DocumentStore for MemStore {
+        fn workspace(&self) -> WorkspaceKey {
+            self.key
+        }
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn year(&self) -> i16 {
+            2026
+        }
+        fn publish_document(&self, plan: WritePlan) -> Result<(), SaveError> {
+            *self
+                .saved
+                .lock()
+                .map_err(|_| SaveError::Refused(invalid("锁异常")))? = Some(plan);
+            Ok(())
+        }
+    }
+
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let store = MemStore {
+        key,
+        layout: layout.clone(),
+        saved: std::sync::Mutex::new(None),
+    };
+
+    // 1. 知识文档可写入 Frontmatter tags
+    let know = page(key, "KNOW-1", "正文内容")?;
+    let updated_know = set_document_tags(&store, know, &["规范".into(), "ui".into()])
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(updated_know.document.tags, vec!["规范", "ui"]);
+    assert!(updated_know.raw.contains("tags: [\"规范\", \"ui\"]"));
+    assert!(updated_know.raw.contains("正文内容"));
+
+    // 2. 普通已完成需求（project: None）允许补打/修改标签
+    let req_draft = Draft {
+        id: "REQ-20261222-090".into(),
+        kind: Kind::Requirement,
+        title: "历史已完成需求".into(),
+        slug: Some("历史需求".into()),
+        tags: Vec::new(),
+        body: "# 历史已完成需求\n\n正文。\n".into(),
+    };
+    let (req_path, req_text) = req_draft.render(key, &layout, 2026)?;
+    let req_done_text = Document::upsert_state(&req_text, &layout, "done")?;
+    let req_done = Arc::new(Page::parse(
+        key,
+        &layout,
+        req_path.clone(),
+        req_done_text.into(),
+    )?);
+    assert!(req_done.document.project.is_none());
+    let tagged_done = set_document_tags(&store, req_done, &["MES".into(), "报表".into()])
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(tagged_done.document.tags, vec!["MES", "报表"]);
+    assert!(tagged_done.raw.contains("tags: [\"MES\", \"报表\"]"));
+
+    // 3. 只读项目文档拒绝写入标签
+    let proj = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("@project/docs/01-需求规格.md"),
+        "# 需求规格\n\n正文\n".into(),
+    )?);
+    assert!(matches!(
+        set_document_tags(&store, proj, &["doc".into()]),
+        Err(SaveError::Refused(_))
+    ));
+
+    // 4. 脚本文件拒绝写入标签
+    let script = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("知识/01-test.sql"),
+        "SELECT 1;\n".into(),
+    )?);
+    assert!(matches!(
+        set_document_tags(&store, script, &["sql".into()]),
+        Err(SaveError::Refused(_))
+    ));
+
+    // 5. 已封口受管项目需求（project: Some 且 state: done）拒绝写入标签
+    let sealed_raw = format!(
+        "---\nschema_version: 1\nid: \"REQ-20261222-091\"\nworkspace: \"{}\"\ntitle: \"封口需求\"\nslug: \"封口\"\nstate: done\nround: 1\nacceptance: pending\nworkflow: investigation\nopened_by: \"{}\"\nrepositories: []\nclosure:\n  operation: \"{}\"\n  conclusion: \"已确认\"\n  evidence: \"无\"\n  remaining: \"无\"\n---\n# 封口需求\n\n正文。\n",
+        key.0,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let sealed = Arc::new(Page::parse(
+        key,
+        &layout,
+        PathBuf::from("需求/2026/REQ-20261222-091__封口/需求.md"),
+        sealed_raw.into(),
+    )?);
+    assert!(sealed.document.project.is_some());
+    assert!(matches!(
+        set_document_tags(&store, sealed, &["MES".into()]),
+        Err(SaveError::Refused(_))
+    ));
+    Ok(())
+}

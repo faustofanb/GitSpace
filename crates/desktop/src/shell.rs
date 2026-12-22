@@ -6,12 +6,14 @@ use gpui_kit::{
         TransitionId, spring,
     },
     component::{
-        ActiveTheme, Icon, Sizable,
+        ActiveTheme, Disableable, Icon, Sizable,
         animation::{EffectTransition, ease_out_cubic},
         button::{Button, ButtonVariants},
         clipboard::Clipboard,
         h_flex,
         kbd::Kbd,
+        popover::Popover,
+        scroll::{Scrollbar, ScrollbarMode},
         skeleton::Skeleton,
         tooltip::Tooltip,
         v_flex,
@@ -19,14 +21,14 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
+use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::{
     OnceLock, RwLock,
-    atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering},
+    atomic::{AtomicU16, Ordering},
 };
 use std::time::Duration;
 
-static ACTIVE_WINDOW_VIBRANCY: AtomicBool = AtomicBool::new(cfg!(target_os = "macos"));
-static ACTIVE_FROSTED_CONTENT_STYLE: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_ISLAND_WIDTH_PX: AtomicU16 = AtomicU16::new(270);
 static ACTIVE_CAPSULE_STYLE: OnceLock<RwLock<CapsuleStyleConfig>> = OnceLock::new();
 
@@ -39,20 +41,20 @@ pub struct CapsuleStyleConfig {
     pub color: String,
     /// 自定义 6 位十六进制颜色（如 `#6366f1`）。
     pub custom_hex: String,
-    /// 表面材质：`glass` | `tinted` | `solid`。
+    /// 表面材质：`subtle` | `tinted` | `solid`。
     pub surface: String,
     /// 高亮播报自动收起秒数（`0` 常驻）。
     pub duration_secs: u8,
 }
 
 impl Default for CapsuleStyleConfig {
-    /// 返回默认圆形毛玻璃自动配色胶囊配置。
+    /// 返回默认圆形简洁浅底自动配色胶囊配置。
     fn default() -> Self {
         Self {
             shape: "pill".to_owned(),
             color: "auto".to_owned(),
             custom_hex: String::new(),
-            surface: "glass".to_owned(),
+            surface: "subtle".to_owned(),
             duration_secs: 5,
         }
     }
@@ -87,7 +89,7 @@ pub fn set_capsule_style(
     guard.custom_hex = custom_hex.trim().to_owned();
     guard.surface = match surface.trim() {
         "tinted" | "solid" => surface.trim().to_owned(),
-        _ => "glass".to_owned(),
+        _ => "subtle".to_owned(),
     };
     guard.duration_secs = if duration_secs == 0 {
         0
@@ -114,40 +116,6 @@ pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
     }
 }
 
-/// 设置进程级窗口毛玻璃材质开关，立即作用于壳层底托、标题栏与底栏背景函数。
-pub fn set_window_vibrancy(enabled: bool) {
-    ACTIVE_WINDOW_VIBRANCY.store(enabled, Ordering::Relaxed);
-}
-
-/// 读取当前是否启用了窗口毛玻璃半透明外框材质。
-pub fn window_vibrancy() -> bool {
-    ACTIVE_WINDOW_VIBRANCY.load(Ordering::Relaxed)
-}
-
-/// 设置中部内容区透明材质档位（`translucent` | `balanced` | `solid`）。
-pub fn set_frosted_content_style(style: &str) {
-    let code = match style.trim() {
-        "translucent" => 1,
-        "solid" => 2,
-        _ => 0,
-    };
-    ACTIVE_FROSTED_CONTENT_STYLE.store(code, Ordering::Relaxed);
-}
-
-/// 读取当前中部内容区透明材质档位字符串。
-pub fn frosted_content_style() -> &'static str {
-    match ACTIVE_FROSTED_CONTENT_STYLE.load(Ordering::Relaxed) {
-        1 => "translucent",
-        2 => "solid",
-        _ => "balanced",
-    }
-}
-
-/// 判断当前是否处于「中部内容区启用半透明毛玻璃」状态。
-pub fn is_content_frosted() -> bool {
-    window_vibrancy() && ACTIVE_FROSTED_CONTENT_STYLE.load(Ordering::Relaxed) != 2
-}
-
 /// 设置顶部灵动状态胶囊目标宽度档位（`compact` | `standard` | `wide`）。
 pub fn set_island_width(preset: &str) {
     let w = match preset.trim() {
@@ -163,80 +131,34 @@ pub fn island_width_px() -> f32 {
     f32::from(ACTIVE_ISLAND_WIDTH_PX.load(Ordering::Relaxed))
 }
 
-/// 返回窗口壳层（顶栏、左导轨、底部状态栏）背景色；开启毛玻璃时使用半透明材质。
+/// 返回窗口壳层（顶栏、左导轨、底部状态栏）实色背景色。
 pub fn chrome_bg(cx: &App) -> Hsla {
-    if window_vibrancy() {
-        cx.theme()
-            .sidebar
-            .opacity(if cx.theme().is_dark() { 0.42 } else { 0.50 })
-    } else {
-        cx.theme().sidebar
-    }
+    cx.theme().sidebar
 }
 
-/// 返回中部主画布面板背景色；开启毛玻璃时按 `translucent` / `balanced` / `solid` 分档透出壁纸模糊。
+/// 返回中部主画布面板实色背景色。
 pub fn panel_bg(cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    if !window_vibrancy() {
-        return cx.theme().background;
-    }
-    match frosted_content_style() {
-        "translucent" => cx
-            .theme()
-            .background
-            .opacity(if dark { 0.46 } else { 0.54 }),
-        "solid" => cx.theme().background,
-        _ => cx
-            .theme()
-            .background
-            .opacity(if dark { 0.68 } else { 0.72 }),
-    }
+    cx.theme().background
 }
 
-/// 返回主面板内部拆分栏位背景色；毛玻璃透明态下保持完全透明，避免在 `panel` 之上重复叠加底色。
+/// 返回主面板内部拆分栏位实色背景色。
 pub fn pane_bg(cx: &App) -> Hsla {
-    if is_content_frosted() {
-        transparent_black()
-    } else {
-        cx.theme().background
-    }
+    cx.theme().background
 }
 
-/// 返回卡片、活动标签与分段控件选中态背景色；毛玻璃透明态下使用轻盈半透明亮面层次。
+/// 返回卡片、活动标签与分段控件选中态实色背景色。
 pub fn elevated_bg(cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    if !is_content_frosted() {
-        return cx.theme().background;
-    }
-    let alpha = match (frosted_content_style(), dark) {
-        ("translucent", true) => 0.38,
-        ("translucent", false) => 0.48,
-        (_, true) => 0.54,
-        (_, false) => 0.68,
-    };
-    cx.theme().background.opacity(alpha)
+    cx.theme().tab_active
 }
 
-/// 返回视图内次级侧栏（设置左栏、引用树等）背景色；毛玻璃透明态下透出柔和材质对比。
+/// 返回视图内次级侧栏（设置左栏、引用树等）实色背景色。
 pub fn sidebar_inner_bg(cx: &App) -> Hsla {
-    let dark = cx.theme().is_dark();
-    if !is_content_frosted() {
-        return cx.theme().sidebar;
-    }
-    cx.theme().sidebar.opacity(if dark { 0.28 } else { 0.34 })
+    cx.theme().sidebar
 }
 
-/// 返回浮层面板（灵动状态胶囊、悬浮命令中心、通知中心）使用的磨砂表面底色。
-pub fn glass_surface(cx: &App) -> Hsla {
-    if window_vibrancy() {
-        cx.theme()
-            .background
-            .opacity(if cx.theme().is_dark() { 0.72 } else { 0.78 })
-    } else {
-        cx.theme()
-            .background
-            .opacity(if cx.theme().is_dark() { 0.94 } else { 0.97 })
-    }
+/// 返回浮层面板（状态胶囊、悬浮命令中心、通知中心）使用的实色表面底色。
+pub fn surface_bg(cx: &App) -> Hsla {
+    cx.theme().popover
 }
 
 /// 徽章与状态指示共用的语义色调。
@@ -637,7 +559,7 @@ pub fn right_drawer(
                 } else {
                     t.border.opacity(0.95)
                 })
-                .bg(glass_surface(cx))
+                .bg(surface_bg(cx))
                 .shadow_xl()
                 .opacity(p)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -838,30 +760,17 @@ pub fn rail(
     rail
 }
 
-/// 悬浮主画布面板：四边圆角、柔和阴影与自适应深浅描边，开启毛玻璃时透出柔和半透明材质。
+/// 主画布面板：圆角、清晰实色底与主题描边。
 pub fn panel(cx: &App) -> Div {
-    let dark = cx.theme().is_dark();
-    let frosted = is_content_frosted();
     v_flex()
         .h_full()
         .min_h_0()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(12.))
+        .rounded(px(10.))
         .border_1()
-        .border_color(if dark {
-            if frosted {
-                rgba(0xffffff24).into()
-            } else {
-                rgba(0xffffff1a).into()
-            }
-        } else if frosted {
-            cx.theme().border.opacity(0.68)
-        } else {
-            cx.theme().border.opacity(0.92)
-        })
+        .border_color(cx.theme().border)
         .bg(panel_bg(cx))
-        .shadow_sm()
 }
 
 /// 内部齐平无边框分栏容器，避免与 `h_resizable` / `v_resizable` 拖拽手柄叠加成双线。
@@ -1032,13 +941,9 @@ pub fn file_type_icon(path: &std::path::Path, deleted: bool, cx: &App) -> AnyEle
     }
 }
 
-/// 返回树/列表行选中态的原生蓝色强调色（深浅模式自适应）。
+/// 返回树/列表/提交行选中态的主题强调色（随当前内置主题自适应）。
 pub fn selection_accent(cx: &App) -> Hsla {
-    if cx.theme().is_dark() {
-        rgb(0x60a5fa).into()
-    } else {
-        rgb(0x2563eb).into()
-    }
+    cx.theme().list_active_border
 }
 
 /// 具有高辨识度选中态（原生蓝左侧 3px 动态高亮条 + 柔和底色与描边）的树/列表行容器。
@@ -1288,74 +1193,121 @@ pub fn feedback(message: String, error: bool, cx: &App) -> Div {
         })
 }
 
-/// 窗口底部状态栏，采用全宽分区布局：左侧常驻上下文、中部轻状态位、右侧工具胶囊与键盘提示。
+/// 底部状态栏可交互微胶囊按钮，用于显示实时状态、主题名或跳转入口。
+pub fn status_chip(
+    id: impl Into<ElementId>,
+    glyph: &'static str,
+    label: impl Into<SharedString>,
+    tone: Option<Tone>,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = cx.theme();
+    let fg = tone.map_or(t.muted_foreground, |tn| tn.color(cx));
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(20.))
+        .px_1p5()
+        .gap_1()
+        .items_center()
+        .rounded(px(4.))
+        .text_size(px(11.))
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(|s| s.bg(t.list_hover).text_color(t.foreground))
+        .child(icon(glyph).size(px(11.5)).flex_shrink_0().text_color(fg))
+        .child(label.into())
+}
+
+/// 底部状态栏可点击快捷键动作按钮（键帽 + 说明）。
+pub fn status_action(
+    id: impl Into<ElementId>,
+    keys: &'static str,
+    caption: &'static str,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = cx.theme();
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(20.))
+        .px_1()
+        .gap(px(4.))
+        .items_center()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.list_hover))
+        .child(Kbd::label(keys))
+        .child(
+            div()
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .text_color(t.muted_foreground)
+                .child(caption),
+        )
+}
+
+/// 窗口底部状态栏，采用实色三区全宽布局：左侧结构化上下文、中部实时遥测与主题、右侧工具与可点击快捷操作。
 pub fn status_bar(
     left_context: AnyElement,
-    feedback: Option<AnyElement>,
+    center_items: Vec<AnyElement>,
     right_extras: Vec<AnyElement>,
-    hints: &[(&'static str, &'static str)],
+    right_actions: Vec<AnyElement>,
     cx: &App,
 ) -> Div {
     let t = cx.theme();
     let has_right_tools = !right_extras.is_empty();
+    let has_right_actions = !right_actions.is_empty();
     h_flex()
-        .h(px(24.))
+        .h(px(26.))
         .w_full()
         .flex_shrink_0()
-        .px_3()
+        .px_2p5()
         .gap_2()
         .items_center()
-        .bg(transparent_black())
+        .border_t_1()
+        .border_color(t.border.opacity(0.75))
+        .bg(t.status_bar)
         .text_size(px(11.))
         .text_color(t.muted_foreground)
         .child(
             h_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_2()
+                .gap_1p5()
                 .items_center()
+                .overflow_hidden()
                 .child(left_context),
         )
-        .when_some(feedback, |row, el| {
+        .when(!center_items.is_empty(), |row| {
             row.child(
                 h_flex()
                     .flex_shrink_0()
-                    .px_2()
+                    .gap_1()
                     .items_center()
-                    .justify_center()
-                    .child(el),
+                    .children(center_items),
             )
         })
-        .when(has_right_tools, |bar| {
-            bar.child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .justify_end()
-                    .gap_1p5()
-                    .items_center()
-                    .children(right_extras),
-            )
-        })
-        .when(!has_right_tools, |bar| bar.child(div().flex_1().min_w_0()))
-        .when(has_right_tools && !hints.is_empty(), |bar| {
-            bar.child(
-                div()
-                    .w(px(1.))
-                    .h(px(12.))
-                    .flex_shrink_0()
-                    .bg(t.border.opacity(0.75)),
-            )
-        })
-        .when(!hints.is_empty(), |bar| {
-            bar.child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_2p5()
-                    .items_center()
-                    .children(hints.iter().map(|(keys, cap)| kbd_hint(keys, cap, cx))),
-            )
-        })
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .justify_end()
+                .gap_1()
+                .items_center()
+                .children(right_extras)
+                .when(has_right_tools && has_right_actions, |bar| {
+                    bar.child(
+                        div()
+                            .w(px(1.))
+                            .h(px(12.))
+                            .mx(px(2.))
+                            .flex_shrink_0()
+                            .bg(t.border.opacity(0.8)),
+                    )
+                })
+                .children(right_actions),
+        )
 }
 
 /// 统一确认弹窗内的圆角描边键值信息卡片。
@@ -1459,6 +1411,38 @@ pub fn dialog_notice(
         )
 }
 
+/// 判断纵向滚动容器当前是否位于底部附近（用于自动跟随日志时尊重用户手动上滚）。
+pub(crate) fn is_scroll_near_bottom(handle: &ScrollHandle) -> bool {
+    let max_y = f32::from(handle.max_offset().y);
+    if max_y <= 1.0 {
+        return true;
+    }
+    let cur_y = -f32::from(handle.offset().y);
+    (max_y - cur_y) <= 36.0
+}
+
+/// 包装日志滚动区域并叠加右侧常显纵向滑动块（调用方须对内容设置 `.track_scroll(handle).pr(px(16.))`）。
+pub(crate) fn log_scroll_box(
+    scrollbar_id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    scroll_content: impl IntoElement,
+) -> Div {
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(scroll_content)
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(scroll_handle)
+                    .id(scrollbar_id)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            ),
+        )
+}
+
 /// 统一确认弹窗内的圆角可滚动内容卡片（外层普通块容器 + 内层纵向内容，避免 flex 压缩导致无法滑动）。
 pub fn dialog_scroll_card(
     id: &'static str,
@@ -1553,4 +1537,189 @@ pub fn dialog_fingerprint_toggle(
         card = card.child(enter_slide(SharedString::from(format!("{id}-body")), body));
     }
     card
+}
+
+/// 单行多选业务标签下拉筛选栏（需求与文档侧栏共用，点击复选行保持浮层展开以便连续勾选）。
+#[allow(clippy::too_many_arguments)]
+pub fn tag_filter_bar(
+    id_prefix: &'static str,
+    disabled: bool,
+    available_tags: &[(String, usize)],
+    selected_keys: &BTreeSet<String>,
+    match_all: bool,
+    read_state: impl Fn(&App) -> (Vec<(String, usize)>, BTreeSet<String>, bool) + 'static,
+    on_toggle: impl Fn(String, &mut Window, &mut App) + 'static,
+    on_clear: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_mode: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let selected_names: Vec<&str> = available_tags
+        .iter()
+        .filter(|(t, _)| selected_keys.contains(&t.to_lowercase()))
+        .map(|(t, _)| t.as_str())
+        .collect();
+    let label = match selected_names.len() {
+        0 => "标签筛选".to_owned(),
+        1 => format!("标签: {}", selected_names[0]),
+        2 => format!("标签: {}, {}", selected_names[0], selected_names[1]),
+        n => format!("标签: {} 等 {n} 项", selected_names[0]),
+    };
+    let has_selected = !selected_keys.is_empty();
+    let read_state = Rc::new(read_state);
+    let on_toggle = Rc::new(on_toggle);
+    let on_clear_pop = Rc::new(on_clear);
+    let on_clear_bar = on_clear_pop.clone();
+    let on_toggle_mode = Rc::new(on_toggle_mode);
+
+    let mut trigger = Button::new(SharedString::from(format!("{id_prefix}-trigger")))
+        .xsmall()
+        .disabled(disabled)
+        .icon(icon("tag").size(px(12.)))
+        .label(label)
+        .child(icon("chevron-down").size(px(11.)));
+    trigger = if has_selected {
+        trigger.primary()
+    } else {
+        trigger.outline()
+    };
+
+    let pop = Popover::new(SharedString::from(format!("{id_prefix}-popover")))
+        .anchor(Anchor::TopLeft)
+        .trigger(trigger)
+        .content(move |_, _, cx| {
+            let (tags, selected, all_mode) = read_state(cx);
+            let sel_count = selected.len();
+            let toggle_mode = on_toggle_mode.clone();
+            let clear_cb = on_clear_pop.clone();
+            let mut header = h_flex()
+                .w_full()
+                .pb_1p5()
+                .gap_1p5()
+                .items_center()
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child("按标签筛选（多选）"),
+                );
+            if sel_count >= 2 {
+                header = header.child(
+                    Button::new(SharedString::from(format!("{id_prefix}-match-mode")))
+                        .xsmall()
+                        .ghost()
+                        .label(if all_mode {
+                            "匹配全部"
+                        } else {
+                            "匹配任一"
+                        })
+                        .on_click(cx.listener(move |_, _, w, cx| {
+                            toggle_mode(w, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            if sel_count > 0 {
+                header = header.child(
+                    Button::new(SharedString::from(format!("{id_prefix}-pop-clear")))
+                        .xsmall()
+                        .ghost()
+                        .label("清空")
+                        .on_click(cx.listener(move |_, _, w, cx| {
+                            clear_cb(w, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            let accent = selection_accent(cx);
+            let mut list = v_flex()
+                .id(SharedString::from(format!("{id_prefix}-list")))
+                .w_full()
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .gap(px(2.));
+            for (idx, (tag, count)) in tags.into_iter().enumerate() {
+                let key = tag.to_lowercase();
+                let checked = selected.contains(&key);
+                let toggle_cb = on_toggle.clone();
+                let row_key = key;
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("{id_prefix}-opt-{idx}")))
+                        .w_full()
+                        .h(px(26.))
+                        .px_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(checked, |r| r.bg(cx.theme().list_active))
+                        .when(!checked, |r| r.hover(|s| s.bg(cx.theme().list_hover)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |_, _, w, cx| {
+                            toggle_cb(row_key.clone(), w, cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .size(px(14.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.))
+                                .border_1()
+                                .when(checked, |box_el| {
+                                    box_el.bg(accent).border_color(accent).child(
+                                        icon("check").size(px(10.)).text_color(rgb(0xffffff)),
+                                    )
+                                })
+                                .when(!checked, |box_el| box_el.border_color(cx.theme().border)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .when(checked, |el| el.font_weight(FontWeight::MEDIUM))
+                                .text_color(cx.theme().foreground)
+                                .child(tag),
+                        )
+                        .child(count_badge(count, cx)),
+                );
+            }
+            v_flex().w(px(248.)).gap_1p5().child(header).child(list)
+        });
+
+    h_flex()
+        .w_full()
+        .px_2()
+        .py_1()
+        .gap_1p5()
+        .items_center()
+        .border_b_1()
+        .border_color(cx.theme().border.opacity(0.55))
+        .child(pop)
+        .when(has_selected, |row| {
+            row.child(
+                Button::new(SharedString::from(format!("{id_prefix}-clear")))
+                    .xsmall()
+                    .ghost()
+                    .disabled(disabled)
+                    .icon(icon("x").size(px(11.)))
+                    .tooltip("清空标签筛选")
+                    .on_click(move |_, w, cx| on_clear_bar(w, cx)),
+            )
+        })
+        .when(selected_keys.len() >= 2 && match_all, |row| {
+            row.child(badge("全部匹配", Tone::Primary, cx))
+        })
 }

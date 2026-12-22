@@ -2574,7 +2574,12 @@ fn resolve_js_preflight_detects_missing_deps_and_pnpm_monorepo_build_deps() -> i
     );
     assert_eq!(
         steps[1].1,
-        vec!["/usr/local/bin/pnpm", "run", "build:deps", "--concurrency=3"]
+        vec![
+            "/usr/local/bin/pnpm",
+            "run",
+            "build:deps",
+            "--concurrency=3"
+        ]
     );
 
     // 已有完整 node_modules 后仅保留 build:deps
@@ -2584,7 +2589,12 @@ fn resolve_js_preflight_detects_missing_deps_and_pnpm_monorepo_build_deps() -> i
     assert_eq!(steps2.len(), 1);
     assert_eq!(
         steps2[0].1,
-        vec!["/usr/local/bin/pnpm", "run", "build:deps", "--concurrency=2"]
+        vec![
+            "/usr/local/bin/pnpm",
+            "run",
+            "build:deps",
+            "--concurrency=2"
+        ]
     );
 
     // 显式携带 ... 依赖过滤或顶层 pnpm run build 不重复生成 build:deps
@@ -2803,8 +2813,8 @@ fn summarize_command_failure_adds_monorepo_hint_for_missing_stylesheet() {
 }
 
 #[test]
-fn resolve_js_preflight_handles_incomplete_nm_abs_bin_filters_and_compound_scripts() -> io::Result<()>
-{
+fn resolve_js_preflight_handles_incomplete_nm_abs_bin_filters_and_compound_scripts()
+-> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n")?;
@@ -2860,7 +2870,12 @@ fn resolve_js_preflight_handles_incomplete_nm_abs_bin_filters_and_compound_scrip
     // 目标本身就是 build:deps 时不能递归追加前置 build:deps。
     let self_steps = resolve_js_preflight_commands(
         root,
-        &[abs_pnpm.clone(), "-F=@demo/web".into(), "run".into(), "build:deps".into()],
+        &[
+            abs_pnpm.clone(),
+            "-F=@demo/web".into(),
+            "run".into(),
+            "build:deps".into(),
+        ],
         &[],
         2,
     );
@@ -2873,7 +2888,13 @@ fn resolve_js_preflight_handles_incomplete_nm_abs_bin_filters_and_compound_scrip
     )?;
     let cmp_steps = resolve_js_preflight_commands(
         root,
-        &[abs_pnpm.clone(), "-F".into(), "@demo/web".into(), "run".into(), "build".into()],
+        &[
+            abs_pnpm.clone(),
+            "-F".into(),
+            "@demo/web".into(),
+            "run".into(),
+            "build".into(),
+        ],
         &[],
         4,
     );
@@ -2888,15 +2909,313 @@ fn resolve_js_preflight_handles_incomplete_nm_abs_bin_filters_and_compound_scrip
     fs::write(pnp.path().join("package.json"), r#"{"name":"pnp"}"#)?;
     fs::write(pnp.path().join("yarn.lock"), "")?;
     fs::write(pnp.path().join(".pnp.cjs"), "")?;
-    assert!(resolve_js_preflight_commands(pnp.path(), &["yarn".into(), "build".into()], &[], 1).is_empty());
+    assert!(
+        resolve_js_preflight_commands(pnp.path(), &["yarn".into(), "build".into()], &[], 1)
+            .is_empty()
+    );
 
     // Yarn Berry (.yarnrc.yml) 使用 --immutable。
     let berry = tempfile::tempdir()?;
     fs::write(berry.path().join("package.json"), r#"{"name":"berry"}"#)?;
     fs::write(berry.path().join("yarn.lock"), "")?;
-    fs::write(berry.path().join(".yarnrc.yml"), "nodeLinker: node-modules\n")?;
+    fs::write(
+        berry.path().join(".yarnrc.yml"),
+        "nodeLinker: node-modules\n",
+    )?;
     let berry_steps =
         resolve_js_preflight_commands(berry.path(), &["yarn".into(), "build".into()], &[], 1);
     assert_eq!(berry_steps[0].1, vec!["yarn", "install", "--immutable"]);
+    Ok(())
+}
+
+// ============================================================================
+// CD 部署逻辑提取、模板展开、诊断优先级与 Stage 5b 原子性收敛测试
+// ============================================================================
+
+#[test]
+fn extract_cicd_config_parses_modular_server_and_local_cd_rules() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let deploy_dir = temp.path().join("deploy");
+    fs::create_dir_all(&deploy_dir)?;
+    let conf_path = deploy_dir.join("deploy.conf");
+    fs::write(
+        &conf_path,
+        concat!(
+            "TEST_SERVER_HOST='deploy-test.example.invalid'\n",
+            "TEST_SERVER_PORT='22'\n",
+            "TEST_SERVER_USER='ops'\n",
+            "TEST_REMOTE_APP_DIR='/opt/demo-app'\n",
+        ),
+    )?;
+    fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600))?;
+
+    write_exec_script(
+        &deploy_dir.join("deploy.sh"),
+        r#"#!/usr/bin/env bash
+# 统一部署脚本
+# 用法: ./deploy.sh [-y] <模块> <动作> [参数...]
+# JAR 后端:
+#   ./deploy.sh jar deploy [jar路径]
+#   ./deploy.sh jar rollback [版本号]
+#   ./deploy.sh jar list-backups
+# 前端 (上传 dist.zip 到 frontend/<项目>/temp/ 后执行):
+#   ./deploy.sh frontend deploy <项目> [目录]
+#   项目列表: pc | pad | mes_pad | qms_pad
+case "${1:-}" in
+  -y) shift ;;
+esac
+case "${1:-}" in
+  jar) ;;
+  frontend) ;;
+  service) systemctl status app ;;
+esac
+"#,
+    )?;
+    write_exec_script(
+        &deploy_dir.join("deploy-local.sh"),
+        r#"#!/usr/bin/env bash
+CONF_FILE="$SCRIPT_DIR/deploy.conf"
+ssh ops@host "$REMOTE_APP_DIR/deploy.sh" -y frontend deploy pc
+"#,
+    )?;
+
+    let mut cfg = CicdWorkspaceConfig {
+        environments: vec![DeployEnv {
+            id: "test".into(),
+            name: "测试环境".into(),
+            production: false,
+            config_path: Some(conf_path.display().to_string()),
+            require_0600: true,
+            deploy_script: None,
+            deploy_args: vec![],
+            server: Some(ServerSshConfig {
+                host: "deploy-test.example.invalid".into(),
+                port: 22,
+                user: "ops".into(),
+                remote_app_dir: "/opt/demo-app".into(),
+                remote_script: "/opt/demo-app/deploy.sh".into(),
+                remote_script_args: vec![
+                    "deploy".into(),
+                    "{target}".into(),
+                    "{remote_artifact}".into(),
+                ],
+                ..ServerSshConfig::default()
+            }),
+        }],
+        targets: vec![
+            CicdTargetConfig {
+                id: "demo-api".into(),
+                label: "demo-api".into(),
+                repo_rel: "demo-api".into(),
+                build_cmd: vec!["mvn".into(), "package".into()],
+                artifact_path: "target/app.jar".into(),
+                remote_script_args_override: vec![
+                    "deploy".into(),
+                    "{target}".into(),
+                    "{remote_artifact}".into(),
+                ],
+                ..base_target_config("demo-api", "demo-api".into())
+            },
+            CicdTargetConfig {
+                id: "demo-mes-pad".into(),
+                label: "demo-mes-pad".into(),
+                repo_rel: "demo-mes-pad".into(),
+                build_cmd: vec!["pnpm".into(), "run".into(), "build".into()],
+                artifact_path: "dist".into(),
+                ..base_target_config("demo-mes-pad", "demo-mes-pad".into())
+            },
+            CicdTargetConfig {
+                id: "demo-web-portal".into(),
+                label: "demo-web-portal".into(),
+                repo_rel: "demo-web-portal".into(),
+                build_cmd: vec!["pnpm".into(), "run".into(), "build".into()],
+                artifact_path: "dist".into(),
+                ..base_target_config("demo-web-portal", "demo-web-portal".into())
+            },
+        ],
+        ..CicdWorkspaceConfig::default()
+    };
+
+    let summary = extract_cicd_config_from_deploy_dir(temp.path(), &mut cfg, &BTreeMap::new());
+    assert_eq!(summary.cd_targets_updated, 3);
+    let srv = cfg.environments[0]
+        .server
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing server"))?;
+    assert!(
+        srv.remote_script_args.is_empty(),
+        "modular CLI should clear legacy default args, got {:?}",
+        srv.remote_script_args
+    );
+    assert_eq!(
+        cfg.targets[0].remote_script_args_override,
+        vec!["-y", "jar", "deploy", "{remote_artifact}"]
+    );
+    assert_eq!(cfg.targets[1].deploy_target_key, "mes_pad");
+    assert_eq!(
+        cfg.targets[1].remote_dest_path.as_deref(),
+        Some("{remote_app_dir}/frontend/{target}/temp/dist.zip")
+    );
+    assert_eq!(
+        cfg.targets[1].remote_script_args_override,
+        vec!["-y", "frontend", "deploy", "{target}"]
+    );
+    assert_eq!(cfg.targets[2].deploy_target_key, "pc");
+    assert_eq!(
+        cfg.targets[2].remote_dest_path.as_deref(),
+        Some("{remote_app_dir}/frontend/{target}/temp/dist.zip")
+    );
+    assert_eq!(
+        cfg.targets[2].remote_script_args_override,
+        vec!["-y", "frontend", "deploy", "{target}"]
+    );
+    Ok(())
+}
+
+#[test]
+fn resolve_remote_dest_path_expands_env_and_target_and_rejects_bad_placeholders() -> io::Result<()>
+{
+    let tpl = "{remote_app_dir}/frontend/{target}/temp/dist.zip";
+    assert_eq!(
+        resolve_remote_dest_path(tpl, "test", "mes_pad", "/opt/demo-test/", "app.zip")?,
+        "/opt/demo-test/frontend/mes_pad/temp/dist.zip"
+    );
+    assert_eq!(
+        resolve_remote_dest_path(tpl, "prod", "pc", "/srv/demo-prod", "app.zip")?,
+        "/srv/demo-prod/frontend/pc/temp/dist.zip"
+    );
+    assert!(
+        resolve_remote_dest_path(
+            "{remote_app_dir}/{unknown}/dist.zip",
+            "test",
+            "pc",
+            "/opt/demo",
+            "app.zip"
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_remote_dest_path(
+            "{remote_app_dir}/../escape/dist.zip",
+            "test",
+            "pc",
+            "/opt/demo",
+            "app.zip"
+        )
+        .is_err()
+    );
+    assert!(resolve_remote_dest_path(tpl, "test", "pc", "", "app.zip").is_err());
+    Ok(())
+}
+
+#[test]
+fn describe_remote_failure_prioritizes_error_line_over_usage_tail() {
+    let mut tail = vec!["[ERROR] 未知模块: deploy".to_owned()];
+    for i in 1..=25 {
+        tail.push(format!("./deploy.sh example-usage-{i} [arg]"));
+    }
+    let diag = describe_remote_failure("远端 CD 部署", 1, &tail);
+    assert!(
+        diag.contains("[ERROR] 未知模块: deploy"),
+        "expected root error line, got: {diag}"
+    );
+    assert!(
+        !diag.contains("example-usage-25"),
+        "should not show usage tail instead of [ERROR]: {diag}"
+    );
+}
+
+#[test]
+fn native_cd_stage5b_failure_marks_remaining_uploaded_targets_skipped_and_records_failed_stage()
+-> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "init.txt", "ok\n", "init")?;
+    commit_file(&repo, ".gitignore", "*.bin\n", "ignore artifacts")?;
+
+    let fake_scp = temp.path().join("fake-scp");
+    write_exec_script(&fake_scp, "#!/bin/sh\necho uploaded\nexit 0\n")?;
+    let fake_ssh = temp.path().join("fake-ssh");
+    write_exec_script(
+        &fake_ssh,
+        "#!/bin/sh\nlast=''\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  *\"test -d \"*) echo preflight-ok; exit 0 ;;\n  *\"deploy.sh\"*)\n    echo '[ERROR] 未知模块: deploy'\n    echo './deploy.sh -y jar deploy'\n    exit 1 ;;\n  *\"rm -f --\"*) echo cleaned; exit 0 ;;\nesac\nexit 0\n",
+    )?;
+
+    let mut ctx = test_ctx(temp.path());
+    ctx.cd_tools = CdToolOverrides {
+        ssh_bin: Some(fake_ssh),
+        scp_bin: Some(fake_scp),
+        curl_bin: None,
+        expect_bin: None,
+    };
+    let mut env = test_env(None);
+    env.server = Some(test_server_cfg(SshAuthMode::Key));
+
+    let make_req = |id: &str| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: id.into(),
+            label: id.into(),
+            repo_rel: id.into(),
+            enabled: true,
+            build_cmd: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo built-{id} > {id}.bin"),
+            ],
+            artifact_path: format!("{id}.bin"),
+            verify_archive: false,
+            deploy_target_key: id.into(),
+            ..base_target_config(id, id.into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    let record = execute_cicd_run_with_context(
+        ctx,
+        env,
+        CicdRunMode::BuildAndDeploy,
+        CicdResources {
+            build_jobs: 2,
+            upload_jobs: 2,
+            ..CicdResources::default()
+        },
+        vec![make_req("first"), make_req("second")],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!record.passed);
+    assert!(!record.cancelled);
+    let first = record
+        .targets
+        .iter()
+        .find(|t| t.id == "first")
+        .ok_or_else(|| io::Error::other("missing first target"))?;
+    let second = record
+        .targets
+        .iter()
+        .find(|t| t.id == "second")
+        .ok_or_else(|| io::Error::other("missing second target"))?;
+    assert_eq!(first.stage, TargetStage::Failed);
+    assert_eq!(first.failed_stage, Some(TargetStage::Deploying));
+    assert!(
+        first
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("[ERROR] 未知模块: deploy")),
+        "unexpected first error: {:?}",
+        first.error
+    );
+    assert_eq!(second.stage, TargetStage::Skipped);
+    assert!(
+        record.log_tail.iter().any(|l| l.contains("[CD 原子性]")),
+        "missing atomicity cleanup log: {:?}",
+        record.log_tail
+    );
     Ok(())
 }

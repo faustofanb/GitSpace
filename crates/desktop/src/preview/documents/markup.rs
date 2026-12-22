@@ -25,7 +25,7 @@ impl Editor {
             original.path.clone(),
             raw.clone().into(),
         )?;
-        Document::edit_for(
+        let edited = Document::edit_for(
             &original.path,
             &raw,
             layout,
@@ -33,7 +33,23 @@ impl Editor {
                 title: (parsed.document.title != title).then_some(title),
                 body: Some(self.body.read(cx).value().to_string()),
             },
-        )
+        )?;
+        let next_tags = gitspace_domain::documents::normalize_tags(
+            self.tags
+                .read(cx)
+                .value()
+                .split([',', '，', ';', '；'])
+                .map(str::to_owned),
+        );
+        let can_write_tags = original.document.kind != Kind::Project
+            && original.document.project.as_ref().is_none_or(|proj| {
+                original.document.state.as_deref() != Some("done") && proj.closure.is_none()
+            });
+        if can_write_tags && parsed.document.tags != next_tags {
+            Document::upsert_tags(&edited, layout, &next_tags)
+        } else {
+            Ok(edited)
+        }
     }
 }
 impl WorkspacePreview {
@@ -94,6 +110,9 @@ impl WorkspacePreview {
                 editor
                     .title
                     .update(cx, |s, cx| s.set_value(page.document.title.clone(), w, cx));
+                editor.tags.update(cx, |s, cx| {
+                    s.set_value(page.document.tags.join(", "), w, cx)
+                });
                 editor.body.update(cx, |s, cx| {
                     s.set_value(page.body().replace("\r\n", "\n"), w, cx)
                 });
