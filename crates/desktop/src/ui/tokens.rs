@@ -598,11 +598,17 @@ pub fn elevated_border(cx: &App) -> Hsla {
     .into()
 }
 
-/// 返回投影基准墨色（由主题 `overlay` 派生，避免裸露 `black()` 硬编码）。
+/// 返回模态弹窗全局遮罩层（`theme.overlay`）的半透明遮罩色，禁止使用不透明纯色遮蔽整窗。
+pub fn modal_overlay_color(dark: bool) -> Hsla {
+    let base: Hsla = rgb(if dark { 0x05080b } else { 0x10171e }).into();
+    base.opacity(if dark { 0.48 } else { 0.22 })
+}
+
+/// 返回投影基准墨色（由主题 `overlay` 派生，强制归一化不透明度 `1.0`，避免裸露 `black()` 硬编码）。
 pub fn drop_shadow_ink(cx: &App) -> Hsla {
     let t = cx.theme();
     let base = if t.is_dark() { t.overlay } else { t.foreground };
-    base.opacity(1.0)
+    Hsla { a: 1.0, ..base }
 }
 
 /// 解析 `#RRGGBB` 或 `RRGGBB` 为 24 位 RGB 数值（全仓唯一实现）。
@@ -858,7 +864,7 @@ pub fn apply_theme_preset(
     ))
     .into();
     let selection: Hsla = accent.opacity(if dark { 0.30 } else { 0.22 });
-    let overlay: Hsla = rgb(if dark { 0x05080b } else { 0x10171e }).into();
+    let overlay: Hsla = modal_overlay_color(dark);
     let scrollbar_thumb: Hsla = muted_fg.opacity(if dark { 0.40 } else { 0.34 });
     let scrollbar_thumb_hover: Hsla = muted_fg.opacity(if dark { 0.66 } else { 0.60 });
 
@@ -1049,8 +1055,8 @@ pub fn apply_theme_preset(
 #[cfg(test)]
 mod tests {
     use super::{
-        Hsla, PRESETS, ThemeMode, find_preset, graph_palette, mix_hsla, paired_opposite, px, rgb,
-        syntax_palette, type_scale_for_base,
+        Hsla, PRESETS, ThemeMode, find_preset, graph_palette, mix_hsla, modal_overlay_color,
+        paired_opposite, px, rgb, syntax_palette, type_scale_for_base,
     };
 
     /// 计算 sRGB 通道相对亮度（WCAG 2.1）。
@@ -1189,5 +1195,21 @@ mod tests {
         assert!((mid.b - 0.5).abs() < 0.02);
         let alpha_mix = mix_hsla(black_c.opacity(0.0), white_c.opacity(1.0), 0.25).to_rgb();
         assert!((alpha_mix.a - 0.25).abs() < 0.02);
+    }
+
+    #[test]
+    fn modal_overlay_is_translucent_in_both_modes() {
+        let light = modal_overlay_color(false);
+        let dark = modal_overlay_color(true);
+        assert!(
+            light.a >= 0.15 && light.a <= 0.35 && light.a < 1.0,
+            "light modal overlay alpha out of range: {}",
+            light.a
+        );
+        assert!(
+            dark.a >= 0.35 && dark.a <= 0.60 && dark.a < 1.0,
+            "dark modal overlay alpha out of range: {}",
+            dark.a
+        );
     }
 }
