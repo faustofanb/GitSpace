@@ -3,7 +3,7 @@
 use super::*;
 
 impl WorkspacePreview {
-    /// 构建右侧「CI/CD 运行历史」抽屉内容，点击任意记录即可加载回看。
+    /// 构建右侧「CI/CD 运行历史」抽屉内容，点击任意记录即可切换至「战情」视图回看。
     pub(in crate::preview) fn build_cicd_history_drawer_body(
         &self,
         owner: WeakEntity<Self>,
@@ -13,7 +13,7 @@ impl WorkspacePreview {
         let runs = self
             .ops
             .as_ref()
-            .map(|o| o.cicd.runs.clone())
+            .map(|o| o.cicd.runs_v2.clone())
             .unwrap_or_default();
         let mut body = v_flex().w_full().gap_2();
         if runs.is_empty() {
@@ -26,17 +26,17 @@ impl WorkspacePreview {
                     .child("暂无运行历史记录"),
             );
         } else {
-            for (hidx, rec) in runs.iter().enumerate() {
+            for rec in runs.iter() {
                 let rec_clone = rec.clone();
                 let o = owner.clone();
                 let failed_name = rec
-                    .targets
+                    .jobs
                     .iter()
-                    .find(|x| x.stage == TargetStage::Failed)
-                    .map(|x| x.label.clone());
+                    .find(|x| x.status == JobStatus::Failed)
+                    .map(|x| x.name.clone());
                 body = body.child(
                     v_flex()
-                        .id(("cicd-drawer-hist", hidx))
+                        .id(SharedString::from(format!("cicd-hist-{}", rec.run_id)))
                         .w_full()
                         .p_2p5()
                         .gap_1()
@@ -54,29 +54,58 @@ impl WorkspacePreview {
                             let rc = rec_clone.clone();
                             let _ = o.update(cx, |v, cx| {
                                 if let Some(o) = &mut v.ops {
-                                    o.cicd.active_run = Some(rc.clone());
-                                    o.cicd.live_targets = rc.targets.clone();
-                                    let auto_open_failed = (!rc.passed && !rc.cancelled)
-                                        .then(|| {
-                                            rc.targets
-                                                .iter()
-                                                .find(|t| t.stage == TargetStage::Failed)
-                                                .and_then(|failed| {
-                                                    failed_log_stage_for(failed)
-                                                        .map(|(stage, _)| (failed.id.clone(), stage))
-                                                })
-                                        })
-                                        .flatten();
-                                    let header = Some(CicdLogView::format_run_header(&rc));
+                                    let v1 = gitspace_workspace::project_run_v2_to_v1(&rc);
+                                    o.cicd.active_run_v2 = Some(rc.clone());
+                                    o.cicd.live_jobs = rc.jobs.clone();
+                                    o.cicd.active_run = Some(v1.clone());
+                                    o.cicd.live_targets = v1.targets;
+                                    o.cicd.view_mode = CicdViewMode::WarRoom;
+                                    let failed_job =
+                                        rc.jobs.iter().find(|j| j.status == JobStatus::Failed);
+                                    let focus_pair = failed_job.and_then(|fj| {
+                                        fj.failed_step_id
+                                            .as_deref()
+                                            .and_then(|fsid| {
+                                                fj.steps.iter().find(|s| s.id == fsid).and_then(
+                                                    |s| {
+                                                        s.log_path.clone().map(|p| {
+                                                            (format!("{} · {}", fj.name, s.name), p)
+                                                        })
+                                                    },
+                                                )
+                                            })
+                                            .or_else(|| {
+                                                fj.log_path.clone().map(|p| (fj.name.clone(), p))
+                                            })
+                                    });
+                                    o.cicd.war_selected_job_id = failed_job.map(|j| j.id.clone());
+                                    o.cicd.war_selected_step_id =
+                                        failed_job.and_then(|j| j.failed_step_id.clone());
+                                    let header = Some(format!(
+                                        "{} · {} · {} · {}",
+                                        rc.started_at,
+                                        rc.pipeline_name,
+                                        rc.env_name,
+                                        if rc.passed {
+                                            "通过"
+                                        } else if rc.cancelled {
+                                            "已中止"
+                                        } else {
+                                            "存在失败"
+                                        }
+                                    ));
                                     let log_view = o.cicd.log_view.clone();
                                     log_view.update(cx, |lv, cx| {
                                         lv.load_history_run(
-                                            rc.targets.clone(),
+                                            Vec::new(),
                                             rc.log_tail.clone(),
                                             header,
-                                            auto_open_failed,
+                                            None,
                                             cx,
                                         );
+                                        if let Some((lbl, path)) = focus_pair {
+                                            lv.focus_file_log(lbl, path, cx);
+                                        }
                                     });
                                     cx.notify();
                                 }
@@ -110,29 +139,34 @@ impl WorkspacePreview {
                                         .truncate()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(format!("{} · {}", rec.env_name, rec.mode.label())),
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            rec.pipeline_name, rec.env_name, rec.mode_label
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
+                                        .font_features(shell::tabular_figures())
                                         .text_color(t.muted_foreground)
-                                        .child(format!("{} 仓", rec.targets.len())),
+                                        .child(format!("{} 节点", rec.jobs.len())),
                                 ),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .font_family(t.mono_font_family.clone())
+                                .font_features(shell::tabular_figures())
                                 .text_color(t.muted_foreground)
                                 .child(rec.started_at.clone()),
                         )
                         .when_some(failed_name, |v, fnm| {
                             v.child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(t.danger)
-                                    .child(format!("失败目标：{fnm}")),
+                                    .child(format!("失败节点：{fnm}")),
                             )
                         }),
                 );
@@ -140,180 +174,6 @@ impl WorkspacePreview {
         }
         (
             format!("CI/CD 运行历史 ({})", runs.len()),
-            420.0,
-            body.into_any_element(),
-        )
-    }
-
-    /// 构建右侧「部署服务器详情」抽屉内容，集中展示 SSH/SCP 配置与路径。
-    pub(in crate::preview) fn build_cicd_server_drawer_body(
-        &self,
-        owner: WeakEntity<Self>,
-        cx: &App,
-    ) -> (String, f32, AnyElement) {
-        let t = cx.theme();
-        let (env_name, pv, local_script, busy) = match self.ops.as_ref() {
-            Some(ops) => (
-                ops.cicd
-                    .current_env()
-                    .map(|e| e.name.clone())
-                    .unwrap_or_else(|| "当前环境".into()),
-                ops.cicd.current_env_preview().cloned(),
-                ops.cicd
-                    .current_env()
-                    .and_then(|e| e.deploy_script.clone())
-                    .filter(|s| !s.trim().is_empty()),
-                ops.cicd.running,
-            ),
-            None => ("当前环境".into(), None, None, false),
-        };
-        let o_edit = owner.clone();
-        let o_script = owner.clone();
-        let o_ops = owner;
-        let mut body = v_flex().w_full().gap_3();
-        if let Some(pv) = &pv {
-            let s = &pv.server;
-            let fields = vec![
-                (
-                    0,
-                    "连接地址",
-                    format!("{}@{}:{}", s.user.trim(), s.host.trim(), s.port),
-                ),
-                (
-                    1,
-                    "认证方式",
-                    format!(
-                        "{}{}",
-                        s.auth_mode.label(),
-                        if s.use_sudo { " + sudo" } else { "" }
-                    ),
-                ),
-                (2, "上传目录", s.remote_upload_dir.clone()),
-                (3, "应用目录", s.remote_app_dir.clone()),
-                (4, "远端脚本", s.remote_script.clone()),
-            ];
-            body = body.child(
-                v_flex()
-                    .w_full()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(t.border)
-                    .overflow_hidden()
-                    .children(
-                        fields
-                            .into_iter()
-                            .map(|(i, k, v)| shell::field(i, k, v, cx)),
-                    ),
-            );
-            body = body.child(
-                h_flex()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .child(shell::badge(
-                        if pv.from_conf_fallback {
-                            "识别自 .conf"
-                        } else {
-                            "原生 SSH/SCP"
-                        },
-                        if pv.from_conf_fallback {
-                            shell::Tone::Warning
-                        } else {
-                            shell::Tone::Primary
-                        },
-                        cx,
-                    ))
-                    .when(pv.conf_exists, |r| {
-                        r.child(shell::badge(
-                            if pv.conf_is_0600 { "0600" } else { "非 0600" },
-                            if pv.conf_is_0600 {
-                                shell::Tone::Success
-                            } else {
-                                shell::Tone::Danger
-                            },
-                            cx,
-                        ))
-                    })
-                    .when(pv.has_ssh_password, |r| {
-                        r.child(shell::badge("SSH 密码已配", shell::Tone::Success, cx))
-                    }),
-            );
-        } else {
-            body = body.child(shell::dialog_notice(
-                "circle-alert",
-                "当前环境尚未配置原生 SSH/SCP 服务器信息。",
-                shell::Tone::Warning,
-                cx,
-            ));
-        }
-        if let Some(ls) = local_script {
-            body = body.child(
-                v_flex()
-                    .w_full()
-                    .p_3()
-                    .gap_1p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.muted.opacity(0.18))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("关联本地发布脚本"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(t.mono_font_family.clone())
-                            .text_color(t.muted_foreground)
-                            .whitespace_normal()
-                            .child(ls.clone()),
-                    )
-                    .child(
-                        Button::new("drawer-srv-open-script")
-                            .xsmall()
-                            .outline()
-                            .label("查看脚本")
-                            .on_click(move |_, w, cx| {
-                                let _ = o_script.update(cx, |v, cx| {
-                                    v.open_bash_script_editor(PathBuf::from(&ls), w, cx);
-                                });
-                            }),
-                    ),
-            );
-        }
-        body = body.child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    Button::new("drawer-srv-ops")
-                        .small()
-                        .outline()
-                        .label("打开运维台")
-                        .disabled(pv.is_none())
-                        .on_click(move |_, _, cx| {
-                            let _ = o_ops.update(cx, |_, cx| {
-                                cx.emit(WorkspaceEvent::OpenRightDrawer(
-                                    spatial::DrawerKind::RemoteOps,
-                                ));
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("drawer-srv-edit")
-                        .small()
-                        .primary()
-                        .flex_1()
-                        .disabled(busy)
-                        .label("编辑服务器与环境配置")
-                        .on_click(move |_, w, cx| {
-                            let _ = o_edit.update(cx, |v, cx| v.edit_cicd_env(w, cx));
-                        }),
-                ),
-        );
-        (
-            format!("部署环境详情 · {env_name}"),
             420.0,
             body.into_any_element(),
         )
@@ -411,30 +271,23 @@ impl WorkspacePreview {
         }
 
         // 顶部 4 分类标签
-        body = body.child(
-            shell::segmented_wrap(cx).children(
-                [
-                    (0u8, "服务状态"),
-                    (1u8, "备份与回滚"),
-                    (2u8, "服务日志"),
-                    (3u8, "快捷启停"),
-                ]
-                .into_iter()
-                .map(|(tab_i, label)| {
-                    let o = owner.clone();
-                    shell::segmented_item(("rops-tab", tab_i as usize), active_tab == tab_i, cx)
-                        .child(label)
-                        .on_click(move |_, _, cx| {
-                            let _ = o.update(cx, |v, cx| {
-                                if let Some(ops) = &mut v.ops {
-                                    ops.cicd.remote_ops_tab = tab_i;
-                                    cx.notify();
-                                }
-                            });
-                        })
-                }),
-            ),
-        );
+        body = body.child({
+            let o = owner.clone();
+            shell::segmented_bar(
+                "rops-tab-seg",
+                &["服务状态", "备份与回滚", "服务日志", "快捷启停"],
+                usize::from(active_tab),
+                move |ix, _, cx| {
+                    let tab_i = ix as u8;
+                    let _ = o.update(cx, |v, cx| {
+                        if let Some(ops) = &mut v.ops {
+                            ops.cicd.remote_ops_tab = tab_i;
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+        });
 
         // 模块选择：jar / frontend / service
         body = body.child(
@@ -443,30 +296,28 @@ impl WorkspacePreview {
                 .gap_2()
                 .items_center()
                 .child(div().text_xs().text_color(t.muted_foreground).child("模块"))
-                .child(
-                    shell::segmented_wrap(cx).children(
-                        [("jar", "JAR"), ("frontend", "前端"), ("service", "服务")]
-                            .into_iter()
-                            .map(|(m, label)| {
-                                let is_sel = active_mod == m;
-                                let o = owner.clone();
-                                shell::segmented_item(
-                                    SharedString::from(format!("rops-mod-{m}")),
-                                    is_sel,
-                                    cx,
-                                )
-                                .child(label)
-                                .on_click(move |_, _, cx| {
-                                    let _ = o.update(cx, |v, cx| {
-                                        if let Some(ops) = &mut v.ops {
-                                            ops.cicd.remote_ops_module = m.into();
-                                            cx.notify();
-                                        }
-                                    });
-                                })
-                            }),
-                    ),
-                ),
+                .child({
+                    let mods = ["jar", "frontend", "service"];
+                    let mod_idx = mods
+                        .iter()
+                        .position(|&m| m == active_mod.as_str())
+                        .unwrap_or(0);
+                    let o = owner.clone();
+                    shell::segmented_bar(
+                        "rops-mod-seg",
+                        &["JAR", "前端", "服务"],
+                        mod_idx,
+                        move |ix, _, cx| {
+                            let m = mods[ix].to_owned();
+                            let _ = o.update(cx, |v, cx| {
+                                if let Some(ops) = &mut v.ops {
+                                    ops.cicd.remote_ops_module = m.clone();
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    )
+                }),
         );
 
         // 快捷目标选择（供 frontend/rollback 等带目标参数的命令复用）
@@ -481,7 +332,7 @@ impl WorkspacePreview {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(t.muted_foreground)
                                     .child(if target_arg.is_empty() {
                                         "目标参数：默认全部（点选下方目标可限定）".to_owned()
@@ -508,11 +359,11 @@ impl WorkspacePreview {
                             }),
                     )
                     .child(h_flex().w_full().gap_1().flex_wrap().children(
-                        target_suggestions.into_iter().enumerate().map(|(ti, tid)| {
+                        target_suggestions.into_iter().map(|tid| {
                             let selected = target_arg == tid;
                             let o = owner.clone();
                             let tid_set = tid.clone();
-                            Button::new(("rops-tgt", ti))
+                            Button::new(SharedString::from(format!("rops-tgt-{tid}")))
                                 .xsmall()
                                 .when(selected, |b| b.primary())
                                 .when(!selected, |b| b.outline())

@@ -5,7 +5,6 @@ use super::*;
 use gitspace_workspace::{TargetStage, format_bytes};
 use gpui_kit::component::{
     animation::{EffectTransition, ease_out_cubic},
-    clipboard::Clipboard,
     input::{Input, InputEvent, InputState},
     progress::ProgressCircle,
     shimmer::ShimmerText,
@@ -97,8 +96,6 @@ pub(crate) struct NotificationHub {
     pub(crate) banner_generation: u64,
     /// 浮层内当前展开全文的通知 ID。
     pub(crate) expanded_item_id: Option<u64>,
-    /// 右上角下拉通知中心是否展开。
-    pub(crate) popover_open: bool,
     /// 浮层当前页签。
     pub(crate) active_tab: NotificationTab,
 }
@@ -111,7 +108,6 @@ impl Default for NotificationHub {
             active_banner_id: None,
             banner_generation: 0,
             expanded_item_id: None,
-            popover_open: false,
             active_tab: NotificationTab::Messages,
         }
     }

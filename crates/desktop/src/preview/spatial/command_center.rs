@@ -120,11 +120,10 @@ fn filter_commands(entries: Vec<CommandEntry>, query: &str) -> Vec<CommandEntry>
         .collect()
 }
 
-/// 渲染悬浮在窗口顶部的磨砂 Raycast 风格命令中心（配合 `Presence` 双向动画）。
+/// 渲染悬浮在窗口顶部的 Raycast 风格命令中心（`⌘K` / `⌘T` 0ms 瞬时响应）。
 pub(in crate::preview) fn render_command_center_overlay(
     center: &CommandCenter,
     entries: Vec<CommandEntry>,
-    progress: f32,
     window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
@@ -176,17 +175,21 @@ pub(in crate::preview) fn render_command_center_overlay(
                         .px_2p5()
                         .pt(if i == 0 { px(4.) } else { px(8.) })
                         .pb(px(2.))
-                        .text_size(px(10.5))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.muted_foreground.opacity(0.85))
                         .child(entry.group),
                 );
             }
             let is_sel = i == selected;
+            let entry_id = SharedString::from(format!(
+                "cmd-{}-{}-{}",
+                entry.group, entry.label, entry.subtitle
+            ));
             let action = entry.action;
             list = list.child(
                 h_flex()
-                    .id(("cmd-entry", i))
+                    .id(entry_id)
                     .w_full()
                     .h(px(34.))
                     .px_2p5()
@@ -198,7 +201,10 @@ pub(in crate::preview) fn render_command_center_overlay(
                         el.bg(t.primary.opacity(if dark { 0.24 } else { 0.12 }))
                             .text_color(t.foreground)
                     })
-                    .when(!is_sel, |el| el.hover(|s| s.bg(t.list_hover)))
+                    .when(!is_sel, |el| {
+                        el.hover(|s| s.bg(t.list_hover))
+                            .active(|s| s.bg(t.secondary_active))
+                    })
                     .on_mouse_move(cx.listener(move |shell, _, _, cx| {
                         shell.hover_command_center_index(i, cx);
                     }))
@@ -255,18 +261,13 @@ pub(in crate::preview) fn render_command_center_overlay(
         .id("cmd-center-card")
         .w(px(640.))
         .max_h(px(476.))
-        .mt(px(72. - 12. * (1.0 - progress)))
+        .mt(px(64.))
         .overflow_hidden()
-        .rounded(px(14.))
+        .rounded(t.radius_lg)
         .border_1()
-        .border_color(if dark {
-            rgba(0xffffff24).into()
-        } else {
-            t.border.opacity(0.95)
-        })
+        .border_color(crate::themes::elevated_border(cx))
         .bg(shell::surface_bg(cx))
         .shadow_lg()
-        .opacity(progress)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -331,12 +332,17 @@ pub(in crate::preview) fn render_command_center_overlay(
                 .border_t_1()
                 .border_color(t.border.opacity(0.6))
                 .bg(t.muted.opacity(0.24))
-                .text_size(px(11.))
+                .text_size(crate::themes::type_scale(cx).caption)
                 .text_color(t.muted_foreground)
                 .child(shell::kbd_hint("↑↓", "选择", cx))
                 .child(shell::kbd_hint("↵", "执行", cx))
                 .child(div().flex_1())
-                .child(div().child(format!("{total_rows} 条匹配"))),
+                .child(
+                    div()
+                        .font_family(t.mono_font_family.clone())
+                        .font_features(shell::tabular_figures())
+                        .child(format!("{total_rows} 条匹配")),
+                ),
         );
 
     div()
@@ -346,7 +352,7 @@ pub(in crate::preview) fn render_command_center_overlay(
         .flex()
         .justify_center()
         .items_start()
-        .bg(black().opacity(0.26 * progress))
+        .bg(crate::themes::drop_shadow_ink(cx).opacity(0.24))
         .on_click(cx.listener(|shell, _, w, cx| {
             shell.close_command_center(w, cx);
         }))

@@ -4,7 +4,7 @@
 
 use crate::preview::git::syntax::{Lang, highlight_line};
 use gpui_kit::{
-    component::{ActiveTheme, clipboard::Clipboard, h_flex, tooltip::Tooltip, v_flex},
+    component::{ActiveTheme, h_flex, tooltip::Tooltip, v_flex},
     prelude::FluentBuilder,
     *,
 };
@@ -726,7 +726,7 @@ fn flush_code(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(crate::themes::type_scale(cx).micro)
                         .text_color(cx.theme().muted_foreground)
                         .child(if lang_tag.is_empty() {
                             "text".to_owned()
@@ -734,7 +734,7 @@ fn flush_code(
                             lang_tag.to_owned()
                         }),
                 )
-                .child(Clipboard::new(copy_id).value(raw_code).tooltip("复制代码")),
+                .child(crate::shell::CopyButton::new(copy_id).value(raw_code).tooltip("复制代码")),
         );
     let mut code_lines = v_flex()
         .w_full()

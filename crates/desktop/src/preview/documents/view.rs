@@ -7,7 +7,6 @@ use crate::preview::{
 };
 use gitspace_domain::documents::{ProjectRole, project_role};
 use gpui_kit::component::{
-    clipboard::Clipboard,
     input::{Input, Textarea},
     tooltip::Tooltip,
 };
@@ -127,7 +126,7 @@ fn render_script_viewer(page: &Page, disk_path: &Path, cx: &App) -> Div {
                                 .child(format!("{} 行", lines.len())),
                         )
                         .child(
-                            Clipboard::new(SharedString::from(format!(
+                            shell::CopyButton::new(SharedString::from(format!(
                                 "copy-script-{}",
                                 page.document.key.id
                             )))
@@ -403,7 +402,9 @@ impl WorkspacePreview {
                     )),
             );
         }
+        let list_focus = desk.list_focus.clone();
         let mut list = shell::pane(cx)
+            .track_focus(&list_focus)
             .child(
                 shell::toolbar(cx)
                     .child(shell::title(format!("文档  {}", desk.visible.len())))
@@ -675,7 +676,9 @@ impl WorkspacePreview {
                                 DocTreeRow::Doc { id, depth } => {
                                     let page = desk.opened.shelf.library.pages.get(&id)?;
                                     let selected = desk.selected.as_ref() == Some(&id);
-                                    let focused = selected && view.focus.is_focused(window);
+                                    let focused = selected
+                                        && (desk.list_focus.is_focused(window)
+                                            || view.focus.is_focused(window));
                                     let pad = if desk.tree_mode {
                                         px(6. + depth.min(8) as f32 * 14. + 14.)
                                     } else {
@@ -722,11 +725,11 @@ impl WorkspacePreview {
                                                         .max_w(px(58.))
                                                         .truncate()
                                                         .px_1()
-                                                        .h(px(16.))
-                                                        .line_height(px(16.))
+                                                        .h((crate::themes::type_scale(cx).micro + px(6.)).max(px(16.)))
+                                                        .line_height((crate::themes::type_scale(cx).micro + px(6.)).max(px(16.)))
                                                         .rounded(px(4.))
                                                         .bg(cx.theme().primary.opacity(0.11))
-                                                        .text_size(px(10.))
+                                                        .text_size(crate::themes::type_scale(cx).micro)
                                                         .text_color(cx.theme().primary)
                                                         .child(tag.clone())
                                                 },
@@ -740,6 +743,9 @@ impl WorkspacePreview {
                                             .when(!view.editing(), |row| {
                                                 row.on_click(cx.listener(
                                                     move |view, _, window, cx| {
+                                                        if let Some(desk) = &view.desk {
+                                                            window.focus(&desk.list_focus, cx);
+                                                        }
                                                         view.select_page(&id, window, cx)
                                                     },
                                                 ))
@@ -1373,7 +1379,7 @@ impl WorkspacePreview {
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_size(px(10.5))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(t.muted_foreground)
                                     .child(fname),
                             )
@@ -2086,7 +2092,7 @@ impl WorkspacePreview {
                     h_flex()
                         .child(shell::text("original-path", name.clone()))
                         .child(
-                            Clipboard::new("copy-original")
+                            shell::CopyButton::new("copy-original")
                                 .value(text.clone())
                                 .tooltip("复制全文"),
                         ),
@@ -2133,7 +2139,7 @@ impl WorkspacePreview {
                     column = column
                         .child(
                             shell::toolbar(cx).child(shell::title(*name)).child(
-                                Clipboard::new(("conflict-copy", i))
+                                shell::CopyButton::new(("conflict-copy", i))
                                     .value(text.clone())
                                     .tooltip("复制此版"),
                             ),

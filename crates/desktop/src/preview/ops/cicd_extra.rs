@@ -1,17 +1,14 @@
 //! CI/CD 扩展交互弹窗：发布分支与挑提交（含线上版本对比）、外部独立 Bash 脚本解析与受控运行、服务器快捷运维与回滚确认。
 
-use super::cicd::split_argv_pub;
 use super::*;
 use gitspace_workspace::{
     BashScriptTemplate, BranchCompareReport, CdToolOverrides, CicdSource, CommitDeployStatus,
-    DeployStage, DeployedVersionInfo, EnvServerCredentials, ParsedBashScript,
-    ReleaseCheckoutStrategy, RemoteOpKind, SecretScrubber, compare_target_with_deployed,
-    create_bash_script_from_template, describe_remote_failure, detect_toolchains,
-    discover_bash_deploy_scripts, discover_mise_tasks, effective_deploy_stage,
+    DeployedVersionInfo, EnvServerCredentials, ReleaseCheckoutStrategy, RemoteOpKind,
+    SecretScrubber, compare_target_with_deployed, create_bash_script_from_template,
+    describe_remote_failure, discover_bash_deploy_scripts,
     execute_external_bash_script_with_toolchain, execute_mise_task, execute_remote_op,
-    format_plan_waves_summary, generate_mise_pipeline_toml, install_tool_with_mise,
-    load_env_from_conf, normalize_conf_prefix, read_bash_script_content, resolve_deploy_plan,
-    resolve_env_server_preview, save_bash_script_content, suggest_config_from_bash_script,
+    install_tool_with_mise, load_env_from_conf, normalize_conf_prefix, read_bash_script_content,
+    resolve_env_server_preview, save_bash_script_content,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
@@ -91,12 +88,36 @@ fn default_release_branch_name(env_id: &str) -> String {
     )
 }
 
-/// 简易切分外部脚本命令行参数（不经 shell）。
-fn split_script_args(raw: &str) -> Vec<String> {
-    split_argv_pub(raw)
-}
-
 impl WorkspacePreview {
+    /// 按仓库相对路径打开「发布分支 / 挑提交」交互弹窗（兼容 v2 节点源码绑定）。
+    pub(super) fn open_release_branch_dialog_for_repo(
+        &mut self,
+        repo_rel: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let maybe_idx = if let Some(o) = &mut self.ops {
+            if !o.cicd.config.targets.iter().any(|t| t.repo_rel == repo_rel) {
+                o.cicd.sync_v1_projection();
+            }
+            o.cicd
+                .config
+                .targets
+                .iter()
+                .position(|t| t.repo_rel == repo_rel)
+        } else {
+            None
+        };
+        if let Some(idx) = maybe_idx {
+            self.open_release_branch_dialog(idx, w, cx);
+        } else {
+            self.error = Some(format!(
+                "当前投影目标中未找到仓库 {repo_rel}，请先保存节点绑定后重试"
+            ));
+            cx.notify();
+        }
+    }
+
     /// 在后台执行线上版本识别与开发分支对比，完成后打开「发布分支 / 挑提交」交互弹窗。
     pub(super) fn open_release_branch_dialog(
         &mut self,
@@ -764,15 +785,22 @@ impl WorkspacePreview {
                                     let _ = o_apply.update(cx, |v, cx| {
                                         if let Some(ops) = &mut v.ops {
                                             ops.cicd.sources.insert(rel_apply.clone(), src);
-                                            if let Some(t) = ops.cicd.config.targets.get_mut(idx) {
-                                                t.dev_branch = Some(dev_br);
-                                                t.remote_name = remote;
-                                                if !rdir.is_empty() {
-                                                    t.reusable_deploy_dir = Some(rdir);
+                                            for pipe in &mut ops.cicd.config_v2.pipelines {
+                                                for job in &mut pipe.jobs {
+                                                    if let Some(rb) = job.repo_binding.as_mut()
+                                                        && rb.repo_rel == rel_apply
+                                                    {
+                                                        rb.dev_branch = Some(dev_br.clone());
+                                                        rb.remote_name = remote.clone();
+                                                        if !rdir.is_empty() {
+                                                            rb.reusable_deploy_dir =
+                                                                Some(rdir.clone());
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
-                                        v.persist_cicd_config("已应用发布分支来源配置", cx);
+                                        v.persist_cicd_config_v2("已应用发布分支来源配置", cx);
                                     });
                                 }),
                         ),
@@ -1085,24 +1113,29 @@ impl WorkspacePreview {
                                                 if let Some(ops) = &mut v.ops {
                                                     if !ops
                                                         .cicd
-                                                        .config
+                                                        .config_v2
                                                         .external_bash_scripts
                                                         .contains(&created_s)
                                                         && !created
                                                             .starts_with(ws_root.join("deploy"))
                                                     {
                                                         ops.cicd
-                                                            .config
+                                                            .config_v2
                                                             .external_bash_scripts
                                                             .push(created_s);
                                                     }
                                                     ops.cicd.bash_scripts =
                                                         discover_bash_deploy_scripts(
                                                             &ws_root,
-                                                            &ops.cicd.config.external_bash_scripts,
+                                                            &ops.cicd
+                                                                .config_v2
+                                                                .external_bash_scripts,
                                                         );
                                                 }
-                                                v.persist_cicd_config("已创建外部 Bash 脚本", cx);
+                                                v.persist_cicd_config_v2(
+                                                    "已创建外部 Bash 脚本",
+                                                    cx,
+                                                );
                                                 w.close_dialog(cx);
                                                 v.open_bash_script_editor(created, w, cx);
                                             }
@@ -1118,696 +1151,8 @@ impl WorkspacePreview {
         });
     }
 
-    /// 打开外部独立 Bash CI/CD 脚本发现、解析、查看/编辑、新建、重扫与受控运行弹窗。
-    pub(in crate::preview) fn open_bash_scripts_dialog(
-        &mut self,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ops) = &self.ops else { return };
-        let scripts: Vec<ParsedBashScript> = ops.cicd.bash_scripts.clone();
-        let registered: Vec<String> = ops.cicd.config.external_bash_scripts.clone();
-        let manual_locked = ops.manual;
-        let extra_in = cx.new(|cx| {
-            InputState::new(w, cx).placeholder("额外外部 Bash 脚本或目录路径（可点右侧选取…）")
-        });
-        let arg_inputs: Vec<Entity<InputState>> = scripts
-            .iter()
-            .map(|_| {
-                cx.new(|cx| InputState::new(w, cx).placeholder("传入参数，如 --env test --dry-run"))
-            })
-            .collect();
-        let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (o_add, o_pick, o_rescan, o_new) = (
-                owner.clone(),
-                owner.clone(),
-                owner.clone(),
-                owner.clone(),
-            );
-            let ei_add = extra_in.clone();
-            let ei_pick = extra_in.clone();
-            let mut reg_bar = h_flex().w_full().gap_1p5().flex_wrap().items_center();
-            for (ridx, reg_path) in registered.iter().enumerate() {
-                let o_rm = owner.clone();
-                let target_rm = reg_path.clone();
-                reg_bar = reg_bar.child(
-                    Button::new(("bash-rm-reg", ridx))
-                        .xsmall()
-                        .outline()
-                        .label(format!("× {reg_path}"))
-                        .tooltip("移除此自定义扫描路径")
-                        .on_click(move |_, w, cx| {
-                            let rm = target_rm.clone();
-                            w.close_dialog(cx);
-                            let _ = o_rm.update(cx, |v, cx| {
-                                if let Some(ops) = &mut v.ops {
-                                    ops.cicd
-                                        .config
-                                        .external_bash_scripts
-                                        .retain(|x| x != &rm);
-                                    if let Ok(entry) = v.session.catalog.find(ops.key) {
-                                        ops.cicd.bash_scripts = discover_bash_deploy_scripts(
-                                            &entry.root.path,
-                                            &ops.cicd.config.external_bash_scripts,
-                                        );
-                                    }
-                                }
-                                v.persist_cicd_config("已移除自定义扫描路径并重扫", cx);
-                                v.open_bash_scripts_dialog(w, cx);
-                            });
-                        }),
-                );
-            }
-
-            let mut list = v_flex()
-                .id("cicd-bash-list")
-                .w_full()
-                .max_h(px(420.))
-                .overflow_y_scroll()
-                .pr_2()
-                .gap_2p5();
-
-            if scripts.is_empty() {
-                list = list.child(shell::empty(
-                    "square-terminal",
-                    "未发现外部 Bash 部署脚本",
-                    "默认扫描 deploy/、deploy/shell/、scripts/deploy/、scripts/（已自动忽略隐藏文件）；可点「选取…」添加或「新建脚本…」。",
-                    cx,
-                ));
-            }
-            for (sidx, sc) in scripts.iter().enumerate() {
-                let sc_apply = sc.clone();
-                let o_apply = owner.clone();
-                let sc_edit = sc.path.clone();
-                let o_edit = owner.clone();
-                let sc_ext = sc.path.clone();
-                let o_ext = owner.clone();
-                let sc_dry = sc.clone();
-                let o_dry = owner.clone();
-                let sc_run = sc.clone();
-                let o_run = owner.clone();
-                let arg_in = arg_inputs[sidx].clone();
-                let arg_dry = arg_in.clone();
-                let arg_run = arg_in.clone();
-                let has_dry_flag = sc.flags.iter().any(|f| f.flag == "--dry-run");
-                let flag_preview: String = sc
-                    .flags
-                    .iter()
-                    .take(8)
-                    .map(|f| f.flag.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-
-                list = list.child(
-                    v_flex()
-                        .w_full()
-                        .p_3()
-                        .gap_1p5()
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(shell::badge(sc.role.label(), shell::Tone::Primary, cx))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .child(sc.rel_path.clone()),
-                                )
-                                .child(
-                                    Button::new(("bash-edit", sidx))
-                                        .xsmall()
-                                        .outline()
-                                        .label("查看 / 编辑")
-                                        .on_click(move |_, w, cx| {
-                                            let p = sc_edit.clone();
-                                            let _ = o_edit.update(cx, |v, cx| {
-                                                v.open_bash_script_editor(p, w, cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new(("bash-ext", sidx))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("外部打开")
-                                        .on_click(move |_, _, cx| {
-                                            let p = sc_ext.clone();
-                                            let _ = o_ext.update(cx, |v, cx| {
-                                                v.open_file_in_external_app(&p, false, cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new(("bash-apply", sidx))
-                                        .xsmall()
-                                        .outline()
-                                        .label("套用路径建议")
-                                        .on_click(move |_, _, cx| {
-                                            let sug = suggest_config_from_bash_script(&sc_apply);
-                                            let _ = o_apply.update(cx, |v, cx| {
-                                                if let Some(ops) = &mut v.ops {
-                                                    if let Some(ld) = sug.log_dir {
-                                                        ops.cicd.config.log_dir = Some(ld);
-                                                    }
-                                                    if let Some(ad) = sug.artifact_dir {
-                                                        ops.cicd.config.artifact_dir = Some(ad);
-                                                    }
-                                                    if let Some(dr) = sug.deploy_repos_root {
-                                                        ops.cicd.config.deploy_repos_root =
-                                                            Some(dr);
-                                                    }
-                                                    if let Some(cp) = sug.conf_path
-                                                        && let Some(env) =
-                                                            ops.cicd.config.environments.get_mut(
-                                                                ops.cicd.active_env,
-                                                            )
-                                                    {
-                                                        env.config_path = Some(cp);
-                                                    }
-                                                }
-                                                v.persist_cicd_config(
-                                                    "已套用 Bash 脚本解析出的目录与配置路径建议",
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                ),
-                        )
-                        .when_some(sc.description.as_ref(), |v, desc| {
-                            v.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(desc.clone()),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "环境: {} · 目标: {} · 关联 conf: {} · lock 条目: {}",
-                                    if sc.environments.is_empty() {
-                                        "-".into()
-                                    } else {
-                                        sc.environments.join(", ")
-                                    },
-                                    if sc.targets.is_empty() {
-                                        "-".into()
-                                    } else {
-                                        sc.targets.join(", ")
-                                    },
-                                    sc.referenced_conf_files.len(),
-                                    sc.lock_entries.len(),
-                                )),
-                        )
-                        .when(!flag_preview.is_empty(), |v| {
-                            v.child(
-                                div()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("参数: {flag_preview}")),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_center()
-                                .pt_1()
-                                .child(div().flex_1().child(Input::new(&arg_in).small()))
-                                .when(has_dry_flag, |h| {
-                                    h.child(
-                                        Button::new(("bash-dry", sidx))
-                                            .xsmall()
-                                            .outline()
-                                            .label("预演运行")
-                                            .on_click(move |_, w, cx| {
-                                                let mut argv =
-                                                    split_script_args(&arg_dry.read(cx).value());
-                                                if !argv.iter().any(|a| a == "--dry-run") {
-                                                    argv.push("--dry-run".into());
-                                                }
-                                                let p = sc_dry.path.clone();
-                                                w.close_dialog(cx);
-                                                let _ = o_dry.update(cx, |v, cx| {
-                                                    v.start_external_bash_script(p, argv, cx);
-                                                });
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    Button::new(("bash-run", sidx))
-                                        .xsmall()
-                                        .primary()
-                                        .label("运行脚本")
-                                        .disabled(manual_locked)
-                                        .on_click(move |_, w, cx| {
-                                            let argv =
-                                                split_script_args(&arg_run.read(cx).value());
-                                            let p = sc_run.path.clone();
-                                            w.close_dialog(cx);
-                                            let _ = o_run.update(cx, |v, cx| {
-                                                v.start_external_bash_script(p, argv, cx);
-                                            });
-                                        }),
-                                ),
-                        ),
-                );
-            }
-
-            dialog
-                .title("外部独立 Bash CI/CD 脚本（静态解析 / 编辑 / 新建 / 扫描）")
-                .description("已自动忽略隐藏文件；支持内置查看编辑、外部软件打开与受控脱敏运行。")
-                .width(px(800.))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2p5()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_center()
-                                .child(div().flex_1().child(Input::new(&extra_in).small()))
-                                .child(
-                                    Button::new("bash-pick-path")
-                                        .small()
-                                        .outline()
-                                        .label("选取…")
-                                        .on_click(move |_, w, cx| {
-                                            let inp = ei_pick.clone();
-                                            let _ = o_pick.update(cx, |v, cx| {
-                                                v.pick_path_into_input(
-                                                    inp,
-                                                    true,
-                                                    true,
-                                                    "选择 Bash 脚本文件或扫描目录",
-                                                    None,
-                                                    w,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("bash-add-scan")
-                                        .small()
-                                        .outline()
-                                        .label("添加并扫描")
-                                        .on_click(move |_, w, cx| {
-                                            let raw = ei_add.read(cx).value().trim().to_owned();
-                                            if raw.is_empty() {
-                                                return;
-                                            }
-                                            w.close_dialog(cx);
-                                            let _ = o_add.update(cx, |v, cx| {
-                                                if let Some(ops) = &mut v.ops {
-                                                    if !ops
-                                                        .cicd
-                                                        .config
-                                                        .external_bash_scripts
-                                                        .contains(&raw)
-                                                    {
-                                                        ops.cicd
-                                                            .config
-                                                            .external_bash_scripts
-                                                            .push(raw);
-                                                    }
-                                                    if let Ok(entry) =
-                                                        v.session.catalog.find(ops.key)
-                                                    {
-                                                        ops.cicd.bash_scripts =
-                                                            discover_bash_deploy_scripts(
-                                                                &entry.root.path,
-                                                                &ops.cicd
-                                                                    .config
-                                                                    .external_bash_scripts,
-                                                            );
-                                                    }
-                                                }
-                                                v.persist_cicd_config(
-                                                    "已添加外部 Bash 脚本路径并完成重扫",
-                                                    cx,
-                                                );
-                                                v.open_bash_scripts_dialog(w, cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("bash-rescan")
-                                        .small()
-                                        .outline()
-                                        .label("重新扫描")
-                                        .on_click(move |_, w, cx| {
-                                            w.close_dialog(cx);
-                                            let _ = o_rescan.update(cx, |v, cx| {
-                                                if let Some(ops) = &mut v.ops
-                                                    && let Ok(entry) =
-                                                        v.session.catalog.find(ops.key)
-                                                {
-                                                    ops.cicd.bash_scripts =
-                                                        discover_bash_deploy_scripts(
-                                                            &entry.root.path,
-                                                            &ops.cicd.config.external_bash_scripts,
-                                                        );
-                                                }
-                                                v.receipt = Some("已重新扫描外部 Bash 脚本".into());
-                                                cx.notify();
-                                                v.open_bash_scripts_dialog(w, cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("bash-new")
-                                        .small()
-                                        .primary()
-                                        .label("新建脚本…")
-                                        .on_click(move |_, w, cx| {
-                                            let _ = o_new.update(cx, |v, cx| {
-                                                v.open_create_bash_script_dialog(w, cx);
-                                            });
-                                        }),
-                                ),
-                        )
-                        .when(!registered.is_empty(), |v| v.child(reg_bar))
-                        .child(list),
-                )
-                .footer(
-                    DialogFooter::new().child(
-                        Button::new("bash-close")
-                            .small()
-                            .label("关闭")
-                            .on_click(|_, w, cx| w.close_dialog(cx)),
-                    ),
-                )
-        });
-    }
-
-    /// 打开构建工具链状态与 `mise` 安装管理弹窗。
-    pub(in crate::preview) fn open_toolchain_dialog(
-        &mut self,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
-            return;
-        };
-        let Some(ops) = &self.ops else { return };
-        let tc_cfg = ops.cicd.config.toolchain.clone();
-        let status = detect_toolchains(&tc_cfg, &ws_root);
-        let inherit_cell = Rc::new(std::cell::Cell::new(tc_cfg.inherit_login_shell_env));
-        let mise_cell = Rc::new(std::cell::Cell::new(tc_cfg.use_mise));
-        let extra_dirs: Vec<String> = tc_cfg.extra_path_dirs.clone();
-        let extra_in =
-            cx.new(|cx| InputState::new(w, cx).placeholder("额外工具目录绝对路径（点选取…）"));
-        let mise_spec_in = cx.new(|cx| {
-            InputState::new(w, cx)
-                .placeholder("如 java@21、maven@3.9、node@20、pnpm@latest（留空执行 mise install）")
-        });
-        let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (o_sw1, o_sw2, o_pk, o_add, o_save, o_mise) = (
-                owner.clone(),
-                owner.clone(),
-                owner.clone(),
-                owner.clone(),
-                owner.clone(),
-                owner.clone(),
-            );
-            let (ic, mc) = (inherit_cell.clone(), mise_cell.clone());
-            let (ic_s, mc_s) = (inherit_cell.clone(), mise_cell.clone());
-            let (ei_pk, ei_add, ms_in) = (
-                extra_in.clone(),
-                extra_in.clone(),
-                mise_spec_in.clone(),
-            );
-            let mut tool_rows = v_flex()
-                .id("tc-tool-list")
-                .w_full()
-                .max_h(px(230.))
-                .overflow_y_scroll()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(cx.theme().border);
-            for (i, t) in status.tools.iter().enumerate() {
-                let ok = t.path.is_some();
-                tool_rows = tool_rows.child(
-                    h_flex()
-                        .w_full()
-                        .px_2p5()
-                        .py_1()
-                        .gap_2()
-                        .items_center()
-                        .when(i > 0, |r| {
-                            r.border_t_1().border_color(cx.theme().border.opacity(0.6))
-                        })
-                        .child(
-                            div()
-                                .w(px(68.))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .child(t.name.clone()),
-                        )
-                        .child(shell::badge(
-                            t.source.clone(),
-                            if ok {
-                                shell::Tone::Success
-                            } else {
-                                shell::Tone::Warning
-                            },
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t.path.clone().unwrap_or_else(|| "未在生效 PATH 中找到".into())),
-                        ),
-                );
-            }
-            let mut dir_bar = h_flex().w_full().gap_1p5().flex_wrap().items_center();
-            for (didx, dir_s) in extra_dirs.iter().enumerate() {
-                let o_rm = owner.clone();
-                let rm_val = dir_s.clone();
-                dir_bar = dir_bar.child(
-                    Button::new(("tc-rm-dir", didx))
-                        .xsmall()
-                        .outline()
-                        .label(format!("× {dir_s}"))
-                        .on_click(move |_, w, cx| {
-                            let val = rm_val.clone();
-                            w.close_dialog(cx);
-                            let _ = o_rm.update(cx, |v, cx| {
-                                if let Some(ops) = &mut v.ops {
-                                    ops.cicd
-                                        .config
-                                        .toolchain
-                                        .extra_path_dirs
-                                        .retain(|x| x != &val);
-                                }
-                                v.persist_cicd_config("已移除额外工具目录", cx);
-                                v.open_toolchain_dialog(w, cx);
-                            });
-                        }),
-                );
-            }
-            dialog
-                .title("构建工具链与 mise 环境管理")
-                .description("桌面端构建自动继承登录 Shell 的 PATH / JAVA_HOME 并优先接入 mise shims，也支持通过 mise 一键安装工具。")
-                .width(px(720.))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2p5()
-                        .child(
-                            h_flex()
-                                .gap_5()
-                                .items_center()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            Switch::new("tc-inherit")
-                                                .checked(inherit_cell.get())
-                                                .on_click(move |on, _, cx| {
-                                                    ic.set(*on);
-                                                    let _ = o_sw1.update(cx, |_, cx| cx.notify());
-                                                }),
-                                        )
-                                        .child(div().text_xs().child("继承登录 Shell 环境")),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            Switch::new("tc-mise")
-                                                .checked(mise_cell.get())
-                                                .on_click(move |on, _, cx| {
-                                                    mc.set(*on);
-                                                    let _ = o_sw2.update(cx, |_, cx| cx.notify());
-                                                }),
-                                        )
-                                        .child(div().text_xs().child("优先使用 mise shims")),
-                                )
-                                .child(shell::badge(
-                                    if status.mise_path.is_some() {
-                                        "mise 已就绪"
-                                    } else {
-                                        "未检测到 mise"
-                                    },
-                                    if status.mise_path.is_some() {
-                                        shell::Tone::Success
-                                    } else {
-                                        shell::Tone::Warning
-                                    },
-                                    cx,
-                                )),
-                        )
-                        .child(tool_rows)
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_center()
-                                .child(div().flex_1().child(Input::new(&extra_in).small()))
-                                .child(
-                                    Button::new("tc-pick-dir")
-                                        .small()
-                                        .outline()
-                                        .label("选取目录…")
-                                        .on_click(move |_, w, cx| {
-                                            let inp = ei_pk.clone();
-                                            let _ = o_pk.update(cx, |v, cx| {
-                                                v.pick_path_into_input(
-                                                    inp,
-                                                    false,
-                                                    true,
-                                                    "选择工具 bin 目录",
-                                                    None,
-                                                    w,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("tc-add-dir")
-                                        .small()
-                                        .outline()
-                                        .label("添加目录")
-                                        .on_click(move |_, w, cx| {
-                                            let raw = ei_add.read(cx).value().trim().to_owned();
-                                            if raw.is_empty() {
-                                                return;
-                                            }
-                                            w.close_dialog(cx);
-                                            let _ = o_add.update(cx, |v, cx| {
-                                                if let Some(ops) = &mut v.ops
-                                                    && !ops
-                                                        .cicd
-                                                        .config
-                                                        .toolchain
-                                                        .extra_path_dirs
-                                                        .contains(&raw)
-                                                {
-                                                    ops.cicd
-                                                        .config
-                                                        .toolchain
-                                                        .extra_path_dirs
-                                                        .push(raw);
-                                                }
-                                                v.persist_cicd_config("已添加额外工具目录", cx);
-                                                v.open_toolchain_dialog(w, cx);
-                                            });
-                                        }),
-                                ),
-                        )
-                        .when(!extra_dirs.is_empty(), |v| v.child(dir_bar))
-                        .child(
-                            div()
-                                .pt_1()
-                                .border_t_1()
-                                .border_color(cx.theme().border.opacity(0.6))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if status.has_mise_config {
-                                    "使用 mise 安装工具（已检测到工作区 mise 配置文件）"
-                                } else {
-                                    "使用 mise 全局安装开发工具（mise use -g <工具>@<版本>）"
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_center()
-                                .child(div().flex_1().child(Input::new(&mise_spec_in).small()))
-                                .child(
-                                    Button::new("tc-mise-install")
-                                        .small()
-                                        .primary()
-                                        .disabled(status.mise_path.is_none())
-                                        .label("用 mise 安装")
-                                        .on_click(move |_, w, cx| {
-                                            let spec = ms_in.read(cx).value().trim().to_owned();
-                                            w.close_dialog(cx);
-                                            let _ = o_mise.update(cx, |v, cx| {
-                                                v.start_mise_install(spec, cx);
-                                            });
-                                        }),
-                                ),
-                        ),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("tc-cancel")
-                                .small()
-                                .label("取消")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("tc-save")
-                                .small()
-                                .primary()
-                                .label("保存工具链设置")
-                                .on_click(move |_, w, cx| {
-                                    let inh = ic_s.get();
-                                    let um = mc_s.get();
-                                    w.close_dialog(cx);
-                                    let _ = o_save.update(cx, |v, cx| {
-                                        if let Some(ops) = &mut v.ops {
-                                            ops.cicd.config.toolchain.inherit_login_shell_env = inh;
-                                            ops.cicd.config.toolchain.use_mise = um;
-                                        }
-                                        v.persist_cicd_config("已保存工具链与 mise 设置", cx);
-                                    });
-                                }),
-                        ),
-                )
-        });
-    }
-
     /// 在后台线程执行 `mise` 安装命令并将实时输出流式写入右侧日志面板。
-    fn start_mise_install(&mut self, tool_spec: String, cx: &mut Context<Self>) {
+    pub(super) fn start_mise_install(&mut self, tool_spec: String, cx: &mut Context<Self>) {
         let cwd = self
             .workspace_root_path()
             .map(Path::to_path_buf)
@@ -1816,6 +1161,7 @@ impl WorkspacePreview {
         if ops.cicd.running {
             return;
         }
+        ops.cicd.view_mode = super::cicd::CicdViewMode::WarRoom;
         let tc = ops.cicd.config.toolchain.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -1890,10 +1236,7 @@ impl WorkspacePreview {
                                             }
                                         }
                                         Err(e) => {
-                                            lv.append_summary_logs(
-                                                vec![format!("[错误] {e}")],
-                                                cx,
-                                            );
+                                            lv.append_summary_logs(vec![format!("[错误] {e}")], cx);
                                             v.error = Some(format!("mise 安装失败 · {e}"));
                                         }
                                     }
@@ -1955,6 +1298,7 @@ impl WorkspacePreview {
 
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
+        ops.cicd.view_mode = super::cicd::CicdViewMode::WarRoom;
         let log_view = ops.cicd.log_view.clone();
         let header = format!(
             "=== 启动外部 Bash 脚本 · {} {} ===",
@@ -2020,12 +1364,10 @@ impl WorkspacePreview {
                                             );
                                             if r.passed {
                                                 v.error = None;
-                                                v.receipt =
-                                                    Some("外部 Bash 脚本执行通过".into());
+                                                v.receipt = Some("外部 Bash 脚本执行通过".into());
                                             } else if r.cancelled {
                                                 v.error = None;
-                                                v.receipt =
-                                                    Some("外部 Bash 脚本已中止".into());
+                                                v.receipt = Some("外部 Bash 脚本已中止".into());
                                             } else {
                                                 v.receipt = None;
                                                 v.error = Some(format_tail_failure(
@@ -2036,10 +1378,7 @@ impl WorkspacePreview {
                                             }
                                         }
                                         Err(e) => {
-                                            lv.append_summary_logs(
-                                                vec![format!("[错误] {e}")],
-                                                cx,
-                                            );
+                                            lv.append_summary_logs(vec![format!("[错误] {e}")], cx);
                                             v.error = Some(format!("执行外部脚本失败 · {e}"));
                                         }
                                     }
@@ -2341,624 +1680,6 @@ impl WorkspacePreview {
         .detach();
     }
 
-    /// 打开「流水线编排与 mise 任务」配置弹窗（支持发布阶段/顺序/依赖 DAG 编辑与本地 mise 任务协同）。
-    pub(super) fn open_pipeline_orchestration_dialog(
-        &mut self,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
-            return;
-        };
-        let (cfg_snapshot, active_env_idx) = {
-            let Some(ops) = &mut self.ops else { return };
-            ops.cicd.mise_tasks = discover_mise_tasks(&ws_root, &ops.cicd.config.toolchain);
-            (ops.cicd.config.clone(), ops.cicd.active_env)
-        };
-        let active_tab = Rc::new(std::cell::Cell::new(0u8));
-        let enforce_be_first = Rc::new(std::cell::Cell::new(
-            cfg_snapshot.enforce_backend_before_frontend,
-        ));
-        let targets_draft = Rc::new(RefCell::new(cfg_snapshot.targets.clone()));
-        let mise_snap = Rc::new(RefCell::new({
-            self.ops
-                .as_ref()
-                .map(|o| o.cicd.mise_tasks.clone())
-                .unwrap_or_default()
-        }));
-        let cfg_base = cfg_snapshot.clone();
-        let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let tab_val = active_tab.get();
-            let enforce_val = enforce_be_first.get();
-            let draft_now = targets_draft.borrow().clone();
-            let snap_now = mise_snap.borrow().clone();
-            let target_refs: Vec<_> = draft_now.iter().collect();
-            let plan_res = resolve_deploy_plan(&target_refs, enforce_val);
-            let can_save = plan_res.is_ok();
-
-            let (o_t0, o_t1) = (owner.clone(), owner.clone());
-            let (t_c0, t_c1) = (active_tab.clone(), active_tab.clone());
-            let tab_bar = shell::segmented_wrap(cx)
-                .child(
-                    shell::segmented_item("cicd-orch-tab-dag", tab_val == 0, cx)
-                        .child("原生依赖编排")
-                        .on_click(move |_, w, cx| {
-                            t_c0.set(0);
-                            let _ = o_t0.update(cx, |_, cx| cx.notify());
-                            w.refresh();
-                        }),
-                )
-                .child(
-                    shell::segmented_item("cicd-orch-tab-mise", tab_val == 1, cx)
-                        .child(format!("mise 任务编排 ({})", snap_now.tasks.len()))
-                        .on_click(move |_, w, cx| {
-                            t_c1.set(1);
-                            let _ = o_t1.update(cx, |_, cx| cx.notify());
-                            w.refresh();
-                        }),
-                );
-
-            let content: AnyElement = if tab_val == 0 {
-                let ef_c = enforce_be_first.clone();
-                let o_ef = owner.clone();
-                let wave_banner: AnyElement = match &plan_res {
-                    Ok(plan) => {
-                        let summary = if draft_now.is_empty() {
-                            "当前工作区尚无已登记目标".into()
-                        } else {
-                            format_plan_waves_summary(&target_refs, plan)
-                        };
-                        v_flex()
-                            .w_full()
-                            .p_2p5()
-                            .gap_1()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(cx.theme().success.opacity(0.32))
-                            .bg(cx.theme().success.opacity(0.06))
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(
-                                        shell::icon("git-merge")
-                                            .size(px(12.))
-                                            .text_color(cx.theme().success),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(cx.theme().success)
-                                            .child(format!(
-                                                "拓扑发布波次（共 {} 波）",
-                                                plan.waves.len()
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .line_height(px(17.))
-                                    .whitespace_normal()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .child(summary),
-                            )
-                            .into_any_element()
-                    }
-                    Err(err_msg) => shell::dialog_notice(
-                        "circle-alert",
-                        err_msg.clone(),
-                        shell::Tone::Danger,
-                        cx,
-                    )
-                    .into_any_element(),
-                };
-
-                let all_ids: Vec<(String, String)> = draft_now
-                    .iter()
-                    .map(|t| (t.id.clone(), t.label.clone()))
-                    .collect();
-                let mut rows_col = v_flex().w_full().gap_2();
-                for (tidx, tgt) in draft_now.iter().enumerate() {
-                    let eff_stage = effective_deploy_stage(tgt);
-                    let mut stage_seg = shell::segmented_wrap(cx);
-                    for st in DeployStage::ALL {
-                        let d_rc = targets_draft.clone();
-                        let o_st = owner.clone();
-                        stage_seg = stage_seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("cicd-orch-st-{tidx}-{}", st.rank())),
-                                tgt.deploy_stage == st,
-                                cx,
-                            )
-                            .child(st.short_label())
-                            .on_click(move |_, w, cx| {
-                                if let Some(slot) = d_rc.borrow_mut().get_mut(tidx) {
-                                    slot.deploy_stage = st;
-                                }
-                                let _ = o_st.update(cx, |_, cx| cx.notify());
-                                w.refresh();
-                            }),
-                        );
-                    }
-                    let d_up = targets_draft.clone();
-                    let d_dn = targets_draft.clone();
-                    let o_up = owner.clone();
-                    let o_dn = owner.clone();
-                    let mut dep_chips = h_flex().w_full().flex_wrap().gap_1().items_center();
-                    for (other_id, other_lbl) in &all_ids {
-                        if other_id == &tgt.id {
-                            continue;
-                        }
-                        let selected = tgt.deploy_depends_on.iter().any(|x| x == other_id);
-                        let oid = other_id.clone();
-                        let d_cp = targets_draft.clone();
-                        let o_cp = owner.clone();
-                        dep_chips = dep_chips.child(
-                            Button::new(SharedString::from(format!(
-                                "cicd-orch-ddep-{tidx}-{other_id}"
-                            )))
-                            .xsmall()
-                            .when(selected, |b| b.primary())
-                            .when(!selected, |b| b.outline())
-                            .label(if selected {
-                                format!("✓ {other_lbl}")
-                            } else {
-                                other_lbl.clone()
-                            })
-                            .on_click(move |_, w, cx| {
-                                if let Some(slot) = d_cp.borrow_mut().get_mut(tidx) {
-                                    if let Some(pos) =
-                                        slot.deploy_depends_on.iter().position(|x| x == &oid)
-                                    {
-                                        slot.deploy_depends_on.remove(pos);
-                                    } else {
-                                        slot.deploy_depends_on.push(oid.clone());
-                                    }
-                                }
-                                let _ = o_cp.update(cx, |_, cx| cx.notify());
-                                w.refresh();
-                            }),
-                        );
-                    }
-
-                    let mut bdep_chips = h_flex().w_full().flex_wrap().gap_1().items_center();
-                    for (other_id, other_lbl) in &all_ids {
-                        if other_id == &tgt.id {
-                            continue;
-                        }
-                        let selected = tgt.build_depends_on.iter().any(|x| x == other_id);
-                        let oid = other_id.clone();
-                        let d_cp = targets_draft.clone();
-                        let o_cp = owner.clone();
-                        bdep_chips = bdep_chips.child(
-                            Button::new(SharedString::from(format!(
-                                "cicd-orch-bdep-{tidx}-{other_id}"
-                            )))
-                            .xsmall()
-                            .when(selected, |b| b.primary())
-                            .when(!selected, |b| b.outline())
-                            .label(if selected {
-                                format!("✓ {other_lbl}")
-                            } else {
-                                other_lbl.clone()
-                            })
-                            .on_click(move |_, w, cx| {
-                                if let Some(slot) = d_cp.borrow_mut().get_mut(tidx) {
-                                    if let Some(pos) =
-                                        slot.build_depends_on.iter().position(|x| x == &oid)
-                                    {
-                                        slot.build_depends_on.remove(pos);
-                                    } else {
-                                        slot.build_depends_on.push(oid.clone());
-                                    }
-                                }
-                                let _ = o_cp.update(cx, |_, cx| cx.notify());
-                                w.refresh();
-                            }),
-                        );
-                    }
-
-                    rows_col = rows_col.child(
-                        v_flex()
-                            .w_full()
-                            .p_2p5()
-                            .gap_1p5()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.75))
-                            .bg(cx.theme().muted.opacity(0.14))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(tgt.label.clone()),
-                                    )
-                                    .child(shell::badge(
-                                        format!("生效: {}", eff_stage.short_label()),
-                                        match eff_stage {
-                                            DeployStage::Infra => shell::Tone::Warning,
-                                            DeployStage::Backend => shell::Tone::Primary,
-                                            DeployStage::Post => shell::Tone::Success,
-                                            _ => shell::Tone::Neutral,
-                                        },
-                                        cx,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!("序 {}", tgt.deploy_order)),
-                                    )
-                                    .child(
-                                        Button::new(("cicd-orch-up", tidx))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(shell::icon("arrow-up").size(px(11.)))
-                                            .tooltip("提前顺序（deploy_order - 10）")
-                                            .on_click(move |_, w, cx| {
-                                                if let Some(slot) =
-                                                    d_up.borrow_mut().get_mut(tidx)
-                                                {
-                                                    slot.deploy_order =
-                                                        slot.deploy_order.saturating_sub(10);
-                                                }
-                                                let _ = o_up.update(cx, |_, cx| cx.notify());
-                                                w.refresh();
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new(("cicd-orch-dn", tidx))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(shell::icon("arrow-down").size(px(11.)))
-                                            .tooltip("延后顺序（deploy_order + 10）")
-                                            .on_click(move |_, w, cx| {
-                                                if let Some(slot) =
-                                                    d_dn.borrow_mut().get_mut(tidx)
-                                                {
-                                                    slot.deploy_order =
-                                                        slot.deploy_order.saturating_add(10);
-                                                }
-                                                let _ = o_dn.update(cx, |_, cx| cx.notify());
-                                                w.refresh();
-                                            }),
-                                    ),
-                            )
-                            .child(stage_seg)
-                            .when(all_ids.len() > 1, |c| {
-                                c.child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .w(px(56.))
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("发布依赖"),
-                                        )
-                                        .child(div().flex_1().child(dep_chips)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .w(px(56.))
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("构建依赖"),
-                                        )
-                                        .child(div().flex_1().child(bdep_chips)),
-                                )
-                            }),
-                    );
-                }
-
-                v_flex()
-                    .w_full()
-                    .gap_2p5()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Switch::new("cicd-orch-be-first")
-                                    .checked(enforce_val)
-                                    .on_click(move |checked, w, cx| {
-                                        ef_c.set(*checked);
-                                        let _ = o_ef.update(cx, |_, cx| cx.notify());
-                                        w.refresh();
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .child("默认后端优先于前端发布（基础设施 → 后端服务 → 前端应用 → 后置任务 阶段闸门）"),
-                            ),
-                    )
-                    .child(wave_banner)
-                    .child(
-                        v_flex()
-                            .id("cicd-orch-targets-scroll")
-                            .w_full()
-                            .max_h(px(360.))
-                            .overflow_y_scroll()
-                            .pr_2()
-                            .child(rows_col),
-                    )
-                    .into_any_element()
-            } else {
-                let mut tmp_cfg = cfg_base.clone();
-                tmp_cfg.enforce_backend_before_frontend = enforce_val;
-                tmp_cfg.targets = draft_now.clone();
-                let generated_toml =
-                    generate_mise_pipeline_toml(&tmp_cfg, tmp_cfg.environments.get(active_env_idx));
-                let copy_toml = generated_toml.clone();
-                let ms_ref = mise_snap.clone();
-                let o_ref = owner.clone();
-                let ws_ref = ws_root.clone();
-                let tc_ref = cfg_base.toolchain.clone();
-                let status_line = if !snap_now.mise_available {
-                    "本机未检测到 mise 可执行文件（可点击顶部「工具链」查看或安装）。"
-                        .to_owned()
-                } else if !snap_now.has_config {
-                    "当前工作区尚无 mise.toml / .mise/tasks，可将下方模板复制为 mise.toml 使用。"
-                        .to_owned()
-                } else {
-                    format!("已发现 {} 个本地 mise 任务。", snap_now.tasks.len())
-                };
-                let mut task_rows = v_flex().w_full().gap_1p5();
-                for (midx, task) in snap_now.tasks.iter().enumerate() {
-                    let tname_dry = task.name.clone();
-                    let tname_run = task.name.clone();
-                    let o_dry = owner.clone();
-                    let o_run = owner.clone();
-                    let dep_summary = if !task.depends.is_empty() {
-                        format!("depends: {}", task.depends.join(", "))
-                    } else if !task.wait_for.is_empty() {
-                        format!("wait_for: {}", task.wait_for.join(", "))
-                    } else {
-                        String::new()
-                    };
-                    task_rows = task_rows.child(
-                        h_flex()
-                            .w_full()
-                            .px_2p5()
-                            .py_2()
-                            .gap_2()
-                            .items_center()
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.65))
-                            .bg(cx.theme().muted.opacity(0.14))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .font_family(cx.theme().mono_font_family.clone())
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(task.name.clone()),
-                                            )
-                                            .when(!dep_summary.is_empty(), |r| {
-                                                r.child(shell::badge(
-                                                    dep_summary.clone(),
-                                                    shell::Tone::Neutral,
-                                                    cx,
-                                                ))
-                                            }),
-                                    )
-                                    .when(!task.description.is_empty(), |c| {
-                                        c.child(
-                                            div()
-                                                .truncate()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(task.description.clone()),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                Button::new(("cicd-mise-dry", midx))
-                                    .xsmall()
-                                    .outline()
-                                    .label("预演 -n")
-                                    .on_click(move |_, w, cx| {
-                                        let tn = tname_dry.clone();
-                                        w.close_dialog(cx);
-                                        let _ = o_dry.update(cx, |v, cx| {
-                                            v.start_mise_task(tn, vec!["-n".into()], cx);
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new(("cicd-mise-run", midx))
-                                    .xsmall()
-                                    .primary()
-                                    .label("运行")
-                                    .on_click(move |_, w, cx| {
-                                        let tn = tname_run.clone();
-                                        w.close_dialog(cx);
-                                        let _ = o_run.update(cx, |v, cx| {
-                                            v.start_mise_task(tn, Vec::new(), cx);
-                                        });
-                                    }),
-                            ),
-                    );
-                }
-                v_flex()
-                    .w_full()
-                    .gap_2p5()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(status_line),
-                            )
-                            .child(
-                                Button::new("cicd-mise-refresh")
-                                    .xsmall()
-                                    .outline()
-                                    .icon(shell::icon("refresh-cw").size(px(11.)))
-                                    .label("刷新任务")
-                                    .on_click(move |_, w, cx| {
-                                        let refreshed = discover_mise_tasks(&ws_ref, &tc_ref);
-                                        *ms_ref.borrow_mut() = refreshed.clone();
-                                        let _ = o_ref.update(cx, |v, cx| {
-                                            if let Some(o) = &mut v.ops {
-                                                o.cicd.mise_tasks = refreshed;
-                                            }
-                                            cx.notify();
-                                        });
-                                        w.refresh();
-                                    }),
-                            ),
-                    )
-                    .when_some(snap_now.error.as_ref(), |c, err| {
-                        c.child(shell::dialog_notice(
-                            "triangle-alert",
-                            err.clone(),
-                            shell::Tone::Warning,
-                            cx,
-                        ))
-                    })
-                    .when(!snap_now.tasks.is_empty(), |c| {
-                        c.child(
-                            v_flex()
-                                .id("cicd-mise-tasks-scroll")
-                                .w_full()
-                                .max_h(px(180.))
-                                .overflow_y_scroll()
-                                .pr_2()
-                                .child(task_rows),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(cx.theme().border.opacity(0.6))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("导出标准 mise.toml 编排模板"),
-                                    )
-                                    .child(
-                                        Button::new("cicd-mise-copy-toml")
-                                            .xsmall()
-                                            .outline()
-                                            .icon(shell::icon("copy").size(px(11.)))
-                                            .label("复制 TOML")
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_toml.clone(),
-                                                ));
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("cicd-mise-toml-preview")
-                                    .w_full()
-                                    .max_h(px(200.))
-                                    .overflow_y_scroll()
-                                    .p_2p5()
-                                    .rounded(px(7.))
-                                    .border_1()
-                                    .border_color(cx.theme().border.opacity(0.65))
-                                    .bg(cx.theme().muted.opacity(0.24))
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_xs()
-                                    .line_height(px(16.))
-                                    .whitespace_normal()
-                                    .child(generated_toml),
-                            ),
-                    )
-                    .into_any_element()
-            };
-
-            let o_save = owner.clone();
-            let d_save = targets_draft.clone();
-            let ef_save = enforce_be_first.clone();
-            dialog
-                .title("流水线依赖编排与 mise 任务")
-                .description("原生 Rust DAG 调度默认保障后端服务先于前端发布并完成健康检查；也可协同工作区 mise 任务编排。")
-                .width(px(760.))
-                .child(v_flex().w_full().gap_2p5().child(tab_bar).child(content))
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("cicd-orch-cancel")
-                                .small()
-                                .label("关闭")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("cicd-orch-save")
-                                .small()
-                                .primary()
-                                .disabled(!can_save)
-                                .label("保存编排")
-                                .on_click(move |_, w, cx| {
-                                    let updated = d_save.borrow().clone();
-                                    let enforce = ef_save.get();
-                                    w.close_dialog(cx);
-                                    let _ = o_save.update(cx, |v, cx| {
-                                        if let Some(ops) = &mut v.ops {
-                                            ops.cicd.config.enforce_backend_before_frontend =
-                                                enforce;
-                                            ops.cicd.config.targets = updated;
-                                        }
-                                        v.persist_cicd_config("已保存流水线编排与依赖配置", cx);
-                                    });
-                                }),
-                        ),
-                )
-        });
-    }
-
     /// 在后台线程受控流式运行本地 `mise` 任务，输出脱敏并写入右侧总日志。
     pub(super) fn start_mise_task(
         &mut self,
@@ -3001,6 +1722,7 @@ impl WorkspacePreview {
 
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
+        ops.cicd.view_mode = super::cicd::CicdViewMode::WarRoom;
         let log_view = ops.cicd.log_view.clone();
         let header = format!(
             "=== 启动 mise 任务 · {} {} ===",
@@ -3083,10 +1805,7 @@ impl WorkspacePreview {
                                             }
                                         }
                                         Err(e) => {
-                                            lv.append_summary_logs(
-                                                vec![format!("[错误] {e}")],
-                                                cx,
-                                            );
+                                            lv.append_summary_logs(vec![format!("[错误] {e}")], cx);
                                             v.error = Some(format!("执行 mise 任务失败 · {e}"));
                                         }
                                     }

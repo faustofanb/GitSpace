@@ -4,7 +4,12 @@ use super::*;
 
 impl WorkspacePreview {
     /// 仓库全部文件的可搜索目录列表（虚拟化渲染）。
-    pub(super) fn repo_files_list(&self, p: &GitPage, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn repo_files_list(
+        &self,
+        p: &GitPage,
+        list_focused: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let mut container = v_flex().flex_1().min_h_0().child(
             div().p_2().flex_shrink_0().child(
                 Input::new(&p.repo_files.search)
@@ -72,7 +77,7 @@ impl WorkspacePreview {
                                         .h(px(26.))
                                         .pl(px(indent))
                                         .gap_1()
-                                        .text_size(px(12.))
+                                        .text_size(crate::themes::type_scale(cx).compact)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(
                                             shell::icon(if *folded {
@@ -124,11 +129,16 @@ impl WorkspacePreview {
                                     + if p.file_tree_mode { 16. } else { 0. };
                                 let owner = cx.weak_entity();
                                 Some(
-                                    shell::selectable_row(("rfile", *index), selected, cx)
+                                    shell::selectable_row_focused(
+                                        ("rfile", *index),
+                                        selected,
+                                        list_focused,
+                                        cx,
+                                    )
                                         .h(px(26.))
                                         .pl(px(indent))
                                         .gap_1p5()
-                                        .text_size(px(12.))
+                                        .text_size(crate::themes::type_scale(cx).compact)
                                         .child(shell::file_type_icon(&path, false, cx))
                                         .child(
                                             div()
@@ -599,8 +609,8 @@ impl WorkspacePreview {
                                                 move |ev: &MouseDownEvent, w, cx| {
                                                     cx.stop_propagation();
                                                     let _ = o_ln_down.update(cx, |v, cx| {
-                                                        w.focus(&v.focus, cx);
                                                         if let Some(p) = &mut v.git {
+                                                            w.focus(&p.layout.detail_focus, cx);
                                                             let rs = &mut p.repo_files.selection;
                                                             rs.selected_line = Some(i);
                                                             let s_pt = DiffPoint {
@@ -721,8 +731,8 @@ impl WorkspacePreview {
                                                         byte_offset: rel,
                                                     };
                                                     let _ = o_code_down.update(cx, |v, cx| {
-                                                        w.focus(&v.focus, cx);
                                                         if let Some(p) = &mut v.git {
+                                                            w.focus(&p.layout.detail_focus, cx);
                                                             let rs = &mut p.repo_files.selection;
                                                             rs.selected_line = Some(i);
                                                             if ev.click_count >= 3 {

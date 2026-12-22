@@ -700,7 +700,7 @@ impl WorkspacePreview {
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_color(cx.theme().muted_foreground)
                                 .truncate()

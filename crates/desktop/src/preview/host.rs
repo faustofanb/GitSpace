@@ -9,7 +9,6 @@ use gpui_kit::component::{
     hover_card::HoverCard,
     menu::{ContextMenuExt, PopupMenuItem},
     spinner::Spinner,
-    tooltip::Tooltip,
 };
 use std::sync::{
     Mutex,
@@ -39,7 +38,7 @@ impl Render for DragTabPreview {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
-            .text_size(px(12.))
+            .text_size(crate::themes::type_scale(cx).compact)
             .text_color(cx.theme().foreground)
             .child(shell::icon("layers").size(px(13.)))
             .child(self.label.clone())
@@ -68,6 +67,14 @@ enum ActiveTab {
     Onboarding,
 }
 
+/// 窗口顶层互斥浮层状态（单源真相，确保任何入口开关浮层均统一经过焦点捕获与回收）。
+enum ActiveOverlay {
+    None,
+    CommandCenter(spatial::CommandCenter),
+    Notifications,
+    RightDrawer(spatial::DrawerKind),
+}
+
 /// 单窗口多工作区壳层。每个工作区会话彼此隔离，切换标签不触发全仓重扫。
 pub(crate) struct AppShell {
     registry: Result<LocalRegistry, String>,
@@ -85,13 +92,12 @@ pub(crate) struct AppShell {
     pending_window_saves: BTreeSet<WorkspaceKey>,
     tabs_seq: Arc<AtomicU64>,
     tabs_lock: Arc<Mutex<()>>,
-    command_center: Option<spatial::CommandCenter>,
-    command_center_open: bool,
-    pub(super) right_drawer: Option<spatial::DrawerKind>,
-    pub(super) right_drawer_open: bool,
+    active_overlay: ActiveOverlay,
+    /// 仅用于右侧抽屉退场动画期间继续绘制原抽屉内容，动画结束即清空。
+    last_drawer: Option<spatial::DrawerKind>,
     pub(super) notifications: spatial::NotificationHub,
+    prev_focus: Option<FocusHandle>,
     prev_tab_idx: Option<usize>,
-    ws_slide_dir: i8,
     ticket: u64,
 }
 
@@ -121,13 +127,11 @@ impl AppShell {
             pending_window_saves: BTreeSet::new(),
             tabs_seq: Arc::new(AtomicU64::new(0)),
             tabs_lock: Arc::new(Mutex::new(())),
-            command_center: None,
-            command_center_open: false,
-            right_drawer: None,
-            right_drawer_open: false,
+            active_overlay: ActiveOverlay::None,
+            last_drawer: None,
             notifications: spatial::NotificationHub::default(),
+            prev_focus: None,
             prev_tab_idx: None,
-            ws_slide_dir: 0,
             ticket: 0,
         };
         let owner = cx.weak_entity();
@@ -323,14 +327,7 @@ impl AppShell {
                     cx.notify();
                 }
                 WorkspaceEvent::OpenRightDrawer(kind) => {
-                    if this.right_drawer_open && this.right_drawer == Some(*kind) {
-                        this.right_drawer_open = false;
-                    } else {
-                        this.right_drawer = Some(*kind);
-                        this.right_drawer_open = true;
-                        this.notifications.popover_open = false;
-                    }
-                    cx.notify();
+                    this.open_right_drawer(*kind, true, window, cx);
                 }
                 WorkspaceEvent::Notify {
                     level,
@@ -350,15 +347,7 @@ impl AppShell {
                     );
                 }
                 WorkspaceEvent::OpenNotificationCenter { expand_latest } => {
-                    this.right_drawer_open = false;
-                    this.notifications.popover_open = true;
-                    this.notifications.active_tab = spatial::NotificationTab::Messages;
-                    if *expand_latest && let Some(first) = this.notifications.items.front_mut() {
-                        first.read = true;
-                        this.notifications.expanded_item_id = Some(first.id);
-                    }
-                    this.notifications.active_banner_id = None;
-                    cx.notify();
+                    this.open_notifications(*expand_latest, window, cx);
                 }
             },
         )
@@ -391,7 +380,7 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let autohide_secs = shell::capsule_style().duration_secs;
+        let autohide_secs = shell::capsule_style(cx).duration_secs;
         let (_id, generation, secs) =
             self.notifications
                 .push(level, title, message, action, autohide_secs, workspace);
@@ -463,18 +452,8 @@ impl AppShell {
             tab.entry = profile.workspace.clone();
         }
         let next_pos = self.tabs.iter().position(|t| t.entry.key == key);
-        if let (Some(prev), Some(next)) = (self.prev_tab_idx, next_pos) {
-            self.ws_slide_dir = if next > prev {
-                1
-            } else if next < prev {
-                -1
-            } else {
-                0
-            };
-        } else {
-            self.ws_slide_dir = 0;
-        }
         self.prev_tab_idx = next_pos;
+        self.reset_overlay_for_tab_switch(window, cx);
         self.active = Some(ActiveTab::Workspace(key));
         self.sync_window_title(window);
         self.persist_tabs(cx);
@@ -485,6 +464,7 @@ impl AppShell {
     fn close_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.onboarding = None;
         if matches!(self.active, Some(ActiveTab::Onboarding)) {
+            self.reset_overlay_for_tab_switch(window, cx);
             self.active = self.tabs.last().map(|t| ActiveTab::Workspace(t.entry.key));
             self.sync_window_title(window);
         }
@@ -525,18 +505,8 @@ impl AppShell {
             entity.update(cx, |v, cx| v.set_tab_active(false, window, cx));
         }
         let next_pos = self.tabs.iter().position(|t| t.entry.key == key);
-        if let (Some(prev), Some(next)) = (self.prev_tab_idx, next_pos) {
-            self.ws_slide_dir = if next > prev {
-                1
-            } else if next < prev {
-                -1
-            } else {
-                0
-            };
-        } else {
-            self.ws_slide_dir = 0;
-        }
         self.prev_tab_idx = next_pos;
+        self.reset_overlay_for_tab_switch(window, cx);
         self.active = Some(ActiveTab::Workspace(key));
         self.sync_window_title(window);
         if let Some(pos) = self.tabs.iter().position(|t| t.entry.key == key)
@@ -561,6 +531,7 @@ impl AppShell {
         if let Some((entity, _, _)) = &self.onboarding {
             entity.update(cx, |v, cx| v.set_tab_active(true, window, cx));
         }
+        self.reset_overlay_for_tab_switch(window, cx);
         self.active = Some(ActiveTab::Onboarding);
         self.sync_window_title(window);
         cx.notify();
@@ -730,6 +701,7 @@ impl AppShell {
             cx.new(|cx| WorkspacePreview::for_onboarding(db, catalog, limiter, root, window, cx));
         let sub = self.subscribe_entity(&entity, window, cx);
         self.onboarding = Some((entity, sub, label));
+        self.reset_overlay_for_tab_switch(window, cx);
         self.active = Some(ActiveTab::Onboarding);
         self.sync_window_title(window);
         cx.notify();
@@ -891,6 +863,7 @@ impl AppShell {
         let was_active = self.active == Some(ActiveTab::Workspace(key));
         self.tabs.remove(pos);
         if was_active {
+            self.reset_overlay_for_tab_switch(window, cx);
             let next = self
                 .tabs
                 .get(pos)
@@ -1075,7 +1048,105 @@ impl AppShell {
         }
     }
 
-    /// `Cmd+K` / `Cmd+T` 打开 Raycast 风格全局悬浮命令中心。
+    /// 返回通知中心浮层当前是否处于打开状态。
+    pub(super) fn is_notifications_open(&self) -> bool {
+        matches!(self.active_overlay, ActiveOverlay::Notifications)
+    }
+
+    /// 在打开浮层前记录触发源焦点（仅在当前无其他浮层打开时捕获）。
+    fn capture_focus_before_overlay(&mut self, window: &Window, cx: &App) {
+        if matches!(self.active_overlay, ActiveOverlay::None) {
+            self.prev_focus = window.focused(cx);
+        }
+    }
+
+    /// 浮层关闭后精准将焦点归还触发源；触发源失活时回退到窗口主焦点句柄。
+    fn restore_focus_after_overlay(&mut self, window: &mut Window, cx: &mut App) {
+        let target = self.prev_focus.take().unwrap_or_else(|| self.focus.clone());
+        window.focus(&target, cx);
+    }
+
+    /// 关闭当前激活的任意顶层浮层，并无条件归还打开前记录的焦点。
+    pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.active_overlay, ActiveOverlay::None) {
+            self.active_overlay = ActiveOverlay::None;
+            self.restore_focus_after_overlay(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// 切换或关闭工作区标签时清空顶层浮层与旧焦点记录，避免跨工作区透传或归还失活句柄。
+    fn reset_overlay_for_tab_switch(&mut self, window: &mut Window, cx: &mut App) {
+        let had_overlay = !matches!(self.active_overlay, ActiveOverlay::None);
+        self.active_overlay = ActiveOverlay::None;
+        self.last_drawer = None;
+        self.prev_focus = None;
+        if had_overlay {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// 打开或切换右侧悬浮抽屉（自动互斥收起其他浮层并管理焦点归还）。
+    pub(super) fn open_right_drawer(
+        &mut self,
+        kind: spatial::DrawerKind,
+        toggle_if_same: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if toggle_if_same && matches!(self.active_overlay, ActiveOverlay::RightDrawer(k) if k == kind)
+        {
+            self.close_overlay(window, cx);
+            return;
+        }
+        self.capture_focus_before_overlay(window, cx);
+        self.last_drawer = Some(kind);
+        self.active_overlay = ActiveOverlay::RightDrawer(kind);
+        cx.notify();
+    }
+
+    /// 打开通知中心浮层（自动互斥关闭命令中心/右抽屉）。
+    pub(super) fn open_notifications(
+        &mut self,
+        expand_latest: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_focus_before_overlay(window, cx);
+        self.active_overlay = ActiveOverlay::Notifications;
+        self.notifications.active_tab = spatial::NotificationTab::Messages;
+        if expand_latest && let Some(first) = self.notifications.items.front_mut() {
+            first.read = true;
+            self.notifications.expanded_item_id = Some(first.id);
+        }
+        self.notifications.active_banner_id = None;
+        cx.notify();
+    }
+
+    /// 切换右上角通知中心浮层开关（点击灵动岛时调用）。
+    pub(super) fn toggle_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_notifications_open() {
+            self.close_overlay(window, cx);
+            return;
+        }
+        self.capture_focus_before_overlay(window, cx);
+        self.active_overlay = ActiveOverlay::Notifications;
+        if let Some(banner_id) = self.notifications.active_banner_id.take() {
+            if let Some(item) = self
+                .notifications
+                .items
+                .iter_mut()
+                .find(|i| i.id == banner_id)
+            {
+                item.read = true;
+            }
+            self.notifications.expanded_item_id = Some(banner_id);
+            self.notifications.active_tab = spatial::NotificationTab::Messages;
+        }
+        cx.notify();
+    }
+
+    /// `Cmd+K` / `Cmd+T` 打开 Raycast 风格全局悬浮命令中心（0ms 瞬时响应）。
     pub(super) fn open_command_center(
         &mut self,
         workspace_first: bool,
@@ -1085,23 +1156,23 @@ impl AppShell {
         if window.has_active_dialog(cx) {
             return;
         }
+        self.capture_focus_before_overlay(window, cx);
         let center = spatial::CommandCenter::new(workspace_first, window, cx);
         center.focus(window, cx);
-        self.command_center = Some(center);
-        self.command_center_open = true;
+        self.active_overlay = ActiveOverlay::CommandCenter(center);
         cx.notify();
     }
 
-    /// 关闭全局悬浮命令中心（保留实例至 `Presence` 退场动画结束）。
+    /// 关闭全局悬浮命令中心并归还焦点（薄封装转发至统一 `close_overlay`）。
     pub(super) fn close_command_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.command_center_open = false;
-        window.focus(&self.focus, cx);
-        cx.notify();
+        if matches!(self.active_overlay, ActiveOverlay::CommandCenter(_)) {
+            self.close_overlay(window, cx);
+        }
     }
 
     /// 输入过滤词变更时将命令中心选中项重置至首项。
     pub(super) fn reset_command_center_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(c) = &mut self.command_center {
+        if let ActiveOverlay::CommandCenter(c) = &mut self.active_overlay {
             c.selected = 0;
             cx.notify();
         }
@@ -1109,7 +1180,7 @@ impl AppShell {
 
     /// 鼠标悬停同步命令中心高亮行。
     pub(super) fn hover_command_center_index(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if let Some(c) = &mut self.command_center
+        if let ActiveOverlay::CommandCenter(c) = &mut self.active_overlay
             && c.selected != idx
         {
             c.selected = idx;
@@ -1127,7 +1198,7 @@ impl AppShell {
         if total == 0 {
             return;
         }
-        if let Some(c) = &mut self.command_center {
+        if let ActiveOverlay::CommandCenter(c) = &mut self.active_overlay {
             let next = (c.selected as isize + delta).rem_euclid(total as isize) as usize;
             c.selected = next;
             cx.notify();
@@ -1282,8 +1353,8 @@ impl AppShell {
                 group: "快捷操作",
                 label: "切换主题与外观设置".into(),
                 subtitle: format!(
-                    "当前主题：{} · 内置 {} 套浅色/深色主题",
-                    crate::themes::active_preset().name,
+                    "当前主题：{} · 内置 {} 套诗词金石主题",
+                    crate::themes::active_preset(cx).name,
                     crate::themes::all_presets().len()
                 ),
                 icon: "palette",
@@ -1575,11 +1646,6 @@ impl AppShell {
                 TabState::Unavailable { reason, .. } => (TabBadge::default(), true, reason.clone()),
                 TabState::Dormant => (TabBadge::default(), false, "延迟恢复 · 点击加载".into()),
             };
-            let tip = if status_hint.is_empty() {
-                full_path.clone()
-            } else {
-                format!("{full_path}\n{status_hint}")
-            };
             let drag = DragTab {
                 index: i,
                 label: name.clone(),
@@ -1591,8 +1657,9 @@ impl AppShell {
             let owner_close = owner.clone();
             let owner_drop = owner.clone();
 
+            let tab_id = key.0.as_u128() as u64;
             let mut item = h_flex()
-                .id(("ws-tab", i))
+                .id(("ws-tab", tab_id))
                 .relative()
                 .h(px(26.))
                 .max_w(px(196.))
@@ -1604,32 +1671,28 @@ impl AppShell {
                 .items_center()
                 .rounded(px(8.))
                 .border_1()
-                .text_size(px(12.))
+                .text_size(crate::themes::type_scale(cx).compact)
                 .cursor_pointer()
                 .when(is_active, |e| {
                     let t = cx.theme();
                     let dark = t.is_dark();
                     e.bg(shell::elevated_tab_bg(cx))
-                        .border_color(if dark {
-                            rgba(0xffffff1a).into()
-                        } else {
-                            t.border.opacity(0.85)
-                        })
+                        .border_color(crate::themes::elevated_border(cx))
                         .shadow(vec![
                             BoxShadow::new(
                                 px(0.),
                                 px(1.),
-                                if dark {
-                                    rgba(0xffffff16).into()
-                                } else {
-                                    rgba(0xffffffe8).into()
-                                },
+                                crate::themes::surface_inset_highlight(cx, false),
                             )
                             .inset(),
                             BoxShadow::new(
                                 px(0.),
                                 px(1.),
-                                black().opacity(if dark { 0.28 } else { 0.05 }),
+                                crate::themes::drop_shadow_ink(cx).opacity(if dark {
+                                    0.28
+                                } else {
+                                    0.05
+                                }),
                             )
                             .blur_radius(px(4.)),
                         ])
@@ -1637,12 +1700,14 @@ impl AppShell {
                         .font_weight(FontWeight::MEDIUM)
                 })
                 .when(!is_active, |e| {
+                    let t = cx.theme();
+                    let hover_bg = t.list_hover;
+                    let hover_fg = t.foreground;
+                    let press_bg = t.secondary_active;
                     e.border_color(transparent_black())
-                        .text_color(cx.theme().muted_foreground)
-                        .hover(|s| {
-                            s.bg(cx.theme().list_hover)
-                                .text_color(cx.theme().foreground)
-                        })
+                        .text_color(t.muted_foreground)
+                        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                        .active(move |s| s.bg(press_bg))
                 })
                 .on_drag(drag, |drag, _, _, cx| {
                     cx.stop_propagation();
@@ -1673,7 +1738,6 @@ impl AppShell {
                         this.reorder_tab(drag.index, i, cx);
                     });
                 })
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .context_menu(move |mut menu, _, _| {
                     let o1 = owner_menu.clone();
                     let o2 = owner_menu.clone();
@@ -1783,7 +1847,10 @@ impl AppShell {
             item = item.child(div().flex_1().min_w_0().truncate().child(name.clone()));
 
             if badge.pending_approvals > 0 {
-                item = item.child(shell::pulse_dot(("ws-tab-pulse", i), cx.theme().danger));
+                item = item.child(shell::pulse_dot(
+                    ("ws-tab-pulse", tab_id),
+                    cx.theme().danger,
+                ));
             } else if badge.dirty {
                 item = item.child(
                     div()
@@ -1795,7 +1862,7 @@ impl AppShell {
             }
 
             item = item.child(
-                Button::new(("ws-tab-close", i))
+                Button::new(("ws-tab-close", tab_id))
                     .xsmall()
                     .ghost()
                     .icon(shell::icon("x").size(px(11.)))
@@ -1828,9 +1895,9 @@ impl AppShell {
             let tip_card_hint = status_hint.clone();
             let tip_card_dirty = badge.dirty;
             let tip_card_approvals = badge.pending_approvals;
-            let tab_el = HoverCard::new(("ws-tab-hc", i))
+            let tab_el = HoverCard::new(("ws-tab-hc", tab_id))
                 .anchor(Anchor::TopLeft)
-                .open_delay(Duration::from_millis(280))
+                .open_delay(Duration::from_millis(320))
                 .close_delay(Duration::from_millis(120))
                 .trigger(item)
                 .content(move |_, _, cx| {
@@ -1883,7 +1950,6 @@ impl AppShell {
                             )
                         })
                 });
-            let _ = tip;
             tab_row = tab_row.child(tab_el);
         }
 
@@ -1904,32 +1970,28 @@ impl AppShell {
                     .items_center()
                     .rounded(px(8.))
                     .border_1()
-                    .text_size(px(12.))
+                    .text_size(crate::themes::type_scale(cx).compact)
                     .cursor_pointer()
                     .when(is_active, |e| {
                         let t = cx.theme();
                         let dark = t.is_dark();
                         e.bg(shell::elevated_tab_bg(cx))
-                            .border_color(if dark {
-                                rgba(0xffffff1a).into()
-                            } else {
-                                t.border.opacity(0.85)
-                            })
+                            .border_color(crate::themes::elevated_border(cx))
                             .shadow(vec![
                                 BoxShadow::new(
                                     px(0.),
                                     px(1.),
-                                    if dark {
-                                        rgba(0xffffff16).into()
-                                    } else {
-                                        rgba(0xffffffe8).into()
-                                    },
+                                    crate::themes::surface_inset_highlight(cx, false),
                                 )
                                 .inset(),
                                 BoxShadow::new(
                                     px(0.),
                                     px(1.),
-                                    black().opacity(if dark { 0.28 } else { 0.05 }),
+                                    crate::themes::drop_shadow_ink(cx).opacity(if dark {
+                                        0.28
+                                    } else {
+                                        0.05
+                                    }),
                                 )
                                 .blur_radius(px(4.)),
                             ])
@@ -1937,12 +1999,14 @@ impl AppShell {
                             .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!is_active, |e| {
+                        let t = cx.theme();
+                        let hover_bg = t.list_hover;
+                        let hover_fg = t.foreground;
+                        let press_bg = t.secondary_active;
                         e.border_color(transparent_black())
-                            .text_color(cx.theme().muted_foreground)
-                            .hover(|s| {
-                                s.bg(cx.theme().list_hover)
-                                    .text_color(cx.theme().foreground)
-                            })
+                            .text_color(t.muted_foreground)
+                            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+                            .active(move |s| s.bg(press_bg))
                     })
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         window.prevent_default();
@@ -2004,13 +2068,13 @@ impl AppShell {
         let owner_cancel = owner.clone();
         let owner_mcp = owner.clone();
         let owner_dock = owner.clone();
-        let active_theme_id = crate::themes::active_preset_id();
-        let active_theme_name = crate::themes::active_preset().name;
+        let active_theme_id = crate::themes::active_preset_id(cx);
+        let active_theme_name = crate::themes::active_preset(cx).name;
 
         let owner_island = owner.clone();
         let active_banner = self.notifications.active_banner().cloned();
         let unread_count = self.notifications.unread_count();
-        let popover_open = self.notifications.popover_open;
+        let popover_open = self.is_notifications_open();
         let island_el = spatial::render_dynamic_island(
             &island_snap,
             active_banner.as_ref(),
@@ -2018,26 +2082,9 @@ impl AppShell {
             popover_open,
             window,
             cx,
-            move |_, cx| {
+            move |w, cx| {
                 let _ = owner_island.update(cx, |this, cx| {
-                    this.notifications.popover_open = !this.notifications.popover_open;
-                    if this.notifications.popover_open {
-                        this.right_drawer_open = false;
-                        this.command_center_open = false;
-                        if let Some(banner_id) = this.notifications.active_banner_id.take() {
-                            if let Some(item) = this
-                                .notifications
-                                .items
-                                .iter_mut()
-                                .find(|i| i.id == banner_id)
-                            {
-                                item.read = true;
-                            }
-                            this.notifications.expanded_item_id = Some(banner_id);
-                            this.notifications.active_tab = spatial::NotificationTab::Messages;
-                        }
-                    }
-                    cx.notify();
+                    this.toggle_notifications(w, cx);
                 });
             },
         );
@@ -2483,37 +2530,21 @@ impl AppShell {
 impl Render for AppShell {
     /// 统一承载顶栏、工作区标签快捷键上下文与当前激活工作区视图。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cmd_presence = shell::presence(
-            "cmd-center-presence",
-            self.command_center_open,
-            160,
-            window,
-            cx,
-        );
-        let cmd_overlay = if cmd_presence.should_render() {
-            self.command_center.as_ref().map(|center| {
+        let cmd_overlay = match &self.active_overlay {
+            ActiveOverlay::CommandCenter(center) => {
                 let entries = self.collect_command_entries(center.workspace_first, cx);
-                spatial::render_command_center_overlay(
-                    center,
-                    entries,
-                    cmd_presence.progress,
-                    window,
-                    cx,
-                )
-            })
-        } else {
-            None
+                Some(spatial::render_command_center_overlay(center, entries, window, cx))
+            }
+            _ => None,
         };
-        if !cmd_presence.should_render()
-            && !self.command_center_open
-            && self.command_center.is_some()
-        {
-            self.command_center = None;
-        }
-        let drawer_pres =
-            shell::presence("right-drawer-pres", self.right_drawer_open, 170, window, cx);
+        let drawer_open = matches!(self.active_overlay, ActiveOverlay::RightDrawer(_));
+        let drawer_kind = match self.active_overlay {
+            ActiveOverlay::RightDrawer(kind) => Some(kind),
+            _ => self.last_drawer,
+        };
+        let drawer_pres = shell::presence_normal("right-drawer-pres", drawer_open, window, cx);
         let drawer_el = if drawer_pres.should_render() {
-            if let (Some(kind), Some(entity)) = (self.right_drawer, self.active_entity().cloned()) {
+            if let (Some(kind), Some(entity)) = (drawer_kind, self.active_entity().cloned()) {
                 let (title, width, body) = match kind {
                     spatial::DrawerKind::Activity => entity
                         .read(cx)
@@ -2521,9 +2552,6 @@ impl Render for AppShell {
                     spatial::DrawerKind::CicdHistory => entity
                         .read(cx)
                         .build_cicd_history_drawer_body(entity.downgrade(), cx),
-                    spatial::DrawerKind::CicdServer => entity
-                        .read(cx)
-                        .build_cicd_server_drawer_body(entity.downgrade(), cx),
                     spatial::DrawerKind::RemoteOps => entity
                         .read(cx)
                         .build_remote_ops_drawer_body(entity.downgrade(), cx),
@@ -2534,10 +2562,9 @@ impl Render for AppShell {
                     width,
                     drawer_pres.progress,
                     body,
-                    move |_, cx| {
+                    move |w, cx| {
                         let _ = close_owner.update(cx, |this, cx| {
-                            this.right_drawer_open = false;
-                            cx.notify();
+                            this.close_overlay(w, cx);
                         });
                     },
                     cx,
@@ -2546,15 +2573,14 @@ impl Render for AppShell {
                 None
             }
         } else {
-            if !self.right_drawer_open && self.right_drawer.is_some() {
-                self.right_drawer = None;
+            if !drawer_open && self.last_drawer.is_some() {
+                self.last_drawer = None;
             }
             None
         };
-        let notify_pres = shell::presence(
+        let notify_pres = shell::presence_fast(
             "notify-popover-pres",
-            self.notifications.popover_open,
-            180,
+            self.is_notifications_open(),
             window,
             cx,
         );
@@ -2603,16 +2629,14 @@ impl Render for AppShell {
             .text_color(cx.theme().foreground)
             .font_family(cx.theme().font_family.clone())
             .text_size(cx.theme().font_size)
-            .font_weight(WorkspacePreview::current_ui_font_weight())
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.notifications.popover_open {
-                    this.notifications.popover_open = false;
+            .font_weight(WorkspacePreview::current_ui_font_weight(cx))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape"
+                    && !window.has_active_dialog(cx)
+                    && !matches!(this.active_overlay, ActiveOverlay::None)
+                {
                     cx.stop_propagation();
-                    cx.notify();
-                } else if ev.keystroke.key == "escape" && this.right_drawer_open {
-                    this.right_drawer_open = false;
-                    cx.stop_propagation();
-                    cx.notify();
+                    this.close_overlay(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ChooseRoot, w, cx| this.choose_root(w, cx)))
@@ -2684,18 +2708,7 @@ impl Render for AppShell {
             }))
             .on_action(|_: &ChangeTheme, window, cx| WorkspacePreview::theme(window, cx))
             .child(self.header(window, cx))
-            .child({
-                let stage_id = match self.active {
-                    Some(ActiveTab::Workspace(key)) => key.0.as_u128() as u64,
-                    Some(ActiveTab::Onboarding) => u64::MAX - 1,
-                    None => u64::MAX,
-                };
-                shell::enter_directional(
-                    ("ws-stage", stage_id),
-                    self.ws_slide_dir,
-                    h_flex().flex_1().min_h_0().w_full().child(self.body(cx)),
-                )
-            })
+            .child(h_flex().flex_1().min_h_0().w_full().child(self.body(cx)))
             .when_some(drawer_el, |root, dr| root.child(dr))
             .when_some(notify_overlay, |root, no| root.child(no))
             .when_some(cmd_overlay, |root, ov| root.child(ov))

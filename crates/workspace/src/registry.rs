@@ -154,7 +154,7 @@ pub struct AppearanceConfig {
     /// 页面基准字重（`normal` | `medium`，默认 `normal`；外接低分屏可选 `medium` 抗发虚）。
     #[serde(default = "default_ui_font_weight")]
     pub ui_font_weight: String,
-    /// 界面主题预设 ID（内置 12 套浅色 + 8 套深色，默认 `default-light`）。
+    /// 界面主题预设 ID（内置 3 套诗词金石主题：`snow-clear` / `snow-vermilion` / `youyan-dawn`，默认 `snow-clear`）。
     #[serde(default = "default_theme_preset")]
     pub theme_preset: String,
     /// 顶部灵动状态胶囊宽度档位（`compact` | `standard` | `wide`，默认 `standard`）。
@@ -198,7 +198,7 @@ fn default_ui_font_weight() -> String {
 }
 
 fn default_theme_preset() -> String {
-    "default-light".to_owned()
+    "snow-clear".to_owned()
 }
 
 fn default_island_width() -> String {
@@ -236,7 +236,7 @@ fn normalize_hex_color(raw: &str) -> String {
 }
 
 impl Default for AppearanceConfig {
-    /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px，清晰锐利对比度，标准字重，默认浅色主题）。
+    /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px，清晰锐利对比度，标准字重，「红装素裹 · 晴空」主题）。
     fn default() -> Self {
         Self {
             schema_version: 1,
@@ -272,12 +272,12 @@ impl AppearanceConfig {
         }
         .to_owned();
         let theme_preset = match self.theme_preset.trim() {
-            "default-light" | "github-light" | "catppuccin-latte" | "solarized-light"
-            | "one-light" | "tokyo-day" | "nord-snow" | "rose-pine-dawn" | "everforest-light"
-            | "gruvbox-light" | "ayu-light" | "porcelain-mint" | "default-dark" | "github-dark"
-            | "one-dark" | "tokyo-night" | "dracula" | "nord" | "catppuccin-mocha"
-            | "gruvbox-dark" => self.theme_preset.trim(),
-            _ => "default-light",
+            "snow-clear" | "snow-vermilion" | "youyan-dawn" => self.theme_preset.trim(),
+            // 历史深色预设平滑迁移至暗色主力「幽燕破晓」，保留用户深色偏好。
+            "default-dark" | "github-dark" | "one-dark" | "tokyo-night" | "dracula" | "nord"
+            | "catppuccin-mocha" | "gruvbox-dark" => "youyan-dawn",
+            // 历史浅色及未知 ID 统一回退至亮色主力「红装素裹 · 晴空」。
+            _ => "snow-clear",
         }
         .to_owned();
         let island_width = match self.island_width.trim() {
@@ -1950,7 +1950,7 @@ mod tests {
             code_font_size: 4,
             text_clarity: "high".into(),
             ui_font_weight: "medium".into(),
-            theme_preset: "tokyo-night".into(),
+            theme_preset: "youyan-dawn".into(),
             island_width: "wide".into(),
             capsule_shape: "square".into(),
             capsule_color: "violet".into(),
@@ -1966,7 +1966,7 @@ mod tests {
         assert_eq!(loaded.code_font_size, 10);
         assert_eq!(loaded.text_clarity, "high");
         assert_eq!(loaded.ui_font_weight, "medium");
-        assert_eq!(loaded.theme_preset, "tokyo-night");
+        assert_eq!(loaded.theme_preset, "youyan-dawn");
         assert_eq!(loaded.island_width, "wide");
         assert_eq!(loaded.capsule_shape, "square");
         assert_eq!(loaded.capsule_color, "violet");
@@ -1990,7 +1990,7 @@ mod tests {
         .normalized();
         assert_eq!(invalid.text_clarity, "crisp");
         assert_eq!(invalid.ui_font_weight, "normal");
-        assert_eq!(invalid.theme_preset, "default-light");
+        assert_eq!(invalid.theme_preset, "snow-clear");
         assert_eq!(invalid.island_width, "standard");
         assert_eq!(invalid.capsule_shape, "pill");
         assert_eq!(invalid.capsule_color, "auto");
@@ -2005,15 +2005,46 @@ mod tests {
         let legacy = legacy.normalized();
         assert_eq!(legacy.text_clarity, "crisp");
         assert_eq!(legacy.ui_font_weight, "normal");
-        assert_eq!(legacy.theme_preset, "default-light");
+        assert_eq!(legacy.theme_preset, "snow-clear");
         assert_eq!(legacy.island_width, "standard");
         assert_eq!(legacy.capsule_shape, "pill");
         assert_eq!(legacy.capsule_color, "auto");
         assert_eq!(legacy.capsule_surface, "subtle");
         assert_eq!(legacy.capsule_duration_secs, 5);
 
-        // 新增亮色主题预设必须完整保留，不被回退为默认主题。
+        // 三套诗词金石主题预设必须原样保留。
+        for preset_id in ["snow-clear", "snow-vermilion", "youyan-dawn"] {
+            let cfg = AppearanceConfig {
+                theme_preset: preset_id.into(),
+                ..loaded.clone()
+            };
+            assert_eq!(cfg.normalized().theme_preset, preset_id);
+        }
+
+        // 历史深色预设平滑迁移至「幽燕破晓」，保留用户深色偏好。
+        for dark_id in [
+            "default-dark",
+            "github-dark",
+            "one-dark",
+            "tokyo-night",
+            "dracula",
+            "nord",
+            "catppuccin-mocha",
+            "gruvbox-dark",
+        ] {
+            let cfg = AppearanceConfig {
+                theme_preset: dark_id.into(),
+                ..loaded.clone()
+            };
+            assert_eq!(cfg.normalized().theme_preset, "youyan-dawn");
+        }
+
+        // 历史浅色预设迁移至亮色主力「红装素裹 · 晴空」。
         for light_id in [
+            "default-light",
+            "github-light",
+            "catppuccin-latte",
+            "solarized-light",
             "one-light",
             "tokyo-day",
             "nord-snow",
@@ -2027,7 +2058,7 @@ mod tests {
                 theme_preset: light_id.into(),
                 ..loaded.clone()
             };
-            assert_eq!(cfg.normalized().theme_preset, light_id);
+            assert_eq!(cfg.normalized().theme_preset, "snow-clear");
         }
         Ok(())
     }

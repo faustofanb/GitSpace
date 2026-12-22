@@ -44,7 +44,7 @@ impl CdToolOverrides {
         self.scp_bin.clone().unwrap_or_else(|| PathBuf::from("scp"))
     }
 
-    fn curl(&self) -> PathBuf {
+    pub(super) fn curl(&self) -> PathBuf {
         self.curl_bin
             .clone()
             .unwrap_or_else(|| PathBuf::from("curl"))
