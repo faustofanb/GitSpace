@@ -3152,12 +3152,22 @@ impl WorkspacePreview {
         );
     }
 
+    /// 返回当前工作区配置的远端获取/拉取分支同步范围。
+    fn fetch_scope(&self) -> gitspace_domain::history::FetchScope {
+        if self.ui_state.git_pull_all_branches {
+            gitspace_domain::history::FetchScope::AllRemoteBranches
+        } else {
+            gitspace_domain::history::FetchScope::CurrentBranch
+        }
+    }
+
     /// 只传送已选对象和参数。预览核验后不隐式执行任何动作。
     fn preview_action(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.git else { return };
         let h = p.snapshot.clone();
         let q = p.query.clone();
         let catalog = self.session.catalog.clone();
+        let fetch_scope = self.fetch_scope();
         let intent = Intent {
             action: p.action,
             parameter: if matches!(p.action, GitAction::CommitIndex | GitAction::AmendCommit) {
@@ -3174,7 +3184,8 @@ impl WorkspacePreview {
         };
         self.run("复核引用和权限", None, w, cx, move |db| {
             let reader = LocalWorkspace::new(db, catalog);
-            let plan = reader.prepare_action_tips(h, q.tips(), q.limit, intent)?;
+            let plan =
+                reader.prepare_action_tips_with_scope(h, q.tips(), q.limit, intent, fetch_scope)?;
             Ok(Response::Impact(Box::new(plan)).outcome())
         });
     }
@@ -3231,9 +3242,10 @@ impl WorkspacePreview {
         let tips = p.query.tips();
         let limit = p.query.limit;
         let catalog = self.session.catalog.clone();
+        let fetch_scope = self.fetch_scope();
         self.run("丢弃未提交变更并拉取", None, w, cx, move |db| {
             let reader = LocalWorkspace::new(db, catalog);
-            match reader.discard_all_and_pull(&co, &remote, &tips, limit) {
+            match reader.discard_all_and_pull_with_scope(&co, &remote, &tips, limit, fetch_scope) {
                 Ok(msg) => Ok(Response::Executed(Ok(msg)).outcome()),
                 Err(e) => Ok(Response::Executed(Err(e.to_string())).outcome()),
             }

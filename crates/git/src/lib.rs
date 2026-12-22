@@ -273,6 +273,9 @@ pub(crate) fn format_git_failure(
             "{action}失败：远端存在本地未包含的新提交，请先执行「拉取」合入后再推送 · {msg}"
         );
     }
+    if lower.contains("would be overwritten") {
+        return format!("{action}失败：本地未提交或未跟踪文件将被覆盖，请先处理本地改动 · {msg}");
+    }
     if lower.contains("conflict")
         || lower.contains("automatic merge failed")
         || lower.contains("could not apply")
@@ -287,9 +290,6 @@ pub(crate) fn format_git_failure(
         return format!(
             "{action}失败：仓库存在锁文件（index.lock），请确认没有其他 Git 进程在运行 · {msg}"
         );
-    }
-    if lower.contains("would be overwritten") {
-        return format!("{action}失败：本地未提交或未跟踪文件将被覆盖，请先处理本地改动 · {msg}");
     }
     if lower.contains("hook declined")
         || lower.contains("husky")

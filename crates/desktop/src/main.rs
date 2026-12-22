@@ -7,7 +7,7 @@ mod themes;
 
 use gpui_kit::{
     AppContext, Bounds, TaskExt, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-    component::TitleBar, px, size,
+    component::TitleBar, point, px, size,
 };
 
 /// 装配组件、图标与窗口。关闭最后一个窗口时退出，不留下后台进程。
@@ -75,7 +75,14 @@ fn main() {
                 })
                 .unwrap_or(size(px(1180.), px(760.)));
             let bounds = Bounds::centered(None, initial, cx);
+            let mut titlebar_opts = TitleBar::title_bar_options();
+            #[cfg(target_os = "macos")]
+            {
+                // 顶栏高 38px，交通灯直径 12px，垂直居中 y = (38 - 12) / 2 = 13px。
+                titlebar_opts.traffic_light_position = Some(point(px(14.0), px(13.0)));
+            }
             let options = WindowOptions {
+                titlebar: Some(titlebar_opts),
                 is_resizable: true,
                 window_min_size: Some(size(px(840.), px(540.))),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

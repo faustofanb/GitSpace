@@ -2,7 +2,7 @@
 use super::{delivery::checked_command_with_path, query};
 use gitspace_domain::{
     Head,
-    history::{GitAction, History, Intent, Oid, blockers},
+    history::{FetchScope, GitAction, History, Intent, Oid, blockers},
     policy::branch_name,
 };
 use std::{
@@ -126,6 +126,31 @@ pub fn remote_branch(h: &History, i: &Intent) -> io::Result<String> {
     }
     Ok(branch.into())
 }
+/// 构造单分支或全部分支远端获取的显式 refspec（强制刷新远端跟踪引用）。
+fn fetch_refspec(remote: &str, branch: Option<&str>, scope: FetchScope) -> io::Result<String> {
+    match scope {
+        FetchScope::AllRemoteBranches => Ok(format!("+refs/heads/*:refs/remotes/{remote}/*")),
+        FetchScope::CurrentBranch => {
+            let b = branch.ok_or_else(|| action_err("缺少待获取的远端分支名"))?;
+            Ok(format!("+refs/heads/{b}:refs/remotes/{remote}/{b}"))
+        }
+    }
+}
+
+/// 核对拉取获取远端引用前后，本地分支、提交、工作区变更、操作状态与上游绑定是否保持不变。
+/// 刻意忽略 `ahead_behind`，因为 `fetch` 更新远端跟踪引用后该差距值必然变化。
+fn pull_local_state_unchanged(
+    before: &History,
+    now: &super::GitSnapshot,
+    now_status: &gitspace_domain::history::Status,
+) -> bool {
+    now.head == before.head
+        && now.oid.as_deref() == before.oid.as_ref().map(Oid::as_str)
+        && now_status.changes == before.status.changes
+        && now_status.operation == before.status.operation
+        && now_status.upstream == before.status.upstream
+}
+
 /// 远端传输（支持 HTTPS/HTTP/SSH 与用户全局凭据助手，禁止强推与子模块递归）。
 fn transmit(
     root: &Path,
@@ -133,6 +158,7 @@ fn transmit(
     i: &Intent,
     address: &str,
     extra_path: Option<&str>,
+    fetch_scope: FetchScope,
 ) -> io::Result<()> {
     let remote = i.parameter.as_str();
     let push = i.action == GitAction::Push;
@@ -141,11 +167,16 @@ fn transmit(
             "远端「{remote}」地址在预览后发生变化，请刷新后重新核对"
         )));
     }
-    let branch = remote_branch(h, i)?;
     let net_args = ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30"];
     if !push {
-        let target = format!("refs/remotes/{remote}/{branch}");
-        let refspec = format!("refs/heads/{branch}:{target}");
+        let branch = if i.action == GitAction::Fetch
+            && fetch_scope == FetchScope::AllRemoteBranches
+        {
+            None
+        } else {
+            Some(remote_branch(h, i)?)
+        };
+        let refspec = fetch_refspec(remote, branch.as_deref(), fetch_scope)?;
         let mut fetch_cmd = checked_command_with_path(root, true, true, extra_path)?;
         fetch_cmd
             .env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
@@ -165,6 +196,8 @@ fn transmit(
         if i.action == GitAction::Fetch {
             return Ok(());
         }
+        let branch = branch.ok_or_else(|| action_err("当前分支缺少上游跟踪引用，无法拉取"))?;
+        let target = format!("refs/remotes/{remote}/{branch}");
         let fetched = query(
             root,
             &[
@@ -180,16 +213,15 @@ fn transmit(
         let oid = Oid::parse(super::output_line(&fetched.stdout)?)
             .ok_or_else(|| io::Error::other("无法回读远端跟踪引用"))?;
         let now = super::inspect_checkout(root, h.checkout.git_dir == h.checkout.repo.common.path)?;
-        if now.head != h.head
-            || now.oid.as_deref() != h.oid.as_ref().map(Oid::as_str)
-            || super::history::read_status(root, &h.checkout.git_dir)? != h.status
-        {
+        let now_status = super::history::read_status(root, &h.checkout.git_dir)?;
+        if !pull_local_state_unchanged(h, &now, &now_status) {
             return Err(io::Error::other(
                 "拉取过程中本地分支或工作区状态发生变化，已中止合并并保留现场",
             ));
         }
         return merge_fetched_oid(root, oid.as_str(), extra_path);
     }
+    let branch = remote_branch(h, i)?;
     let oid = h
         .oid
         .as_ref()
@@ -495,6 +527,30 @@ pub fn execute_with_options(
     extra_path: Option<&str>,
     force_worktree: bool,
 ) -> io::Result<()> {
+    execute_with_fetch_scope(
+        root,
+        h,
+        i,
+        address,
+        order,
+        extra_path,
+        force_worktree,
+        FetchScope::CurrentBranch,
+    )
+}
+
+/// 分派从预览得到的单一意图，并显式指定远端获取/拉取的分支同步范围。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_with_fetch_scope(
+    root: &Path,
+    h: &History,
+    i: &Intent,
+    address: Option<&str>,
+    order: &[Oid],
+    extra_path: Option<&str>,
+    force_worktree: bool,
+    fetch_scope: FetchScope,
+) -> io::Result<()> {
     use GitAction::*;
     let dot_git = root.join(".git");
     let valid_checkout =
@@ -597,6 +653,7 @@ pub fn execute_with_options(
                 i,
                 address.ok_or_else(|| action_err("缺少已核对的远端传输地址"))?,
                 extra_path,
+                fetch_scope,
             );
         }
         NewBranch => vec!["branch", "--no-track", "--", name, selected()?],
@@ -1598,6 +1655,326 @@ mod tests {
             let status = discard_all_uncommitted(&canon, &git_dir, false)?;
             assert!(status.changes.is_empty());
             assert!(!canon.join("temp.txt").exists());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn pull_local_state_unchanged_ignores_ahead_behind_change_and_catches_real_drift()
+    -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-pull-drift-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
+                let out = Command::new("git")
+                    .current_dir(cwd)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            let bare = base.join("origin.git");
+            std::fs::create_dir_all(&bare)?;
+            run_git(&bare, &["init", "--bare", "-b", "main"])?;
+            let repo = base.join("repo");
+            run_git(
+                &base,
+                &[
+                    "clone",
+                    &bare.display().to_string(),
+                    &repo.display().to_string(),
+                ],
+            )?;
+            run_git(&repo, &["checkout", "-B", "main"])?;
+            std::fs::write(repo.join("a.txt"), "v1\n")?;
+            run_git(&repo, &["add", "a.txt"])?;
+            run_git(&repo, &["commit", "-m", "v1"])?;
+            run_git(&repo, &["push", "-u", "origin", "main"])?;
+
+            let other = base.join("other");
+            run_git(
+                &base,
+                &[
+                    "clone",
+                    &bare.display().to_string(),
+                    &other.display().to_string(),
+                ],
+            )?;
+            std::fs::write(other.join("a.txt"), "v2\n")?;
+            run_git(&other, &["add", "a.txt"])?;
+            run_git(&other, &["commit", "-m", "v2"])?;
+            run_git(&other, &["push", "origin", "main"])?;
+            let remote_oid = run_git(&other, &["rev-parse", "HEAD"])?;
+
+            let canon = repo.canonicalize()?;
+            let co = gitspace_domain::CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: gitspace_domain::WorkspaceKey::fresh(),
+                    common: gitspace_domain::DirectoryIdentity {
+                        path: canon.join(".git"),
+                        inode: 0,
+                        created: None,
+                    },
+                },
+                git_dir: canon.join(".git"),
+                relative_path: PathBuf::from("."),
+            };
+            let before = super::super::history::read(&canon, &co, None, 10)?;
+            assert_eq!(before.status.ahead_behind, Some((0, 0)));
+
+            // 模拟 fetch 更新远端跟踪引用，ahead_behind 由 (0,0) 变为 (0,1)
+            let spec = fetch_refspec("origin", Some("main"), FetchScope::CurrentBranch)?;
+            run_git(&canon, &["fetch", "--no-tags", "--refmap=", "origin", &spec])?;
+            let now = super::super::inspect_checkout(&canon, true)?;
+            let now_status = super::super::history::read_status(&canon, &co.git_dir)?;
+            assert_eq!(now_status.ahead_behind, Some((0, 1)));
+            assert!(pull_local_state_unchanged(&before, &now, &now_status));
+
+            // 合并远端新提交须成功
+            merge_fetched_oid(&canon, &remote_oid, None)?;
+            assert_eq!(std::fs::read_to_string(canon.join("a.txt"))?, "v2\n");
+
+            // 若本地工作区出现改动，则必须检出漂移
+            std::fs::write(canon.join("a.txt"), "dirty\n")?;
+            let dirty_status = super::super::history::read_status(&canon, &co.git_dir)?;
+            let now_after = super::super::inspect_checkout(&canon, true)?;
+            assert!(!pull_local_state_unchanged(
+                &before,
+                &now_after,
+                &dirty_status
+            ));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn fetch_scope_all_remote_branches_fetches_other_branches_and_current_only_fetches_one()
+    -> io::Result<()> {
+        assert_eq!(
+            fetch_refspec("origin", Some("main"), FetchScope::CurrentBranch)?,
+            "+refs/heads/main:refs/remotes/origin/main"
+        );
+        assert_eq!(
+            fetch_refspec("origin", None, FetchScope::AllRemoteBranches)?,
+            "+refs/heads/*:refs/remotes/origin/*"
+        );
+        assert!(fetch_refspec("origin", None, FetchScope::CurrentBranch).is_err());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-fetch-scope-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
+                let out = Command::new("git")
+                    .current_dir(cwd)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            let bare = base.join("origin.git");
+            std::fs::create_dir_all(&bare)?;
+            run_git(&bare, &["init", "--bare", "-b", "main"])?;
+            let repo = base.join("repo");
+            run_git(
+                &base,
+                &[
+                    "clone",
+                    &bare.display().to_string(),
+                    &repo.display().to_string(),
+                ],
+            )?;
+            run_git(&repo, &["checkout", "-B", "main"])?;
+            std::fs::write(repo.join("a.txt"), "v1\n")?;
+            run_git(&repo, &["add", "a.txt"])?;
+            run_git(&repo, &["commit", "-m", "v1"])?;
+            run_git(&repo, &["push", "-u", "origin", "main"])?;
+
+            let other = base.join("other");
+            run_git(
+                &base,
+                &[
+                    "clone",
+                    &bare.display().to_string(),
+                    &other.display().to_string(),
+                ],
+            )?;
+            run_git(&other, &["checkout", "-b", "feat/new-branch"])?;
+            std::fs::write(other.join("b.txt"), "b1\n")?;
+            run_git(&other, &["add", "b.txt"])?;
+            run_git(&other, &["commit", "-m", "b1"])?;
+            run_git(&other, &["push", "origin", "feat/new-branch"])?;
+
+            let has_remote_feat = || -> io::Result<bool> {
+                Ok(Command::new("git")
+                    .current_dir(&repo)
+                    .args([
+                        "show-ref",
+                        "--verify",
+                        "--quiet",
+                        "refs/remotes/origin/feat/new-branch",
+                    ])
+                    .status()?
+                    .success())
+            };
+            // 仅获取当前分支不应拉回其他远端新分支
+            let single = fetch_refspec("origin", Some("main"), FetchScope::CurrentBranch)?;
+            run_git(
+                &repo,
+                &["fetch", "--no-tags", "--refmap=", "origin", &single],
+            )?;
+            assert!(!has_remote_feat()?);
+
+            // 获取全部远端分支必须拉回远端新建的其他分支
+            let all = fetch_refspec("origin", None, FetchScope::AllRemoteBranches)?;
+            run_git(&repo, &["fetch", "--no-tags", "--refmap=", "origin", &all])?;
+            assert!(has_remote_feat()?);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn cherry_pick_succeeds_with_unrelated_working_changes_and_rejects_overlapping_file()
+    -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-pick-dirty-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<String> {
+                let out = Command::new("git")
+                    .current_dir(&base)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            run_git(&["init", "-b", "main"])?;
+            std::fs::write(base.join("shared.txt"), "base\n")?;
+            std::fs::write(base.join("unrelated.txt"), "u1\n")?;
+            run_git(&["add", "-A"])?;
+            run_git(&["commit", "-m", "base"])?;
+
+            run_git(&["checkout", "-b", "topic"])?;
+            std::fs::write(base.join("picked.txt"), "picked\n")?;
+            run_git(&["add", "picked.txt"])?;
+            run_git(&["commit", "-m", "add picked"])?;
+            let pick_1 = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad oid"))?;
+
+            std::fs::write(base.join("shared.txt"), "from-topic\n")?;
+            run_git(&["add", "shared.txt"])?;
+            run_git(&["commit", "-m", "touch shared"])?;
+            let pick_2 = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad oid"))?;
+
+            run_git(&["checkout", "main"])?;
+            // 无关文件未暂存修改 + 未跟踪文件
+            std::fs::write(base.join("unrelated.txt"), "u-dirty\n")?;
+            std::fs::write(base.join("local-note.txt"), "keep\n")?;
+
+            let canon = base.canonicalize()?;
+            let co = gitspace_domain::CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: gitspace_domain::WorkspaceKey::fresh(),
+                    common: gitspace_domain::DirectoryIdentity {
+                        path: canon.join(".git"),
+                        inode: 0,
+                        created: None,
+                    },
+                },
+                git_dir: canon.join(".git"),
+                relative_path: PathBuf::from("."),
+            };
+            let h1 = super::super::history::read(&canon, &co, None, 10)?;
+            execute_with_fetch_scope(
+                &canon,
+                &h1,
+                &Intent {
+                    action: GitAction::Pick,
+                    parameter: String::new(),
+                    commit: Some(pick_1),
+                },
+                None,
+                &[],
+                None,
+                false,
+                FetchScope::CurrentBranch,
+            )?;
+            assert_eq!(std::fs::read_to_string(canon.join("picked.txt"))?, "picked\n");
+            assert_eq!(
+                std::fs::read_to_string(canon.join("unrelated.txt"))?,
+                "u-dirty\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(canon.join("local-note.txt"))?,
+                "keep\n"
+            );
+
+            // 修改与 pick_2 重叠的文件，必须拒绝且不覆盖本地修改
+            std::fs::write(canon.join("shared.txt"), "local-dirty\n")?;
+            let h2 = super::super::history::read(&canon, &co, None, 10)?;
+            let err = execute_with_fetch_scope(
+                &canon,
+                &h2,
+                &Intent {
+                    action: GitAction::Pick,
+                    parameter: String::new(),
+                    commit: Some(pick_2),
+                },
+                None,
+                &[],
+                None,
+                false,
+                FetchScope::CurrentBranch,
+            );
+            assert!(err.is_err());
+            assert_eq!(
+                std::fs::read_to_string(canon.join("shared.txt"))?,
+                "local-dirty\n"
+            );
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&base);

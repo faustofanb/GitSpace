@@ -134,7 +134,7 @@ pub struct AppearanceConfig {
     /// 页面基准字重（`normal` | `medium`，默认 `normal`；外接低分屏可选 `medium` 抗发虚）。
     #[serde(default = "default_ui_font_weight")]
     pub ui_font_weight: String,
-    /// 界面主题预设 ID（内置 4 套浅色 + 8 套深色，默认 `default-light`）。
+    /// 界面主题预设 ID（内置 12 套浅色 + 8 套深色，默认 `default-light`）。
     #[serde(default = "default_theme_preset")]
     pub theme_preset: String,
     /// 顶部灵动状态胶囊宽度档位（`compact` | `standard` | `wide`，默认 `standard`）。
@@ -253,8 +253,10 @@ impl AppearanceConfig {
         .to_owned();
         let theme_preset = match self.theme_preset.trim() {
             "default-light" | "github-light" | "catppuccin-latte" | "solarized-light"
-            | "default-dark" | "github-dark" | "one-dark" | "tokyo-night" | "dracula" | "nord"
-            | "catppuccin-mocha" | "gruvbox-dark" => self.theme_preset.trim(),
+            | "one-light" | "tokyo-day" | "nord-snow" | "rose-pine-dawn" | "everforest-light"
+            | "gruvbox-light" | "ayu-light" | "porcelain-mint" | "default-dark" | "github-dark"
+            | "one-dark" | "tokyo-night" | "dracula" | "nord" | "catppuccin-mocha"
+            | "gruvbox-dark" => self.theme_preset.trim(),
             _ => "default-light",
         }
         .to_owned();
@@ -413,6 +415,9 @@ pub struct WorkspaceUiState {
     /// Git 提交历史提交号列宽（px）。
     #[serde(default = "default_git_col_sha")]
     pub git_col_sha_w: u16,
+    /// Git 拉取与获取时是否同步所选远端的全部远程分支（`false` 仅当前检出分支，`true` 全部远端分支）。
+    #[serde(default)]
+    pub git_pull_all_branches: bool,
     /// 用户在 CI/CD 视图手动清除状态时对应的最近运行 ID（重启后不再重复显示上次爆红）。
     #[serde(default)]
     pub cicd_dismissed_run_id: Option<String>,
@@ -499,6 +504,7 @@ impl Default for WorkspaceUiState {
             git_col_author_w: default_git_col_author(),
             git_col_date_w: default_git_col_date(),
             git_col_sha_w: default_git_col_sha(),
+            git_pull_all_branches: false,
             cicd_dismissed_run_id: None,
         }
     }
@@ -1901,6 +1907,24 @@ mod tests {
         assert_eq!(legacy.capsule_color, "auto");
         assert_eq!(legacy.capsule_surface, "subtle");
         assert_eq!(legacy.capsule_duration_secs, 5);
+
+        // 新增亮色主题预设必须完整保留，不被回退为默认主题。
+        for light_id in [
+            "one-light",
+            "tokyo-day",
+            "nord-snow",
+            "rose-pine-dawn",
+            "everforest-light",
+            "gruvbox-light",
+            "ayu-light",
+            "porcelain-mint",
+        ] {
+            let cfg = AppearanceConfig {
+                theme_preset: light_id.into(),
+                ..loaded.clone()
+            };
+            assert_eq!(cfg.normalized().theme_preset, light_id);
+        }
         Ok(())
     }
 }

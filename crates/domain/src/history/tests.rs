@@ -223,3 +223,93 @@ fn ref_menu_is_bound_to_known_targets() -> Result<(), String> {
     assert!(!blockers(&h, &i).is_empty());
     Ok(())
 }
+
+/// 优选提交允许无关未暂存修改和未跟踪文件，但仍须阻断已暂存条目、冲突与进行中操作。
+#[test]
+fn pick_allows_working_and_untracked_but_blocks_staged_and_conflict() -> Result<(), String> {
+    let mut h = snapshot()?;
+    let target = h.oid.clone().ok_or("对象")?;
+    let pick_intent = Intent {
+        action: GitAction::Pick,
+        parameter: String::new(),
+        commit: Some(target),
+    };
+    h.status.changes.push(Change {
+        side: Side::Working,
+        code: 'M',
+        path: "dirty.txt".into(),
+        previous: None,
+    });
+    h.status.changes.push(Change {
+        side: Side::New,
+        code: '?',
+        path: "untracked.txt".into(),
+        previous: None,
+    });
+    assert!(blockers(&h, &pick_intent).is_empty());
+
+    h.status.changes.push(Change {
+        side: Side::Index,
+        code: 'M',
+        path: "staged.txt".into(),
+        previous: None,
+    });
+    assert!(!blockers(&h, &pick_intent).is_empty());
+
+    h.status.changes.pop();
+    h.status.changes.push(Change {
+        side: Side::Conflict,
+        code: 'U',
+        path: "conflict.txt".into(),
+        previous: None,
+    });
+    assert!(!blockers(&h, &pick_intent).is_empty());
+
+    h.status.changes.pop();
+    h.status.operation = Some("合并".into());
+    assert!(!blockers(&h, &pick_intent).is_empty());
+    Ok(())
+}
+
+/// 多分支并行与合并时，主干保持原分支色，次分支拥有独立颜色并在泳道左移时保持不串色。
+#[test]
+fn lanes_preserve_distinct_branch_colors_across_merges() -> Result<(), String> {
+    let mk_oid = |ch: char| Oid::parse(&ch.to_string().repeat(40)).ok_or("对象");
+    let c_merge = mk_oid('a')?;
+    let c_main_1 = mk_oid('b')?;
+    let c_feat_a = mk_oid('c')?;
+    let c_feat_b = mk_oid('d')?;
+    let c_base = mk_oid('e')?;
+    let make = |oid: &Oid, parents: Vec<Oid>| Commit {
+        oid: oid.clone(),
+        parents,
+        subject: String::new(),
+        body: String::new(),
+        author: String::new(),
+        time: String::new(),
+    };
+    let graph = lanes(&[
+        make(&c_merge, vec![c_main_1.clone(), c_feat_a.clone()]),
+        make(&c_feat_a, vec![c_feat_b.clone()]),
+        make(&c_main_1, vec![c_base.clone()]),
+        make(&c_feat_b, vec![c_base.clone()]),
+        make(&c_base, vec![]),
+    ]);
+    assert_eq!(graph.len(), 5);
+    let main_color = graph[0].node_color;
+    let feat_color = graph[0].parent_colors[1];
+    assert_ne!(main_color % 8, feat_color % 8);
+    // 次分支节点 c_feat_a 与 c_feat_b 均保持 feat_color
+    assert_eq!(graph[1].node_color, feat_color);
+    assert_eq!(graph[3].node_color, feat_color);
+    // 主干 c_main_1 与共同基线 c_base 保持 main_color
+    assert_eq!(graph[2].node_color, main_color);
+    assert_eq!(graph[4].node_color, main_color);
+    // 在 c_feat_a 行，主干泳道继续传递时保持 main_color
+    assert_eq!(graph[1].continuing, vec![(0, 0)]);
+    assert_eq!(graph[1].continuing_colors, vec![main_color]);
+    // 在 c_main_1 行，次分支泳道继续传递时保持 feat_color
+    assert_eq!(graph[2].continuing, vec![(1, 1)]);
+    assert_eq!(graph[2].continuing_colors, vec![feat_color]);
+    Ok(())
+}

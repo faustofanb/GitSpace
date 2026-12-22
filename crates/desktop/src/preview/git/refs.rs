@@ -43,6 +43,18 @@ impl Render for DragRefSectionPreview {
     }
 }
 
+/// 关联工作树的结构化展示与交互元数据，避免依赖拼接字符串反推分支名。
+#[derive(Clone)]
+struct WorktreeMeta {
+    path: PathBuf,
+    branch: String,
+    dir_name: String,
+    is_template: bool,
+    req: Option<(String, String)>,
+    locked: bool,
+    prunable: bool,
+}
+
 /// 每个目录及叶子保留独立的完整路径，防止不同类型的同名引用互相覆盖。
 pub(in crate::preview) struct TreeRow {
     label: String,
@@ -53,7 +65,7 @@ pub(in crate::preview) struct TreeRow {
     count: Option<usize>,
     current: bool,
     pub(super) target: Option<Anchor>,
-    worktree_path: Option<PathBuf>,
+    worktree: Option<WorktreeMeta>,
 }
 
 impl TreeRow {
@@ -68,7 +80,7 @@ impl TreeRow {
             current: false,
             hint: label.into(),
             target: None,
-            worktree_path: None,
+            worktree: None,
         }
     }
 
@@ -230,7 +242,7 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
                                 name: r.name.clone(),
                                 oid,
                             }),
-                            worktree_path: None,
+                            worktree: None,
                         },
                     );
                 }
@@ -247,11 +259,17 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
         h.occupied.len(),
     ));
     for (i, t) in h.occupied.iter().enumerate() {
-        let label = t
+        let branch = t
             .head
             .as_ref()
             .map(head)
-            .unwrap_or_else(|| "未知引用".into());
+            .unwrap_or_else(|| "分离 HEAD".into());
+        let dir_name = t
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("工作树")
+            .to_owned();
         let state = if t.prunable {
             "待核实"
         } else if t.locked {
@@ -259,16 +277,38 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
         } else {
             "占用"
         };
+        let is_template = super::commands::is_template_worktree_path(&t.path);
+        let req = if is_template {
+            None
+        } else {
+            super::super::work::extract_req_from_worktree(&branch, &t.path)
+        };
+        let search_label = if is_template {
+            format!("模板 {branch}")
+        } else if let Some((id, title)) = &req {
+            format!("{id} {title} {branch} {dir_name}")
+        } else {
+            format!("{dir_name} {branch}")
+        };
+        let hint = format!("分支：{branch}\n路径：{}\n状态：{state}", t.path.display());
         rows.push(TreeRow {
             key: format!("trees/{i}"),
-            label: format!("{label} · {state}"),
-            hint: t.path.display().to_string(),
+            label: search_label,
+            hint,
             icon: "folder-git-2",
             depth: 1,
             target: None,
             current: false,
             count: None,
-            worktree_path: (!t.prunable).then(|| t.path.clone()),
+            worktree: Some(WorktreeMeta {
+                path: t.path.clone(),
+                branch,
+                dir_name,
+                is_template,
+                req,
+                locked: t.locked,
+                prunable: t.prunable,
+            }),
         });
     }
     for (key, name, icon, logs) in [
@@ -289,7 +329,7 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
                     name: r.selector.clone(),
                     oid: r.oid.clone(),
                 }),
-                worktree_path: None,
+                worktree: None,
             });
         }
     }
@@ -315,7 +355,7 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
                 count: None,
                 target: None,
                 current: false,
-                worktree_path: None,
+                worktree: None,
             });
         }
         if pending > 0 {
@@ -860,7 +900,7 @@ impl WorkspacePreview {
             selected: bool,
             has_group_targets: bool,
             target: Option<Anchor>,
-            worktree_path: Option<PathBuf>,
+            worktree: Option<WorktreeMeta>,
         }
         let snaps: Arc<Vec<RowSnap>> = Arc::new(
             p.nav
@@ -898,6 +938,26 @@ impl WorkspacePreview {
                                 .take_while(|x| x.depth > r.depth)
                                 .any(|x| x.target.is_some())
                     });
+                    let worktree = r.worktree.clone().map(|mut wt| {
+                        if let Some((ref id, ref mut title)) = wt.req
+                            && let Some(doc_title) = self.board.as_ref().and_then(|b| {
+                                b.pages()
+                                    .find(|pg| &pg.document.key.id == id)
+                                    .map(|pg| pg.document.title.clone())
+                            })
+                        {
+                            let first = doc_title
+                                .lines()
+                                .next()
+                                .unwrap_or(&doc_title)
+                                .trim()
+                                .to_owned();
+                            if !first.is_empty() {
+                                *title = first;
+                            }
+                        }
+                        wt
+                    });
                     Some(RowSnap {
                         idx: i,
                         label: r.label.clone(),
@@ -916,7 +976,7 @@ impl WorkspacePreview {
                         selected,
                         has_group_targets,
                         target: r.target.clone(),
-                        worktree_path: r.worktree_path.clone(),
+                        worktree,
                     })
                 })
                 .collect(),
@@ -939,12 +999,15 @@ impl WorkspacePreview {
                 let i = r.idx;
                 let indent = 6. + r.depth.min(4) as f32 * 12.;
                 let hint = r.hint.clone();
-                let is_wt = r.worktree_path.is_some();
+                let is_wt = r.worktree.is_some();
+                let is_tpl_wt = r.worktree.as_ref().is_some_and(|w| w.is_template);
                 let row = h_flex()
                     .id(("ref", i))
                     .w_full()
-                    .when(is_wt && wrap_wt, |e| e.min_h(px(28.)).py_1().items_start())
-                    .when(!(is_wt && wrap_wt), |e| e.h(px(28.)).items_center())
+                    .when(is_wt && !is_tpl_wt, |e| {
+                        e.min_h(px(40.)).py_1p5().items_start()
+                    })
+                    .when(!is_wt || is_tpl_wt, |e| e.h(px(28.)).items_center())
                     .rounded(px(5.))
                     .gap_1()
                     .pl(px(indent))
@@ -1193,15 +1256,9 @@ impl WorkspacePreview {
                     }
                     return g.into_any_element();
                 }
-                if let Some(wt_path) = r.worktree_path.clone() {
-                    let is_tpl = super::commands::is_template_worktree_path(&wt_path);
-                    let req_badge = if is_tpl {
-                        None
-                    } else {
-                        let fake_branch = r.label.split('·').nth(1).map(str::trim).unwrap_or("");
-                        super::super::work::extract_req_from_worktree(fake_branch, &wt_path)
-                            .map(|(id, _)| id)
-                    };
+                if let Some(wt) = r.worktree.clone() {
+                    let wt_path = wt.path.clone();
+                    let can_open = !wt.prunable;
                     let open_click = wt_path.clone();
                     let open_btn = wt_path.clone();
                     let open_menu = wt_path.clone();
@@ -1209,38 +1266,156 @@ impl WorkspacePreview {
                     let o_btn = owner_list.clone();
                     let o_click = owner_list.clone();
                     let o_menu = owner_list.clone();
-                    let label_el = div().flex_1().min_w_0().child(r.label.clone());
-                    let label_el = if wrap_wt {
-                        label_el.whitespace_normal().line_height(px(17.))
+                    let status_badge = if wt.prunable {
+                        Some(("待核实", shell::Tone::Danger))
+                    } else if wt.locked {
+                        Some(("锁定", shell::Tone::Warning))
                     } else {
-                        label_el.truncate()
+                        None
+                    };
+                    let tip_suffix = if can_open {
+                        "\n双击打开此工作树"
+                    } else {
+                        "\n目录不可访问或待核实"
+                    };
+                    let content = if wt.is_template {
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .items_center()
+                            .child(shell::badge("模板", shell::Tone::Primary, cx))
+                            .child(div().flex_1().min_w_0().truncate().child(wt.branch.clone()))
+                            .into_any_element()
+                    } else if let Some((ref req_id, ref req_title)) = wt.req {
+                        let main_line = if req_title.trim().is_empty() {
+                            wt.branch.clone()
+                        } else {
+                            req_title.clone()
+                        };
+                        let show_branch_sub = !req_title.trim().is_empty()
+                            && !wt.branch.contains(req_id.as_str());
+                        let title_el = div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(cx.theme().foreground)
+                            .child(main_line);
+                        let title_el = if wrap_wt {
+                            title_el.whitespace_normal().line_height(px(16.))
+                        } else {
+                            title_el.truncate()
+                        };
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(shell::badge(req_id.clone(), shell::Tone::Success, cx))
+                                    .when_some(status_badge, |e, (lbl, tone)| {
+                                        e.child(shell::badge(lbl, tone, cx))
+                                    }),
+                            )
+                            .child(title_el)
+                            .when(show_branch_sub, |col| {
+                                col.child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .text_size(px(10.5))
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(shell::icon("git-branch").size(px(10.5)).flex_shrink_0())
+                                        .child(div().flex_1().min_w_0().truncate().child(wt.branch.clone())),
+                                )
+                            })
+                            .into_any_element()
+                    } else {
+                        let branch_el = div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(wt.branch.clone());
+                        let branch_el = if wrap_wt {
+                            branch_el.whitespace_normal().line_height(px(15.))
+                        } else {
+                            branch_el.truncate()
+                        };
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().foreground)
+                                            .child(wt.dir_name.clone()),
+                                    )
+                                    .when_some(status_badge, |e, (lbl, tone)| {
+                                        e.child(shell::badge(lbl, tone, cx))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .items_start()
+                                    .child(
+                                        shell::icon("git-branch")
+                                            .size(px(11.))
+                                            .mt(px(2.))
+                                            .flex_shrink_0()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .child(branch_el),
+                            )
+                            .into_any_element()
                     };
                     return row
-                        .cursor_pointer()
+                        .when(can_open, |e| e.cursor_pointer())
                         .hover(|s| s.bg(cx.theme().list_hover))
                         .child(
                             shell::icon(r.icon)
                                 .size(px(15.))
-                                .when(wrap_wt, |e| e.mt(px(2.)))
-                                .text_color(if is_tpl {
+                                .flex_shrink_0()
+                                .when(!wt.is_template, |e| e.mt(px(2.)))
+                                .text_color(if wt.prunable {
+                                    cx.theme().danger
+                                } else if wt.is_template {
                                     cx.theme().primary
                                 } else {
                                     cx.theme().link
                                 }),
                         )
-                        .when(is_tpl, |e| {
-                            e.child(shell::badge("模板", shell::Tone::Primary, cx))
-                        })
-                        .when_some(req_badge, |e, id| {
-                            e.child(shell::badge(id, shell::Tone::Success, cx))
-                        })
-                        .child(label_el)
+                        .child(content)
                         .child(
                             Button::new(("open-wt", i))
                                 .xsmall()
                                 .ghost()
+                                .disabled(!can_open)
                                 .icon(shell::icon("folder-open").size(px(13.)))
-                                .tooltip("打开工作树")
+                                .tooltip(if can_open {
+                                    "打开工作树"
+                                } else {
+                                    "目录已失效或待核实"
+                                })
                                 .on_click(move |_, w, cx| {
                                     cx.stop_propagation();
                                     let _ = o_btn.update(cx, |v, cx| {
@@ -1249,14 +1424,16 @@ impl WorkspacePreview {
                                 }),
                         )
                         .tooltip(move |w, cx| {
-                            Tooltip::new(format!("{hint}\n双击打开此工作树")).build(w, cx)
+                            Tooltip::new(format!("{hint}{tip_suffix}")).build(w, cx)
                         })
-                        .on_click(move |event: &ClickEvent, w, cx| {
-                            if event.click_count() >= 2 {
-                                let _ = o_click.update(cx, |v, cx| {
-                                    v.open_worktree(open_click.clone(), w, cx);
-                                });
-                            }
+                        .when(can_open, |e| {
+                            e.on_click(move |event: &ClickEvent, w, cx| {
+                                if event.click_count() >= 2 {
+                                    let _ = o_click.update(cx, |v, cx| {
+                                        v.open_worktree(open_click.clone(), w, cx);
+                                    });
+                                }
+                            })
                         })
                         .context_menu(move |menu, _, _| {
                             let o = o_menu.clone();
@@ -1264,6 +1441,7 @@ impl WorkspacePreview {
                             let p_copy = copy_path.clone();
                             menu.item(
                                 PopupMenuItem::new("打开工作树")
+                                    .disabled(!can_open)
                                     .icon(shell::menu_icon("folder-open"))
                                     .on_click(move |_, w, cx| {
                                         let _ = o.update(cx, |v, cx| {

@@ -217,55 +217,137 @@ pub struct Commit {
     pub time: String,
 }
 
+/// 远端获取与拉取时的分支同步范围。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchScope {
+    /// 仅获取当前检出分支对应的单个远端跟踪分支。
+    #[default]
+    CurrentBranch,
+    /// 获取所选远端的全部远端分支（拉取时仍仅合入当前分支对应的上游提交）。
+    AllRemoteBranches,
+}
+
+impl FetchScope {
+    /// 返回面向界面的中文范围名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CurrentBranch => "仅当前检出分支",
+            Self::AllRemoteBranches => "全部远端分支",
+        }
+    }
+}
+
 /// 按原始拓扑排序推导的显示泳道。连线以半行端点为单位。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lane {
     /// 当前节点的列号。
     pub node: usize,
+    /// 当前提交节点所属分支的持久颜色槽位。
+    pub node_color: usize,
     /// 是否有上方连线。
     pub incoming: bool,
     /// 不经过当前节点的泳道迁移。
     pub continuing: Vec<(usize, usize)>,
+    /// 与 `continuing` 一一对应的持续泳道颜色槽位。
+    pub continuing_colors: Vec<usize>,
     /// 父节点在下一行的列号。
     pub parents: Vec<usize>,
+    /// 与 `parents` 一一对应的父边连线颜色槽位。
+    pub parent_colors: Vec<usize>,
 }
 
-/// 维护尚未走到的父节点集合。合并时分叉，共同祖先只保留一条待接线。
+/// 分配一个尽量不与相邻泳道或当前节点同模撞色的新颜色槽位（调色板周期为 8）。
+fn alloc_branch_color(next: &mut usize, avoid_a: Option<usize>, avoid_b: Option<usize>) -> usize {
+    const PALETTE_LEN: usize = 8;
+    for _ in 0..PALETTE_LEN {
+        let candidate = *next;
+        *next = next.wrapping_add(1);
+        let bucket = candidate % PALETTE_LEN;
+        let clash_a = avoid_a.is_some_and(|c| c % PALETTE_LEN == bucket);
+        let clash_b = avoid_b.is_some_and(|c| c % PALETTE_LEN == bucket);
+        if !clash_a && !clash_b {
+            return candidate;
+        }
+    }
+    let fallback = *next;
+    *next = next.wrapping_add(1);
+    fallback
+}
+
+/// 维护尚未走到的父节点集合。合并时分叉并赋予持久分支色，共同祖先只保留一条待接线。
 pub fn lanes(commits: &[Commit]) -> Vec<Lane> {
-    let mut active: Vec<&Oid> = vec![];
+    let mut active: Vec<(&Oid, usize)> = vec![];
+    let mut next_color: usize = 0;
     let mut result = Vec::with_capacity(commits.len());
     for commit in commits {
-        let node = active
-            .iter()
-            .position(|id| **id == commit.oid)
-            .unwrap_or(active.len());
-        let incoming = node < active.len();
+        let found = active.iter().position(|(id, _)| **id == commit.oid);
+        let (node, incoming, node_color) = match found {
+            Some(idx) => (idx, true, active[idx].1),
+            None => {
+                let avoid = active.last().map(|(_, c)| *c);
+                let color = alloc_branch_color(&mut next_color, avoid, None);
+                (active.len(), false, color)
+            }
+        };
         let old = active.clone();
         if incoming {
             active.remove(node);
         }
         let mut at = node;
-        for parent in &commit.parents {
-            if !active.contains(&parent) {
+        for (p_idx, parent) in commit.parents.iter().enumerate() {
+            if !active.iter().any(|(id, _)| *id == parent) {
                 // 极宽提交图改用对象号，避免每行保存无限增长的分支连线。
                 if active.len() >= 64 {
                     return vec![];
                 }
-                active.insert(at, parent);
-                at += 1
+                let p_color = if p_idx == 0 {
+                    node_color
+                } else {
+                    let left = at
+                        .checked_sub(1)
+                        .and_then(|k| active.get(k))
+                        .map(|(_, c)| *c);
+                    alloc_branch_color(&mut next_color, Some(node_color), left)
+                };
+                active.insert(at, (parent, p_color));
+                at += 1;
             }
         }
-        let position = |id: &Oid| active.iter().position(|v| *v == id);
+        let mut continuing = Vec::new();
+        let mut continuing_colors = Vec::new();
+        for (i, (id, col_color)) in old.iter().enumerate() {
+            if i == node {
+                continue;
+            }
+            if let Some(pos) = active.iter().position(|(v, _)| v == id) {
+                continuing.push((i, pos));
+                continuing_colors.push(*col_color);
+            }
+        }
+        let mut parents = Vec::new();
+        let mut parent_colors = Vec::new();
+        for (p_idx, parent) in commit.parents.iter().enumerate() {
+            if let Some((pos, (_, target_color))) =
+                active.iter().enumerate().find(|(_, (v, _))| *v == parent)
+            {
+                parents.push(pos);
+                let edge_color = if p_idx == 0 {
+                    node_color
+                } else {
+                    *target_color
+                };
+                parent_colors.push(edge_color);
+            }
+        }
         result.push(Lane {
             node,
+            node_color,
             incoming,
-            continuing: old
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != node)
-                .filter_map(|(i, id)| position(id).map(|p| (i, p)))
-                .collect(),
-            parents: commit.parents.iter().filter_map(position).collect(),
+            continuing,
+            continuing_colors,
+            parents,
+            parent_colors,
         });
     }
     result
@@ -587,7 +669,6 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
                 | Merge
                 | Rebase
                 | Revert
-                | Pick
                 | DropCommit
                 | ResetHard
                 | ResetMixed
@@ -596,6 +677,9 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
         )
     {
         block(DIRTY_WORKTREE_REASON);
+    }
+    if action == Pick && status.changes.iter().any(|c| c.side == Side::Index) {
+        block("暂存区有未提交变更，优选提交前请先取消暂存、提交或储藏");
     }
     if matches!(
         action,

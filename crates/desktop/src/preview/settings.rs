@@ -565,7 +565,7 @@ fn section_override_count(page: &SettingsPage, section: SettingsSection) -> usiz
 /// macOS / GeeTree 风格白底圆角分组卡片。
 fn card(
     title: impl Into<SharedString>,
-    desc: Option<&'static str>,
+    desc: Option<&str>,
     action: Option<AnyElement>,
     cx: &App,
 ) -> Div {
@@ -592,7 +592,7 @@ fn card(
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(text),
+                            .child(text.to_owned()),
                     )
                 }),
         );
@@ -1887,7 +1887,7 @@ impl WorkspacePreview {
         let capsule_hex_input = self.settings.as_ref().map(|s| s.inputs.capsule_hex.clone());
 
         let active_preset_id = crate::themes::active_preset_id();
-        let build_theme_group = |mode: ThemeMode, title: &'static str, cx: &Context<Self>| -> Div {
+        let build_theme_group = |mode: ThemeMode, title: String, cx: &Context<Self>| -> Div {
             let mut grid = h_flex().w_full().flex_wrap().gap_2();
             for preset in crate::themes::all_presets()
                 .iter()
@@ -2000,9 +2000,17 @@ impl WorkspacePreview {
                 )
                 .child(grid)
         };
+        let total_themes = crate::themes::all_presets().len();
+        let light_themes = crate::themes::all_presets()
+            .iter()
+            .filter(|p| p.mode == ThemeMode::Light)
+            .count();
+        let dark_themes = total_themes.saturating_sub(light_themes);
         let theme_card = card(
             "外观与主题",
-            Some("纯实色清晰界面（已移除毛玻璃透明效果），支持 12 套常见浅色与深色主题，全部工作区同步生效。"),
+            Some(&format!(
+                "纯实色清晰界面（已移除毛玻璃透明效果），支持 {total_themes} 套常见浅色与深色主题，全部工作区同步生效。"
+            )),
             None,
             cx,
         )
@@ -2014,8 +2022,16 @@ impl WorkspacePreview {
                 .gap_3()
                 .border_b_1()
                 .border_color(cx.theme().border.opacity(0.65))
-                .child(build_theme_group(ThemeMode::Light, "浅色主题 (4)", cx))
-                .child(build_theme_group(ThemeMode::Dark, "深色主题 (8)", cx)),
+                .child(build_theme_group(
+                    ThemeMode::Light,
+                    format!("浅色主题 ({light_themes})"),
+                    cx,
+                ))
+                .child(build_theme_group(
+                    ThemeMode::Dark,
+                    format!("深色主题 ({dark_themes})"),
+                    cx,
+                )),
         )
         .child(card_row(
             "默认首页",
@@ -3485,10 +3501,38 @@ impl WorkspacePreview {
             row
         });
 
+        let pull_all_branches = self.ui_state.git_pull_all_branches;
+        let remote_sync_card = card("远端同步", None, None, cx).child(card_row(
+            "拉取与获取分支范围",
+            "控制点击「拉取」或「获取」时仅同步当前检出分支对应的远端分支，还是拉取该远端全部远程分支（合并仍仅作用于当前检出分支）。",
+            shell::segmented_wrap(cx)
+                .child(
+                    shell::segmented_item("set-pull-current", !pull_all_branches, cx)
+                        .child("仅当前检出分支")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.ui_state.git_pull_all_branches = false;
+                            v.persist_ui_state(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    shell::segmented_item("set-pull-all", pull_all_branches, cx)
+                        .child("全部远端分支")
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.ui_state.git_pull_all_branches = true;
+                            v.persist_ui_state(cx);
+                            cx.notify();
+                        })),
+                ),
+            true,
+            cx,
+        ));
+
         scroll_column(
             "settings-git-prefs",
             vec![
                 diff_card.into_any_element(),
+                remote_sync_card.into_any_element(),
                 hist_card.into_any_element(),
                 ref_card.into_any_element(),
             ],

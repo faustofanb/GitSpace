@@ -1,4 +1,4 @@
-//! 内置常见主题预设库（4 套浅色 + 8 套深色），采用实色高对比层次，无毛玻璃透明材质。
+//! 内置常见主题预设库（12 套浅色 + 8 套深色），采用实色高对比层次，无毛玻璃透明材质。
 
 use gpui_kit::{
     App, Hsla, Window,
@@ -54,7 +54,7 @@ pub struct ThemePreset {
     pub info: u32,
 }
 
-/// 全部 12 套内置常见主题预设（浅色 4 套、深色 8 套）。
+/// 全部 20 套内置常见主题预设（浅色 12 套、深色 8 套）。
 pub const PRESETS: &[ThemePreset] = &[
     ThemePreset {
         id: "default-light",
@@ -143,6 +143,182 @@ pub const PRESETS: &[ThemePreset] = &[
         warning: 0xb58900,
         danger: 0xdc322f,
         info: 0x2aa198,
+    },
+    ThemePreset {
+        id: "one-light",
+        name: "One Light",
+        subtitle: "清爽蓝灰编辑器",
+        mode: ThemeMode::Light,
+        bg: 0xfafafa,
+        sidebar: 0xf0f1f4,
+        muted: 0xe5e7ec,
+        popover: 0xffffff,
+        border: 0xd4d7df,
+        fg: 0x2c2e34,
+        muted_fg: 0x696c77,
+        primary: 0x4078f2,
+        primary_fg: 0xffffff,
+        accent: 0x4078f2,
+        list_active: 0xe3ecff,
+        list_hover: 0xedf0f5,
+        success: 0x50a14f,
+        warning: 0xc18401,
+        danger: 0xe45649,
+        info: 0x0184bc,
+    },
+    ThemePreset {
+        id: "tokyo-day",
+        name: "Tokyo Night Day",
+        subtitle: "晴空靛蓝浅色",
+        mode: ThemeMode::Light,
+        bg: 0xeef0f6,
+        sidebar: 0xe2e5ef,
+        muted: 0xd6dbe8,
+        popover: 0xf6f7fb,
+        border: 0xc4cadb,
+        fg: 0x2c3658,
+        muted_fg: 0x5f6b8c,
+        primary: 0x34548a,
+        primary_fg: 0xffffff,
+        accent: 0x2e7de9,
+        list_active: 0xd7e3fa,
+        list_hover: 0xe3e8f4,
+        success: 0x487d34,
+        warning: 0x8c6c3e,
+        danger: 0xc64343,
+        info: 0x007197,
+    },
+    ThemePreset {
+        id: "nord-snow",
+        name: "Nord Snow",
+        subtitle: "北欧冰白冷调",
+        mode: ThemeMode::Light,
+        bg: 0xf5f7fb,
+        sidebar: 0xe8edf4,
+        muted: 0xdde4ee,
+        popover: 0xffffff,
+        border: 0xc9d3e0,
+        fg: 0x2e3440,
+        muted_fg: 0x5a657a,
+        primary: 0x4c6f9c,
+        primary_fg: 0xffffff,
+        accent: 0x5e81ac,
+        list_active: 0xdbe6f3,
+        list_hover: 0xe9eef6,
+        success: 0x4d8b55,
+        warning: 0xb88228,
+        danger: 0xbf4b57,
+        info: 0x3b8ea5,
+    },
+    ThemePreset {
+        id: "rose-pine-dawn",
+        name: "Rosé Pine Dawn",
+        subtitle: "柔粉羊皮纸",
+        mode: ThemeMode::Light,
+        bg: 0xfaf4ed,
+        sidebar: 0xf2e9e1,
+        muted: 0xe9ded5,
+        popover: 0xfffaf3,
+        border: 0xdad0c8,
+        fg: 0x464163,
+        muted_fg: 0x797593,
+        primary: 0x907aa9,
+        primary_fg: 0xffffff,
+        accent: 0x286983,
+        list_active: 0xe9e2f2,
+        list_hover: 0xf1e7de,
+        success: 0x286983,
+        warning: 0xea9d34,
+        danger: 0xb4637a,
+        info: 0x56949f,
+    },
+    ThemePreset {
+        id: "everforest-light",
+        name: "Everforest Light",
+        subtitle: "林间青苔护眼",
+        mode: ThemeMode::Light,
+        bg: 0xf8f5e6,
+        sidebar: 0xefebd6,
+        muted: 0xe5e0c8,
+        popover: 0xfdfbf0,
+        border: 0xd3ccb0,
+        fg: 0x3c474d,
+        muted_fg: 0x6d7a72,
+        primary: 0x358f6a,
+        primary_fg: 0xffffff,
+        accent: 0x3a94c5,
+        list_active: 0xddece1,
+        list_hover: 0xebe6d1,
+        success: 0x6d8e1a,
+        warning: 0xc98a1d,
+        danger: 0xd9534f,
+        info: 0x35a77c,
+    },
+    ThemePreset {
+        id: "gruvbox-light",
+        name: "Gruvbox Light",
+        subtitle: "复古暖纸琥珀",
+        mode: ThemeMode::Light,
+        bg: 0xfbf1c7,
+        sidebar: 0xf2e5bc,
+        muted: 0xe8d9ab,
+        popover: 0xfdf6d7,
+        border: 0xd5c4a1,
+        fg: 0x3c3836,
+        muted_fg: 0x665c54,
+        primary: 0xb57614,
+        primary_fg: 0xffffff,
+        accent: 0x076678,
+        list_active: 0xe6dec2,
+        list_hover: 0xefe1b7,
+        success: 0x79740e,
+        warning: 0xaf3a03,
+        danger: 0x9d0006,
+        info: 0x427b58,
+    },
+    ThemePreset {
+        id: "ayu-light",
+        name: "Ayu Light",
+        subtitle: "明快晴橙极简",
+        mode: ThemeMode::Light,
+        bg: 0xfcfcfc,
+        sidebar: 0xf3f4f5,
+        muted: 0xe9ecef,
+        popover: 0xffffff,
+        border: 0xd8dde3,
+        fg: 0x3e444a,
+        muted_fg: 0x6c757d,
+        primary: 0xe07b24,
+        primary_fg: 0xffffff,
+        accent: 0x2b8ad6,
+        list_active: 0xe2f0fc,
+        list_hover: 0xf0f2f5,
+        success: 0x629e20,
+        warning: 0xd98218,
+        danger: 0xd94848,
+        info: 0x3198d6,
+    },
+    ThemePreset {
+        id: "porcelain-mint",
+        name: "青瓷浅绿",
+        subtitle: "清透薄荷白底",
+        mode: ThemeMode::Light,
+        bg: 0xffffff,
+        sidebar: 0xf0f7f5,
+        muted: 0xe4f0ec,
+        popover: 0xffffff,
+        border: 0xcbe0da,
+        fg: 0x132a26,
+        muted_fg: 0x4d6b65,
+        primary: 0x0f766e,
+        primary_fg: 0xffffff,
+        accent: 0x0d9488,
+        list_active: 0xdaf2ec,
+        list_hover: 0xebf5f2,
+        success: 0x15803d,
+        warning: 0xc27803,
+        danger: 0xdc2626,
+        info: 0x0284c7,
     },
     ThemePreset {
         id: "default-dark",
@@ -336,21 +512,56 @@ pub fn find_preset(id: &str) -> &'static ThemePreset {
         .unwrap_or(&PRESETS[0])
 }
 
+/// 返回提交历史图与作者头像共用的 8 色高区分度分支调色板。
+pub fn graph_palette(dark: bool) -> [Hsla; 8] {
+    if dark {
+        [
+            rgb(0x60a5fa).into(),
+            rgb(0x4ade80).into(),
+            rgb(0xc084fc).into(),
+            rgb(0xfb923c).into(),
+            rgb(0xf472b6).into(),
+            rgb(0x22d3ee).into(),
+            rgb(0xfacc15).into(),
+            rgb(0x818cf8).into(),
+        ]
+    } else {
+        [
+            rgb(0x2563eb).into(),
+            rgb(0x16a34a).into(),
+            rgb(0x9333ea).into(),
+            rgb(0xea580c).into(),
+            rgb(0xdb2777).into(),
+            rgb(0x0891b2).into(),
+            rgb(0xca8a04).into(),
+            rgb(0x4f46e5).into(),
+        ]
+    }
+}
+
 /// 返回明暗快速切换对应的配对主题 ID（`⌘⇧L`）。
 pub fn paired_opposite(id: &str) -> &'static str {
     let cur = find_preset(id);
     if cur.mode == ThemeMode::Dark {
         match cur.id {
             "github-dark" => "github-light",
+            "one-dark" => "one-light",
+            "tokyo-night" => "tokyo-day",
+            "nord" => "nord-snow",
+            "dracula" => "rose-pine-dawn",
             "catppuccin-mocha" => "catppuccin-latte",
-            "gruvbox-dark" => "solarized-light",
+            "gruvbox-dark" => "gruvbox-light",
             _ => "default-light",
         }
     } else {
         match cur.id {
             "github-light" => "github-dark",
+            "one-light" => "one-dark",
+            "tokyo-day" => "tokyo-night",
+            "nord-snow" => "nord",
+            "rose-pine-dawn" => "dracula",
             "catppuccin-latte" => "catppuccin-mocha",
-            "solarized-light" => "gruvbox-dark",
+            "solarized-light" | "gruvbox-light" => "gruvbox-dark",
             _ => "default-dark",
         }
     }
@@ -540,6 +751,13 @@ pub fn apply_theme_preset(
         theme.warning = warning;
         theme.danger = danger;
         theme.info = info;
+
+        let chart_colors = graph_palette(dark);
+        theme.chart_1 = chart_colors[0];
+        theme.chart_2 = chart_colors[1];
+        theme.chart_3 = chart_colors[2];
+        theme.chart_4 = chart_colors[3];
+        theme.chart_5 = chart_colors[4];
 
         theme.selection = selection;
         theme.caret = fg;
