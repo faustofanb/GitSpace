@@ -3,7 +3,6 @@
 use super::{
     BTreeSet, DocKey, Document, Kind, Layout, Path, Reference, Relation, WorkspaceKey, valid_id,
 };
-use markdown::{ParseOptions, mdast::Node};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -63,6 +62,11 @@ pub(super) fn replace(source: &str, key: &str, value: &str) -> Result<String, St
     let mut offset = source.len() - source.trim_start_matches('\u{feff}').len();
     offset += source[offset..].find('\n').ok_or("无起始行")? + 1;
     for line in yaml.split_inclusive('\n') {
+        // 严格只匹配顶层无前导空白的键行，避免误撞嵌套对象中的同名键。
+        if line.starts_with([' ', '\t']) {
+            offset += line.len();
+            continue;
+        }
         let Some((name, raw)) = line.split_once(':') else {
             offset += line.len();
             continue;
@@ -140,7 +144,8 @@ pub(super) fn update_value(source: &str, key: &str, value: Value) -> Result<Stri
     let mut offset = source.len() - source.trim_start_matches('\u{feff}').len();
     offset += source[offset..].find('\n').ok_or("缺少起始行")? + 1;
     for line in yaml.split_inclusive('\n') {
-        if let Some((k, raw)) = line.split_once(':')
+        if !line.starts_with([' ', '\t'])
+            && let Some((k, raw)) = line.split_once(':')
             && k.trim_end() == key
         {
             let content = raw.trim_start_matches([' ', '\t']);
@@ -160,66 +165,6 @@ pub(super) fn update_value(source: &str, key: &str, value: Value) -> Result<Stri
         offset += line.len()
     }
     Err("没有独立的顶层属性".into())
-}
-
-/// 仅采集正文文本节点与站内相对 Markdown 链接。围栏、行内代码与示例中的双链不参与业务关系。
-fn wiki_links(
-    body: &str,
-    path: &Path,
-    workspace: WorkspaceKey,
-    refs: &mut BTreeSet<Reference>,
-) -> Result<(), String> {
-    let tree =
-        markdown::to_mdast(body, &ParseOptions::default()).map_err(|_| "Markdown 结构错误")?;
-    let mut nodes = vec![&tree];
-    let mut titles = 0;
-    while let Some(node) = nodes.pop() {
-        if let Some(children) = node.children() {
-            nodes.extend(children);
-        }
-        match node {
-            Node::Heading(h) if h.depth == 1 => titles += 1,
-            Node::Text(text) => {
-                for tail in text.value.split("[[").skip(1) {
-                    let Some((link, _)) = tail.split_once("]]") else {
-                        continue;
-                    };
-                    let dest = link.split(['|', '#']).next().unwrap_or_default().trim();
-                    if dest.is_empty() {
-                        continue;
-                    }
-                    let dest = if let Some((scope, id)) = dest.split_once("::") {
-                        if Uuid::parse_str(scope).ok() != Some(workspace.0) {
-                            return Err("禁止跨工作区双链".into());
-                        }
-                        id
-                    } else {
-                        dest
-                    };
-                    if dest.split('/').any(|part| !super::safe_name(part)) {
-                        return Err("双链超出本区或含非法路径".into());
-                    }
-                    refs.insert(Reference {
-                        kind: Relation::Wiki,
-                        target: dest.trim_end_matches(".md").to_owned(),
-                    });
-                }
-            }
-            Node::Link(link) => {
-                if let Some(target) = normalize_internal_href(path, &link.url) {
-                    refs.insert(Reference {
-                        kind: Relation::Wiki,
-                        target,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    if titles != 1 {
-        return Err("正文须有且仅有一个一级标题".into());
-    }
-    Ok(())
 }
 
 /// 轻度 URL 百分号解码（仅处理合法 UTF-8 字节序列，无效则回退原串）。
@@ -463,6 +408,118 @@ pub(super) fn upsert_string_list(
     Ok(next)
 }
 
+/// 在 YAML Frontmatter 中无损新增、替换或删除顶层标量属性（`None` 表示移除）。
+/// 每次更新后均二次解析校验仅目标键变动且正文逐字节不变。
+pub(super) fn upsert_scalar_or_remove(
+    source: &str,
+    key: &str,
+    value: Option<Value>,
+) -> Result<String, String> {
+    let format_val = |v: &Value| -> Result<String, String> {
+        match v {
+            Value::String(s) => quoted(s),
+            Value::Bool(b) => Ok(b.to_string()),
+            Value::Number(n) => Ok(n.to_string()),
+            Value::Null => Ok("null".into()),
+            _ => serde_json::to_string(v).map_err(|_| "属性值无法表示".into()),
+        }
+    };
+    let Ok((yaml, body_start)) = split(source) else {
+        let stripped = source.trim_start_matches('\u{feff}');
+        if stripped.starts_with("---\n") || stripped.starts_with("---\r\n") {
+            return Err("文档 Frontmatter 未正确闭合，拒绝写入属性".into());
+        }
+        let Some(val) = value else {
+            return Ok(source.to_owned());
+        };
+        let rendered = format_val(&val)?;
+        let eol = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let bom_len = source.len() - stripped.len();
+        let (bom, rest) = source.split_at(bom_len);
+        return Ok(format!("{bom}---{eol}{key}: {rendered}{eol}---{eol}{rest}"));
+    };
+    let mut expected = properties(yaml)?;
+    match &value {
+        Some(v) => {
+            expected.insert(key.to_owned(), v.clone());
+        }
+        None => {
+            expected.remove(key);
+        }
+    }
+    let eol = if yaml.contains("\r\n") || (yaml.is_empty() && source.contains("\r\n")) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut base_off = source.len() - source.trim_start_matches('\u{feff}').len();
+    base_off += source[base_off..].find('\n').ok_or("无起始行")? + 1;
+    let lines: Vec<&str> = yaml.split_inclusive('\n').collect();
+    let mut match_span: Option<(usize, usize)> = None;
+    let mut off = base_off;
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let is_top_level = !line.starts_with([' ', '\t']);
+        if is_top_level
+            && let Some((name, _)) = line.split_once(':')
+            && name.trim_end() == key
+        {
+            let start = off;
+            let mut end = off + line.len();
+            let mut j = idx + 1;
+            while j < lines.len() {
+                let next = lines[j];
+                if next.starts_with(' ') || next.starts_with('\t') {
+                    end += next.len();
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            match_span = Some((start, end));
+            break;
+        }
+        off += line.len();
+        idx += 1;
+    }
+    let next = match (match_span, value) {
+        (Some((start, end)), Some(v)) => {
+            let rendered = format_val(&v)?;
+            format!(
+                "{}{key}: {rendered}{eol}{}",
+                &source[..start],
+                &source[end..]
+            )
+        }
+        (Some((start, end)), None) => {
+            format!("{}{}", &source[..start], &source[end..])
+        }
+        (None, Some(v)) => {
+            let rendered = format_val(&v)?;
+            let insert_at = base_off + yaml.len();
+            format!(
+                "{}{key}: {rendered}{eol}{}",
+                &source[..insert_at],
+                &source[insert_at..]
+            )
+        }
+        (None, None) => return Ok(source.to_owned()),
+    };
+    let (new_yaml, new_body_start) = split(&next)?;
+    if properties(new_yaml)? != expected {
+        return Err("更新属性不得改变其他字段".into());
+    }
+    if next[new_body_start..] != source[body_start..] {
+        return Err("更新属性不得改变正文内容".into());
+    }
+    Ok(next)
+}
+
 /// 从 YAML Frontmatter 读取 `aliases` 字段（支持数组或逗号分隔字符串）。
 fn parse_aliases(props: &Map<String, Value>) -> Vec<String> {
     let Some(val) = props.get("aliases").or_else(|| props.get("alias")) else {
@@ -489,52 +546,6 @@ fn parse_aliases(props: &Map<String, Value>) -> Vec<String> {
     }
     out.truncate(32);
     out
-}
-
-/// 扫描脚本文本中的 `[[...]]` 双链引用（允许 SQL/Shell 注释中关联需求或文档，忽略非法路径）。
-fn scan_script_wiki_links(
-    source: &str,
-    workspace: WorkspaceKey,
-    refs: &mut BTreeSet<Reference>,
-) -> Result<(), String> {
-    // 限制扫描字节数防止大脚本阻塞索引。
-    let slice = if source.len() > 256 * 1024 {
-        let mut end = 256 * 1024;
-        while end > 0 && !source.is_char_boundary(end) {
-            end -= 1;
-        }
-        &source[..end]
-    } else {
-        source
-    };
-    for tail in slice.split("[[").skip(1) {
-        let Some((link, _)) = tail.split_once("]]") else {
-            continue;
-        };
-        if link.contains('\n') || link.len() > 240 {
-            continue;
-        }
-        let dest = link.split(['|', '#']).next().unwrap_or_default().trim();
-        if dest.is_empty() {
-            continue;
-        }
-        let dest = if let Some((scope, id)) = dest.split_once("::") {
-            if Uuid::parse_str(scope).ok() != Some(workspace.0) {
-                return Err("禁止跨工作区双链".into());
-            }
-            id
-        } else {
-            dest
-        };
-        if dest.split('/').any(|part| !super::safe_name(part)) {
-            continue;
-        }
-        refs.insert(Reference {
-            kind: Relation::Wiki,
-            target: dest.strip_suffix(".md").unwrap_or(dest).to_owned(),
-        });
-    }
-    Ok(())
 }
 
 /// 从脚本文档完整相对路径（含扩展名）生成稳定、唯一且满足 `valid_id` 的文档 ID。
@@ -735,62 +746,6 @@ fn first_heading(body: &str) -> Option<String> {
     None
 }
 
-/// 宽松双链采集：保留跨工作区 UUID 拦截，同时提取相对 Markdown 链接，忽略不规则双链与非唯一 H1。
-fn wiki_links_relaxed(
-    body: &str,
-    path: &Path,
-    workspace: WorkspaceKey,
-    refs: &mut BTreeSet<Reference>,
-) -> Result<(), String> {
-    let Ok(tree) = markdown::to_mdast(body, &ParseOptions::default()) else {
-        return Ok(());
-    };
-    let mut nodes = vec![&tree];
-    while let Some(node) = nodes.pop() {
-        if let Some(children) = node.children() {
-            nodes.extend(children);
-        }
-        match node {
-            Node::Text(text) => {
-                for tail in text.value.split("[[").skip(1) {
-                    let Some((link, _)) = tail.split_once("]]") else {
-                        continue;
-                    };
-                    let dest = link.split(['|', '#']).next().unwrap_or_default().trim();
-                    if dest.is_empty() {
-                        continue;
-                    }
-                    let dest = if let Some((scope, id)) = dest.split_once("::") {
-                        if Uuid::parse_str(scope).ok() != Some(workspace.0) {
-                            return Err("禁止跨工作区双链".into());
-                        }
-                        id
-                    } else {
-                        dest
-                    };
-                    if dest.split('/').any(|part| !super::safe_name(part)) {
-                        continue;
-                    }
-                    refs.insert(Reference {
-                        kind: Relation::Wiki,
-                        target: dest.trim_end_matches(".md").to_owned(),
-                    });
-                }
-            }
-            Node::Link(link) => {
-                if let Some(target) = normalize_internal_href(path, &link.url) {
-                    refs.insert(Reference {
-                        kind: Relation::Wiki,
-                        target,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 /// 将 Obsidian/常见中文需求状态映射为统一内部状态键。
 fn map_requirement_state(raw: Option<&str>) -> String {
     let Some(s) = raw.map(str::trim) else {
@@ -830,7 +785,7 @@ impl Document {
         let kind = layout.kind(path).ok_or("文档路径不符合本区布局")?;
         let format = layout.doc_format(path).ok_or("不支持的文档格式")?;
         let owner_requirement = layout.owner_requirement_id(path);
-        // 脚本文档（如 .sql/.sh/.json）：不解析 YAML、不要求 H1，仅轻量扫描注释中的双链。
+        // 脚本文档（如 .sql/.sh/.json）：不解析 YAML、不要求 H1，仅逐行扫描注释中的双链。
         if let super::DocFormat::Script(_) = format {
             let id = derive_script_id(path);
             let title = path
@@ -838,12 +793,21 @@ impl Document {
                 .and_then(|s| s.to_str())
                 .unwrap_or("script")
                 .to_owned();
+            let (rich_links, health_warnings) =
+                super::structure::extract_script_links(source, workspace, Some(&id))?;
             let mut references = BTreeSet::new();
-            scan_script_wiki_links(source, workspace, &mut references)?;
-            references.remove(&Reference {
-                kind: Relation::Wiki,
-                target: id.clone(),
-            });
+            for rl in &rich_links {
+                if rl.normalized_target != id {
+                    references.insert(Reference {
+                        kind: rl.kind,
+                        target: rl.normalized_target.clone(),
+                    });
+                }
+            }
+            let origin = layout
+                .origin(path, &title)
+                .unwrap_or(super::DocOrigin::VaultKnowledge);
+            let write_policy = layout.write_policy(path, None, None);
             return Ok(Self {
                 project: None,
                 key: DocKey { workspace, id },
@@ -859,6 +823,13 @@ impl Document {
                 owner_requirement,
                 aliases: Vec::new(),
                 tags: Vec::new(),
+                origin,
+                write_policy,
+                outline: Vec::new(),
+                sections: Vec::new(),
+                rich_links,
+                images: Vec::new(),
+                health_warnings,
             });
         }
         let is_extra = super::is_extra_path(path);
@@ -898,6 +869,7 @@ impl Document {
                     return Err("文档 ID 格式无效".into());
                 }
                 let title = string("title")?.to_owned();
+                let mut health_warnings = Vec::new();
                 let (req_slug, state, round) = if kind == Kind::Requirement {
                     let folder = path
                         .parent()
@@ -924,18 +896,41 @@ impl Document {
                         if link.workspace.is_some_and(|k| k != workspace.0) || !valid_id(&link.id) {
                             return Err("跨区或无效的需求关系".into());
                         }
+                        if link.id == id {
+                            return Err("文档不能关联自身".into());
+                        }
                         references.insert(Reference {
                             kind: link.kind,
                             target: link.id,
                         });
                     }
                 }
-                wiki_links(&source[body_start..], path, workspace, &mut references)?;
-                if references.iter().any(|r| r.target == id) {
-                    return Err("文档不能关联自身".into());
+                let parsed_struct = super::structure::extract_structure(
+                    source,
+                    body_start,
+                    path,
+                    workspace,
+                    Some(id),
+                    true,
+                )?;
+                for rl in &parsed_struct.rich_links {
+                    references.insert(Reference {
+                        kind: rl.kind,
+                        target: rl.normalized_target.clone(),
+                    });
                 }
+                health_warnings.extend(parsed_struct.warnings);
+                let project = super::Project::parse(props, layout, kind)?;
+                let origin = layout
+                    .origin(path, &title)
+                    .unwrap_or(if kind == Kind::Requirement {
+                        super::DocOrigin::VaultRequirement
+                    } else {
+                        super::DocOrigin::VaultKnowledge
+                    });
+                let write_policy = layout.write_policy(path, project.as_ref(), state.as_deref());
                 return Ok(Self {
-                    project: super::Project::parse(props, layout, kind)?,
+                    project,
                     key: DocKey {
                         workspace,
                         id: id.into(),
@@ -954,6 +949,13 @@ impl Document {
                     owner_requirement,
                     aliases: parse_aliases(props),
                     tags: parse_tags(props, layout),
+                    origin,
+                    write_policy,
+                    outline: parsed_struct.outline,
+                    sections: parsed_struct.sections,
+                    rich_links: parsed_struct.rich_links,
+                    images: parsed_struct.images,
+                    health_warnings,
                 });
             }
         }
@@ -1058,11 +1060,30 @@ impl Document {
         };
 
         let mut references = BTreeSet::new();
-        wiki_links_relaxed(&source[body_start..], path, workspace, &mut references)?;
-        references.remove(&Reference {
-            kind: Relation::Wiki,
-            target: id.clone(),
-        });
+        let parsed_struct = match super::structure::extract_structure(
+            source,
+            body_start,
+            path,
+            workspace,
+            Some(&id),
+            false,
+        ) {
+            Ok(s) => s,
+            Err(err) if err.contains("跨工作区") => return Err(err),
+            Err(_) => super::structure::ParsedStructure::default(),
+        };
+        for rl in &parsed_struct.rich_links {
+            if rl.normalized_target != id {
+                references.insert(Reference {
+                    kind: rl.kind,
+                    target: rl.normalized_target.clone(),
+                });
+            }
+        }
+        let origin = layout
+            .origin(path, &title)
+            .unwrap_or(super::DocOrigin::VaultKnowledge);
+        let write_policy = layout.write_policy(path, None, state.as_deref());
 
         Ok(Self {
             project: None,
@@ -1082,6 +1103,13 @@ impl Document {
                 .as_ref()
                 .map(|p| parse_tags(p, layout))
                 .unwrap_or_default(),
+            origin,
+            write_policy,
+            outline: parsed_struct.outline,
+            sections: parsed_struct.sections,
+            rich_links: parsed_struct.rich_links,
+            images: parsed_struct.images,
+            health_warnings: parsed_struct.warnings,
         })
     }
 }

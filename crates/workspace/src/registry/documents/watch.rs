@@ -1,6 +1,7 @@
 //! 文件事件只标记本区路径。后台合并刷新，不在通知回调中读写文件或索引。
 
 use super::{Arc, BTreeSet, Kind, LocalVault, PROJECT_PREFIX, PathBuf, Shelf, fs, io};
+use gitspace_application::Registry;
 use gitspace_application::documents::DocumentStore;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::sync::Mutex;
@@ -155,24 +156,39 @@ impl LocalVault {
             .watch(self.root(), RecursiveMode::Recursive)
             .map_err(io::Error::other)?;
         if show_project_docs {
-            let _ = watcher.watch(&ws_root, RecursiveMode::NonRecursive);
-            if let Ok(rd) = fs::read_dir(&ws_root) {
-                for entry in rd.flatten() {
-                    let os_name = entry.file_name();
-                    if os_name.as_encoded_bytes().starts_with(b".") {
-                        continue;
+            // 收集工作区根与已登记子仓根，补齐子仓 README.md / AGENTS.md 与子仓 docs/ 实时监听。
+            let mut project_bases: Vec<PathBuf> = vec![ws_root.clone()];
+            if let Ok(profile) = self.registry.read(&self.entry) {
+                for repo in profile.repositories {
+                    let rel = repo.relative_path;
+                    if rel != std::path::Path::new(".") && !rel.as_os_str().is_empty() {
+                        let abs = ws_root.join(rel);
+                        if abs.is_dir() && !abs.starts_with(self.root()) {
+                            project_bases.push(abs);
+                        }
                     }
-                    let Some(name) = os_name.to_str() else {
-                        continue;
-                    };
-                    if let Ok(ty) = entry.file_type()
-                        && !ty.is_symlink()
-                        && ty.is_dir()
-                        && self.layout().is_project_doc_dir(name)
-                    {
-                        let dir = entry.path();
-                        if !dir.starts_with(self.root()) {
-                            let _ = watcher.watch(&dir, RecursiveMode::Recursive);
+                }
+            }
+            for base in project_bases {
+                let _ = watcher.watch(&base, RecursiveMode::NonRecursive);
+                if let Ok(rd) = fs::read_dir(&base) {
+                    for entry in rd.flatten() {
+                        let os_name = entry.file_name();
+                        if os_name.as_encoded_bytes().starts_with(b".") {
+                            continue;
+                        }
+                        let Some(name) = os_name.to_str() else {
+                            continue;
+                        };
+                        if let Ok(ty) = entry.file_type()
+                            && !ty.is_symlink()
+                            && ty.is_dir()
+                            && self.layout().is_project_doc_dir(name)
+                        {
+                            let dir = entry.path();
+                            if !dir.starts_with(self.root()) {
+                                let _ = watcher.watch(&dir, RecursiveMode::Recursive);
+                            }
                         }
                     }
                 }

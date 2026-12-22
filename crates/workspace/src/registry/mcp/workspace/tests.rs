@@ -887,7 +887,7 @@ use std::{
         run_git(&app, &["add", "."])?;
         run_git(&app, &["commit", "-m", "init"])?;
 
-        let db = LocalRegistry::at(temp.path().join("native"));
+        let db = LocalRegistry::at(temp.path().canonicalize()?.join("native"));
         let ws_key = WorkspaceKey(Uuid::new_v4());
         let entry = WorkspaceRef {
             key: ws_key,
@@ -993,6 +993,127 @@ use std::{
         assert_eq!(refreshed["scopes"], json!(["git"]));
         assert_eq!(refreshed["repo"], "app");
         assert_eq!(replies4[2]["result"]["isError"], true);
+        Ok(())
+    }
+
+    /// 验证 SQLite FTS5 段落检索、章节/行号切片读取、CAS 冲突拦截、只读挂载目录写拒绝、
+    /// `refresh-signal` 相对路径及 `doc_config_get` 索引与健康统计。
+    #[test]
+    fn mcp_v2_section_search_slice_read_cas_readonly_and_stats() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("ws");
+        let ro_extra = temp.path().join("ro_notes");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&ro_extra)?;
+        fs::write(ro_extra.join("ref.sql"), "SELECT 42;\n")?;
+        let root = root.canonicalize()?;
+        let app = root.join("app");
+        fs::create_dir_all(&app)?;
+        run_git(&app, &["init", "-b", "main"])?;
+        run_git(&app, &["config", "user.email", "t@example.com"])?;
+        run_git(&app, &["config", "user.name", "Tester"])?;
+        fs::write(app.join("README.md"), "# 应用\n")?;
+        run_git(&app, &["add", "."])?;
+        run_git(&app, &["commit", "-m", "init"])?;
+
+        let db = LocalRegistry::at(temp.path().canonicalize()?.join("native"));
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: crate::identity(&root)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = gitspace_application::Registration {
+            workspace: entry.clone(),
+            repositories: vec![CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: ws_key,
+                    common: crate::identity(&app.join(".git"))?,
+                },
+                git_dir: app.join(".git"),
+                relative_path: "app".into(),
+            }],
+        };
+        let catalog = gitspace_application::Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        db.publish(
+            &gitspace_application::Catalog::default(),
+            &catalog,
+            Some(&profile),
+        )?;
+        let plan = match db.inspect_vault(&entry)? {
+            VaultStatus::Proposed(p) => p,
+            VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
+        };
+        let _vault = db.enable_vault(plan)?;
+        db.mutate_document_layout(ws_key, |layout| {
+            layout
+                .extra_dirs
+                .push(gitspace_domain::documents::ExtraDocDir {
+                    id: "readonly_sql".into(),
+                    label: "只读参考".into(),
+                    path: ro_extra.display().to_string(),
+                    writable: false,
+                    visible: true,
+                    extensions: vec!["sql".into()],
+                });
+            Ok(())
+        })?;
+
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies = send(
+            &db,
+            &[
+                init.clone(),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"doc_upsert","arguments":{
+                    "id":"DOC-V2-001",
+                    "title":"架构手册",
+                    "tags":["架构","检索"],
+                    "aliases":["手册甲"],
+                    "body":"# 架构手册\n\n## 索引模型\n\n采用三元组倒排索引支撑毫秒检索。\n\n## 同步策略\n\n采用乐观锁与文件指纹校验。\n"
+                }}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"doc_search","arguments":{"query":"三元组倒排","mode":"section","writable_only":true}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"DOC-V2-001","section":"索引模型"}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"DOC-V2-001","line_start":1,"line_end":3}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"DOC-V2-001","title":"架构手册","body":"# 架构手册\n\n覆盖尝试","expected_version":"stale-ver"}}}),
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"ref","title":"越权","body":"SELECT 0;","extension":"sql","dir":"@extra/readonly_sql"}}}),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"doc_config_get","arguments":{}}}),
+            ],
+        )?;
+        let created = call_payload(&replies[1]).map_err(io::Error::other)?;
+        assert_eq!(created["tags"], json!(["架构", "检索"]));
+        assert_eq!(created["aliases"], json!(["手册甲"]));
+        assert!(created["version"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let sig = db.load_refresh_signal(ws_key)?;
+        assert!(sig.as_ref().is_some_and(|s| !s.paths.is_empty()));
+
+        let searched = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(searched["mode"], "section");
+        assert_eq!(searched["results"][0]["id"], "DOC-V2-001");
+        assert_eq!(searched["results"][0]["readonly"], false);
+
+        let sec_read = call_payload(&replies[3]).map_err(io::Error::other)?;
+        assert!(
+            sec_read["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("三元组倒排")
+        );
+        assert!(!sec_read["body"].as_str().unwrap_or("").contains("乐观锁"));
+
+        let line_read = call_payload(&replies[4]).map_err(io::Error::other)?;
+        assert!(line_read["body"].as_str().unwrap_or("").lines().count() <= 3);
+
+        // CAS 错误版本与只读 @extra 写入必须被拒绝。
+        assert_eq!(replies[5]["result"]["isError"], true);
+        assert_eq!(replies[6]["result"]["isError"], true);
+
+        let cfg = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(cfg["index_status"]["schema_version"], 2, "cfg={cfg}");
+        assert!(cfg["health_summary"]["total"].is_u64());
         Ok(())
     }
 

@@ -15,7 +15,7 @@ use gitspace_domain::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     ops::Range,
     path::{Path, PathBuf},
@@ -191,6 +191,33 @@ pub struct MarkdownDraft {
     pub id: String,
     /// 标题。
     pub title: String,
+    /// 可选简短概述（用于新建需求）。
+    #[serde(default)]
+    pub slug: String,
+    /// 业务标签文本（逗号分隔，暂存恢复时保留）。
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// 编辑模式（`markdown` / `script`）。
+    #[serde(default)]
+    pub mode: String,
+    /// 新建子文档/脚本时的目标相对目录。
+    #[serde(default)]
+    pub target_dir: Option<PathBuf>,
+    /// 新建需求子文档时的所属需求 ID。
+    #[serde(default)]
+    pub owner_req: Option<String>,
+    /// 新建子文档/脚本时的文件名主干。
+    #[serde(default)]
+    pub filename: String,
+    /// 新建子文档/脚本时的扩展名。
+    #[serde(default)]
+    pub extension: String,
+    /// 视图模式（`reading` / `split` / `source`）。
+    #[serde(default)]
+    pub view_mode: String,
+    /// 纵向滚动偏移（逻辑像素）。
+    #[serde(default)]
+    pub scroll_y: i64,
     /// 表单正文。
     pub body: String,
     /// 本地 YAML 完整原文。
@@ -206,8 +233,11 @@ pub struct Drafts {
     pub workspace: WorkspaceKey,
     /// 防止覆盖另一窗口保存的内容。
     pub revision: Option<Uuid>,
-    /// Markdown 编辑区域。
+    /// 主 Markdown 编辑区域（兼容单文档草稿）。
     pub markdown: Option<MarkdownDraft>,
+    /// 多文档并发未保存草稿映射（键为文档 ID 或新建草稿 UUID）。
+    #[serde(default)]
+    pub multi_markdown: BTreeMap<String, MarkdownDraft>,
     /// 独立源码与选区。
     pub source: Option<SourceDraft>,
 }
@@ -218,12 +248,13 @@ impl Drafts {
             workspace,
             revision: None,
             markdown: None,
+            multi_markdown: BTreeMap::new(),
             source: None,
         }
     }
     /// 区分无草稿与存在可恢复状态。
     pub fn present(&self) -> bool {
-        self.markdown.is_some() || self.source.is_some()
+        self.markdown.is_some() || !self.multi_markdown.is_empty() || self.source.is_some()
     }
     /// 恢复时再次检查归属和文件边界。
     pub fn check(&self, key: WorkspaceKey) -> io::Result<()> {
@@ -266,6 +297,19 @@ pub fn archive(
     title: String,
     text: String,
 ) -> io::Result<Archive> {
+    promote_knowledge_plan(store, source, id, title, None, Vec::new(), text)
+}
+
+/// 统一「归档知识 / 晋升为知识」提案用例：支持自定义简称与业务标签，自动补齐来源双链。
+pub fn promote_knowledge_plan(
+    store: &impl DocumentStore,
+    source: Arc<Page>,
+    id: String,
+    title: String,
+    slug: Option<String>,
+    tags: Vec<String>,
+    text: String,
+) -> io::Result<Archive> {
     if source.document.key.workspace != store.workspace()
         || source.document.kind != Kind::Requirement
         || text.trim().is_empty()
@@ -273,17 +317,22 @@ pub fn archive(
     {
         return Err(invalid("请选择同区需求，填写知识标题和正文"));
     }
+    let clean_text = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("# "))
+        .collect::<Vec<_>>()
+        .join("\n");
     let body = format!(
         "# {}\n\n{}\n\n来源 {}\n",
         title.trim(),
-        text.trim(),
+        clean_text.trim(),
         source.wiki()
     );
     let draft = Draft {
         id,
         title,
-        slug: None,
-        tags: Vec::new(),
+        slug: slug.filter(|s| !s.trim().is_empty()),
+        tags,
         body,
         kind: Kind::Knowledge,
     };

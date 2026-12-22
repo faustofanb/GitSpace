@@ -128,6 +128,9 @@ pub struct WorkspaceRefreshSignal {
     /// 可选简短触发原因。
     #[serde(default)]
     pub reason: Option<String>,
+    /// 可选发生变更的文档相对路径列表（供桌面端精准增量刷新）。
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 /// 全局页面与代码字体偏好配置（持久化于 `appearance.json`，不绑定单一工作区）。
@@ -444,6 +447,33 @@ pub struct WorkspaceUiState {
     /// 用户在 CI/CD 视图手动清除状态时对应的最近运行 ID（重启后不再重复显示上次爆红）。
     #[serde(default)]
     pub cicd_dismissed_run_id: Option<String>,
+    /// 文档目录树已折叠的节点键集合。
+    #[serde(default)]
+    pub doc_folded_dirs: Vec<String>,
+    /// 文档目录树分组模式：`semantic` | `physical` | `flat`。
+    #[serde(default = "default_doc_tree_grouping")]
+    pub doc_tree_grouping: String,
+    /// 文档右侧抽屉当前页签：`outline` | `properties` | `links` | `health`。
+    #[serde(default = "default_doc_right_tab")]
+    pub doc_right_tab: String,
+    /// 文档左侧导航栏显隐覆盖。
+    #[serde(default)]
+    pub doc_sidebar_visible: Option<bool>,
+    /// 文档默认视图模式：`reading` | `split` | `source`。
+    #[serde(default = "default_doc_view_mode")]
+    pub doc_view_mode: String,
+}
+
+fn default_doc_tree_grouping() -> String {
+    "semantic".into()
+}
+
+fn default_doc_right_tab() -> String {
+    "outline".into()
+}
+
+fn default_doc_view_mode() -> String {
+    "reading".into()
 }
 
 fn default_git_col_author() -> u16 {
@@ -530,6 +560,11 @@ impl Default for WorkspaceUiState {
             git_pull_all_branches: false,
             git_pull_strategy: gitspace_domain::history::PullStrategy::Rebase,
             cicd_dismissed_run_id: None,
+            doc_folded_dirs: Vec::new(),
+            doc_tree_grouping: default_doc_tree_grouping(),
+            doc_right_tab: default_doc_right_tab(),
+            doc_sidebar_visible: None,
+            doc_view_mode: default_doc_view_mode(),
         }
     }
 }
@@ -741,6 +776,18 @@ impl LocalRegistry {
         repo: Option<&str>,
         reason: Option<&str>,
     ) -> io::Result<WorkspaceRefreshSignal> {
+        self.emit_refresh_signal_with_paths(key, scopes, repo, reason, &[])
+    }
+
+    /// 原子递增并写入带变更文档相对路径清单的外部刷新信号，供桌面端增量刷新或触发编辑态警示。
+    pub fn emit_refresh_signal_with_paths(
+        &self,
+        key: WorkspaceKey,
+        scopes: &[&str],
+        repo: Option<&str>,
+        reason: Option<&str>,
+        paths: &[&str],
+    ) -> io::Result<WorkspaceRefreshSignal> {
         if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
             return Err(io::Error::other("超出授权工作区"));
         }
@@ -761,6 +808,13 @@ impl LocalRegistry {
         if normalized_scopes.is_empty() {
             normalized_scopes.push("git".to_owned());
         }
+        let normalized_paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty() && p.len() <= 240)
+            .take(64)
+            .map(ToOwned::to_owned)
+            .collect();
         let updated_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -778,6 +832,7 @@ impl LocalRegistry {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
+            paths: normalized_paths,
         };
         write_json(&dir.join("refresh-signal.json"), &sig, true)?;
         Ok(sig)

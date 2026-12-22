@@ -2657,6 +2657,36 @@ impl Render for AppShell {
                     });
                 }
             }))
+            .on_action(cx.listener(|this, _: &DocToggleSplit, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_toggle_split(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocCycleMode, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_cycle_mode(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocSave, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_save_active(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocNew, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_new_knowledge(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocNavBack, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_nav_back(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DocNavForward, w, cx| {
+                if let Some(entity) = this.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.doc_nav_forward(w, cx));
+                }
+            }))
             .on_action(|_: &ChangeTheme, window, cx| WorkspacePreview::theme(window, cx))
             .child(self.header(window, cx))
             .child({

@@ -53,7 +53,8 @@ fn state_edit_preserves_all_unowned_bytes() -> Result<(), String> {
     Ok(())
 }
 
-/// 非本区、未来版本、别名、重复键和多个一级标题不能覆盖原文。
+/// 非本区、未来版本、别名、重复键、跨区双链与自指 relation 仍硬阻断；
+/// 存量文档的多 H1、非法路径双链与正文自链降级为健康告警，新建草稿仍严格拒绝。
 #[test]
 fn rejects_ambiguous_yaml_and_scope() -> Result<(), String> {
     let key = WorkspaceKey(Uuid::new_v4());
@@ -67,18 +68,37 @@ fn rejects_ambiguous_yaml_and_scope() -> Result<(), String> {
             "state: new",
             "state: new\nrelations: [{kind: related, id: DEMO-2, workspace: 00000000-0000-0000-0000-000000000000}]",
         ),
-        ("正文段落", "[[../其他区/文件]]"),
-        ("正文段落", "[[DEMO-1]]"),
+        (
+            "state: new",
+            "state: new\nrelations: [{kind: related, id: DEMO-1}]",
+        ),
         (
             "正文段落",
             "[[00000000-0000-0000-0000-000000000000::DEMO-2]]",
         ),
-        ("正文段落", "# 第二个标题"),
     ] {
         assert!(
             Document::parse(key, &layout, &path, &text.replace(old, new)).is_err(),
             "{new}"
         );
+    }
+    // 已有文档的畸形路径双链、正文自链与多 H1 降级为非阻断健康告警（不拖垮全库索引）。
+    for (bad_body, expected_code) in [
+        ("[[../其他区/文件]]", HealthCode::BrokenLink),
+        ("[[DEMO-1]]", HealthCode::BrokenLink),
+        ("# 第二个标题", HealthCode::MultipleH1),
+    ] {
+        let doc = Document::parse(key, &layout, &path, &text.replace("正文段落", bad_body))?;
+        assert!(
+            doc.health_warnings.iter().any(|w| w.code == expected_code),
+            "{bad_body}: {:?}",
+            doc.health_warnings
+        );
+        assert!(doc.references.is_empty());
+        // 但新建草稿仍然严格拒绝。
+        let mut bad_draft = draft();
+        bad_draft.body = format!("# 初始标题\n\n{bad_body}\n");
+        assert!(bad_draft.render(key, &layout, 2026).is_err(), "{bad_body}");
     }
     assert!(Document::parse(WorkspaceKey(Uuid::new_v4()), &layout, &path, &text).is_err());
     Ok(())
@@ -422,10 +442,7 @@ fn tags_edge_cases_singular_crlf_unclosed_and_normalize() -> Result<(), String> 
     let path = Path::new("需求/2026/REQ-20261222-097__边界/需求.md");
 
     // 控制字符先过滤再剥 `#`，超长截断后去除尾部空白。
-    let normalized = normalize_tags([
-        "\u{0000}#质检".into(),
-        format!("{}   tail", "a".repeat(30)),
-    ]);
+    let normalized = normalize_tags(["\u{0000}#质检".into(), format!("{}   tail", "a".repeat(30))]);
     assert_eq!(normalized[0], "质检");
     assert_eq!(normalized[1], "a".repeat(30));
 
@@ -437,12 +454,20 @@ fn tags_edge_cases_singular_crlf_unclosed_and_normalize() -> Result<(), String> 
     let parsed = Document::parse(key, &layout, path, &singular)?;
     assert_eq!(parsed.tags, vec!["legacy"]);
     let cleared = Document::upsert_tags(&singular, &layout, &[])?;
-    assert!(Document::parse(key, &layout, path, &cleared)?.tags.is_empty());
+    assert!(
+        Document::parse(key, &layout, path, &cleared)?
+            .tags
+            .is_empty()
+    );
     let migrated = Document::upsert_tags(&singular, &layout, &["新标签".into()])?;
     let p_mig = Document::parse(key, &layout, path, &migrated)?;
     assert_eq!(p_mig.tags, vec!["新标签"]);
     let cleared_mig = Document::upsert_tags(&migrated, &layout, &[])?;
-    assert!(Document::parse(key, &layout, path, &cleared_mig)?.tags.is_empty());
+    assert!(
+        Document::parse(key, &layout, path, &cleared_mig)?
+            .tags
+            .is_empty()
+    );
 
     // CRLF Frontmatter 保持换行符且正文不变化。
     let crlf = format!(
@@ -463,5 +488,123 @@ fn tags_edge_cases_singular_crlf_unclosed_and_normalize() -> Result<(), String> 
     let mut bad_layout = Layout::default();
     bad_layout.fields.insert("state".into(), "tags".into());
     assert!(bad_layout.validate().is_err());
+    Ok(())
+}
+
+/// 验证顶层键替换不误撞嵌套同名键、无 YAML 文档全量受管守卫、GFM 表格双链提取与来源/写权限模型。
+#[test]
+fn frontmatter_top_level_guard_gfm_links_and_origin_policy() -> Result<(), String> {
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let path = Path::new("知识/DEMO-NEST__测试.md");
+    let source = format!(
+        "---\nschema_version: 1\nid: DEMO-NEST\nworkspace: \"{}\"\nmeta:\n  title: \"嵌套标题\"\ntitle: \"顶层标题\"\n---\n# 顶层标题\n\n| 列 | 关联 |\n| --- | --- |\n| 见 [[DOC-2#第二节\\|文档二]] | [[DOC-3]] |\n\n## 第二节\n\n正文内容。\n",
+        key.0
+    );
+    let patched = Document::patch_frontmatter(
+        &source,
+        &layout,
+        &FrontmatterPatch {
+            title: Some("新顶层".into()),
+            aliases: Some(vec!["别名甲".into()]),
+            set_custom: [("owner".into(), serde_json::json!("team-a"))].into(),
+            ..FrontmatterPatch::default()
+        },
+    )?;
+    assert!(patched.contains("  title: \"嵌套标题\""));
+    assert!(patched.contains("title: \"新顶层\""));
+    assert!(patched.contains("aliases: [\"别名甲\"]"));
+    assert!(patched.contains("owner: \"team-a\""));
+
+    let doc = Document::parse(key, &layout, path, &patched)?;
+    assert_eq!(doc.title, "新顶层");
+    assert_eq!(doc.origin, DocOrigin::VaultKnowledge);
+    assert_eq!(doc.write_policy, WritePolicy::Writable);
+    assert!(doc.references.iter().any(|r| r.target == "DOC-2"));
+    assert!(doc.references.iter().any(|r| r.target == "DOC-3"));
+    assert!(doc.rich_links.iter().any(|l| {
+        l.normalized_target == "DOC-2"
+            && l.anchor.as_deref() == Some("第二节")
+            && l.alias.as_deref() == Some("文档二")
+            && l.context.contains("见 [[DOC-2#第二节\\|文档二]]")
+    }));
+    assert_eq!(doc.outline.len(), 2);
+    assert_eq!(doc.sections.len(), 2);
+
+    // 禁止通过 patch_frontmatter 修改任何受管字段。
+    assert!(
+        Document::patch_frontmatter(
+            &patched,
+            &layout,
+            &FrontmatterPatch {
+                set_custom: [("state".into(), serde_json::json!("done"))].into(),
+                ..FrontmatterPatch::default()
+            }
+        )
+        .is_err()
+    );
+
+    // 无 YAML 原文新增 YAML 时拦截全部 15 个受管字段（如 id / state / round / relations）。
+    let plain = "# 纯笔记\n\n内容\n";
+    for bad in [
+        "---\nid: fake\n---\n# 纯笔记\n",
+        "---\nstate: done\n---\n# 纯笔记\n",
+        "---\nround: 9\n---\n# 纯笔记\n",
+        "---\nrelations: []\n---\n# 纯笔记\n",
+    ] {
+        assert!(Document::check_edit(plain, bad, &layout).is_err(), "{bad}");
+    }
+
+    // 只读 @extra 与 @project 的来源和写权限明确区分。
+    let mut ro_layout = layout.clone();
+    ro_layout.extra_dirs.push(ExtraDocDir {
+        id: "ref_sql".into(),
+        label: "只读SQL".into(),
+        path: "sql".into(),
+        writable: false,
+        visible: true,
+        extensions: vec!["sql".into()],
+    });
+    let extra_doc = Document::parse(
+        key,
+        &ro_layout,
+        Path::new("@extra/ref_sql/a.sql"),
+        "SELECT 1;\n",
+    )?;
+    assert_eq!(
+        extra_doc.origin,
+        DocOrigin::ExtraDir {
+            id: "ref_sql".into(),
+            writable: false
+        }
+    );
+    assert_eq!(
+        extra_doc.write_policy,
+        WritePolicy::ReadOnly(ReadOnlyReason::ExtraDirReadOnly)
+    );
+    Ok(())
+}
+
+/// 验证一键修复预览（补齐 H1、降级多余 H1、替换断链目标）保留 Frontmatter 与代码块。
+#[test]
+fn quick_fix_previews_preserve_frontmatter_and_fences() -> Result<(), String> {
+    let layout = Layout::default();
+    let src = "---\ntitle: \"示例\"\n---\n# 主标题\n\n见 [[旧目标#锚|别名]] 与 `[[旧目标]]`\n\n```\n# 代码注释\n[[旧目标]]\n```\n\n# 多余标题\n";
+    let demoted = preview_quick_fix(src, &layout, "示例", &QuickFixKind::DemoteExtraH1)?;
+    assert!(demoted.contains("# 主标题\n"));
+    assert!(demoted.contains("# 代码注释\n"));
+    assert!(demoted.contains("## 多余标题\n"));
+    let fixed_link = preview_quick_fix(
+        &demoted,
+        &layout,
+        "示例",
+        &QuickFixKind::ReplaceWikiTarget {
+            from: "旧目标".into(),
+            to: "新目标".into(),
+        },
+    )?;
+    assert!(fixed_link.contains("[[新目标#锚|别名]]"));
+    assert!(fixed_link.contains("`[[旧目标]]`"));
+    assert!(fixed_link.contains("```\n# 代码注释\n[[旧目标]]\n```"));
     Ok(())
 }

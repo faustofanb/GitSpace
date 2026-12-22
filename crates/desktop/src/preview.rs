@@ -17,7 +17,6 @@ mod terminal;
 mod work;
 
 use cache::GitCache;
-use std::collections::BTreeMap;
 use gitspace_application::policy::{Audit, PolicyPlan, Source};
 use gitspace_application::{
     Catalog, Registration, RegistrationPlan, Session, WorkspaceRef, confirm_registration,
@@ -41,6 +40,7 @@ use gpui_kit::{
     *,
 };
 pub(crate) use host::AppShell;
+use std::collections::BTreeMap;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -103,7 +103,19 @@ gpui_kit::actions!(
         /// 切换至第 9 个工作区标签页。
         SelectTab9,
         /// 打开应用与工作区设置页面。
-        OpenSettings
+        OpenSettings,
+        /// 文档视图：切换阅读/分屏（`⌘E`）。
+        DocToggleSplit,
+        /// 文档视图：循环切换三态（`⌘⇧E`）。
+        DocCycleMode,
+        /// 文档视图：显式保存当前编辑文档（`⌘S`）。
+        DocSave,
+        /// 文档视图：新建知识文档（`⌘N`）。
+        DocNew,
+        /// 文档视图：阅读历史后退（`⌘[`）。
+        DocNavBack,
+        /// 文档视图：阅读历史前进（`⌘]`）。
+        DocNavForward
     ]
 );
 
@@ -136,6 +148,12 @@ pub(super) fn register_actions(cx: &mut App) {
         KeyBinding::new("cmd-8", SelectTab8, Some("GitSpace")),
         KeyBinding::new("cmd-9", SelectTab9, Some("GitSpace")),
         KeyBinding::new("cmd-,", OpenSettings, Some("GitSpace")),
+        KeyBinding::new("cmd-e", DocToggleSplit, Some("GitSpace")),
+        KeyBinding::new("cmd-shift-e", DocCycleMode, Some("GitSpace")),
+        KeyBinding::new("cmd-s", DocSave, Some("GitSpace")),
+        KeyBinding::new("cmd-n", DocNew, Some("GitSpace")),
+        KeyBinding::new("cmd-[", DocNavBack, Some("GitSpace")),
+        KeyBinding::new("cmd-]", DocNavForward, Some("GitSpace")),
     ]);
 }
 
@@ -761,10 +779,10 @@ impl WorkspacePreview {
             });
         let cfg_dir = ws_root.join(".gitspace");
         let cfg_opt = cfg_dir.is_dir().then_some(cfg_dir.as_path());
-        let signal_dir = self
-            .workspace_db()
-            .ok()
-            .and_then(|db| self.workspace_key().and_then(|k| db.workspace_data_dir(k).ok()));
+        let signal_dir = self.workspace_db().ok().and_then(|db| {
+            self.workspace_key()
+                .and_then(|k| db.workspace_data_dir(k).ok())
+        });
         let Ok(w) = gitspace_workspace::WorkspaceAnchorWatcher::start(
             &repos,
             docs_root.as_deref(),
@@ -855,6 +873,13 @@ impl WorkspacePreview {
             return false;
         }
         self.watch.last_refresh_seq = sig.seq;
+        let touches_docs = sig.scopes.iter().any(|s| s == "all" || s == "documents");
+        if touches_docs
+            && let Some(desk) = &mut self.desk
+            && desk.flag_disk_changed_for_paths(&sig.paths)
+        {
+            cx.notify();
+        }
         self.dispatch_domain_event(
             runtime::DomainEvent::ExternalRefreshSignaled {
                 seq: sig.seq,
@@ -877,21 +902,24 @@ impl WorkspacePreview {
         let is_external = matches!(event, runtime::DomainEvent::ExternalRefreshSignaled { .. });
         let reactions = self.runtime.publish_and_plan(event);
         if let Some(hint_opt) = reactions.refresh_active_git.as_ref() {
-            let active_matches = self.git.as_ref().is_some_and(|page| match hint_opt.as_deref() {
-                None => true,
-                Some(hint) => {
-                    if git::checkout_matches_hint(&page.snapshot.checkout, hint) {
-                        return true;
-                    }
-                    let cur_common = &page.snapshot.checkout.repo.common.path;
-                    self.session.profile.as_ref().is_some_and(|prof| {
-                        prof.repositories.iter().any(|repo| {
-                            &repo.repo.common.path == cur_common
-                                && repo.relative_path.display().to_string() == hint
+            let active_matches = self
+                .git
+                .as_ref()
+                .is_some_and(|page| match hint_opt.as_deref() {
+                    None => true,
+                    Some(hint) => {
+                        if git::checkout_matches_hint(&page.snapshot.checkout, hint) {
+                            return true;
+                        }
+                        let cur_common = &page.snapshot.checkout.repo.common.path;
+                        self.session.profile.as_ref().is_some_and(|prof| {
+                            prof.repositories.iter().any(|repo| {
+                                &repo.repo.common.path == cur_common
+                                    && repo.relative_path.display().to_string() == hint
+                            })
                         })
-                    })
-                }
-            });
+                    }
+                });
             if is_external && let Some(inv_opt) = reactions.invalidate_git_repo.as_ref() {
                 self.invalidate_inactive_git_tabs(inv_opt.as_deref());
             }
@@ -1843,6 +1871,8 @@ impl WorkspacePreview {
     ) {
         if self.active_view == PrimaryView::Git {
             self.git_palette(files, window, cx);
+        } else if files && self.active_view == PrimaryView::Documents {
+            self.open_doc_switcher(window, cx);
         }
     }
 
@@ -1868,6 +1898,9 @@ impl WorkspacePreview {
                     self.persist_ui_state(cx);
                     cx.notify();
                 }
+            }
+            PrimaryView::Documents => {
+                self.toggle_doc_sidebar(cx);
             }
             PrimaryView::Ops => {
                 if let Some(o) = &mut self.ops
@@ -2122,11 +2155,7 @@ impl WorkspacePreview {
                         .hover(|s| s.bg(t.list_hover))
                         .tooltip(move |w, cx| Tooltip::new(repo_tip.clone()).build(w, cx))
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.copy_with_receipt(
-                                abs_copy.clone(),
-                                "已复制检出路径".to_owned(),
-                                cx,
-                            );
+                            v.copy_with_receipt(abs_copy.clone(), "已复制检出路径".to_owned(), cx);
                         }))
                         .child(
                             shell::icon(if is_primary {
@@ -2156,13 +2185,7 @@ impl WorkspacePreview {
                             cx,
                         )),
                 )
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(10.))
-                        .flex_shrink_0()
-                        .bg(divider_color),
-                )
+                .child(div().w(px(1.)).h(px(10.)).flex_shrink_0().bg(divider_color))
                 .child(
                     h_flex()
                         .id("status-git-branch")
@@ -2201,13 +2224,7 @@ impl WorkspacePreview {
                             }
                         }),
                 )
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(10.))
-                        .flex_shrink_0()
-                        .bg(divider_color),
-                )
+                .child(div().w(px(1.)).h(px(10.)).flex_shrink_0().bg(divider_color))
                 .when(changes_len > 0, |row| {
                     row.child(shell::badge(
                         format!("{changes_len} 变更"),
@@ -2223,9 +2240,8 @@ impl WorkspacePreview {
                         .child(format!("{commits_len} 提交")),
                 )
                 .when_some(op, |row, op_name| {
-                    let op_tip = format!(
-                        "当前处于「{op_name}」中，点击前往工作区变更继续、跳过或中止"
-                    );
+                    let op_tip =
+                        format!("当前处于「{op_name}」中，点击前往工作区变更继续、跳过或中止");
                     row.child(
                         div()
                             .id("status-git-op")

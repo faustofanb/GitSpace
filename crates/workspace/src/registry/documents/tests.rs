@@ -808,3 +808,132 @@ fn promote_requirement_knowledge_creates_linked_doc() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// SQLite v2 索引：BM25 多字段权重排序、标题段落级切片检索、1–2 字短词元数据优先及 `IndexStats`。
+#[test]
+fn sqlite_v2_bm25_section_search_and_index_stats() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let mut d_title = draft(
+        "K-TITLE",
+        Kind::Knowledge,
+        "普通说明文字。\n\n## 背景\n\n日常记录。\n",
+    );
+    d_title.title = "索引优化方案".into();
+    d_title.body = "# 索引优化方案\n\n普通说明文字。\n\n## 背景\n\n日常记录。\n".into();
+    create_document(&vault, &d_title).map_err(failed)?;
+
+    let mut d_body = draft(
+        "K-BODY",
+        Kind::Knowledge,
+        "这里只提一次。\n\n## 深度章节\n\n包含索引优化详细基准数据与查询延迟。\n",
+    );
+    d_body.title = "综合笔记".into();
+    d_body.body =
+        "# 综合笔记\n\n这里只提一次。\n\n## 深度章节\n\n包含索引优化详细基准数据与查询延迟。\n"
+            .into();
+    create_document(&vault, &d_body).map_err(failed)?;
+
+    let shelf = vault.refresh(None, false)?;
+    assert!(shelf.warning.is_none(), "{:?}", shelf.warning);
+    let stats = vault.index_stats();
+    assert!(stats.exists);
+    assert_eq!(stats.schema_version, 2);
+    assert_eq!(stats.doc_count, 2);
+
+    // 标题命中必须排在仅正文命中之前（BM25 权重 10.0 > 1.0）。
+    let (hits, fallback) = vault.search_ranked(
+        &shelf,
+        &gitspace_application::documents::SearchQuery {
+            text: "索引优化".into(),
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert!(!fallback);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].doc_id, "K-TITLE");
+
+    // section_mode 精准命中二级章节与行号。
+    let (sec_hits, fallback) = vault.search_ranked(
+        &shelf,
+        &gitspace_application::documents::SearchQuery {
+            text: "基准数据".into(),
+            section_mode: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert!(!fallback);
+    assert_eq!(sec_hits.len(), 1);
+    assert_eq!(sec_hits[0].doc_id, "K-BODY");
+    assert!(sec_hits[0].heading_path.contains("深度章节"));
+    assert!(sec_hits[0].line >= 5);
+
+    // 1–2 字短词：标题命中排在前面。
+    let (short_hits, fallback) = vault.search_ranked(
+        &shelf,
+        &gitspace_application::documents::SearchQuery {
+            text: "综合".into(),
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert!(!fallback);
+    assert_eq!(short_hits[0].doc_id, "K-BODY");
+    Ok(())
+}
+
+/// 孤立软链安全跳过并记入 `skipped_symlinks`，不阻断其余健康文档加载与索引。
+#[cfg(unix)]
+#[test]
+fn stray_symlink_is_skipped_without_freezing_vault() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let good =
+        create_document(&vault, &draft("GOOD", Kind::Knowledge, "健康内容")).map_err(failed)?;
+    let external = temp.path().join("outside.md");
+    fs::write(&external, "# 外部文件\n")?;
+    std::os::unix::fs::symlink(&external, vault.root().join("知识/stray_link.md"))?;
+    let shelf = vault.refresh(None, false)?;
+    assert!(shelf.library.pages.contains_key(&good.document.key.id));
+    assert!(
+        shelf
+            .skipped_symlinks
+            .iter()
+            .any(|p| p == Path::new("知识/stray_link.md"))
+    );
+    assert!(shelf.warning.is_none(), "{:?}", shelf.warning);
+    Ok(())
+}
+
+/// 决策 3A：粘贴图片按归属落盘至 `assets/` 并拦截伪造魔数与 `..` 越界路径解析。
+#[test]
+fn pasted_image_saves_into_assets_and_blocks_traversal() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let know =
+        create_document(&vault, &draft("IMGK", Kind::Knowledge, "图片测试")).map_err(failed)?;
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let (abs, rel) = vault.save_pasted_image(&know.path, "demo.png", png)?;
+    assert!(abs.is_file());
+    assert!(rel.starts_with("assets/"));
+    assert_eq!(vault.resolve_local_image(&know.path, &rel), Some(abs));
+    assert!(
+        vault
+            .resolve_local_image(&know.path, "../secret.png")
+            .is_none()
+    );
+    assert!(
+        vault
+            .resolve_local_image(&know.path, "assets/no.exe")
+            .is_none()
+    );
+    // 伪造 PNG 扩展名的非图片字节必须拒绝。
+    assert!(
+        vault
+            .save_pasted_image(&know.path, "fake.png", b"not-an-image")
+            .is_err()
+    );
+    Ok(())
+}

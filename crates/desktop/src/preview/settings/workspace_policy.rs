@@ -833,36 +833,10 @@ impl WorkspacePreview {
 
     /// 需求文档位置、命名、编号规则与分轨交付设置。
     pub(super) fn settings_documents(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
-        let ready = self.desk.is_some();
         let doc_card = card(
             "文档库位置与命名",
             Some("自定义目录结构与需求编号前缀；自定义根路径须在首次初始化前设置。"),
-            Some(
-                h_flex()
-                    .gap_1p5()
-                    .when(ready, |h| {
-                        h.child(
-                            Button::new("set-rebuild-docs")
-                                .xsmall()
-                                .outline()
-                                .icon(shell::icon("refresh-cw").size(px(12.)))
-                                .label("重建索引")
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.refresh_documents(true, true, w, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("set-docs-save")
-                            .xsmall()
-                            .primary()
-                            .label("保存文档设置")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.save_config_file("documents", false, w, cx);
-                            })),
-                    )
-                    .into_any_element(),
-            ),
+            None,
             cx,
         )
         .child(card_row(
@@ -1413,6 +1387,87 @@ impl WorkspacePreview {
             cx,
         ));
 
+        let index_card = if let Some(desk_stats) = page.doc_index_stats.as_ref() {
+            let size_label = if desk_stats.bytes > 0 && desk_stats.bytes < 1024 {
+                "<1 KB".to_owned()
+            } else {
+                format!("{} KB", desk_stats.bytes / 1024)
+            };
+            let rebuild_btn = self.desk.is_some().then(|| {
+                Button::new("settings-rebuild-doc-idx")
+                    .xsmall()
+                    .outline()
+                    .icon(shell::icon("refresh-ccw").size(px(12.)))
+                    .label("重建索引")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.refresh_documents(true, true, w, cx);
+                    }))
+                    .into_any_element()
+            });
+            let subtitle = if self.desk.is_some() {
+                "SQLite FTS5 v2 全文与章节切片索引状态，可按需触发强制全量重建。"
+            } else {
+                "SQLite FTS5 v2 索引统计；打开「文档」视图后可触发强制全量重建。"
+            };
+            card("本地索引与健康维护", Some(subtitle), rebuild_btn, cx).child(card_row(
+                "索引版本 / 文档数",
+                format!(
+                    "Schema v{} · {} 篇文档 · {} 个章节切片 · {} 条引用边",
+                    desk_stats.schema_version,
+                    desk_stats.doc_count,
+                    desk_stats.section_count,
+                    desk_stats.edge_count
+                ),
+                shell::badge(size_label, shell::Tone::Neutral, cx),
+                true,
+                cx,
+            ))
+        } else {
+            card(
+                "本地索引与健康维护",
+                Some("打开「文档」视图初始化后可查看 SQLite FTS5 v2 索引统计并一键重建。"),
+                None,
+                cx,
+            )
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(scroll_column(
+                "settings-doc-scroll",
+                vec![
+                    doc_card.into_any_element(),
+                    session_card.into_any_element(),
+                    dirs_card.into_any_element(),
+                    script_card.into_any_element(),
+                    index_card.into_any_element(),
+                ],
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_5()
+                    .py_2p5()
+                    .justify_end()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(
+                        Button::new("save-doc-settings")
+                            .small()
+                            .primary()
+                            .label("保存文档库设置")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.save_config_file("documents", false, w, cx);
+                            })),
+                    ),
+            )
+    }
+
+    /// 独立「工作流与交付」设置页：管理 `policy.json` 四级策略中的工作流与分轨交付规则。
+    pub(super) fn settings_delivery(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
         let delivery_card = card(
             "分轨提交与交付规则",
             Some("隶属策略草稿，保存后核对生效。"),
@@ -1505,12 +1560,8 @@ impl WorkspacePreview {
             .flex_1()
             .min_h_0()
             .child(scroll_column(
-                "settings-doc-scroll",
+                "settings-delivery-scroll",
                 vec![
-                    doc_card.into_any_element(),
-                    session_card.into_any_element(),
-                    dirs_card.into_any_element(),
-                    script_card.into_any_element(),
                     self.scope_bar(page, cx).into_any_element(),
                     delivery_card.into_any_element(),
                 ],

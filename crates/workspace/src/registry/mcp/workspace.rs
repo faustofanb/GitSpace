@@ -147,10 +147,10 @@ impl WorkspaceMcpHandler<'_> {
         Ok((policy, effective))
     }
 
-    pub(super) fn open_vault_and_library(
+    pub(super) fn open_vault_shelf(
         &self,
         entry: &WorkspaceRef,
-    ) -> Result<(LocalVault, Library), String> {
+    ) -> Result<(LocalVault, crate::Shelf), String> {
         let vault = match self
             .db
             .scoped(entry.clone())
@@ -165,11 +165,18 @@ impl WorkspaceMcpHandler<'_> {
                 ));
             }
         };
-        let sources = vault
-            .collect(None, None)
+        let shelf = vault
+            .refresh(None, false)
             .map_err(|e| format!("扫描文档库失败 · {e}"))?;
-        let library = Library::assemble(entry.key, &sources);
-        Ok((vault, library))
+        Ok((vault, shelf))
+    }
+
+    pub(super) fn open_vault_and_library(
+        &self,
+        entry: &WorkspaceRef,
+    ) -> Result<(LocalVault, Library), String> {
+        let (vault, shelf) = self.open_vault_shelf(entry)?;
+        Ok((vault, shelf.library))
     }
 
     pub(super) fn read_profile(
@@ -281,7 +288,6 @@ impl WorkspaceMcpHandler<'_> {
             "document_counts": doc_counts,
         }))
     }
-
 }
 
 impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
@@ -330,7 +336,7 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
                 | "requirement_doc_upsert"
                 | "requirement_handoff_compact"
                 | "requirement_asset_attach" => Some(&["work", "documents"]),
-                "doc_upsert" => Some(&["documents"]),
+                // `doc_upsert` 已在处理器内部携变更路径发出刷新信号，避免二次递增覆盖 `paths`。
                 _ => None,
             };
             if let Some(scopes) = scopes
@@ -340,11 +346,17 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
                 let repo_hint = helpers::opt_str(args, "repo")
                     .or_else(|| val["repo"].as_str())
                     .or_else(|| val["path"].as_str());
-                let _ = self.db.emit_refresh_signal(
+                let doc_paths: Vec<&str> = if scopes.contains(&"documents") {
+                    val["path"].as_str().into_iter().collect()
+                } else {
+                    Vec::new()
+                };
+                let _ = self.db.emit_refresh_signal_with_paths(
                     WorkspaceKey(uuid),
                     scopes,
                     repo_hint,
                     Some(name),
+                    &doc_paths,
                 );
             }
         }
@@ -398,8 +410,6 @@ impl WorkspaceMcpHandler<'_> {
             "notified": true,
         }))
     }
-
-
 }
 
 /// 启动工作区级 MCP JSON-RPC 服务循环（按行读写输入输出并隔离授权范围）。

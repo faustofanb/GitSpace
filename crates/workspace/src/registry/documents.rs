@@ -22,6 +22,7 @@ use gitspace_domain::{
         is_sensitive_doc_name, parse_extra_path, strip_project_prefix,
     },
 };
+pub use index::IndexStats;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -577,10 +578,15 @@ fn dir_has_markdown(root: &Path) -> bool {
         };
         for item in rd.flatten() {
             seen += 1;
-            if seen > 256 {
+            if seen > 2048 {
                 return false;
             }
-            if item.file_name().as_encoded_bytes().starts_with(b".") {
+            let os_name = item.file_name();
+            if os_name.as_encoded_bytes().starts_with(b".")
+                || os_name
+                    .to_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("assets"))
+            {
                 continue;
             }
             let Ok(ty) = item.file_type() else {
@@ -613,12 +619,15 @@ fn missing(path: &Path) -> io::Result<()> {
     }
 }
 
-/// 文件元数据轻量指纹，用于在全量扫描时零读取复用未改动文档。
+/// 文件元数据轻量指纹，用于在全量扫描与编辑态监测时零全文读取检测变更。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileStamp {
-    size: u64,
-    modified_ns: i128,
-    inode: u64,
+pub struct FileStamp {
+    /// 文件字节大小。
+    pub size: u64,
+    /// 修改时间（Unix 纳秒）。
+    pub modified_ns: i128,
+    /// Unix inode 号（非 Unix 平台为 `0`）。
+    pub inode: u64,
 }
 
 impl FileStamp {
@@ -667,12 +676,23 @@ pub struct Shelf {
     pub warning: Option<String>,
     /// 本次索引因超过 4 MiB 上限或包含二进制内容而快速跳过的文件数。
     pub skipped_large: usize,
+    /// 本次扫描安全跳过的符号链接路径清单（不阻断全库索引）。
+    pub skipped_symlinks: Vec<PathBuf>,
     /// 本次刷新通过元数据指纹直接复用内存解析结果的文档数。
     pub reused_cached: usize,
     pub(crate) stamps: BTreeMap<PathBuf, FileStamp>,
     sources: Sources,
     revision: Fingerprint,
 }
+
+/// 文档扫描收集结果（源码、指纹、跳过大文件数、缓存复用数、跳过孤立符号链接）。
+pub(crate) type CollectedSources = (
+    Sources,
+    BTreeMap<PathBuf, FileStamp>,
+    usize,
+    usize,
+    Vec<PathBuf>,
+);
 
 impl LocalVault {
     /// 只向调用方暴露已确认的位置。
@@ -1138,10 +1158,153 @@ impl LocalVault {
         paths
     }
 
+    /// 轻量探测单篇文档当前的磁盘 `FileStamp`（零全文读取，供编辑态实时检测外部修改）。
+    pub fn check_file_stamp(&self, path: &Path) -> io::Result<FileStamp> {
+        self.check()?;
+        let full = self.location(path, false)?;
+        let meta = full.symlink_metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("目标不是普通文件"));
+        }
+        Ok(FileStamp::from_meta(&meta))
+    }
+
+    /// 按决策 3A 安全落盘粘贴/拖入的本地图片：
+    /// 需求目录内文档存入 `<需求目录>/assets/`；普通知识文档存入 `<文档所在目录>/assets/`。
+    /// 返回 `(绝对路径, 相对文档的 Markdown 引用路径)`。
+    pub fn save_pasted_image(
+        &self,
+        doc_path: &Path,
+        filename_hint: &str,
+        bytes: &[u8],
+    ) -> io::Result<(PathBuf, String)> {
+        self.check()?;
+        if bytes.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "图片数据为空"));
+        }
+        if bytes.len() as u64 > MAX_ASSET_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "粘贴图片超过 16 MiB 上限",
+            ));
+        }
+        if !has_valid_image_magic(bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "数据不是受支持的图片格式（仅支持 png/jpg/jpeg/webp/gif）",
+            ));
+        }
+        let doc_write = self.layout().write_policy(doc_path, None, None);
+        if !doc_write.is_writable() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                doc_write.reason_text(),
+            ));
+        }
+        let doc_abs = self.location(doc_path, false)?;
+        let doc_parent = doc_abs
+            .parent()
+            .ok_or_else(|| io::Error::other("无法定位文档所在目录"))?;
+        let base_dir = if let Some(req_id) = self.layout().owner_requirement_id(doc_path) {
+            self.resolve_requirement_dir(&req_id)
+                .unwrap_or_else(|_| doc_parent.to_path_buf())
+        } else {
+            doc_parent.to_path_buf()
+        };
+        let assets_dir = base_dir.join("assets");
+        match assets_dir.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&assets_dir)?,
+            Err(e) => return Err(e),
+            Ok(m) if !m.is_dir() => {
+                return Err(io::Error::other("assets 不是普通目录或为符号链接"));
+            }
+            Ok(_) => {}
+        }
+        let vault_canon = self.root().canonicalize()?;
+        let assets_canon = assets_dir.canonicalize()?;
+        if !assets_canon.starts_with(&vault_canon) {
+            return Err(io::Error::other("assets 目录越出文档库边界"));
+        }
+        let ext_ok = Path::new(filename_hint)
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_allowed_image_ext);
+        let safe_name = if ext_ok {
+            sanitize_asset_filename(filename_hint)
+        } else {
+            let inferred = infer_image_ext(bytes).unwrap_or("png");
+            format!("image.{inferred}")
+        };
+        let ts_slug = jiff::Zoned::now().strftime("%Y%m%d-%H%M%S").to_string();
+        let mut fname = format!("{ts_slug}-{safe_name}");
+        let mut dest = assets_canon.join(&fname);
+        let mut seq = 1usize;
+        while dest.exists() {
+            fname = format!("{ts_slug}-{seq}-{safe_name}");
+            dest = assets_canon.join(&fname);
+            seq += 1;
+        }
+        let _lock = self.registry.lock_registry()?;
+        atomic_write_regular(&dest, bytes)?;
+        let rel_md = format!("assets/{fname}");
+        Ok((dest, rel_md))
+    }
+
+    /// 安全解析文档正文引用的本地相对图片路径（拦截 `..` 逃逸、符号链接与非图片扩展名）。
+    pub fn resolve_local_image(&self, doc_path: &Path, raw_rel: &str) -> Option<PathBuf> {
+        let trimmed = raw_rel.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.contains('\\')
+            || trimmed.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let clean = trimmed.split(['#', '?']).next()?.trim();
+        let rel = Path::new(clean);
+        if rel
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return None;
+        }
+        let ext_ok = rel.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+            let lower = e.to_ascii_lowercase();
+            ALLOWED_IMAGE_EXTS.contains(&lower.as_str()) || lower == "svg"
+        });
+        if !ext_ok {
+            return None;
+        }
+        let (anchor_root, doc_abs) = if let Some(proj_rel) = strip_project_prefix(doc_path) {
+            (
+                self.workspace_root().canonicalize().ok()?,
+                self.workspace_root().join(proj_rel),
+            )
+        } else if let Some((extra_id, extra_rel)) = parse_extra_path(doc_path) {
+            let (base, _) = self.resolve_extra_dir(extra_id).ok()?;
+            (base.clone(), base.join(extra_rel))
+        } else {
+            (self.root().canonicalize().ok()?, self.root().join(doc_path))
+        };
+        let parent = doc_abs.parent()?;
+        let candidate = parent.join(rel);
+        let meta = candidate.symlink_metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let canon = candidate.canonicalize().ok()?;
+        if !canon.starts_with(&anchor_root) {
+            return None;
+        }
+        Some(canon)
+    }
+
     /// 从文档库根目录遍历全部非隐藏 Markdown 与启用的脚本文档，并合并项目文档与额外目录。
-    fn paths(&self) -> io::Result<BTreeSet<PathBuf>> {
+    /// 遇孤立符号链接文件安全跳过并记入 `skipped_symlinks`；若已有索引目录被替换为符号链接则报错阻断。
+    fn paths(&self, previous: Option<&Shelf>) -> io::Result<(BTreeSet<PathBuf>, Vec<PathBuf>)> {
         let mut dirs = vec![PathBuf::new()];
         let mut paths = BTreeSet::new();
+        let mut skipped_symlinks = Vec::new();
         while let Some(relative) = dirs.pop() {
             let dir = if relative.as_os_str().is_empty() {
                 self.root().to_path_buf()
@@ -1177,10 +1340,17 @@ impl LocalVault {
                     continue;
                 };
                 if ty.is_symlink() {
-                    return Err(io::Error::other(format!(
-                        "文档库内检测到符号链接（{}），请移出或改用真实文件后重试",
-                        path.display()
-                    )));
+                    // 已有被索引文档的目录被替换为软链时仍硬拦截，防止整批误判为删除。
+                    let had_children = previous
+                        .is_some_and(|old| old.sources.keys().any(|k| k.starts_with(&path)));
+                    if had_children {
+                        return Err(io::Error::other(format!(
+                            "文档库内已有目录被替换为符号链接（{}），请恢复原目录后重试",
+                            path.display()
+                        )));
+                    }
+                    skipped_symlinks.push(path);
+                    continue;
                 }
                 if ty.is_dir() {
                     let name = entry.file_name();
@@ -1198,7 +1368,7 @@ impl LocalVault {
         }
         paths.extend(self.project_paths());
         paths.extend(self.extra_paths());
-        Ok(paths)
+        Ok((paths, skipped_symlinks))
     }
 
     /// 监听按路径合并。项目文档异常绝不污染 `sources` / `issues` 以免冻结文档库索引。
@@ -1212,13 +1382,14 @@ impl LocalVault {
             .0)
     }
 
-    /// 可取消的文档收集：每 64 个文件检查取消令牌，基于文件元数据指纹零读取复用未改文档，并快速跳过超大或二进制文件。
+    /// 可取消的文档收集：每 64 个文件检查取消令牌，基于文件元数据指纹零读取复用未改文档，
+    /// 并快速跳过超大、二进制或孤立符号链接文件。
     pub(crate) fn collect_cancellable(
         &self,
         previous: Option<&Shelf>,
         changed: Option<&BTreeSet<PathBuf>>,
         cancel: &CancelToken,
-    ) -> io::Result<(Sources, BTreeMap<PathBuf, FileStamp>, usize, usize)> {
+    ) -> io::Result<CollectedSources> {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
         }
@@ -1227,12 +1398,12 @@ impl LocalVault {
         let mut stamps = BTreeMap::new();
         let mut skipped_large = 0usize;
         let mut reused_cached = 0usize;
-        let paths = if let (Some(old), Some(paths)) = (previous, changed) {
+        let (paths, skipped_symlinks) = if let (Some(old), Some(paths)) = (previous, changed) {
             sources = old.sources.clone();
             stamps = old.stamps.clone();
-            paths.clone()
+            (paths.clone(), old.skipped_symlinks.clone())
         } else {
-            self.paths()?
+            self.paths(previous)?
         };
         for (idx, path) in paths.into_iter().enumerate() {
             if idx.is_multiple_of(64) && cancel.is_cancelled() {
@@ -1346,7 +1517,13 @@ impl LocalVault {
             sources.insert(path, parsed);
         }
         self.check()?;
-        Ok((sources, stamps, skipped_large, reused_cached))
+        Ok((
+            sources,
+            stamps,
+            skipped_large,
+            reused_cached,
+            skipped_symlinks,
+        ))
     }
 
     /// 核对全部文件。强制重建只替换验证通过的临时索引。
@@ -1376,7 +1553,7 @@ impl LocalVault {
             return Err(io::Error::other("不允许跨区增量更新"));
         }
         let _lock = self.registry.lock_registry()?;
-        let (sources, stamps, skipped_large, reused_cached) =
+        let (sources, stamps, skipped_large, reused_cached, skipped_symlinks) =
             self.collect_cancellable(old, paths, cancel)?;
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "文档索引已取消"));
@@ -1388,6 +1565,7 @@ impl LocalVault {
             sources,
             stamps,
             skipped_large,
+            skipped_symlinks,
             reused_cached,
             revision,
             warning: None,
@@ -1431,6 +1609,7 @@ impl DocumentStore for LocalVault {
         self.publish_locked(plan)
     }
 }
+
 impl LocalVault {
     /// 交付时持有登记和仓锁，复用相同的条件写入，不二次获取不可重入的文件锁。
     pub(crate) fn publish_locked(&self, plan: WritePlan) -> Result<(), SaveError> {
@@ -1457,8 +1636,45 @@ impl LocalVault {
             plan.compare(disk)
         };
         compare()?;
-        let before = self.collect(None, None)?;
-        plan.validate(&before)?;
+        // 优先借助 v2 SQLite 索引的 FileStamp 快速校验 ID 唯一性；若索引不可用或存在任何变动则回退全量核对。
+        let fast_ok = if let Some(idx_entries) = self.load_index_entries() {
+            let (current_paths, _) = self.paths(None)?;
+            let all_match = current_paths.len() == idx_entries.len()
+                && current_paths.iter().all(|p| {
+                    idx_entries.get(p).is_some_and(|(_, _, stamp)| {
+                        self.location(p, false)
+                            .and_then(|f| f.symlink_metadata())
+                            .is_ok_and(|m| m.is_file() && FileStamp::from_meta(&m) == *stamp)
+                    })
+                });
+            if all_match {
+                let target_id = &page.document.key.id;
+                for (p, (id, _, _)) in &idx_entries {
+                    if p != &page.path && id == target_id {
+                        return Err(io::Error::other(format!(
+                            "{} · 重复 ID · {target_id}",
+                            p.display()
+                        ))
+                        .into());
+                    }
+                }
+                // 新文档或变更引用时仍走严格环路与关系检查，避免漏检依赖环。
+                let has_strict_rels = page
+                    .document
+                    .references
+                    .iter()
+                    .any(|r| r.kind != gitspace_domain::documents::Relation::Wiki);
+                !has_strict_rels
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !fast_ok {
+            let before = self.collect(None, None)?;
+            plan.validate(&before)?;
+        }
         let dest = self.location(&page.path, plan.original().is_none())?;
         let dir = dest
             .parent()
@@ -1707,6 +1923,43 @@ pub fn format_handoff_markdown(digest: &HandoffDigest) -> String {
     out
 }
 
+fn has_valid_image_magic(bytes: &[u8]) -> bool {
+    infer_image_ext(bytes).is_some()
+}
+
+fn infer_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+fn backup_recovery_copy(data_dir: &Path, doc_id: &str, ext: &str, old_bytes: &[u8]) {
+    let history = data_dir.join("recovery");
+    let dir_ok = match private_directory(&history) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => require_directory(&history).is_ok(),
+        Err(_) => false,
+    };
+    if !dir_ok {
+        return;
+    }
+    let name = format!("{doc_id}-{}.{ext}", Uuid::new_v4());
+    if let Ok(mut temp) = tempfile::NamedTempFile::new_in(&history)
+        && temp.write_all(old_bytes).is_ok()
+        && temp.as_file().sync_all().is_ok()
+    {
+        let _ = temp.persist_noclobber(history.join(name));
+    }
+}
+
 fn is_allowed_image_ext(ext: &str) -> bool {
     let lower = ext.trim().to_ascii_lowercase();
     ALLOWED_IMAGE_EXTS.iter().any(|e| *e == lower)
@@ -1851,29 +2104,34 @@ impl LocalVault {
         }
     }
 
-    /// 将 `HandoffDigest` 覆盖压缩写入 `<req_dir>/handoff.md`（固定五段结构，硬上限 120 行）。
+    /// 将 `HandoffDigest` 覆盖压缩写入 `<req_dir>/handoff.md`（固定五段结构，硬上限 120 行，持登记锁并备份前像）。
     pub fn compact_requirement_handoff(
         &self,
         req_id: &str,
         digest: &HandoffDigest,
     ) -> io::Result<PathBuf> {
+        let _lock = self.registry.lock_registry()?;
         let id = validate_req_id_token(req_id)?;
         let dir = self.resolve_requirement_dir(id)?;
         let mut normalized = digest.clone();
         normalized.req_id = id.to_owned();
         let content = format_handoff_markdown(&normalized);
         let dest = dir.join("handoff.md");
+        if let Ok(prev) = read_regular(&dest, 128 * 1024) {
+            backup_recovery_copy(&self.data(), id, "md", &prev);
+        }
         atomic_write_regular(&dest, content.as_bytes())?;
         Ok(dest)
     }
 
-    /// 追加用户提交的原始需求文本与图片附件至 `<req_dir>/原始需求.md` 与 `<req_dir>/assets/`。
+    /// 追加用户提交的原始需求文本与图片附件至 `<req_dir>/原始需求.md` 与 `<req_dir>/assets/`（持登记锁并备份前像）。
     pub fn append_original_requirement(
         &self,
         req_id: &str,
         text: Option<&str>,
         image_sources: &[PathBuf],
     ) -> io::Result<(PathBuf, Vec<String>)> {
+        let _lock = self.registry.lock_registry()?;
         let id = validate_req_id_token(req_id)?;
         let trimmed_text = text.map(str::trim).filter(|s| !s.is_empty());
         if trimmed_text.is_none() && image_sources.is_empty() {
@@ -1978,6 +2236,7 @@ impl LocalVault {
             }
             Ok(_) => {
                 let bytes = read_regular(&original_path, LIMIT)?;
+                backup_recovery_copy(&self.data(), id, "md", &bytes);
                 String::from_utf8(bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
             }

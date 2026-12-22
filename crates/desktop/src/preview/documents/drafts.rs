@@ -1,4 +1,5 @@
-//! 正常关窗和显式暂存共用工作区草稿。不会写回文档或仓库。
+//! 多文档独立草稿缓冲与 2 秒静默自动暂存。
+//! 自动暂存仅写入 `editor-drafts.json`，绝不静默覆盖原始 Markdown 或污染 Git 工作树。
 use super::*;
 use editing::{EditorPort, MarkdownDraft};
 
@@ -15,31 +16,131 @@ pub(in crate::preview) struct Restored {
     files: Vec<editing::File>,
 }
 
+/// 将单个 `Editor` 序列化为完整 `MarkdownDraft`（保留新建目标目录、标签、视图模式等）。
+fn snapshot_editor(e: &Editor, cx: &App) -> MarkdownDraft {
+    let view_mode = match e.view_mode {
+        DocViewMode::Reading => "reading",
+        DocViewMode::Split => "split",
+        DocViewMode::Source => "source",
+    };
+    let mode = match e.mode {
+        EditorMode::Markdown => "markdown",
+        EditorMode::Script => "script",
+    };
+    let slug_raw = e.slug.read(cx).value().trim().to_owned();
+    let tags = gitspace_domain::documents::normalize_tags(
+        e.tags
+            .read(cx)
+            .value()
+            .split([',', '，', ';', '；'])
+            .map(str::to_owned),
+    );
+    let fname = e.filename.read(cx).value().trim().to_owned();
+    let ext = e.extension.read(cx).value().trim().to_owned();
+    MarkdownDraft {
+        opened: e
+            .before
+            .as_ref()
+            .map(|p| (p.path.clone(), p.raw.to_string())),
+        id: e.id.read(cx).value().to_string(),
+        title: e.title.read(cx).value().to_string(),
+        body: e.body.read(cx).value().to_string(),
+        kind: e.kind,
+        raw: e
+            .before
+            .as_ref()
+            .map(|_| e.raw.read(cx).value().to_string()),
+        yaml: e.yaml,
+        slug: slug_raw,
+        tags,
+        mode: mode.to_owned(),
+        target_dir: e.target_dir.clone(),
+        owner_req: e.owner_req.clone(),
+        filename: fname,
+        extension: ext,
+        view_mode: view_mode.to_owned(),
+        scroll_y: f32::from(e.body.read(cx).scroll_offset().y) as i64,
+    }
+}
+
 impl Desk {
-    /// 即使当前 YAML 尚不能解析，也保留输入和旧版，恢复时才提示冲突。
+    /// 判断指定文档 ID 当前是否存在未保存草稿（含激活编辑器与后台多文档缓冲）。
+    pub(super) fn is_doc_dirty(&self, id: &str) -> bool {
+        if let Some(e) = &self.editor
+            && e.dirty
+            && e.before.as_ref().is_some_and(|p| p.document.key.id == id)
+        {
+            return true;
+        }
+        self.draft_buffers.get(id).is_some_and(|e| e.dirty)
+    }
+
+    /// 即使当前 YAML 尚不能解析，也保留全部输入缓冲与打开版基准，恢复时才提示冲突。
     fn snapshot(&self, cx: &App) -> Drafts {
+        let mut multi_markdown = BTreeMap::new();
+        for (k, buf) in &self.draft_buffers {
+            if buf.dirty {
+                multi_markdown.insert(k.clone(), snapshot_editor(buf, cx));
+            }
+        }
+        let primary = self.editor.as_ref().map(|e| snapshot_editor(e, cx));
         Drafts {
             workspace: self.opened.vault.workspace(),
             revision: self.opened.drafts.revision,
-            markdown: self.editor.as_ref().map(|e| MarkdownDraft {
-                opened: e
-                    .before
-                    .as_ref()
-                    .map(|p| (p.path.clone(), p.raw.to_string())),
-                id: e.id.read(cx).value().to_string(),
-                title: e.title.read(cx).value().to_string(),
-                body: e.body.read(cx).value().to_string(),
-                kind: e.kind,
-                raw: e
-                    .before
-                    .as_ref()
-                    .map(|_| e.raw.read(cx).value().to_string()),
-                yaml: e.yaml,
-            }),
+            markdown: primary,
+            multi_markdown,
             source: self.code.as_ref().and_then(|p| p.snapshot(cx)),
         }
     }
+
+    /// 安排 2 秒空闲静默自动暂存：仅更新 `editor-drafts.json`，不修改原文或 Git 树。
+    pub(super) fn schedule_autosave(&mut self, cx: &mut Context<WorkspacePreview>) {
+        self.autosave_task = None;
+        self.autosave_status = Some("未保存修改（待自动暂存…）".into());
+        let vault = self.opened.vault.clone();
+        self.autosave_task = Some(cx.spawn(async move |owner, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let draft_opt = owner
+                .update(cx, |view, cx| {
+                    let desk = view.desk.as_ref()?;
+                    let drafts = desk.snapshot(cx);
+                    drafts.present().then_some(drafts)
+                })
+                .ok()
+                .flatten();
+            let Some(drafts) = draft_opt else {
+                return;
+            };
+            let result = cx
+                .background_spawn(async move { vault.keep_editor(drafts) })
+                .await;
+            let _ = owner.update(cx, |view, cx| {
+                let Some(desk) = &mut view.desk else { return };
+                match result {
+                    Ok(saved) => {
+                        *desk.opened.drafts = saved;
+                        desk.autosave_status = Some("草稿已自动暂存".into());
+                    }
+                    Err(e) => {
+                        desk.autosave_status = Some(format!("自动暂存失败 · {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// 暂存当前激活的编辑器到 `draft_buffers`（若未改动则直接释放，避免空草稿噪音）。
+    pub(super) fn stash_active_editor(&mut self) {
+        if let Some(editor) = self.editor.take()
+            && editor.dirty
+        {
+            let key = editor.draft_key.clone();
+            self.draft_buffers.insert(key, editor);
+        }
+    }
 }
+
 impl WorkspacePreview {
     /// 已有备份不静默覆盖。用户可以另行保存本地编辑后再清除旧备份。
     pub(in crate::preview) fn keep_drafts(
@@ -52,7 +153,9 @@ impl WorkspacePreview {
         let drafts = d.snapshot(cx);
         if !drafts.present() {
             if let Some(d) = &mut self.desk {
-                d.code = None
+                d.code = None;
+                d.autosave_task = None;
+                d.autosave_status = None;
             }
             if close {
                 self.finish_saved_close(true, w, cx);
@@ -124,7 +227,7 @@ impl WorkspacePreview {
 
     /// 先核验工作区、记录、轮次、建树收据与现有路径。无权写入时仍保留原草稿。
     fn restore_backup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.editing() {
+        if self.busy() {
             return;
         }
         let Some(d) = &self.desk else { return };
@@ -185,6 +288,126 @@ impl WorkspacePreview {
         });
     }
 
+    /// 根据 `MarkdownDraft` 构造带监听订阅与滚动位置的 `Editor`。
+    fn hydrate_editor_from_draft(
+        m: &MarkdownDraft,
+        before: Option<Arc<Page>>,
+        vault: &LocalVault,
+        shelf: &Shelf,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Editor {
+        let conflict = before.as_ref().and_then(|p| {
+            let now = shelf.library.find(&p.document.key);
+            if now.is_some_and(|v| v.version == p.version) {
+                return None;
+            }
+            Some(Conflict {
+                opened: p.raw.clone(),
+                disk: now.map(|v| v.raw.clone()),
+                local: m.raw.clone().unwrap_or_default().into(),
+            })
+        });
+        let is_script = m.mode == "script"
+            || before
+                .as_ref()
+                .is_some_and(|p| !p.document.format.is_markdown());
+        let mode = if is_script {
+            EditorMode::Script
+        } else {
+            EditorMode::Markdown
+        };
+        let view_mode = match m.view_mode.as_str() {
+            "source" => DocViewMode::Source,
+            "reading" => DocViewMode::Reading,
+            _ if is_script => DocViewMode::Source,
+            _ => DocViewMode::Split,
+        };
+        let opened_stamp = before
+            .as_ref()
+            .and_then(|p| vault.check_file_stamp(&p.path).ok());
+        let tags_default = if !m.tags.is_empty() {
+            m.tags.join(", ")
+        } else {
+            before
+                .as_ref()
+                .map(|p| p.document.tags.join(", "))
+                .unwrap_or_default()
+        };
+        let body_default = m.body.clone();
+        let raw_default = m.raw.clone().unwrap_or_default();
+        let draft_key = before
+            .as_ref()
+            .map(|p| p.document.key.id.clone())
+            .unwrap_or_else(|| format!("@new:{}", m.id));
+        let body = cx.new(|cx| {
+            EditorState::new(w, cx)
+                .line_number(true)
+                .soft_wrap(true)
+                .searchable(true)
+                .default_value(body_default)
+        });
+        if m.scroll_y > 0 {
+            body.update(cx, |s, cx| {
+                s.set_scroll_offset(point(px(0.), px(m.scroll_y as f32)), cx)
+            });
+        }
+        let raw = cx.new(|cx| {
+            EditorState::new(w, cx)
+                .line_number(true)
+                .soft_wrap(false)
+                .searchable(true)
+                .default_value(raw_default)
+        });
+        let body_watch = Self::subscribe_editor_body(&body, cx);
+        let raw_watch = Self::subscribe_editor_raw(&raw, cx);
+        Editor {
+            draft_key,
+            mode,
+            view_mode,
+            before,
+            kind: m.kind,
+            target_dir: m.target_dir.clone(),
+            owner_req: m.owner_req.clone(),
+            filename: cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder("文件名")
+                    .default_value(m.filename.clone())
+            }),
+            extension: cx.new(|cx| {
+                InputState::new(w, cx).default_value(if m.extension.is_empty() {
+                    if is_script { "sql".into() } else { "md".into() }
+                } else {
+                    m.extension.clone()
+                })
+            }),
+            yaml: m.yaml || is_script,
+            conflict,
+            disk_changed: false,
+            opened_stamp,
+            dirty: true,
+            id: cx.new(|cx| InputState::new(w, cx).default_value(m.id.clone())),
+            title: cx.new(|cx| InputState::new(w, cx).default_value(m.title.clone())),
+            slug: cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder("可选简短需求概述（留空按标题推导）")
+                    .default_value(m.slug.clone())
+            }),
+            tags: cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder("逗号分隔，写入文档 Frontmatter tags")
+                    .default_value(tags_default)
+            }),
+            body,
+            raw,
+            wiki_suggest: None,
+            split_preview_doc: None,
+            _preview_task: None,
+            _body_watch: body_watch,
+            _raw_watch: raw_watch,
+        }
+    }
+
     /// 草稿保留到显式删除，恢复不会消费唯一备份。
     pub(super) fn show_draft(&mut self, reply: Reply, w: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = &mut self.desk else { return };
@@ -201,7 +424,10 @@ impl WorkspacePreview {
                     self.error = Some("暂存期间编辑已变化，已保留窗口，请重新暂存".into());
                 } else {
                     d.editor = None;
+                    d.draft_buffers.clear();
                     d.code = None;
+                    d.autosave_task = None;
+                    d.autosave_status = None;
                     if close {
                         self.finish_saved_close(true, w, cx);
                     } else {
@@ -210,79 +436,44 @@ impl WorkspacePreview {
                 }
             }
             Reply::Resume(before, tree) => {
-                if let Some(m) = &d.opened.drafts.markdown {
-                    d.selected = Some(m.id.clone());
-                    let conflict = before.as_ref().and_then(|p| {
-                        let now = d.opened.shelf.library.find(&p.document.key);
-                        if now.is_some_and(|v| v.version == p.version) {
-                            return None;
-                        }
-                        Some(Conflict {
-                            opened: p.raw.clone(),
-                            disk: now.map(|v| v.raw.clone()),
-                            local: m.raw.clone().unwrap_or_default().into(),
-                        })
+                let vault = d.opened.vault.clone();
+                let shelf = d.opened.shelf.clone();
+                let primary_draft = d.opened.drafts.markdown.clone();
+                let multi = d.opened.drafts.multi_markdown.clone();
+                for (key, m) in multi {
+                    let b = m.opened.as_ref().and_then(|(path, raw)| {
+                        Page::parse(
+                            vault.workspace(),
+                            vault.layout(),
+                            path.clone(),
+                            raw.clone().into(),
+                        )
+                        .ok()
+                        .map(Arc::new)
                     });
-                    let is_script = before
-                        .as_ref()
-                        .is_some_and(|p| !p.document.format.is_markdown());
-                    let tags_default = before
-                        .as_ref()
-                        .map(|p| p.document.tags.join(", "))
-                        .unwrap_or_default();
-                    d.editor = Some(Editor {
-                        mode: if is_script {
-                            EditorMode::Script
-                        } else {
-                            EditorMode::Markdown
-                        },
-                        before,
-                        kind: m.kind,
-                        target_dir: None,
-                        owner_req: None,
-                        filename: cx.new(|cx| InputState::new(w, cx).placeholder("文件名")),
-                        extension: cx.new(|cx| {
-                            InputState::new(w, cx).default_value(if is_script {
-                                "sql"
-                            } else {
-                                "md"
-                            })
-                        }),
-                        yaml: m.yaml || is_script,
-                        conflict,
-                        id: cx.new(|cx| InputState::new(w, cx).default_value(m.id.clone())),
-                        title: cx.new(|cx| InputState::new(w, cx).default_value(m.title.clone())),
-                        slug: cx.new(|cx| {
-                            InputState::new(w, cx).placeholder(
-                                "可选简短需求概述（如：工作树中文简述；留空按标题推导）",
-                            )
-                        }),
-                        tags: cx.new(|cx| {
-                            InputState::new(w, cx)
-                                .placeholder("逗号分隔，写入文档 Frontmatter tags（如：MES, 报工）")
-                                .default_value(tags_default)
-                        }),
-                        body: cx.new(|cx| {
-                            TextareaState::new(w, cx)
-                                .rows(12)
-                                .default_value(m.body.clone())
-                        }),
-                        raw: cx.new(|cx| {
-                            EditorState::new(w, cx)
-                                .line_number(true)
-                                .searchable(true)
-                                .default_value(m.raw.clone().unwrap_or_default())
-                        }),
-                    });
-                    if let Some(e) = &d.editor
-                        && e.conflict.is_some()
-                        && let Ok(text) = e.local(d, cx)
-                        && let Some(c) = d.editor.as_mut().and_then(|e| e.conflict.as_mut())
-                    {
-                        c.local = text.into();
+                    let ed = Self::hydrate_editor_from_draft(&m, b, &vault, &shelf, w, cx);
+                    if let Some(d) = &mut self.desk {
+                        d.draft_buffers.insert(key, ed);
                     }
                 }
-                if let (Some(t), Some(s)) = (tree, &d.opened.drafts.source) {
+                if let Some(m) = primary_draft {
+                    let ed = Self::hydrate_editor_from_draft(&m, before, &vault, &shelf, w, cx);
+                    if let Some(d) = &mut self.desk {
+                        d.selected = Some(m.id.clone());
+                        d.editor = Some(ed);
+                        if let Some(e) = &d.editor
+                            && e.conflict.is_some()
+                            && let Ok(text) = e.local(d, cx)
+                            && let Some(c) = d.editor.as_mut().and_then(|e| e.conflict.as_mut())
+                        {
+                            c.local = text.into();
+                        }
+                        d.schedule_split_preview(cx);
+                    }
+                }
+                if let Some(d) = &mut self.desk
+                    && let (Some(t), Some(s)) = (tree, &d.opened.drafts.source)
+                {
                     d.selected = Some(s.key.id.clone());
                     let mut pane = code::Pane::new(t.scope, t.paths, s.filter.clone(), w, cx);
                     for (file, b) in t.files.into_iter().zip(&s.tabs) {
@@ -312,6 +503,12 @@ impl WorkspacePreview {
                 m.raw.as_deref().unwrap_or_default()
             ));
         }
+        for (k, m) in &d.opened.drafts.multi_markdown {
+            text.push_str(&format!(
+                "\n--- 草稿缓冲 {k} ---\n{}\n{}\n",
+                m.title, m.body
+            ));
+        }
         if let Some(s) = &d.opened.drafts.source {
             for b in &s.tabs {
                 text.push_str(&format!(
@@ -328,13 +525,35 @@ impl WorkspacePreview {
     /// 编辑器入口共用一个暂存位置和一组动作。
     pub(super) fn draft_bar(&self, cx: &Context<Self>) -> Div {
         let busy = self.busy();
+        let Some(d) = &self.desk else {
+            return shell::toolbar(cx);
+        };
         let bar = shell::toolbar(cx);
-        if self.editing() {
+        if d.editor.is_some() || !d.draft_buffers.is_empty() {
+            let status_txt = d
+                .autosave_status
+                .as_deref()
+                .unwrap_or("草稿独立保存，不覆盖原文件");
+            let buf_count =
+                d.draft_buffers.len() + usize::from(d.editor.as_ref().is_some_and(|e| e.dirty));
             bar.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if buf_count > 1 {
+                        format!("{buf_count} 份未保存草稿 · {status_txt}")
+                    } else {
+                        status_txt.to_owned()
+                    }),
+            )
+            .child(
                 Button::new("save-backup")
-                    .small()
+                    .xsmall()
                     .outline()
-                    .label("暂存编辑并返回")
+                    .label("暂存")
                     .disabled(busy)
                     .on_click(cx.listener(|v, _, w, cx| v.keep_drafts(false, w, cx))),
             )

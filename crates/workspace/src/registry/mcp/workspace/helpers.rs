@@ -8,7 +8,7 @@ use gitspace_application::{
 use gitspace_domain::{
     CheckoutIdentity, WorkspaceKey,
     discovery::{Layer, Override},
-    documents::{DocFormat, DocKey, Kind, Layout, is_extra_path, parse_numeric_prefix},
+    documents::{DocFormat, DocKey, Kind, Layout, parse_numeric_prefix},
     policy::{Effective, Pack, Policy},
 };
 use serde::de::DeserializeOwned;
@@ -133,11 +133,15 @@ pub(super) fn session_doc_json(vault: &LocalVault, page: &Page, req_id: &str) ->
         "path": page.path.display().to_string(),
         "disk_path": vault.disk_path(page).display().to_string(),
         "wiki_link": page.wiki(),
-        "readonly": page.document.kind == Kind::Project && !is_extra_path(&page.path),
+        "readonly": !page.document.write_policy.is_writable(),
     })
 }
 
-pub(super) fn find_doc_page<'a>(library: &'a Library, ws: WorkspaceKey, target: &str) -> Option<&'a Page> {
+pub(super) fn find_doc_page<'a>(
+    library: &'a Library,
+    ws: WorkspaceKey,
+    target: &str,
+) -> Option<&'a Page> {
     if let Some(page) = library.find(&DocKey {
         workspace: ws,
         id: target.to_owned(),
@@ -337,15 +341,3 @@ pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> (String, bool) {
     }
     (text[..end].to_owned(), true)
 }
-
-pub(super) fn build_snippet(body: &str, query: &str) -> String {
-    let q_lower = query.to_lowercase();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && trimmed.to_lowercase().contains(&q_lower) {
-            return truncate_utf8(trimmed, 160).0;
-        }
-    }
-    truncate_utf8(body.trim(), 160).0
-}
-

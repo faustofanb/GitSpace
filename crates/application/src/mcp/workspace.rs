@@ -322,12 +322,24 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("query", "检索关键词", true),
             p_str(
+                "origin",
+                "可选来源域过滤：knowledge / requirement / session / extra / project",
+                false,
+            ),
+            p_str(
                 "kind",
                 "可选类型过滤：requirement / knowledge / project",
                 false,
             ),
             p_str("format", "可选格式过滤：markdown / script", false),
+            p_str("tag", "可选业务标签过滤（忽略大小写）", false),
             p_str("req_id", "可选限定某需求（会话）目录内检索", false),
+            p_bool("writable_only", "仅返回可写文档（默认 false）"),
+            p_str(
+                "mode",
+                "检索粒度：doc（默认按文档聚合）或 section（按标题段落切片）",
+                false,
+            ),
             p_limit("limit", "返回条数上限（1..=50，默认 20）"),
             p_str(
                 "workspace",
@@ -342,6 +354,13 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("id_or_path", "文档 ID 或相对路径", true),
+            p_str(
+                "section",
+                "可选仅读取指定标题名称或锚点 slug 对应章节",
+                false,
+            ),
+            p_int_range("line_start", "可选起始行号（1-based，包含）", 1, 100000),
+            p_int_range("line_end", "可选结束行号（1-based，包含）", 1, 100000),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -371,6 +390,17 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             p_str(
                 "req_id",
                 "可选所属需求编号（传入时自动归入该需求目录并按数字前缀递增保存）",
+                false,
+            ),
+            p_str(
+                "expected_version",
+                "可选 CAS 预期版本指纹（不匹配时拒绝覆盖，防止冲突）",
+                false,
+            ),
+            p_str_array("tags", "可选业务标签列表（写入 Frontmatter tags）", false),
+            p_str_array(
+                "aliases",
+                "可选文档别名列表（写入 Frontmatter aliases）",
                 false,
             ),
             p_str(

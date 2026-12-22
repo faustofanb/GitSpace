@@ -16,7 +16,7 @@ use gitspace_domain::{
     history::GitAction,
     policy::{Operation, Pack, Policy},
 };
-use gitspace_workspace::DocSettingsDraft;
+use gitspace_workspace::{DocSettingsDraft, IndexStats, VaultStatus};
 use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Editor, EditorState, Input, InputState, Textarea, TextareaState},
@@ -37,6 +37,7 @@ pub(super) enum SettingsSection {
     Workspace,
     Worktrees,
     Documents,
+    Delivery,
     Mcp,
     Automation,
 }
@@ -56,7 +57,8 @@ impl SettingsSection {
         &[
             (Self::Workspace, "发现与提供方", "folder-git-2"),
             (Self::Worktrees, "分支与工作树", "git-branch"),
-            (Self::Documents, "需求文档与交付", "book-open"),
+            (Self::Documents, "文档与知识库", "book-open"),
+            (Self::Delivery, "工作流与交付", "git-pull-request"),
             (Self::Mcp, "MCP 与权限", "shield-check"),
             (Self::Automation, "运维与 CI/CD", "cpu"),
         ]
@@ -71,7 +73,8 @@ impl SettingsSection {
             Self::Shortcuts => "快捷键",
             Self::Workspace => "发现与提供方",
             Self::Worktrees => "分支与工作树",
-            Self::Documents => "需求文档与交付",
+            Self::Documents => "文档与知识库",
+            Self::Delivery => "工作流与交付",
             Self::Mcp => "MCP 与权限",
             Self::Automation => "运维与 CI/CD",
         }
@@ -90,7 +93,8 @@ impl SettingsSection {
             Self::Shortcuts => "窗口、工作区标签与 Git 操作常用快捷键。",
             Self::Workspace => "仓库扫描排除目录与自定义自动装配提供方。",
             Self::Worktrees => "预设包、模板挂载方式、任务分支与工作树命名规则。",
-            Self::Documents => "文档库位置、需求编号与目录模板、分轨交付规则。",
+            Self::Documents => "文档库位置、目录结构、挂载目录、脚本支持与本地索引维护。",
+            Self::Delivery => "研发工作流模式、分轨提交消息模板、验收门禁与结案清理规则。",
             Self::Mcp => "MCP 可用工具、会话参数、能力权限上限与单仓 Git 动作白名单。",
             Self::Automation => "构建检查任务、本地服务、终端与 CI/CD 流水线适配器。",
         }
@@ -99,7 +103,12 @@ impl SettingsSection {
     fn has_raw(self) -> bool {
         matches!(
             self,
-            Self::Workspace | Self::Worktrees | Self::Documents | Self::Mcp | Self::Automation
+            Self::Workspace
+                | Self::Worktrees
+                | Self::Documents
+                | Self::Delivery
+                | Self::Mcp
+                | Self::Automation
         )
     }
 
@@ -273,6 +282,7 @@ pub(super) struct SettingsPage {
     policy: Policy,
     policy_baseline: Option<Policy>,
     docs: DocSettingsDraft,
+    doc_index_stats: Option<IndexStats>,
     external_apps: gitspace_workspace::ExternalAppsConfig,
     ai_agents: gitspace_workspace::AiAgentsConfig,
     appearance: gitspace_workspace::AppearanceConfig,
@@ -539,7 +549,8 @@ fn section_override_count(page: &SettingsPage, section: SettingsSection) -> usiz
                 })
                 .count()
         }),
-        SettingsSection::Documents => layer.map_or(0, |l| {
+        SettingsSection::Documents => 0,
+        SettingsSection::Delivery => layer.map_or(0, |l| {
             l.keys()
                 .filter(|k| k.starts_with("delivery.") || k.starts_with("workflow."))
                 .count()
@@ -758,6 +769,7 @@ impl WorkspacePreview {
                 policy: Policy::default(),
                 policy_baseline: None,
                 docs: DocSettingsDraft::default(),
+                doc_index_stats: None,
                 external_apps: self
                     .workspace_db()
                     .ok()
@@ -871,17 +883,33 @@ impl WorkspacePreview {
         true
     }
 
+    /// 异步更新设置页中缓存的 SQLite 索引统计摘要。
+    pub(super) fn set_doc_index_stats(&mut self, stats: IndexStats, cx: &mut Context<Self>) {
+        if let Some(page) = &mut self.settings {
+            page.doc_index_stats = Some(stats);
+            cx.notify();
+        }
+    }
+
     /// 异步读取本区 `discovery.json`、`policy.json`、`documents.json` 并解析为表单对象。
     fn load_settings_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.workspace_key() else {
             return;
         };
+        let entry = self.session.profile.as_ref().map(|p| p.workspace.clone());
         let Ok(db) = self.workspace_db() else { return };
         let task = cx.background_spawn(async move {
             let discovery = db.read_discovery_text(key)?;
             let policy = db.read_policy_draft_text(key)?;
             let documents = db.read_documents_settings_text(key)?;
-            Ok::<_, io::Error>((discovery, policy, documents))
+            let idx_stats = match entry {
+                Some(entry) => match db.inspect_vault(&entry) {
+                    Ok(VaultStatus::Ready(v)) => Some(v.index_stats()),
+                    _ => None,
+                },
+                None => None,
+            };
+            Ok::<_, io::Error>((discovery, policy, documents, idx_stats))
         });
         cx.spawn_in(w, async move |owner, cx| {
             let result = task.await;
@@ -889,7 +917,8 @@ impl WorkspacePreview {
                 let _ = owner.update(cx, |v, cx| {
                     if let Some(page) = &mut v.settings {
                         match result {
-                            Ok((d, p, doc)) => {
+                            Ok((d, p, doc, idx_stats)) => {
+                                page.doc_index_stats = idx_stats;
                                 page.discovery_editor
                                     .update(cx, |s, cx| s.set_value(d.clone(), w, cx));
                                 page.policy_editor
@@ -1027,18 +1056,19 @@ impl WorkspacePreview {
             "documents" => page.documents_editor.read(cx).value().to_string(),
             _ => return,
         };
+        let db_save = db.clone();
         let task = cx.background_spawn(async move {
             match target {
                 "discovery" => {
-                    db.save_discovery_text(key, &raw)?;
+                    db_save.save_discovery_text(key, &raw)?;
                     Ok::<_, io::Error>("发现配置已保存，重新扫描仓库后生效。")
                 }
                 "policy" => {
-                    db.save_policy_draft_text(key, &raw)?;
+                    db_save.save_policy_draft_text(key, &raw)?;
                     Ok("策略草稿已保存，请核对生效来源后确认启用。")
                 }
                 "documents" => {
-                    db.save_documents_settings_text(key, &raw)?;
+                    db_save.save_documents_settings_text(key, &raw)?;
                     Ok("文档库设置已保存。")
                 }
                 _ => Ok(""),
@@ -1051,8 +1081,62 @@ impl WorkspacePreview {
                     match result {
                         Ok(msg) => {
                             if target == "documents" {
-                                v.desk = None;
                                 v.board = None;
+                                if let Some(entry) =
+                                    v.session.profile.as_ref().map(|p| p.workspace.clone())
+                                {
+                                    let db_bg = db.clone();
+                                    let need_desk = v.desk.is_some();
+                                    let reload_task = cx.background_spawn(async move {
+                                        match db_bg.inspect_vault(&entry)? {
+                                            VaultStatus::Ready(vault) => {
+                                                let (watcher, warning) = if need_desk {
+                                                    match vault.watch() {
+                                                        Ok(watch) => (Some(Arc::new(watch)), None),
+                                                        Err(e) => (
+                                                            None,
+                                                            Some(format!(
+                                                                "监听不可用，定时校对 · {e}"
+                                                            )),
+                                                        ),
+                                                    }
+                                                } else {
+                                                    (None, None)
+                                                };
+                                                let shelf = if need_desk {
+                                                    Some(Arc::new(vault.refresh(None, false)?))
+                                                } else {
+                                                    None
+                                                };
+                                                let stats = vault.index_stats();
+                                                Ok::<_, io::Error>(Some((
+                                                    vault, watcher, warning, shelf, stats,
+                                                )))
+                                            }
+                                            VaultStatus::Proposed(_) => Ok(None),
+                                        }
+                                    });
+                                    cx.spawn(async move |owner_bg, cx| {
+                                        if let Ok(Some((vault, watcher, warning, shelf, stats))) =
+                                            reload_task.await
+                                        {
+                                            let _ = owner_bg.update(cx, |v, cx| {
+                                                if let Some(page) = &mut v.settings {
+                                                    page.doc_index_stats = Some(stats);
+                                                }
+                                                if let Some(shelf) = shelf
+                                                    && v.desk.is_some()
+                                                {
+                                                    v.hot_reload_desk_vault(
+                                                        vault, watcher, warning, shelf, cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                }
                             }
                             if let Some(page) = &mut v.settings {
                                 page.notice = Some((msg.to_owned(), false));
@@ -1373,6 +1457,7 @@ impl WorkspacePreview {
                 SettingsSection::Workspace => self.settings_workspace(page, cx).into_any_element(),
                 SettingsSection::Worktrees => self.settings_worktrees(page, cx).into_any_element(),
                 SettingsSection::Documents => self.settings_documents(page, cx).into_any_element(),
+                SettingsSection::Delivery => self.settings_delivery(page, cx).into_any_element(),
                 SettingsSection::Mcp => self.settings_mcp(page, cx).into_any_element(),
                 SettingsSection::Automation => {
                     self.settings_automation(page, cx).into_any_element()
