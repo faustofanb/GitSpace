@@ -1489,6 +1489,7 @@ pub fn status_bar(
     cx: &App,
 ) -> Div {
     let t = cx.theme();
+    let has_center = !center_items.is_empty();
     let has_right_tools = !right_extras.is_empty();
     let has_right_actions = !right_actions.is_empty();
     h_flex()
@@ -1512,7 +1513,7 @@ pub fn status_bar(
                 .overflow_hidden()
                 .child(left_context),
         )
-        .when(!center_items.is_empty(), |row| {
+        .when(has_center, |row| {
             row.child(
                 h_flex()
                     .flex_shrink_0()
@@ -1523,8 +1524,8 @@ pub fn status_bar(
         })
         .child(
             h_flex()
-                .flex_1()
-                .min_w_0()
+                .when(has_center, |row| row.flex_1().min_w_0())
+                .when(!has_center, |row| row.flex_shrink_0())
                 .justify_end()
                 .gap_1p5()
                 .items_center()
@@ -1772,9 +1773,9 @@ pub fn dialog_fingerprint_toggle(
     card
 }
 
-/// 单行多选业务标签下拉筛选栏（需求与文档侧栏共用，点击复选行保持浮层展开以便连续勾选）。
+/// 紧凑内联多选业务标签下拉筛选控件（与状态筛选按钮同行展示，点击复选行保持浮层展开）。
 #[allow(clippy::too_many_arguments)]
-pub fn tag_filter_bar(
+pub fn tag_filter_inline(
     id_prefix: &'static str,
     disabled: bool,
     available_tags: &[(String, usize)],
@@ -1784,7 +1785,7 @@ pub fn tag_filter_bar(
     on_toggle: impl Fn(String, &mut Window, &mut App) + 'static,
     on_clear: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_mode: impl Fn(&mut Window, &mut App) + 'static,
-    cx: &App,
+    _cx: &App,
 ) -> Div {
     let selected_names: Vec<&str> = available_tags
         .iter()
@@ -1792,10 +1793,19 @@ pub fn tag_filter_bar(
         .map(|(t, _)| t.as_str())
         .collect();
     let label = match selected_names.len() {
-        0 => "标签筛选".to_owned(),
-        1 => format!("标签: {}", selected_names[0]),
-        2 => format!("标签: {}, {}", selected_names[0], selected_names[1]),
-        n => format!("标签: {} 等 {n} 项", selected_names[0]),
+        0 => "标签".to_owned(),
+        1 if selected_names[0].chars().count() <= 4 => selected_names[0].to_owned(),
+        n => format!("标签 {n}"),
+    };
+    let tooltip_text = if selected_names.is_empty() {
+        "按业务标签筛选（多选）".to_owned()
+    } else {
+        let mode = if match_all {
+            "匹配全部"
+        } else {
+            "匹配任一"
+        };
+        format!("已选标签（{mode}）：{}", selected_names.join("、"))
     };
     let has_selected = !selected_keys.is_empty();
     let read_state = Rc::new(read_state);
@@ -1807,9 +1817,10 @@ pub fn tag_filter_bar(
     let mut trigger = Button::new(SharedString::from(format!("{id_prefix}-trigger")))
         .xsmall()
         .disabled(disabled)
-        .icon(icon("tag").size(px(12.)))
+        .icon(icon("tag").size(px(11.)))
         .label(label)
-        .child(icon("chevron-down").size(px(11.)));
+        .tooltip(tooltip_text)
+        .child(icon("chevron-down").size(px(10.)));
     trigger = if has_selected {
         trigger.primary()
     } else {
@@ -1933,13 +1944,9 @@ pub fn tag_filter_bar(
         });
 
     h_flex()
-        .w_full()
-        .px_2()
-        .py_1()
-        .gap_1p5()
+        .flex_shrink_0()
         .items_center()
-        .border_b_1()
-        .border_color(cx.theme().border.opacity(0.55))
+        .gap(px(2.))
         .child(pop)
         .when(has_selected, |row| {
             row.child(
@@ -1947,13 +1954,10 @@ pub fn tag_filter_bar(
                     .xsmall()
                     .ghost()
                     .disabled(disabled)
-                    .icon(icon("x").size(px(11.)))
+                    .icon(icon("x").size(px(10.)))
                     .tooltip("清空标签筛选")
                     .on_click(move |_, w, cx| on_clear_bar(w, cx)),
             )
-        })
-        .when(selected_keys.len() >= 2 && match_all, |row| {
-            row.child(badge("全部匹配", Tone::Primary, cx))
         })
 }
 

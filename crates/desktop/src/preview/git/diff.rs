@@ -218,6 +218,144 @@ struct Cell {
 enum Row {
     Code(Option<Cell>, Option<Cell>),
     Fold(usize, usize),
+    /// 大文件补丁模式的 `@@ ... @@` 变更块标题行。
+    HunkHeader(String),
+}
+
+/// 将字节大小格式化为简短可读字符串（如 `1.36 MB`、`420 KB`、`512 B`）。
+fn format_byte_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.2} MB", bytes as f64 / MB)
+    } else if bytes as f64 >= KB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 解析统一差异补丁头 `@@ -old[,count] +new[,count] @@...` 的起始行号。
+fn parse_hunk_header_starts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.trim_end_matches('\r').strip_prefix("@@ -")?;
+    let (old_tok, after_old) = rest.split_once(' ')?;
+    let new_tok = after_old.strip_prefix('+')?.split(' ').next()?;
+    if !after_old.contains(" @@") {
+        return None;
+    }
+    let old_start = old_tok.split(',').next()?.parse::<usize>().ok()?;
+    let new_start = new_tok.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_start, new_start))
+}
+
+/// 有界解析 Git 统一差异文本，使超大文件的少量变更仍可享受行号、高亮与分块浏览。
+fn parse_unified_diff(raw: &str) -> Option<(Comparison, BTreeMap<usize, String>)> {
+    if raw.is_empty() || raw.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut lines: Vec<gitspace_domain::review::Line> = Vec::new();
+    let mut hunk_headers: BTreeMap<usize, String> = BTreeMap::new();
+    let mut in_hunk = false;
+    let mut old_no = 0usize;
+    let mut new_no = 0usize;
+    let mut group = 0usize;
+    let mut in_changed = false;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("@@ -") {
+            let Some((o, n)) = parse_hunk_header_starts(line) else {
+                continue;
+            };
+            hunk_headers.insert(lines.len(), line.to_owned());
+            old_no = o;
+            new_no = n;
+            in_hunk = true;
+            in_changed = false;
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            in_changed = false;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('\\') {
+            if let Some(last) = lines.last_mut()
+                && last.text.ends_with('\n')
+            {
+                last.text.pop();
+            }
+            continue;
+        }
+        if lines.len() >= 50_000 {
+            return None;
+        }
+        let mut chars = line.chars();
+        let Some(prefix) = chars.next() else {
+            // 某些简化补丁输出可能省略空上下文行的前导空格。
+            lines.push(gitspace_domain::review::Line {
+                old: Some(old_no),
+                new: Some(new_no),
+                hunk: None,
+                text: "\n".to_owned(),
+            });
+            old_no += 1;
+            new_no += 1;
+            in_changed = false;
+            continue;
+        };
+        let body = &line[prefix.len_utf8()..];
+        match prefix {
+            ' ' => {
+                lines.push(gitspace_domain::review::Line {
+                    old: Some(old_no),
+                    new: Some(new_no),
+                    hunk: None,
+                    text: format!("{body}\n"),
+                });
+                old_no += 1;
+                new_no += 1;
+                in_changed = false;
+            }
+            '-' => {
+                if !in_changed {
+                    group += 1;
+                    in_changed = true;
+                }
+                lines.push(gitspace_domain::review::Line {
+                    old: Some(old_no),
+                    new: None,
+                    hunk: Some(group),
+                    text: format!("{body}\n"),
+                });
+                old_no += 1;
+            }
+            '+' => {
+                if !in_changed {
+                    group += 1;
+                    in_changed = true;
+                }
+                lines.push(gitspace_domain::review::Line {
+                    old: None,
+                    new: Some(new_no),
+                    hunk: Some(group),
+                    text: format!("{body}\n"),
+                });
+                new_no += 1;
+            }
+            _ => {
+                in_hunk = false;
+                in_changed = false;
+            }
+        }
+    }
+    if lines.is_empty() || hunk_headers.is_empty() {
+        return None;
+    }
+    Some((Comparison(lines), hunk_headers))
 }
 
 /// 当前在差异面板选中的源码行（供写批注工具栏按钮直接锚定）。
@@ -257,6 +395,10 @@ pub(in crate::preview) struct Patch {
     removed: usize,
     widest: usize,
     raw: Option<Arc<str>>,
+    /// 大文件基于统一差异补丁渲染的仅变更块模式（不支持整文件展开与分块暂存）。
+    hunk_only: bool,
+    /// 仅变更块模式下对应 `Comparison` 起始行下标的 `@@ ... @@` 补丁头映射。
+    hunk_headers: Arc<BTreeMap<usize, String>>,
     /// 行尾缺少换行符的源码行索引（仅作视觉标注，不写入 `line.text`）。
     no_eof_newline: Arc<BTreeSet<usize>>,
     /// 包含原始 `\t` 的行文本映射（仅在文件含 Tab 时非空，供复制时保真还原 `\t`）。
@@ -335,16 +477,19 @@ impl Patch {
             .as_ref()
             .map_or(0, |d| d.0.iter().map(|l| l.text.len() + 32).sum());
         let raw_bytes = self.raw.as_ref().map_or(0, |r| r.len());
+        let hdr_bytes: usize = self.hunk_headers.values().map(|s| s.len() + 16).sum();
         CachedPatch {
             diff: self.diff.clone(),
             note: self.note.clone(),
             raw: self.raw.clone(),
+            hunk_only: self.hunk_only,
+            hunk_headers: self.hunk_headers.clone(),
             no_eof_newline: self.no_eof_newline.clone(),
             tab_lines: self.tab_lines.clone(),
             added: self.added,
             removed: self.removed,
             widest: self.widest,
-            bytes: diff_bytes + raw_bytes + self.note.len(),
+            bytes: diff_bytes + raw_bytes + hdr_bytes + self.note.len(),
         }
     }
 
@@ -354,6 +499,8 @@ impl Patch {
             diff: cached.diff,
             note: cached.note,
             raw: cached.raw,
+            hunk_only: cached.hunk_only,
+            hunk_headers: cached.hunk_headers,
             no_eof_newline: cached.no_eof_newline,
             tab_lines: cached.tab_lines,
             added: cached.added,
@@ -380,8 +527,10 @@ impl Patch {
             reader.checkout_sides(&h.checkout, h.oid.as_ref(), change)
         };
         let mut built_diff = None;
+        let mut side_sizes: Option<(usize, usize)> = None;
         match sides {
             Ok(sides) => {
+                side_sizes = Some((sides.left.len(), sides.right.len()));
                 result.can_hunk = gitspace_domain::review::can_stage_parts(change, sides.ordinary);
                 if sides.left != sides.right {
                     built_diff = Comparison::text(&sides.left, &sides.right);
@@ -396,6 +545,32 @@ impl Patch {
                 }
             }
             Err(e) => result.note = e.to_string(),
+        }
+        if built_diff.is_none()
+            && change.side != Side::Conflict
+            && let Ok(bytes) = reader.diff(&h.checkout, change)
+            && let Ok(raw) = String::from_utf8(bytes)
+            && !raw.is_empty()
+        {
+            result.raw = Some(Arc::from(raw.as_str()));
+            if let Some((parsed, headers)) = parse_unified_diff(&raw) {
+                built_diff = Some(parsed);
+                result.hunk_only = true;
+                result.can_hunk = false;
+                result.hunk_headers = Arc::new(headers);
+                result.note = match side_sizes {
+                    Some((old_len, new_len)) => format!(
+                        "大文件（{} → {}）· 已基于 Git 补丁渲染变更块，不提供整文件展开与分块暂存",
+                        format_byte_size(old_len),
+                        format_byte_size(new_len)
+                    ),
+                    None => {
+                        "大文件 · 已基于 Git 补丁渲染变更块，不提供整文件展开与分块暂存".to_owned()
+                    }
+                };
+            } else if !result.note.is_empty() && raw.starts_with(&result.note) {
+                result.note.clear();
+            }
         }
         if let Some(mut diff) = built_diff {
             let mut no_eof = BTreeSet::new();
@@ -424,15 +599,6 @@ impl Patch {
             result.no_eof_newline = Arc::new(no_eof);
             result.tab_lines = Arc::new(tab_lines);
             result.diff = Some(Arc::new(diff));
-        } else if change.side != Side::Conflict
-            && let Ok(bytes) = reader.diff(&h.checkout, change)
-            && let Ok(raw) = String::from_utf8(bytes)
-            && !raw.is_empty()
-        {
-            if !result.note.is_empty() && raw.starts_with(&result.note) {
-                result.note.clear();
-            }
-            result.raw = Some(Arc::from(raw));
         }
         result
     }
@@ -681,13 +847,20 @@ impl Patch {
                 .into_iter()
                 .flatten()
                 .any(|c| c.index == line_idx),
-            Row::Fold(..) => false,
+            Row::Fold(..) | Row::HunkHeader(..) => false,
         })
     }
 
     /// 全部复制当前文件纯净代码：优先复制新版本全文，全删文件自动回退旧版本全文；
-    /// 无结构化差异时回退原始文本或说明。复制结果保留原始 `\t`。
+    /// 大文件补丁模式直接复制原始统一补丁文本；无结构化差异时回退原始文本或说明。复制结果保留原始 `\t`。
     pub(super) fn full_copy_text(&self) -> Option<(String, &'static str)> {
+        if self.hunk_only {
+            return self
+                .raw
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| (s.to_string(), "差异补丁"));
+        }
         if let Some(diff) = &self.diff {
             let has_new = diff.0.iter().any(|l| l.new.is_some());
             if has_new {
@@ -854,8 +1027,70 @@ impl Patch {
         self.rows.clear();
         self.hunks.clear();
         let Some(diff) = &self.diff else { return };
-        let mut visible = diff.visible(full);
         let lines = &diff.0;
+        if self.hunk_only {
+            let mut at = 0;
+            while at < lines.len() {
+                if let Some(hdr) = self.hunk_headers.get(&at) {
+                    self.rows.push(Row::HunkHeader(hdr.clone()));
+                }
+                if let Some(h) = lines[at].hunk {
+                    if self.hunks.last().is_none_or(|(id, _)| *id != h) {
+                        self.hunks.push((h, self.rows.len()));
+                    }
+                    let start_at = at;
+                    let mut deleted = vec![];
+                    let mut added = vec![];
+                    while at < lines.len()
+                        && lines[at].hunk == Some(h)
+                        && (at == start_at || !self.hunk_headers.contains_key(&at))
+                    {
+                        if lines[at].sign() == '-' {
+                            deleted.push(at);
+                        } else {
+                            added.push(at);
+                        }
+                        at += 1;
+                    }
+                    if !split {
+                        for (indices, opposite, left) in
+                            [(&deleted, &added, true), (&added, &deleted, false)]
+                        {
+                            for (n, index) in indices.iter().enumerate() {
+                                for c in
+                                    segments(lines, Some(*index), opposite.get(n).copied(), cols)
+                                {
+                                    self.rows.push(if left {
+                                        Row::Code(Some(c), None)
+                                    } else {
+                                        Row::Code(None, Some(c))
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    for n in 0..deleted.len().max(added.len()) {
+                        let a = deleted.get(n).copied();
+                        let b = added.get(n).copied();
+                        let l = segments(lines, a, b, cols);
+                        let r = segments(lines, b, a, cols);
+                        for i in 0..l.len().max(r.len()) {
+                            self.rows
+                                .push(Row::Code(l.get(i).cloned(), r.get(i).cloned()));
+                        }
+                    }
+                } else {
+                    for cell in segments(lines, Some(at), None, cols) {
+                        self.rows.push(Row::Code(Some(cell.clone()), Some(cell)));
+                    }
+                    at += 1;
+                }
+            }
+            self.cursor = self.cursor.min(self.hunks.len().saturating_sub(1));
+            return;
+        }
+        let mut visible = diff.visible(full);
         visible.push(lines.len());
         let mut at = 0;
         for stop in visible {
@@ -934,7 +1169,7 @@ impl Patch {
                     }
                 })
             }),
-            Row::Fold(..) => false,
+            Row::Fold(..) | Row::HunkHeader(..) => false,
         })
     }
 
@@ -947,12 +1182,12 @@ impl Patch {
         let row_idx = self.hunks.get(self.cursor).map(|(_, r)| *r).unwrap_or(0);
         let candidate_cell = self.rows.get(row_idx).and_then(|r| match r {
             Row::Code(l, r) => r.as_ref().or(l.as_ref()),
-            Row::Fold(..) => None,
+            Row::Fold(..) | Row::HunkHeader(..) => None,
         });
         let index = candidate_cell.map(|c| c.index).or_else(|| {
             self.rows.iter().find_map(|r| match r {
                 Row::Code(l, r) => r.as_ref().or(l.as_ref()).map(|c| c.index),
-                Row::Fold(..) => None,
+                Row::Fold(..) | Row::HunkHeader(..) => None,
             })
         })?;
         let line = diff.0.get(index)?;
@@ -2203,6 +2438,37 @@ impl WorkspacePreview {
                                     let layout_move = styled.layout().clone();
                                     let disp_len = disp.len();
                                     let disp_owned = disp.clone();
+                                    let fb_add = disp.starts_with('+') && !disp.starts_with("+++");
+                                    let fb_del = disp.starts_with('-') && !disp.starts_with("---");
+                                    let fb_hdr = disp.starts_with("@@");
+                                    let fb_fg = if fb_add {
+                                        Some(theme.success)
+                                    } else if fb_del {
+                                        Some(theme.danger)
+                                    } else if fb_hdr {
+                                        Some(theme.muted_foreground)
+                                    } else {
+                                        None
+                                    };
+                                    let fb_bg = if empty_bg {
+                                        Some(theme.selection.opacity(0.65))
+                                    } else if fb_add {
+                                        Some(theme.success.opacity(if theme.is_dark() {
+                                            0.12
+                                        } else {
+                                            0.09
+                                        }))
+                                    } else if fb_del {
+                                        Some(theme.danger.opacity(if theme.is_dark() {
+                                            0.12
+                                        } else {
+                                            0.09
+                                        }))
+                                    } else if fb_hdr {
+                                        Some(theme.muted.opacity(0.55))
+                                    } else {
+                                        None
+                                    };
                                     let o_d = owner_fb.clone();
                                     let o_m = owner_fb.clone();
                                     Some(
@@ -2215,7 +2481,8 @@ impl WorkspacePreview {
                                             .font_family(theme.mono_font_family.clone())
                                             .text_size(code_size)
                                             .line_height(row_h)
-                                            .when(empty_bg, |e| e.bg(theme.selection.opacity(0.65)))
+                                            .when_some(fb_bg, |e, c| e.bg(c))
+                                            .when_some(fb_fg, |e, c| e.text_color(c))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 move |ev: &MouseDownEvent, w, cx| {
@@ -2392,6 +2659,19 @@ impl WorkspacePreview {
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(shell::text("diff-from", versions))
+                .when(patch.hunk_only, |bar| {
+                    let note_tip = patch.note.clone();
+                    bar.child(
+                        div()
+                            .id("diff-hunk-only-badge")
+                            .flex_shrink_0()
+                            .tooltip(move |w, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(note_tip.clone())
+                                    .build(w, cx)
+                            })
+                            .child(shell::badge("大文件 · 仅变更块", shell::Tone::Neutral, cx)),
+                    )
+                })
                 .when(has_sel, |bar| {
                     bar.child(
                         Button::new("diff-copy-sel")
@@ -2410,8 +2690,16 @@ impl WorkspacePreview {
                         .xsmall()
                         .ghost()
                         .icon(shell::icon("clipboard-copy").size(px(12.)))
-                        .label("全部复制")
-                        .tooltip("复制全部新版本代码（删除文件则复制旧版本）")
+                        .label(if patch.hunk_only {
+                            "复制补丁"
+                        } else {
+                            "全部复制"
+                        })
+                        .tooltip(if patch.hunk_only {
+                            "大文件仅加载变更片段，复制完整统一差异补丁"
+                        } else {
+                            "复制全部新版本代码（删除文件则复制旧版本）"
+                        })
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.copy_diff_all(cx);
                         })),
@@ -2608,27 +2896,29 @@ impl WorkspacePreview {
                         }
                     })),
                 )
-                .child(
-                    shell::tool(
-                        "full-diff",
-                        if p.layout.full {
-                            "fold-vertical"
-                        } else {
-                            "unfold-vertical"
-                        },
-                        "折叠或展开未修改行",
+                .when(!patch.hunk_only, |bar| {
+                    bar.child(
+                        shell::tool(
+                            "full-diff",
+                            if p.layout.full {
+                                "fold-vertical"
+                            } else {
+                                "unfold-vertical"
+                            },
+                            "折叠或展开未修改行",
+                        )
+                        .xsmall()
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if let Some(p) = &mut v.git {
+                                p.layout.full = !p.layout.full;
+                                p.detail.patch.expanded.clear();
+                                p.detail.patch.layout = None;
+                                v.persist_ui_state(cx);
+                                cx.notify();
+                            }
+                        })),
                     )
-                    .xsmall()
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(p) = &mut v.git {
-                            p.layout.full = !p.layout.full;
-                            p.detail.patch.expanded.clear();
-                            p.detail.patch.layout = None;
-                            v.persist_ui_state(cx);
-                            cx.notify();
-                        }
-                    })),
-                )
+                })
                 .child(
                     shell::tool(
                         "wrap-diff",
@@ -2755,7 +3045,7 @@ impl WorkspacePreview {
                                         .map(|o| &o.oid);
                                     (oid, true)
                                 }
-                                Some(Row::Fold(..)) | None => (None, false),
+                                Some(Row::Fold(..) | Row::HunkHeader(..)) | None => (None, false),
                             };
                         let mut row = h_flex()
                             .h(row_h)
@@ -2766,6 +3056,25 @@ impl WorkspacePreview {
                             .line_height(row_h);
                         let mut line_target: Option<SelectedDiffLine> = None;
                         match patch.rows.get(i)? {
+                            Row::HunkHeader(hdr) => {
+                                row = row.child(
+                                    h_flex()
+                                        .w_full()
+                                        .h_full()
+                                        .pl_3()
+                                        .pr_2()
+                                        .gap_2()
+                                        .items_center()
+                                        .bg(cx.theme().muted.opacity(0.55))
+                                        .border_y_1()
+                                        .border_color(cx.theme().border.opacity(0.5))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(shell::icon("code").size(px(12.)).flex_shrink_0())
+                                        .child(div().min_w_0().truncate().child(hdr.clone())),
+                                );
+                            }
                             Row::Fold(start, end) => {
                                 let start = *start;
                                 row = row.child(
@@ -2886,7 +3195,7 @@ impl WorkspacePreview {
                                 .as_ref()
                                 .or(r.as_ref())
                                 .and_then(|c| patch.diff.as_ref()?.0.get(c.index)?.hunk),
-                            Row::Fold(..) => None,
+                            Row::Fold(..) | Row::HunkHeader(..) => None,
                         };
                         let is_selected_line = line_target.as_ref().is_some_and(|t| {
                             patch
@@ -3209,7 +3518,7 @@ mod tests {
             .iter()
             .filter_map(|r| match r {
                 Row::Code(a, b) => a.as_ref().or(b.as_ref()).map(|c| c.index),
-                Row::Fold(..) => None,
+                Row::Fold(..) | Row::HunkHeader(..) => None,
             })
             .collect::<Vec<_>>();
         assert!(ids.windows(2).all(|p| p[0] < p[1]));
@@ -3452,5 +3761,83 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].1, 6..11);
         assert_eq!(hits[1].1, 6..11);
+    }
+
+    /// 大文件补丁解析保留 `@@` 块头、两侧行号、无换行标记及双栏/统一模式投影。
+    #[::core::prelude::v1::test]
+    fn parse_unified_diff_preserves_hunks_headers_and_no_eof() {
+        let raw = concat!(
+            "diff --git a/big.d.ts b/big.d.ts\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/big.d.ts\n",
+            "+++ b/big.d.ts\n",
+            "@@ -10,3 +10,4 @@ export interface Foo {\n",
+            "   a: string;\n",
+            "-  b: number;\n",
+            "+  b: bigint;\n",
+            "+  c?: boolean;\n",
+            "@@ -200,1 +201,1 @@ export interface Bar {\n",
+            "-  old: true\n",
+            "+  new: false\n",
+            "\\ No newline at end of file\n",
+        );
+        let (parsed, headers) = parse_unified_diff(raw).expect("valid unified diff");
+        assert_eq!(headers.len(), 2);
+        assert_eq!(parsed.0.len(), 6);
+        assert_eq!(parsed.0[0].old, Some(10));
+        assert_eq!(parsed.0[0].new, Some(10));
+        assert_eq!(parsed.0[1].sign(), '-');
+        assert_eq!(parsed.0[2].sign(), '+');
+        assert!(!parsed.0[5].text.ends_with('\n'));
+
+        let mut patch = Patch {
+            diff: Some(Arc::new(parsed)),
+            raw: Some(Arc::from(raw)),
+            hunk_only: true,
+            can_hunk: false,
+            hunk_headers: Arc::new(headers),
+            ..Default::default()
+        };
+        patch.project(false, false, 0);
+        assert_eq!(patch.hunks.len(), 2);
+        assert_eq!(
+            patch
+                .rows
+                .iter()
+                .filter(|r| matches!(r, Row::HunkHeader(..)))
+                .count(),
+            2
+        );
+        assert!(!patch.rows.iter().any(|r| matches!(r, Row::Fold(..))));
+        assert_eq!(
+            patch.full_copy_text().map(|(_, label)| label),
+            Some("差异补丁")
+        );
+
+        patch.project(true, false, 0);
+        assert_eq!(
+            patch
+                .rows
+                .iter()
+                .filter(|r| matches!(r, Row::HunkHeader(..)))
+                .count(),
+            2
+        );
+        assert_eq!(patch.current_hunk(), None);
+    }
+
+    /// 无 hunk 头的二进制或空补丁返回 `None`，交给回退视图安全呈现。
+    #[::core::prelude::v1::test]
+    fn parse_unified_diff_rejects_empty_and_binary() {
+        assert!(parse_unified_diff("").is_none());
+        assert!(parse_unified_diff("Binary files a/img.png and b/img.png differ\n").is_none());
+    }
+
+    /// 字节大小格式化覆盖 B / KB / MB 三档。
+    #[::core::prelude::v1::test]
+    fn format_byte_size_units() {
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(2048), "2.0 KB");
+        assert_eq!(format_byte_size(1_427_661), "1.36 MB");
     }
 }

@@ -25,28 +25,101 @@ impl WorkspacePreview {
     /// 只构造可见行，详情伸缩时复用滚动位置。
     fn work_list(&self, b: &Board, cx: &Context<Self>) -> Div {
         let busy = self.busy() || self.editing_work();
-        let mut pills = h_flex()
-            .gap_1()
-            .px_2()
-            .pb_2()
-            .border_b_1()
-            .border_color(cx.theme().border.opacity(0.7));
+        let mut status_group = h_flex().flex_shrink_0().items_center().gap(px(3.));
         for (id, label, kind) in [
             ("all-work", "全部", Filter::All),
             ("pending", "进行中", Filter::Pending),
             ("drafts", "草稿", Filter::Drafts),
             ("done", "完成", Filter::Closed),
         ] {
+            let mut btn = Button::new(id)
+                .xsmall()
+                .rounded(px(12.))
+                .label(label)
+                .disabled(busy);
+            btn = if b.filter == kind {
+                btn.primary()
+            } else {
+                btn.outline()
+            };
+            status_group = status_group.child(btn.on_click(cx.listener(move |v, _, _, cx| {
+                if let Some(b) = &mut v.board {
+                    b.filter = kind;
+                    b.update(cx);
+                    cx.notify()
+                }
+            })));
+        }
+        let mut pills = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(4.))
+            .px_2()
+            .pb_1p5()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.7))
+            .child(status_group);
+        if !b.available_tags.is_empty() {
+            let owner_read = cx.weak_entity();
+            let owner_toggle = cx.weak_entity();
+            let owner_clear = cx.weak_entity();
+            let owner_mode = cx.weak_entity();
             pills = pills.child(
-                shell::pill(id, label.into(), b.filter == kind)
-                    .disabled(busy)
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(b) = &mut v.board {
-                            b.filter = kind;
-                            b.update(cx);
-                            cx.notify()
-                        }
-                    })),
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .child(shell::tag_filter_inline(
+                        "work-tag-filter",
+                        busy,
+                        &b.available_tags,
+                        &b.tag_filters,
+                        b.tag_match_all,
+                        move |cx| {
+                            owner_read
+                                .upgrade()
+                                .and_then(|ent| {
+                                    ent.read(cx).board.as_ref().map(|b| {
+                                        (
+                                            b.available_tags.clone(),
+                                            b.tag_filters.clone(),
+                                            b.tag_match_all,
+                                        )
+                                    })
+                                })
+                                .unwrap_or_default()
+                        },
+                        move |key, _, cx| {
+                            let _ = owner_toggle.update(cx, |v, cx| {
+                                if let Some(b) = &mut v.board {
+                                    if !b.tag_filters.remove(&key) {
+                                        b.tag_filters.insert(key);
+                                    }
+                                    b.update(cx);
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        move |_, cx| {
+                            let _ = owner_clear.update(cx, |v, cx| {
+                                if let Some(b) = &mut v.board {
+                                    b.tag_filters.clear();
+                                    b.update(cx);
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        move |_, cx| {
+                            let _ = owner_mode.update(cx, |v, cx| {
+                                if let Some(b) = &mut v.board {
+                                    b.tag_match_all = !b.tag_match_all;
+                                    b.update(cx);
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        cx,
+                    )),
             );
         }
         let mut panel = shell::pane(cx)
@@ -128,64 +201,7 @@ impl WorkspacePreview {
                         .disabled(busy),
                 ),
             )
-            .child(pills)
-            .when(!b.available_tags.is_empty(), |panel| {
-                let owner_read = cx.weak_entity();
-                let owner_toggle = cx.weak_entity();
-                let owner_clear = cx.weak_entity();
-                let owner_mode = cx.weak_entity();
-                panel.child(shell::tag_filter_bar(
-                    "work-tag-filter",
-                    busy,
-                    &b.available_tags,
-                    &b.tag_filters,
-                    b.tag_match_all,
-                    move |cx| {
-                        owner_read
-                            .upgrade()
-                            .and_then(|ent| {
-                                ent.read(cx).board.as_ref().map(|b| {
-                                    (
-                                        b.available_tags.clone(),
-                                        b.tag_filters.clone(),
-                                        b.tag_match_all,
-                                    )
-                                })
-                            })
-                            .unwrap_or_default()
-                    },
-                    move |key, _, cx| {
-                        let _ = owner_toggle.update(cx, |v, cx| {
-                            if let Some(b) = &mut v.board {
-                                if !b.tag_filters.remove(&key) {
-                                    b.tag_filters.insert(key);
-                                }
-                                b.update(cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = owner_clear.update(cx, |v, cx| {
-                            if let Some(b) = &mut v.board {
-                                b.tag_filters.clear();
-                                b.update(cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = owner_mode.update(cx, |v, cx| {
-                            if let Some(b) = &mut v.board {
-                                b.tag_match_all = !b.tag_match_all;
-                                b.update(cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                    cx,
-                ))
-            });
+            .child(pills);
         if b.tree_rows.is_empty() {
             panel = panel.child(shell::empty(
                 "inbox",

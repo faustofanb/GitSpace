@@ -786,6 +786,464 @@ pub fn install_tool_with_mise(
     Ok(status.code().unwrap_or(-1))
 }
 
+/// 单个本地 `mise` 任务的只读元数据快照。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiseTaskInfo {
+    /// 任务名（如 `pipeline:deploy`、`build`）。
+    pub name: String,
+    /// 可选任务说明。
+    #[serde(default)]
+    pub description: String,
+    /// 定义该任务的配置或脚本来源路径。
+    #[serde(default)]
+    pub source: String,
+    /// 前置依赖任务名列表（`depends`）。
+    #[serde(default)]
+    pub depends: Vec<String>,
+    /// 软顺序等待任务名列表（`wait_for`）。
+    #[serde(default)]
+    pub wait_for: Vec<String>,
+    /// 后置依赖任务名列表（`depends_post`）。
+    #[serde(default)]
+    pub depends_post: Vec<String>,
+    /// 运行命令预览行。
+    #[serde(default)]
+    pub run: Vec<String>,
+    /// 是否为隐藏任务。
+    #[serde(default)]
+    pub hide: bool,
+}
+
+/// 工作区本地 `mise` 任务扫描快照。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MiseTasksSnapshot {
+    /// 本机是否检测到可用的 `mise` 可执行文件。
+    pub mise_available: bool,
+    /// 工作区根目录是否存在 `mise.toml` / `.mise.toml` 或任务目录。
+    pub has_config: bool,
+    /// 发现的本地任务清单（按任务名排序）。
+    #[serde(default)]
+    pub tasks: Vec<MiseTaskInfo>,
+    /// 可选扫描失败或提示信息。
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 从 JSON 数组字段中宽容提取任务名字符串（兼容字符串与嵌套数组条目）。
+fn parse_mise_dep_list(val: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(arr) = val.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        match item {
+            serde_json::Value::String(s) if !s.trim().is_empty() => out.push(s.trim().to_owned()),
+            serde_json::Value::Array(inner) => {
+                if let Some(first) = inner.first().and_then(serde_json::Value::as_str)
+                    && !first.trim().is_empty()
+                {
+                    out.push(first.trim().to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 解析 `mise tasks ls --local --json` 的原始输出字节。
+pub(super) fn parse_mise_tasks_json(raw: &[u8]) -> Result<Vec<MiseTaskInfo>, String> {
+    let trimmed = String::from_utf8_lossy(raw);
+    let text = trimmed.trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("解析 mise 任务 JSON 失败 · {e}"))?;
+    let Some(arr) = root.as_array() else {
+        return Err("mise 任务列表返回结构不是 JSON 数组".into());
+    };
+    let mut tasks = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(name) = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let description = entry
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let source = entry
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let hide = entry
+            .get("hide")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let run = entry
+            .get("run")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        tasks.push(MiseTaskInfo {
+            name: name.to_owned(),
+            description,
+            source,
+            depends: parse_mise_dep_list(entry.get("depends")),
+            wait_for: parse_mise_dep_list(entry.get("wait_for")),
+            depends_post: parse_mise_dep_list(entry.get("depends_post")),
+            run,
+            hide,
+        });
+    }
+    tasks.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(tasks)
+}
+
+/// 检查工作区根目录是否存在 `mise` 配置文件或任务脚本目录。
+fn workspace_has_mise_tasks_source(workspace_root: &Path) -> bool {
+    [
+        "mise.toml",
+        ".mise.toml",
+        "mise/tasks",
+        ".mise/tasks",
+        "mise-tasks",
+        ".mise-tasks",
+    ]
+    .iter()
+    .any(|rel| workspace_root.join(rel).exists())
+}
+
+/// 发现工作区本地 `mise` 任务清单（调用 `mise tasks ls --local --json`，有界 256 KiB / 2 秒超时）。
+pub fn discover_mise_tasks(workspace_root: &Path, cfg: &CicdToolchainConfig) -> MiseTasksSnapshot {
+    let has_config = workspace_has_mise_tasks_source(workspace_root);
+    let (effective_path, env_map) =
+        build_effective_toolchain_env_for_dir(cfg, &[], Some(workspace_root));
+    let mise_bin = resolve_executable_in_path("mise", &effective_path);
+    let mise_available = mise_bin.contains('/') && Path::new(&mise_bin).is_file();
+    if !mise_available {
+        return MiseTasksSnapshot {
+            mise_available: false,
+            has_config,
+            tasks: Vec::new(),
+            error: has_config.then(|| "检测到 mise 配置，但本机未找到 mise 可执行文件".into()),
+        };
+    }
+    if !has_config {
+        return MiseTasksSnapshot {
+            mise_available: true,
+            has_config: false,
+            tasks: Vec::new(),
+            error: None,
+        };
+    }
+
+    let mut cmd = Command::new(&mise_bin);
+    cmd.args(["tasks", "ls", "--local", "--json", "-C"])
+        .arg(workspace_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_map {
+        cmd.env(k, v);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return MiseTasksSnapshot {
+                mise_available: true,
+                has_config: true,
+                tasks: Vec::new(),
+                error: Some(format!("启动 mise 失败 · {e}")),
+            };
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return MiseTasksSnapshot {
+            mise_available: true,
+            has_config: true,
+            tasks: Vec::new(),
+            error: Some("无法读取 mise 标准输出".into()),
+        };
+    };
+    let stderr = child.stderr.take();
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let err_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let out_t = Arc::clone(&out_buf);
+    let r_out = std::thread::spawn(move || {
+        let mut raw = Vec::new();
+        let _ = stdout.take(256 * 1024).read_to_end(&mut raw);
+        if let Ok(mut g) = out_t.lock() {
+            *g = raw;
+        }
+    });
+    let r_err = stderr.map(|se| {
+        let err_t = Arc::clone(&err_buf);
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = se.take(32 * 1024).read_to_end(&mut raw);
+            if let Ok(mut g) = err_t.lock() {
+                *g = raw;
+            }
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut finished_ok = false;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                finished_ok = st.success();
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let _ = r_out.join();
+    if let Some(h) = r_err {
+        let _ = h.join();
+    }
+    if timed_out {
+        return MiseTasksSnapshot {
+            mise_available: true,
+            has_config: true,
+            tasks: Vec::new(),
+            error: Some("扫描 mise 任务超时（2s）".into()),
+        };
+    }
+    if !finished_ok {
+        let err_text = err_buf
+            .lock()
+            .ok()
+            .map(|g| String::from_utf8_lossy(&g).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "mise 返回非零状态".into());
+        return MiseTasksSnapshot {
+            mise_available: true,
+            has_config: true,
+            tasks: Vec::new(),
+            error: Some(err_text),
+        };
+    }
+    let raw = out_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    match parse_mise_tasks_json(&raw) {
+        Ok(tasks) => MiseTasksSnapshot {
+            mise_available: true,
+            has_config: true,
+            tasks,
+            error: None,
+        },
+        Err(msg) => MiseTasksSnapshot {
+            mise_available: true,
+            has_config: true,
+            tasks: Vec::new(),
+            error: Some(msg),
+        },
+    }
+}
+
+/// 校验 `mise` 任务名白名单（防参数注入：禁止 `-` 开头与非法字符）。
+pub fn validate_mise_task_name(name: &str) -> io::Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.len() > 96
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("mise 任务名包含非法字符或为空 · {trimmed}"),
+        ));
+    }
+    Ok(())
+}
+
+/// 受控流式执行本地 `mise run <task>`（不经 shell 拼接，输出经 [`SecretScrubber`] 脱敏）。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_mise_task(
+    workspace_root: &Path,
+    task_name: &str,
+    extra_args: &[String],
+    log_root: &Path,
+    keep_logs: usize,
+    manual_protected: bool,
+    scrubber: &super::conf::SecretScrubber,
+    toolchain: &CicdToolchainConfig,
+    cancel: &Arc<AtomicBool>,
+    on_line: &(dyn Fn(String) + Send + Sync),
+) -> io::Result<super::bash_parser::BashScriptRunResult> {
+    let task = task_name.trim();
+    validate_mise_task_name(task)?;
+    for arg in extra_args {
+        if arg.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mise 任务参数包含非法空字符",
+            ));
+        }
+    }
+    let is_dry = extra_args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--dry-run" | "-n"));
+    if manual_protected && !is_dry {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "当前处于人工验收保护期，仅允许携带 --dry-run / -n 预演 mise 任务",
+        ));
+    }
+
+    let (effective_path, env_map) =
+        build_effective_toolchain_env_for_dir(toolchain, &[], Some(workspace_root));
+    let mise_bin = resolve_executable_in_path("mise", &effective_path);
+    if !mise_bin.contains('/') || !Path::new(&mise_bin).is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "未检测到 mise，请先安装 mise 或配置额外工具目录",
+        ));
+    }
+
+    let (stamp, _) = super::now_stamp();
+    let run_id = format!("mise-{}", stamp.trim_start_matches("run-"));
+    let _ = super::logs::prune_old_entries(log_root, keep_logs.max(1), "mise-");
+    let writer = super::logs::RunLogWriter::create(log_root, &run_id)
+        .ok()
+        .map(Arc::new);
+    let run_log_path = writer
+        .as_ref()
+        .map(|w| w.run_log_path.display().to_string());
+
+    let started = Instant::now();
+    let mut argv: Vec<String> = vec![
+        "run".into(),
+        "-C".into(),
+        workspace_root.display().to_string(),
+    ];
+    argv.extend(extra_args.iter().cloned());
+    argv.push(task.to_owned());
+    let mut cmd = Command::new(&mise_bin);
+    cmd.args(&argv)
+        .current_dir(workspace_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_map {
+        cmd.env(k, v);
+    }
+    cmd.env("PATH", effective_path);
+
+    super::configure_child_process_group(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| io::Error::other(format!("无法启动 mise 任务 · {e}")))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let buf = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut handles = Vec::new();
+    if let Some(out) = stdout {
+        let b = Arc::clone(&buf);
+        handles.push(std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let clean = line.trim_end_matches('\r').to_owned();
+                if let Ok(mut g) = b.lock() {
+                    g.push(clean);
+                }
+            }
+        }));
+    }
+    if let Some(err) = stderr {
+        let b = Arc::clone(&buf);
+        handles.push(std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let clean = line.trim_end_matches('\r').to_owned();
+                if let Ok(mut g) = b.lock() {
+                    g.push(clean);
+                }
+            }
+        }));
+    }
+
+    let mut log_tail: Vec<String> = Vec::new();
+    let mut drained = 0usize;
+    let mut cancelled = false;
+    let emit = |raw: &str, tail: &mut Vec<String>| {
+        let safe = gitspace_domain::strip_ansi_and_control(&scrubber.scrub(raw));
+        if let Some(ref w) = writer {
+            w.append_run(&safe);
+        }
+        if tail.len() >= 1000 {
+            let drop_n = tail.len() - 999;
+            tail.drain(..drop_n);
+        }
+        tail.push(safe.clone());
+        on_line(safe);
+    };
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            cancelled = true;
+            super::terminate_child_process_group(&mut child);
+            let st = child.wait()?;
+            break st;
+        }
+        if let Ok(g) = buf.lock() {
+            while drained < g.len() {
+                emit(&g[drained], &mut log_tail);
+                drained += 1;
+            }
+        }
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    for h in handles {
+        let _ = h.join();
+    }
+    if let Ok(g) = buf.lock() {
+        while drained < g.len() {
+            emit(&g[drained], &mut log_tail);
+            drained += 1;
+        }
+    }
+    let exit_code = status.code().unwrap_or(-1);
+    let passed = !cancelled && exit_code == 0;
+    Ok(super::bash_parser::BashScriptRunResult {
+        script_path: PathBuf::from(&mise_bin),
+        args: argv,
+        exit_code,
+        passed,
+        cancelled,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        run_log_path,
+        log_tail,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,5 +1297,28 @@ mod tests {
             !first.ends_with("/mise/shims"),
             "mise/shims must not be placed first in PATH: {first}"
         );
+    }
+
+    #[test]
+    fn parses_mise_tasks_json_and_dep_variants() {
+        let json = br#"[
+            {"name":"deploy:web","description":"Deploy web","depends":["deploy:api"],"wait_for":[["deploy:db"]],"run":["echo web"],"hide":false},
+            {"name":"deploy:api","description":"Deploy api","depends":[],"run":["echo api"],"hide":false}
+        ]"#;
+        let parsed = parse_mise_tasks_json(json).unwrap_or_default();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "deploy:api");
+        assert_eq!(parsed[1].name, "deploy:web");
+        assert_eq!(parsed[1].depends, vec!["deploy:api"]);
+        assert_eq!(parsed[1].wait_for, vec!["deploy:db"]);
+    }
+
+    #[test]
+    fn validates_mise_task_names_strictly() {
+        assert!(validate_mise_task_name("pipeline:deploy").is_ok());
+        assert!(validate_mise_task_name("build_web-1.0").is_ok());
+        assert!(validate_mise_task_name("").is_err());
+        assert!(validate_mise_task_name("-bad").is_err());
+        assert!(validate_mise_task_name("bad;rm").is_err());
     }
 }

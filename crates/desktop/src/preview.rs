@@ -17,6 +17,7 @@ mod terminal;
 mod work;
 
 use cache::GitCache;
+use std::collections::BTreeMap;
 use gitspace_application::policy::{Audit, PolicyPlan, Source};
 use gitspace_application::{
     Catalog, Registration, RegistrationPlan, Session, WorkspaceRef, confirm_registration,
@@ -371,6 +372,16 @@ pub(super) struct WorkspacePreview {
     pub(super) gen_guard: runtime::GenerationGuard,
     watcher: Option<gitspace_workspace::WorkspaceAnchorWatcher>,
     _watch_task: Option<Task<()>>,
+    /// 已消费的外部工作区刷新信号序号（来自 `refresh-signal.json`）。
+    last_refresh_seq: u64,
+    /// 最近一次自动后台刷新 Git 快照的时刻（用于窗口激活节流）。
+    last_git_auto_refresh: Option<std::time::Instant>,
+    /// 窗口重新激活时触发轻量刷新核对的订阅句柄。
+    _window_activation: Option<Subscription>,
+    /// 按检出 `git_dir` 索引的工作区级 AI 提交说明后台任务状态。
+    ai_commit_jobs: BTreeMap<PathBuf, git::AiCommitJobState>,
+    /// 按检出 `git_dir` 索引的提交说明草稿缓存 `(正文, 是否 amend)`，切换仓库或视图不丢失。
+    commit_drafts: BTreeMap<PathBuf, (String, bool)>,
     ticket: u64,
     loaded: bool,
 }
@@ -474,6 +485,11 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) -> Self {
         let key = profile.workspace.key;
+        let last_refresh_seq = registry
+            .load_refresh_signal(key)
+            .ok()
+            .flatten()
+            .map_or(0, |s| s.seq);
         let scoped_catalog = catalog.scoped(key).unwrap_or_else(|_| Catalog {
             active: Some(key),
             workspaces: vec![profile.workspace.clone()],
@@ -531,11 +547,19 @@ impl WorkspacePreview {
             gen_guard: runtime::GenerationGuard::default(),
             watcher: None,
             _watch_task: None,
+            last_refresh_seq,
+            last_git_auto_refresh: None,
+            _window_activation: None,
+            ai_commit_jobs: BTreeMap::new(),
+            commit_drafts: BTreeMap::new(),
             ticket: 0,
             loaded: true,
         };
         view.focus_if_active(window, cx);
         view.ensure_anchor_watcher(window, cx);
+        view._window_activation = Some(cx.observe_window_activation(window, |v, window, cx| {
+            v.on_window_activated(window, cx);
+        }));
         // 仅按需恢复当前激活的一级视图，绝不在启动或切区时全量预读所有模块。
         match active_view {
             PrimaryView::Overview => {}
@@ -610,6 +634,11 @@ impl WorkspacePreview {
             gen_guard: runtime::GenerationGuard::default(),
             watcher: None,
             _watch_task: None,
+            last_refresh_seq: 0,
+            last_git_auto_refresh: None,
+            _window_activation: None,
+            ai_commit_jobs: BTreeMap::new(),
+            commit_drafts: BTreeMap::new(),
             ticket: 0,
             loaded: true,
         };
@@ -716,10 +745,15 @@ impl WorkspacePreview {
             });
         let cfg_dir = ws_root.join(".gitspace");
         let cfg_opt = cfg_dir.is_dir().then_some(cfg_dir.as_path());
+        let signal_dir = self
+            .workspace_db()
+            .ok()
+            .and_then(|db| self.workspace_key().and_then(|k| db.workspace_data_dir(k).ok()));
         let Ok(w) = gitspace_workspace::WorkspaceAnchorWatcher::start(
             &repos,
             docs_root.as_deref(),
             cfg_opt,
+            signal_dir.as_deref(),
         ) else {
             return;
         };
@@ -741,8 +775,11 @@ impl WorkspacePreview {
                             }) else {
                                 return true;
                             };
-                            if v.busy() || v.editing() || window.has_active_dialog(cx) {
+                            if v.busy() || window.has_active_dialog(cx) {
                                 return true;
+                            }
+                            if signals.refresh_signaled {
+                                v.consume_external_refresh_signal(window, cx);
                             }
                             if !signals.git_repos.is_empty() {
                                 for rel in &signals.git_repos {
@@ -750,22 +787,33 @@ impl WorkspacePreview {
                                         repo_rel: rel.clone(),
                                     });
                                 }
-                                if v.active_view == PrimaryView::Git
-                                    && let Some(page) = &v.git
-                                {
+                                if let Some(page) = &v.git {
                                     let cur_rel =
                                         page.snapshot.checkout.relative_path.display().to_string();
-                                    if signals.git_repos.contains(&cur_rel) {
+                                    let cur_common = &page.snapshot.checkout.repo.common.path;
+                                    let matched_primary = v.session.profile.as_ref().is_some_and(
+                                        |prof| {
+                                            prof.repositories.iter().any(|repo| {
+                                                &repo.repo.common.path == cur_common
+                                                    && signals.git_repos.contains(
+                                                        &repo.relative_path.display().to_string(),
+                                                    )
+                                            })
+                                        },
+                                    );
+                                    if signals.git_repos.contains(&cur_rel) || matched_primary {
                                         let git_gen = v.gen_guard.next("git");
                                         if v.gen_guard.is_current("git", git_gen) {
-                                            let q = page.query.for_refresh();
-                                            v.git_cache.clear_checkout(&q.checkout);
-                                            v.open_git(q, window, cx);
+                                            v.refresh_active_git_background(window, cx);
+                                        }
+                                    } else {
+                                        for rel in &signals.git_repos {
+                                            v.invalidate_inactive_git_tabs(Some(rel));
                                         }
                                     }
                                 }
                             }
-                            if signals.docs_changed && v.desk.is_some() {
+                            if !v.editing() && signals.docs_changed && v.desk.is_some() {
                                 let doc_gen = v.gen_guard.next("docs");
                                 if v.gen_guard.is_current("docs", doc_gen) {
                                     v.refresh_documents(false, false, window, cx);
@@ -786,6 +834,69 @@ impl WorkspacePreview {
             }
         });
         self._watch_task = Some(task);
+    }
+
+    /// 消费外部工具（如 MCP）写入的 `refresh-signal.json` 并按范围静默刷新对应视图。
+    fn consume_external_refresh_signal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Ok(db), Some(ws_key)) = (self.workspace_db(), self.workspace_key()) else {
+            return false;
+        };
+        let Ok(Some(sig)) = db.load_refresh_signal(ws_key) else {
+            return false;
+        };
+        if sig.seq <= self.last_refresh_seq {
+            return false;
+        }
+        self.last_refresh_seq = sig.seq;
+        let wants = |scope: &str| sig.scopes.iter().any(|s| s == "all" || s == scope);
+        if wants("git") {
+            let repo_hint = sig.repo.as_deref();
+            self.invalidate_inactive_git_tabs(repo_hint);
+            let should_refresh_active = self.git.as_ref().is_some_and(|p| match repo_hint {
+                None => true,
+                Some(hint) => git::checkout_matches_hint(&p.snapshot.checkout, hint),
+            });
+            if should_refresh_active {
+                self.refresh_active_git_background(window, cx);
+            }
+        }
+        if wants("work") && self.board.is_some() && !self.editing() {
+            self.read_work(false, window, cx);
+        }
+        if wants("documents") && self.desk.is_some() && !self.editing() {
+            self.refresh_documents(false, false, window, cx);
+        }
+        if wants("ops") && self.ops.is_some() && self.active_view == PrimaryView::Ops && !self.busy()
+        {
+            self.open_ops(window, cx);
+        }
+        true
+    }
+
+    /// 窗口重新切回前台时消费刷新信号；若当前处于 Git 视图且超过节流窗口，则静默核对最新变更。
+    fn on_window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active()
+            || !self.tab_active
+            || self.onboarding
+            || window.has_active_dialog(cx)
+        {
+            return;
+        }
+        let refreshed_by_signal = self.consume_external_refresh_signal(window, cx);
+        if !refreshed_by_signal
+            && self.active_view == PrimaryView::Git
+            && self.git.is_some()
+            && !self.busy()
+            && self
+                .last_git_auto_refresh
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(1500))
+        {
+            self.refresh_active_git_background(window, cx);
+        }
     }
 
     /// 将最新 Git 快照同步至事件总线与读投影。
@@ -1920,7 +2031,16 @@ impl WorkspacePreview {
             && self.active_view == PrimaryView::Git
             && let Some(p) = &self.git
         {
-            let repo = self.repo_display_name(&p.snapshot.checkout.relative_path);
+            let repo_short = self.repo_short_name(&p.snapshot.checkout.relative_path);
+            let full_rel = self.repo_full_display(&p.snapshot.checkout.relative_path);
+            let abs_copy = self
+                .workspace_root_path()
+                .map(|r| {
+                    r.join(&p.snapshot.checkout.relative_path)
+                        .display()
+                        .to_string()
+                })
+                .unwrap_or_else(|| full_rel.clone());
             let branch = crate::repositories::head(&p.snapshot.head);
             let ahead_behind = p.snapshot.status.ahead_behind;
             let changes_len = p.snapshot.status.changes.len();
@@ -1928,25 +2048,79 @@ impl WorkspacePreview {
             let op = p.snapshot.status.operation.clone();
             let is_primary = p.snapshot.checkout.git_dir == p.snapshot.checkout.repo.common.path;
             let tip = p.status();
+            let repo_tip = format!("{full_rel}\n{tip}\n点击复制检出路径");
+            let branch_tip = branch.clone();
+            let divider_color = t.border.opacity(0.6);
             return h_flex()
                 .id("status-git-ctx")
-                .flex_shrink_1()
+                .w_full()
                 .min_w_0()
+                .overflow_hidden()
                 .gap_1p5()
                 .items_center()
-                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .child(
+                    h_flex()
+                        .id("status-copy-checkout")
+                        .flex_shrink_0()
+                        .h(px(20.))
+                        .px_1()
+                        .gap_1()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.list_hover))
+                        .tooltip(move |w, cx| Tooltip::new(repo_tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.copy_with_receipt(
+                                abs_copy.clone(),
+                                "已复制检出路径".to_owned(),
+                                cx,
+                            );
+                        }))
+                        .child(
+                            shell::icon(if is_primary {
+                                "folder-git-2"
+                            } else {
+                                "panels-top-left"
+                            })
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(t.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(180.))
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.foreground)
+                                .child(repo_short),
+                        )
+                        .child(shell::badge(
+                            if is_primary { "主仓" } else { "工作树" },
+                            if is_primary {
+                                shell::Tone::Neutral
+                            } else {
+                                shell::Tone::Primary
+                            },
+                            cx,
+                        )),
+                )
                 .child(
                     div()
+                        .w(px(1.))
+                        .h(px(10.))
                         .flex_shrink_0()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.foreground)
-                        .child(repo),
+                        .bg(divider_color),
                 )
                 .child(
                     h_flex()
+                        .id("status-git-branch")
                         .min_w_0()
+                        .flex_shrink_1()
+                        .overflow_hidden()
                         .gap_1()
                         .items_center()
+                        .tooltip(move |w, cx| Tooltip::new(branch_tip.clone()).build(w, cx))
                         .child(
                             shell::icon("git-branch")
                                 .size(px(12.))
@@ -1955,26 +2129,34 @@ impl WorkspacePreview {
                         )
                         .child(
                             div()
-                                .max_w(px(180.))
+                                .min_w_0()
+                                .max_w(px(300.))
                                 .truncate()
                                 .text_color(t.foreground)
                                 .child(branch),
-                        ),
-                )
-                .when_some(ahead_behind, |row, (a, b)| {
-                    if a == 0 && b == 0 {
-                        row
-                    } else {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family(t.mono_font_family.clone())
-                                .text_size(px(11.))
-                                .text_color(t.muted_foreground)
-                                .child(format!("↑{a} ↓{b}")),
                         )
-                    }
-                })
+                        .when_some(ahead_behind, |row, (a, b)| {
+                            if a == 0 && b == 0 {
+                                row
+                            } else {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(t.mono_font_family.clone())
+                                        .text_size(px(11.))
+                                        .text_color(t.link)
+                                        .child(format!("↑{a} ↓{b}")),
+                                )
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(10.))
+                        .flex_shrink_0()
+                        .bg(divider_color),
+                )
                 .when(changes_len > 0, |row| {
                     row.child(shell::badge(
                         format!("{changes_len} 变更"),
@@ -1988,13 +2170,6 @@ impl WorkspacePreview {
                         .text_size(px(11.))
                         .text_color(t.muted_foreground)
                         .child(format!("{commits_len} 提交")),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(11.))
-                        .text_color(t.muted_foreground)
-                        .child(if is_primary { "主检出" } else { "工作树" }),
                 )
                 .when_some(op, |row, op_name| {
                     row.child(shell::badge(
@@ -2023,8 +2198,10 @@ impl WorkspacePreview {
             };
             return h_flex()
                 .id("status-work-ctx")
+                .w_full()
                 .flex_shrink_1()
                 .min_w_0()
+                .overflow_hidden()
                 .gap_1p5()
                 .items_center()
                 .child(
@@ -2123,8 +2300,10 @@ impl WorkspacePreview {
             let (vis, total, tag_cnt, sel) = d.status_metrics();
             return h_flex()
                 .id("status-doc-ctx")
+                .w_full()
                 .flex_shrink_1()
                 .min_w_0()
+                .overflow_hidden()
                 .gap_1p5()
                 .items_center()
                 .child(
@@ -2229,8 +2408,10 @@ impl WorkspacePreview {
         let tip = summary.clone();
         h_flex()
             .id("status-ctx")
+            .w_full()
             .flex_shrink_1()
             .min_w_0()
+            .overflow_hidden()
             .gap_1p5()
             .items_center()
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))

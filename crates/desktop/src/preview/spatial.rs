@@ -302,6 +302,12 @@ fn capsule_idle_width(base_w: f32, workspace: &str, context: &str, unread_count:
     desired.clamp(min_w, max_w)
 }
 
+/// 计算空闲态胶囊中工作区名称的最大宽度，保证长分支上下文有稳定截断空间且不会顶挤右侧徽标。
+fn capsule_workspace_max_width(capsule_w: f32, has_unread: bool) -> f32 {
+    let right_reserve = if has_unread { 104.0 } else { 76.0 };
+    ((capsule_w - right_reserve) * 0.45).clamp(44.0, 96.0)
+}
+
 /// 将 `solid` 材质塑造成曜石微釉双色质感（深沉曜石底仅轻染少量强调色），保留纯净强调色点亮状态球与微胶囊。
 fn capsule_solid_pair(accent: Hsla, dark: bool) -> (Hsla, Hsla) {
     let obsidian: Hsla = if dark {
@@ -549,6 +555,17 @@ pub(super) fn render_dynamic_island(
         effective_accent.unwrap_or(t.link).opacity(0.62)
     };
 
+    let capsule_tip = if snap.workspace.is_empty() {
+        "展开通知中心与实时活动".to_owned()
+    } else if snap.context.is_empty() {
+        format!("{}\n点击展开通知中心与实时活动", snap.workspace)
+    } else {
+        format!(
+            "{} · {}\n点击展开通知中心与实时活动",
+            snap.workspace, snap.context
+        )
+    };
+
     let mut capsule = h_flex()
         .id("dynamic-status-island")
         .relative()
@@ -573,7 +590,7 @@ pub(super) fn render_dynamic_island(
             cx.stop_propagation();
         })
         .on_click(move |_, w, cx| on_click(w, cx))
-        .tooltip(|w, cx| Tooltip::new("展开通知中心与实时活动").build(w, cx));
+        .tooltip(move |w, cx| Tooltip::new(capsule_tip.clone()).build(w, cx));
 
     if let Some(notif) = banner {
         let (accent, icon_name) = notify_accent_and_icon(notif.level, cx);
@@ -597,6 +614,7 @@ pub(super) fn render_dynamic_island(
                     .relative()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .gap_1p5()
                     .items_center()
                     .child(shell::pulse_ring(("island-ring", notif.id), ring_color))
@@ -631,6 +649,12 @@ pub(super) fn render_dynamic_island(
         }
         if notif.autohide_secs > 0 {
             let secs = u64::from(notif.autohide_secs);
+            let bar_inset = if is_square { px(7.) } else { px(14.) };
+            let track_bg: Hsla = if solid_mode {
+                rgba(0xffffff22).into()
+            } else {
+                accent.opacity(0.14)
+            };
             let bar_color = if solid_mode {
                 rgba(0xffffffaa).into()
             } else {
@@ -639,15 +663,18 @@ pub(super) fn render_dynamic_island(
             capsule = capsule.child(
                 div()
                     .absolute()
-                    .bottom_0()
-                    .left_0()
+                    .bottom(px(1.5))
+                    .left(bar_inset)
+                    .right(bar_inset)
                     .h(px(2.))
-                    .bg(bar_color)
-                    .with_animation(
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(track_bg)
+                    .child(div().h_full().rounded_full().bg(bar_color).with_animation(
                         ("island-countdown", notif.id),
                         Animation::new(Duration::from_secs(secs)),
                         |el, p| el.w(relative((1.0 - p).clamp(0.0, 1.0))),
-                    ),
+                    )),
             );
         }
         return capsule.into_any_element();
@@ -788,14 +815,17 @@ pub(super) fn render_dynamic_island(
                 .child(snap.workspace.clone())
                 .into_any_element()
         } else {
+            let ws_max_w = capsule_workspace_max_width(w, unread_count > 0);
             h_flex()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .gap(px(5.))
                 .items_center()
                 .child(
                     div()
-                        .min_w_0()
+                        .flex_shrink_0()
+                        .max_w(px(ws_max_w))
                         .truncate()
                         .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -815,7 +845,9 @@ pub(super) fn render_dynamic_island(
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_size(px(11.5))
                         .text_color(fg_muted)
                         .child(snap.context.clone()),
@@ -1974,6 +2006,21 @@ fn doc_state_meta(raw: &str) -> (&str, shell::Tone) {
     }
 }
 
+/// 解析概览页仓库卡片的分支标签，跳过空串与纯空白后再回退。
+fn resolve_overview_branch_label(
+    active: Option<&str>,
+    primary_choice: Option<&str>,
+    cicd_branch: Option<&str>,
+) -> String {
+    [active, primary_choice, cicd_branch]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "点击进入 Git".into())
+}
+
 /// 概览页统一高质感 Bento 卡片容器（主题自适应抬升实底、柔和描边与多层物理阴影）。
 fn overview_card(cx: &App) -> Div {
     let t = cx.theme();
@@ -2073,25 +2120,28 @@ impl WorkspacePreview {
         let active_task = self
             .tasks
             .write_label()
+            .map(ToOwned::to_owned)
+            .or_else(|| self.running_ai_commit_label())
             .or_else(|| {
-                self.tasks.loading_label_for(&[
-                    Lane::GitRepo,
-                    Lane::GitPageMore,
-                    Lane::GitCommit,
-                    Lane::GitDiff,
-                    Lane::GitBlame,
-                    Lane::GitSearch,
-                    Lane::GitTree,
-                    Lane::GitFile,
-                    Lane::Work,
-                    Lane::Documents,
-                    Lane::Ops,
-                    Lane::Mcp,
-                    Lane::Policy,
-                    Lane::Scan,
-                ])
-            })
-            .map(ToOwned::to_owned);
+                self.tasks
+                    .loading_label_for(&[
+                        Lane::GitRepo,
+                        Lane::GitPageMore,
+                        Lane::GitCommit,
+                        Lane::GitDiff,
+                        Lane::GitBlame,
+                        Lane::GitSearch,
+                        Lane::GitTree,
+                        Lane::GitFile,
+                        Lane::Work,
+                        Lane::Documents,
+                        Lane::Ops,
+                        Lane::Mcp,
+                        Lane::Policy,
+                        Lane::Scan,
+                    ])
+                    .map(ToOwned::to_owned)
+            });
         let _ = cx;
         IslandSnapshot {
             workspace,
@@ -2633,19 +2683,25 @@ impl WorkspacePreview {
                     )
                 })
                 .or_else(|| proj_repo.map(|p| (p.branch.clone(), p.dirty_count)));
-            let branch_label = active_git
-                .as_ref()
-                .map(|(br, _)| br.clone())
-                .or_else(|| {
-                    self.ops.as_ref().and_then(|o| {
-                        o.cicd
-                            .choices
-                            .get(&rel)
-                            .and_then(|c| c.checkouts.iter().find(|x| x.is_primary))
-                            .map(|x| x.branch.clone())
-                    })
-                })
-                .unwrap_or_else(|| "点击进入 Git".into());
+            let cicd_live = self.ops.as_ref().and_then(|o| {
+                o.cicd
+                    .live_targets
+                    .iter()
+                    .find(|r| r.repo_rel == rel)
+                    .cloned()
+            });
+            let primary_choice_branch = self.ops.as_ref().and_then(|o| {
+                o.cicd
+                    .choices
+                    .get(&rel)
+                    .and_then(|c| c.checkouts.iter().find(|x| x.is_primary))
+                    .map(|x| x.branch.as_str())
+            });
+            let branch_label = resolve_overview_branch_label(
+                active_git.as_ref().map(|(br, _)| br.as_str()),
+                primary_choice_branch,
+                cicd_live.as_ref().map(|c| c.branch.as_str()),
+            );
             let dirty_count = active_git.map(|(_, n)| n).unwrap_or(0);
             let mut repo_checkouts: Vec<(String, PathBuf, String, bool)> = self
                 .ops
@@ -2720,13 +2776,6 @@ impl WorkspacePreview {
                 .map(|r| r.commands.len())
                 .unwrap_or(0);
             total_cmds += cmd_count;
-            let cicd_live = self.ops.as_ref().and_then(|o| {
-                o.cicd
-                    .live_targets
-                    .iter()
-                    .find(|r| r.repo_rel == rel)
-                    .cloned()
-            });
             let latest_commit: Option<(String, String)> = self
                 .git
                 .as_ref()
@@ -2784,6 +2833,7 @@ impl WorkspacePreview {
             .px_5()
             .gap_3()
             .items_center()
+            .rounded_t(px(11.))
             .border_b_1()
             .border_color(t.border.opacity(0.5))
             .bg(linear_gradient(
@@ -3593,6 +3643,7 @@ impl WorkspacePreview {
                                 false,
                                 false,
                             )
+                            .rounded_l(px(10.))
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.navigate_view(PrimaryView::Work.index(), w, cx)
                             })),
@@ -3631,6 +3682,7 @@ impl WorkspacePreview {
                                 approvals > 0,
                                 approvals > 0,
                             )
+                            .rounded_r(px(10.))
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.navigate_view(PrimaryView::Mcp.index(), w, cx)
                             })),
@@ -3646,6 +3698,7 @@ impl WorkspacePreview {
                     .py_2()
                     .gap_2()
                     .items_center()
+                    .rounded_b(px(13.))
                     .border_t_1()
                     .border_color(t.border.opacity(0.45))
                     .bg(shell::mix_hsla(card_bg, t.muted, 0.3))
@@ -3762,13 +3815,18 @@ impl WorkspacePreview {
                         v.open_git(q, w, cx);
                     }))
                     .when(has_semantic_state, |card| {
-                        card.child(div().w_full().h(px(2.5)).flex_shrink_0().bg(
-                            linear_gradient(
-                                90.,
-                                linear_color_stop(state_accent.opacity(0.72), 0.0),
-                                linear_color_stop(state_accent.opacity(0.14), 1.0),
-                            ),
-                        ))
+                        card.child(
+                            div()
+                                .mx(px(14.))
+                                .h(px(2.5))
+                                .flex_shrink_0()
+                                .rounded_b_full()
+                                .bg(linear_gradient(
+                                    90.,
+                                    linear_color_stop(state_accent.opacity(0.72), 0.0),
+                                    linear_color_stop(state_accent.opacity(0.14), 1.0),
+                                )),
+                        )
                     })
                     .child(
                         v_flex()
@@ -3975,6 +4033,7 @@ impl WorkspacePreview {
                             .py_2()
                             .gap_1()
                             .items_center()
+                            .rounded_b(px(13.))
                             .border_t_1()
                             .border_color(t.border.opacity(0.42))
                             .bg(shell::mix_hsla(card_bg, t.muted, 0.30))
@@ -4331,6 +4390,7 @@ impl WorkspacePreview {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .rounded_b(px(11.))
                     .bg(canvas_bg)
                     .px_5()
                     .py_4()
@@ -4353,7 +4413,9 @@ impl WorkspacePreview {
 
 #[cfg(test)]
 mod tests {
-    use super::{bento_row_counts, capsule_idle_width, doc_state_meta, shell};
+    use super::{
+        bento_row_counts, capsule_idle_width, doc_state_meta, resolve_overview_branch_label, shell,
+    };
 
     #[test]
     fn bento_row_counts_balances_rows_without_orphan_card() {
@@ -4399,5 +4461,35 @@ mod tests {
         assert_eq!(doc_state_meta("review"), ("验收中", shell::Tone::Warning));
         assert_eq!(doc_state_meta("active"), ("进行中", shell::Tone::Primary));
         assert_eq!(doc_state_meta("custom"), ("custom", shell::Tone::Neutral));
+    }
+
+    #[test]
+    fn resolve_overview_branch_label_skips_blank_values() {
+        assert_eq!(
+            resolve_overview_branch_label(Some(""), Some("  "), Some("develop")),
+            "develop"
+        );
+        assert_eq!(
+            resolve_overview_branch_label(Some("   "), Some("main"), Some("develop")),
+            "main"
+        );
+        assert_eq!(
+            resolve_overview_branch_label(Some("feat/demo"), Some("main"), Some("develop")),
+            "feat/demo"
+        );
+        assert_eq!(
+            resolve_overview_branch_label(Some(""), None, Some("  ")),
+            "点击进入 Git"
+        );
+    }
+
+    #[test]
+    fn capsule_width_helpers_keep_bounded_layout() {
+        let idle = super::capsule_idle_width(220.0, "workspace", "feature/REQ-20261222-006", 8);
+        assert!((174.0..=230.0).contains(&idle));
+        let ws_w = super::capsule_workspace_max_width(idle, true);
+        assert!((44.0..=96.0).contains(&ws_w));
+        assert_eq!(super::capsule_workspace_max_width(120.0, true), 44.0);
+        assert_eq!(super::capsule_workspace_max_width(420.0, false), 96.0);
     }
 }

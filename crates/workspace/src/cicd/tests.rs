@@ -86,6 +86,7 @@ fn test_ctx(root: &Path) -> CicdRunContext {
         pull_before_primary_build: false,
         fail_fast: true,
         dirty_branch_policy: DirtyBranchPolicy::default(),
+        enforce_backend_before_frontend: true,
     }
 }
 
@@ -3218,4 +3219,318 @@ fn native_cd_stage5b_failure_marks_remaining_uploaded_targets_skipped_and_record
         record.log_tail
     );
     Ok(())
+}
+
+#[test]
+fn resolve_deploy_plan_orders_backend_before_frontend_by_default() -> Result<(), String> {
+    let web = CicdTargetConfig {
+        id: "alpha-web".into(),
+        label: "Alpha Web".into(),
+        repo_rel: "alpha-web".into(),
+        build_cmd: vec!["pnpm".into(), "run".into(), "build".into()],
+        artifact_path: "dist".into(),
+        ..base_target_config("alpha-web", "pc".into())
+    };
+    let api = CicdTargetConfig {
+        id: "zeta-api".into(),
+        label: "Zeta API".into(),
+        repo_rel: "zeta-api".into(),
+        build_cmd: vec!["mvn".into(), "package".into()],
+        artifact_path: "target/app.jar".into(),
+        ..base_target_config("zeta-api", "backend".into())
+    };
+    let infra = CicdTargetConfig {
+        id: "mid-db".into(),
+        label: "DB Migration".into(),
+        repo_rel: "mid-db".into(),
+        deploy_stage: DeployStage::Infra,
+        ..base_target_config("mid-db", "db".into())
+    };
+    let post = CicdTargetConfig {
+        id: "beta-smoke".into(),
+        label: "Smoke Check".into(),
+        repo_rel: "beta-smoke".into(),
+        deploy_stage: DeployStage::Post,
+        ..base_target_config("beta-smoke", "smoke".into())
+    };
+    let targets = [&web, &post, &infra, &api];
+    let plan = resolve_deploy_plan(&targets, true)?;
+    let order: Vec<&str> = plan
+        .ordered_indices
+        .iter()
+        .map(|&i| targets[i].id.as_str())
+        .collect();
+    assert_eq!(order, vec!["mid-db", "zeta-api", "alpha-web", "beta-smoke"]);
+    assert_eq!(plan.waves.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn resolve_deploy_plan_handles_explicit_deps_cycles_and_unselected() {
+    let web = CicdTargetConfig {
+        id: "web".into(),
+        label: "Web".into(),
+        build_cmd: vec!["pnpm".into(), "build".into()],
+        artifact_path: "dist".into(),
+        deploy_depends_on: vec!["missing-svc".into()],
+        ..base_target_config("web", "web".into())
+    };
+    let api = CicdTargetConfig {
+        id: "api".into(),
+        label: "API".into(),
+        build_cmd: vec!["mvn".into(), "package".into()],
+        artifact_path: "target/a.jar".into(),
+        deploy_depends_on: vec!["web".into()],
+        ..base_target_config("api", "api".into())
+    };
+    // 显式反向依赖应覆盖隐式“后端先于前端”闸门，不产生假环。
+    let rev_plan = resolve_deploy_plan(&[&web, &api], true);
+    assert!(rev_plan.is_ok(), "unexpected error: {rev_plan:?}");
+    if let Ok(plan) = rev_plan {
+        assert_eq!(plan.ordered_indices, vec![0, 1]);
+        assert_eq!(
+            plan.ignored_unselected_deps,
+            vec![("Web".to_owned(), "missing-svc".to_owned())]
+        );
+    }
+
+    // 真实显式环路应报可读中文错误。
+    let cyc_a = CicdTargetConfig {
+        id: "a".into(),
+        label: "SvcA".into(),
+        deploy_depends_on: vec!["b".into()],
+        ..base_target_config("a", "a".into())
+    };
+    let cyc_b = CicdTargetConfig {
+        id: "b".into(),
+        label: "SvcB".into(),
+        deploy_depends_on: vec!["a".into()],
+        ..base_target_config("b", "b".into())
+    };
+    let err = resolve_deploy_plan(&[&cyc_a, &cyc_b], true);
+    assert!(err.is_err());
+    if let Err(msg) = err {
+        assert!(msg.contains("循环依赖"), "unexpected cycle msg: {msg}");
+    }
+}
+
+#[test]
+fn execute_cicd_run_deploys_backend_before_frontend_and_handles_build_deps() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let make_repo = |name: &str| -> io::Result<PathBuf> {
+        let dir = temp.path().join(name);
+        fs::create_dir_all(&dir)?;
+        run_git(&dir, &["init", "-b", "main"])?;
+        commit_file(&dir, "a.txt", "ok\n", "init")?;
+        Ok(dir)
+    };
+
+    let order_log = temp.path().join("deploy-order.log");
+    let deploy_sh = temp.path().join("deploy.sh");
+    write_exec_script(
+        &deploy_sh,
+        &format!(
+            "#!/bin/sh\nset -e\necho \"$2\" >> \"{}\"\n",
+            order_log.display()
+        ),
+    )?;
+
+    let build_sh = temp.path().join("build.sh");
+    write_exec_script(&build_sh, "#!/bin/sh\nset -e\necho \"$1\" > \"$1.out\"\n")?;
+
+    let mk = |id: &str,
+              artifact: &str,
+              build_cmd: Vec<String>,
+              dep: Vec<String>|
+     -> io::Result<CicdTargetRequest> {
+        let repo = make_repo(id)?;
+        Ok(CicdTargetRequest {
+            config: CicdTargetConfig {
+                id: id.into(),
+                label: id.into(),
+                repo_rel: id.into(),
+                enabled: true,
+                build_cmd,
+                artifact_path: artifact.into(),
+                verify_archive: false,
+                deploy_target_key: id.into(),
+                build_depends_on: dep,
+                ..base_target_config(id, id.into())
+            },
+            repo_root: repo.clone(),
+            source: CicdSource::CurrentCheckout {
+                path: repo,
+                label: "主检出".into(),
+            },
+            include_extra: false,
+            explicit_artifact: None,
+        })
+    };
+
+    let fe_req = mk(
+        "aaa-frontend",
+        "aaa-frontend.zip",
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo fe > aaa-frontend.zip".into(),
+        ],
+        vec!["zzz-backend".into()],
+    )?;
+    let be_req = mk(
+        "zzz-backend",
+        "zzz-backend.jar",
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo be > zzz-backend.jar".into(),
+        ],
+        vec![],
+    )?;
+
+    let record = execute_cicd_run_with_context(
+        test_ctx(temp.path()),
+        test_env(Some(&deploy_sh)),
+        CicdRunMode::BuildAndDeploy,
+        CicdResources {
+            build_jobs: 2,
+            upload_jobs: 2,
+            ..CicdResources::default()
+        },
+        vec![fe_req, be_req],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(record.passed, "run failed: {:?}", record.log_tail);
+    let deployed: Vec<String> = fs::read_to_string(&order_log)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(deployed, vec!["zzz-backend", "aaa-frontend"]);
+
+    // 验证 fail_fast=false 时，上游构建失败会自动跳过依赖它的下游目标且不死锁。
+    let mut non_atomic_ctx = test_ctx(temp.path());
+    non_atomic_ctx.fail_fast = false;
+    let fail_up = mk(
+        "up",
+        "up.out",
+        vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
+        vec![],
+    )?;
+    let wait_down = mk(
+        "down",
+        "down.out",
+        vec![build_sh.display().to_string(), "down".into()],
+        vec!["up".into()],
+    )?;
+    let rec2 = execute_cicd_run_with_context(
+        non_atomic_ctx,
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources {
+            build_jobs: 2,
+            ..CicdResources::default()
+        },
+        vec![wait_down, fail_up],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!rec2.passed);
+    let up = rec2
+        .targets
+        .iter()
+        .find(|t| t.id == "up")
+        .ok_or_else(|| io::Error::other("missing up"))?;
+    let down = rec2
+        .targets
+        .iter()
+        .find(|t| t.id == "down")
+        .ok_or_else(|| io::Error::other("missing down"))?;
+    assert_eq!(up.stage, TargetStage::Failed);
+    assert_eq!(down.stage, TargetStage::Skipped);
+    Ok(())
+}
+
+#[test]
+fn bash_parser_backfills_deploy_order_preserving_script_sequence() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let deploy_dir = temp.path().join("deploy");
+    fs::create_dir_all(&deploy_dir)?;
+    write_exec_script(
+        &deploy_dir.join("deploy-all.sh"),
+        "#!/usr/bin/env bash\nTARGET_KEYS=(backend pc pad)\necho ok\n",
+    )?;
+    let mut cfg = CicdWorkspaceConfig {
+        targets: vec![
+            CicdTargetConfig {
+                id: "pad".into(),
+                label: "pad".into(),
+                repo_rel: "pad".into(),
+                build_cmd: vec!["pnpm".into(), "build".into()],
+                artifact_path: "dist".into(),
+                deploy_target_key: "pad".into(),
+                ..base_target_config("pad", "pad".into())
+            },
+            CicdTargetConfig {
+                id: "api".into(),
+                label: "api".into(),
+                repo_rel: "api".into(),
+                build_cmd: vec!["mvn".into(), "package".into()],
+                artifact_path: "target/a.jar".into(),
+                deploy_target_key: "backend".into(),
+                ..base_target_config("api", "backend".into())
+            },
+            CicdTargetConfig {
+                id: "pc".into(),
+                label: "pc".into(),
+                repo_rel: "pc".into(),
+                build_cmd: vec!["pnpm".into(), "build".into()],
+                artifact_path: "dist".into(),
+                deploy_target_key: "pc".into(),
+                deploy_order: 99,
+                ..base_target_config("pc", "pc".into())
+            },
+        ],
+        ..CicdWorkspaceConfig::default()
+    };
+    let _ = bash_parser::backfill_cd_rules_from_deploy_dir(temp.path(), &mut cfg);
+    assert_eq!(cfg.targets[0].deploy_order, 30);
+    assert_eq!(cfg.targets[1].deploy_order, 10);
+    // 手动设置的非零 deploy_order 不会被覆盖。
+    assert_eq!(cfg.targets[2].deploy_order, 99);
+    Ok(())
+}
+
+#[test]
+fn generate_mise_pipeline_toml_emits_stage_depends_without_secrets() {
+    let cfg = CicdWorkspaceConfig {
+        targets: vec![
+            CicdTargetConfig {
+                id: "web".into(),
+                label: "Web App".into(),
+                repo_rel: "web".into(),
+                build_cmd: vec!["pnpm".into(), "run".into(), "build".into()],
+                artifact_path: "dist".into(),
+                deploy_target_key: "pc".into(),
+                ..base_target_config("web", "pc".into())
+            },
+            CicdTargetConfig {
+                id: "api".into(),
+                label: "API Server".into(),
+                repo_rel: "api".into(),
+                build_cmd: vec!["mvn".into(), "package".into()],
+                artifact_path: "target/app.jar".into(),
+                deploy_target_key: "backend".into(),
+                ..base_target_config("api", "backend".into())
+            },
+        ],
+        enforce_backend_before_frontend: true,
+        ..CicdWorkspaceConfig::default()
+    };
+    let toml = generate_mise_pipeline_toml(&cfg, None);
+    assert!(toml.contains("[tasks.\"build:api\"]"));
+    assert!(toml.contains("[tasks.\"deploy:web\"]"));
+    assert!(toml.contains("depends = [\"deploy:api\"]"));
+    assert!(toml.contains("[tasks.\"pipeline:deploy\"]"));
+    assert!(!toml.to_ascii_lowercase().contains("password"));
 }

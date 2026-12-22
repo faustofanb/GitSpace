@@ -110,6 +110,26 @@ struct CommandOriginsFile {
     scopes: crate::repo_ops::CommandOrigins,
 }
 
+/// 外部工具（如 MCP 客户端）向桌面端发送的轻量工作区刷新信号（存储于 `<workspace_uid>/refresh-signal.json`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRefreshSignal {
+    /// 信号结构版本（当前固定为 `1`）。
+    pub schema_version: u32,
+    /// 工作区内单调递增的信号序号。
+    pub seq: u64,
+    /// 写入时间戳（Unix 毫秒）。
+    pub updated_at_ms: u64,
+    /// 建议刷新的视图范围（`git` / `work` / `documents` / `ops` / `all`）。
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// 可选目标仓库相对路径或工作树路径提示。
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// 可选简短触发原因。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// 全局页面与代码字体偏好配置（持久化于 `appearance.json`，不绑定单一工作区）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppearanceConfig {
@@ -677,6 +697,86 @@ impl LocalRegistry {
         let dir = self.folder(key);
         require_directory(&dir)?;
         write_json(&dir.join("ui-state.json"), state, true)
+    }
+
+    /// 返回指定授权工作区在应用数据目录下的独立状态目录路径。
+    pub fn workspace_data_dir(&self, key: WorkspaceKey) -> io::Result<PathBuf> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        Ok(dir)
+    }
+
+    /// 读取指定工作区最新的外部刷新信号；目录或文件缺失、版本不兼容时返回 `Ok(None)`。
+    pub fn load_refresh_signal(
+        &self,
+        key: WorkspaceKey,
+    ) -> io::Result<Option<WorkspaceRefreshSignal>> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let dir = self.folder(key);
+        if require_directory(&dir).is_err() {
+            return Ok(None);
+        }
+        match read_json::<WorkspaceRefreshSignal>(&dir.join("refresh-signal.json")) {
+            Ok(sig) if sig.schema_version == 1 => Ok(Some(sig)),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 原子递增并写入指定工作区的外部刷新信号（写入应用数据目录，不污染业务仓库）。
+    pub fn emit_refresh_signal(
+        &self,
+        key: WorkspaceKey,
+        scopes: &[&str],
+        repo: Option<&str>,
+        reason: Option<&str>,
+    ) -> io::Result<WorkspaceRefreshSignal> {
+        if self.pinned.as_ref().is_some_and(|scope| scope.key != key) {
+            return Err(io::Error::other("超出授权工作区"));
+        }
+        let _guard = self.lock_registry()?;
+        let dir = self.folder(key);
+        require_directory(&dir)?;
+        let prev_seq = match read_json::<WorkspaceRefreshSignal>(&dir.join("refresh-signal.json")) {
+            Ok(sig) if sig.schema_version == 1 => sig.seq,
+            _ => 0,
+        };
+        let mut normalized_scopes: Vec<String> = Vec::new();
+        for s in scopes {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !normalized_scopes.iter().any(|x| x == trimmed) {
+                normalized_scopes.push(trimmed.to_owned());
+            }
+        }
+        if normalized_scopes.is_empty() {
+            normalized_scopes.push("git".to_owned());
+        }
+        let updated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let sig = WorkspaceRefreshSignal {
+            schema_version: 1,
+            seq: prev_seq.saturating_add(1),
+            updated_at_ms,
+            scopes: normalized_scopes,
+            repo: repo
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            reason: reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+        };
+        write_json(&dir.join("refresh-signal.json"), &sig, true)?;
+        Ok(sig)
     }
 
     /// 读取指定工作区的 Git 行级批注列表；文件不存在时返回空列表。
@@ -1925,6 +2025,27 @@ mod tests {
             };
             assert_eq!(cfg.normalized().theme_preset, light_id);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_signal_increments_monotonically_and_round_trips() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = LocalRegistry::at(dir.path().to_path_buf());
+        let key = WorkspaceKey::fresh();
+        fs::create_dir_all(db.folder(key))?;
+        assert!(db.load_refresh_signal(key)?.is_none());
+
+        let s1 = db.emit_refresh_signal(key, &["git", "git"], Some("app"), Some("edited"))?;
+        assert_eq!(s1.seq, 1);
+        assert_eq!(s1.scopes, vec!["git"]);
+        assert_eq!(s1.repo.as_deref(), Some("app"));
+        assert_eq!(s1.reason.as_deref(), Some("edited"));
+
+        let s2 = db.emit_refresh_signal(key, &[], None, None)?;
+        assert_eq!(s2.seq, 2);
+        assert_eq!(s2.scopes, vec!["git"]);
+        assert_eq!(db.load_refresh_signal(key)?, Some(s2));
         Ok(())
     }
 }

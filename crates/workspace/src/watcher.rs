@@ -23,12 +23,17 @@ pub struct DirtySignals {
     pub docs_changed: bool,
     /// 工作区级配置目录是否发生变化。
     pub config_changed: bool,
+    /// 外部工具（如 MCP）写入了 `refresh-signal.json` 刷新信号。
+    pub refresh_signaled: bool,
 }
 
 impl DirtySignals {
     /// 是否不包含任何脏标记。
     pub fn is_empty(&self) -> bool {
-        self.git_repos.is_empty() && !self.docs_changed && !self.config_changed
+        self.git_repos.is_empty()
+            && !self.docs_changed
+            && !self.config_changed
+            && !self.refresh_signaled
     }
 }
 
@@ -53,6 +58,11 @@ impl PendingState {
 
     fn mark_config(&mut self, now: Instant) {
         self.signals.config_changed = true;
+        self.touch(now);
+    }
+
+    fn mark_refresh(&mut self, now: Instant) {
+        self.signals.refresh_signaled = true;
         self.touch(now);
     }
 
@@ -88,6 +98,7 @@ enum AnchorTarget {
     GitRepo { repo_rel: String, git_dir: PathBuf },
     DocsRoot(PathBuf),
     ConfigDir(PathBuf),
+    SignalDir(PathBuf),
 }
 
 /// 绑定到单个活动工作区标签页的轻量文件锚点监听器（随标签失活即释放）。
@@ -97,11 +108,12 @@ pub struct WorkspaceAnchorWatcher {
 }
 
 impl WorkspaceAnchorWatcher {
-    /// 为指定工作区的仓库集合、可选文档根目录与可选配置目录建立非递归监听。
+    /// 为指定工作区的仓库集合（含关联工作树管理目录）、可选文档根目录、配置目录与刷新信号目录建立非递归监听。
     pub fn start(
         repos: &[(String, PathBuf)],
         docs_root: Option<&Path>,
         config_dir: Option<&Path>,
+        signal_dir: Option<&Path>,
     ) -> io::Result<Self> {
         let mut anchors: Vec<AnchorTarget> = Vec::new();
         let mut watch_dirs: Vec<PathBuf> = Vec::new();
@@ -113,6 +125,18 @@ impl WorkspaceAnchorWatcher {
                     let sub_dir = git_dir.join(sub);
                     if sub_dir.is_dir() {
                         watch_dirs.push(sub_dir);
+                    }
+                }
+                let wt_root = git_dir.join("worktrees");
+                if wt_root.is_dir() {
+                    watch_dirs.push(wt_root.clone());
+                    if let Ok(entries) = fs::read_dir(&wt_root) {
+                        for entry in entries.flatten().take(64) {
+                            let p = entry.path();
+                            if p.is_dir() {
+                                watch_dirs.push(p);
+                            }
+                        }
                     }
                 }
                 anchors.push(AnchorTarget::GitRepo {
@@ -130,6 +154,11 @@ impl WorkspaceAnchorWatcher {
             let p = dir.to_path_buf();
             watch_dirs.push(p.clone());
             anchors.push(AnchorTarget::ConfigDir(p));
+        }
+        if let Some(dir) = signal_dir.filter(|p| p.is_dir()) {
+            let p = dir.canonicalize().ok().unwrap_or_else(|| dir.to_path_buf());
+            watch_dirs.push(p.clone());
+            anchors.push(AnchorTarget::SignalDir(p));
         }
 
         let pending = Arc::new(Mutex::new(PendingState::default()));
@@ -228,21 +257,40 @@ fn classify_event_path(
                     state.mark_config(now);
                 }
             }
+            AnchorTarget::SignalDir(dir) => {
+                if path.starts_with(dir)
+                    && path.file_name().is_some_and(|n| n == "refresh-signal.json")
+                {
+                    state.mark_refresh(now);
+                }
+            }
         }
     }
 }
 
-/// 仅响应高信号 Git 状态文件，过滤临时锁与无关对象写入。
+/// 仅响应高信号 Git 状态文件（含关联工作树 `worktrees/<name>/*` 锚点），过滤临时锁与无关对象写入。
 fn is_high_signal_git_path(rel: &Path) -> bool {
     let s = rel.to_string_lossy();
     if s.ends_with(".lock") {
         return false;
     }
-    matches!(
+    if matches!(
         s.as_ref(),
         "HEAD" | "index" | "FETCH_HEAD" | "packed-refs" | "MERGE_HEAD" | "CHERRY_PICK_HEAD"
     ) || s.starts_with("refs/heads")
         || s.starts_with("refs/remotes")
+    {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix("worktrees/")
+        && let Some((_, leaf)) = rest.split_once('/')
+    {
+        return matches!(
+            leaf,
+            "HEAD" | "index" | "FETCH_HEAD" | "MERGE_HEAD" | "CHERRY_PICK_HEAD"
+        );
+    }
+    false
 }
 
 #[cfg(test)]
@@ -290,7 +338,8 @@ mod tests {
         fs::create_dir_all(git_dir.join("refs/heads"))?;
         fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
 
-        let watcher = WorkspaceAnchorWatcher::start(&[("demo".into(), repo.clone())], None, None)?;
+        let watcher =
+            WorkspaceAnchorWatcher::start(&[("demo".into(), repo.clone())], None, None, None)?;
         std::thread::sleep(Duration::from_millis(80));
         fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature\n")?;
 
@@ -308,5 +357,30 @@ mod tests {
             "expected watcher to emit dirty signal for demo/.git/HEAD"
         );
         Ok(())
+    }
+
+    #[test]
+    fn signal_dir_only_fires_on_refresh_signal_and_worktree_git_paths_match() {
+        let sig_dir = PathBuf::from("/tmp/gs-signal");
+        let anchors = vec![AnchorTarget::SignalDir(sig_dir.clone())];
+        let mut pending = PendingState::default();
+        let now = Instant::now();
+
+        classify_event_path(&sig_dir.join("ui-state.json"), &anchors, &mut pending, now);
+        assert!(pending.signals.is_empty());
+
+        classify_event_path(
+            &sig_dir.join("refresh-signal.json"),
+            &anchors,
+            &mut pending,
+            now,
+        );
+        assert!(pending.signals.refresh_signaled);
+
+        assert!(is_high_signal_git_path(Path::new("worktrees/feat-1/index")));
+        assert!(is_high_signal_git_path(Path::new("worktrees/feat-1/HEAD")));
+        assert!(!is_high_signal_git_path(Path::new(
+            "worktrees/feat-1/index.lock"
+        )));
     }
 }

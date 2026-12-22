@@ -249,11 +249,199 @@ struct SavedTab {
     cached: Option<CachedRepo>,
 }
 
+/// Git 页签条的布局单元：独立检出页签或同需求自动归组的页签组。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TabStripItem {
+    /// 未成组的独立页签，携带其在 `GitPage::tabs` 中的下标。
+    Standalone(usize),
+    /// 同一需求关联的两个及以上工作树页签组。
+    Group {
+        /// 需求编号（如 `REQ-20261222-006`）。
+        req_id: String,
+        /// 需求简称或标题。
+        title: String,
+        /// 组内页签在 `GitPage::tabs` 中的下标（保持打开顺序）。
+        members: Vec<usize>,
+    },
+}
+
+/// 将新页签插入列表：若与既有页签同属一个需求，则紧跟在该组最后一个成员后。
+pub(super) fn insert_tab_grouped<F>(
+    tabs: &mut Vec<CheckoutIdentity>,
+    new_co: CheckoutIdentity,
+    req_of: F,
+) where
+    F: Fn(&CheckoutIdentity) -> Option<String>,
+{
+    if tabs.contains(&new_co) {
+        return;
+    }
+    if let Some(req_id) = req_of(&new_co)
+        && let Some(pos) = tabs
+            .iter()
+            .rposition(|co| req_of(co).as_deref() == Some(req_id.as_str()))
+    {
+        tabs.insert(pos + 1, new_co);
+        return;
+    }
+    tabs.push(new_co);
+}
+
+/// 按需求编号聚合页签列表：同一需求出现 2 次及以上时归为页签组，否则保持独立页签。
+pub(super) fn plan_tab_strip<F>(tabs: &[CheckoutIdentity], req_of: F) -> Vec<TabStripItem>
+where
+    F: Fn(&CheckoutIdentity) -> Option<(String, String)>,
+{
+    let meta: Vec<Option<(String, String)>> = tabs.iter().map(req_of).collect();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, _) in meta.iter().flatten() {
+        *counts.entry(id.clone()).or_insert(0) += 1;
+    }
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+    let mut items = Vec::with_capacity(tabs.len());
+    for (idx, info) in meta.iter().enumerate() {
+        if let Some((req_id, title)) = info
+            && counts.get(req_id).copied().unwrap_or(0) >= 2
+        {
+            if emitted.insert(req_id.clone()) {
+                let members: Vec<usize> = meta
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, m)| {
+                        m.as_ref()
+                            .is_some_and(|(id, _)| id == req_id)
+                            .then_some(j)
+                    })
+                    .collect();
+                let best_title = if !title.is_empty() {
+                    title.clone()
+                } else {
+                    members
+                        .iter()
+                        .filter_map(|&j| meta[j].as_ref().map(|(_, t)| t.as_str()))
+                        .find(|t| !t.is_empty())
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                items.push(TabStripItem::Group {
+                    req_id: req_id.clone(),
+                    title: best_title,
+                    members,
+                });
+            }
+            continue;
+        }
+        items.push(TabStripItem::Standalone(idx));
+    }
+    items
+}
+
+/// 根据需求编号稳定映射到 6 色页签组色盘下标。
+pub(super) fn req_group_color_index(req_id: &str) -> usize {
+    let mut hash: u32 = 2_166_136_261;
+    for b in req_id.bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    (hash as usize) % 6
+}
+
+/// 生成紧凑的页签组标题（如 `#006 均质炉补选`），无标题时回退完整需求编号。
+pub(super) fn short_req_group_label(req_id: &str, title: &str) -> String {
+    let short_id = req_id
+        .rsplit('-')
+        .next()
+        .filter(|s| !s.is_empty() && s.len() <= 6 && s != &req_id)
+        .map(|s| format!("#{s}"))
+        .unwrap_or_else(|| req_id.to_owned());
+    let t = title.trim();
+    if t.is_empty() {
+        req_id.to_owned()
+    } else {
+        format!("{short_id} {t}")
+    }
+}
+
+/// 基于需求看板与检出路径/分支解析工作树所属需求编号与标题（主检出与模板工作树返回 `None`）。
+fn resolve_req_for_checkout(
+    board: Option<&work::Board>,
+    co: &CheckoutIdentity,
+    head: Option<&gitspace_domain::Head>,
+) -> Option<(String, String)> {
+    if co.git_dir == co.repo.common.path
+        || commands::is_template_worktree_path(&co.relative_path)
+    {
+        return None;
+    }
+    let branch = match head {
+        Some(gitspace_domain::Head::Branch(b)) => b.as_str(),
+        _ => "",
+    };
+    let path_str = co.relative_path.display().to_string();
+    let mut found: Option<(String, String)> = None;
+    if let Some(b) = board {
+        for page in b.pages() {
+            let id = &page.document.key.id;
+            if (!branch.is_empty() && branch.contains(id)) || path_str.contains(id) {
+                found = Some((id.clone(), page.document.title.clone()));
+                break;
+            }
+        }
+    }
+    if found.is_none() {
+        found = work::extract_req_from_worktree(branch, &co.relative_path);
+    }
+    if let Some((ref id, ref mut title)) = found
+        && let Some(b) = board
+        && let Some(page) = b.pages().find(|pg| &pg.document.key.id == id)
+        && !page.document.title.trim().is_empty()
+    {
+        *title = page.document.title.clone();
+    }
+    found
+}
+
+/// 按检出 `git_dir` 跟踪的工作区级 AI 提交说明异步任务状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AiCommitJobState {
+    /// 正在后台异步调用第三方 AI Agent 生成提交说明。
+    Running {
+        /// 便于状态胶囊与通知展示的仓库短名。
+        repo_label: String,
+    },
+    /// 用户切离原仓库期间已生成完成，切回该仓库时自动回填至提交框。
+    Ready {
+        /// 生成该提交说明的 Agent 名称。
+        agent_name: String,
+        /// 生成的多行提交说明正文。
+        message: String,
+    },
+    /// 用户切离原仓库期间请求失败，切回时提示错误信息并清除。
+    Failed(String),
+}
+
+/// 根据正在后台运行中的 AI 提交说明任务生成顶部状态胶囊文案。
+fn format_running_ai_commit_label(jobs: &BTreeMap<PathBuf, AiCommitJobState>) -> Option<String> {
+    let mut running = jobs.values().filter_map(|st| match st {
+        AiCommitJobState::Running { repo_label } => Some(repo_label.as_str()),
+        AiCommitJobState::Ready { .. } | AiCommitJobState::Failed(_) => None,
+    });
+    let first = running.next()?;
+    let rest = running.count();
+    if rest == 0 {
+        Some(format!("AI 生成提交说明 · {first}"))
+    } else {
+        Some(format!("AI 生成提交说明 ({} 个仓库)", rest + 1))
+    }
+}
+
 /// 前台视图。筛选不修改图的拓扑关系。
 pub(super) struct GitPage {
     pub(super) query: Query,
     tabs: Vec<CheckoutIdentity>,
     inactive: Vec<SavedTab>,
+    /// 当前被折叠的同需求页签组集合（以需求编号为键）。
+    pub(super) collapsed_tab_groups: BTreeSet<String>,
     pub(super) snapshot: Arc<History>,
     tree: Vec<TreeRow>,
     nav: Navigator,
@@ -273,6 +461,8 @@ pub(super) struct GitPage {
     action_multiline: Option<String>,
     /// 详情顶部提交消息区是否展开显示全部正文。
     pub(super) commit_msg_expanded: bool,
+    /// 当前在左侧引用/工作树栏中定位高亮的行键。
+    pub(super) focused_ref_key: Option<String>,
     graph: Vec<GraphLane>,
     mode: GitMode,
     search: Entity<InputState>,
@@ -286,7 +476,6 @@ pub(super) struct GitPage {
     parameter: Entity<InputState>,
     commit_msg: Entity<TextareaState>,
     commit_amend: bool,
-    ai_generating: bool,
     changes_filter: Entity<InputState>,
     _changes_filter_sub: Subscription,
     changes_folded_dirs: BTreeSet<String>,
@@ -630,6 +819,16 @@ impl GitPage {
     }
 }
 
+/// 异步定位工作树或分支最新提交后在 `Response::Loaded` 中的回填参数。
+pub(super) struct LocateHint {
+    /// 左侧引用栏应高亮的行键（如 `trees/0` 或 `refs/heads/main`）。
+    pub(super) ref_key: Option<String>,
+    /// 加载完成后强制将目标提交滚动至列表中部（必要时清空不匹配的提交筛选）。
+    pub(super) center_commit: bool,
+    /// 定位结果的可选状态栏回执。
+    pub(super) receipt: Option<String>,
+}
+
 /// 只接受窗口原请求的结果，不在 GUI 线程执行 Git。
 pub(super) enum Response {
     Choices(Vec<CheckoutIdentity>),
@@ -643,7 +842,10 @@ pub(super) enum Response {
         location: Option<Location>,
         annotations: Vec<gitspace_workspace::GitLineAnnotation>,
         silent: bool,
+        locate: Option<LocateHint>,
     },
+    /// 游离提交不在可加载历史范围内时的非破坏性提示。
+    LocateMissed(String),
     MoreCommits {
         checkout: CheckoutIdentity,
         anchors: Vec<Anchor>,
@@ -728,6 +930,37 @@ impl Response {
     fn outcome(self) -> Outcome {
         Outcome::Git(Box::new(self))
     }
+}
+
+/// 判断检出位置是否匹配外部刷新信号传入的仓库相对路径、目录短名或完整路径提示。
+pub(super) fn checkout_matches_hint(co: &CheckoutIdentity, hint: &str) -> bool {
+    let trimmed = hint.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let rel = co.relative_path.display().to_string();
+    if rel == trimmed || rel.ends_with(&format!("/{trimmed}")) {
+        return true;
+    }
+    if co
+        .relative_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name == trimmed)
+    {
+        return true;
+    }
+    let common_s = co.repo.common.path.display().to_string();
+    let hint_path = Path::new(trimmed);
+    if hint_path.is_absolute()
+        && let Some(parent) = co.repo.common.path.parent()
+    {
+        let parent_s = parent.display().to_string();
+        if trimmed == parent_s || common_s.starts_with(trimmed) {
+            return true;
+        }
+    }
+    false
 }
 
 impl WorkspacePreview {
@@ -1193,9 +1426,80 @@ impl WorkspacePreview {
         {
             p.inactive.retain(|t| &t.query.checkout != co);
             p.tabs.retain(|t| t != co);
+            let board = self.board.as_ref();
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for tab in &p.tabs {
+                let head = Self::head_for_tab(p, tab);
+                if let Some((id, _)) = resolve_req_for_checkout(board, tab, head) {
+                    *counts.entry(id).or_insert(0) += 1;
+                }
+            }
+            p.collapsed_tab_groups
+                .retain(|id| counts.get(id).copied().unwrap_or(0) >= 2);
             self.persist_ui_state(cx);
             cx.notify();
         }
+    }
+
+    /// 折叠或展开指定需求的页签组。
+    pub(super) fn toggle_git_tab_group(&mut self, req_id: &str, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.git {
+            if !p.collapsed_tab_groups.remove(req_id) {
+                p.collapsed_tab_groups.insert(req_id.to_owned());
+            }
+            cx.notify();
+        }
+    }
+
+    /// 关闭指定需求页签组内全部非当前激活的工作树页签，不足 2 项时自动解散组折叠状态。
+    pub(super) fn close_git_tab_group(&mut self, req_id: &str, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.git {
+            let board = self.board.as_ref();
+            let active = p.query.checkout.clone();
+            let to_close: Vec<CheckoutIdentity> = p
+                .tabs
+                .iter()
+                .filter(|tab| **tab != active)
+                .filter(|tab| {
+                    let head = Self::head_for_tab(p, tab);
+                    resolve_req_for_checkout(board, tab, head)
+                        .is_some_and(|(id, _)| id == req_id)
+                })
+                .cloned()
+                .collect();
+            if to_close.is_empty() {
+                return;
+            }
+            p.inactive
+                .retain(|t| !to_close.iter().any(|c| c == &t.query.checkout));
+            p.tabs.retain(|t| !to_close.iter().any(|c| c == t));
+            p.collapsed_tab_groups.remove(req_id);
+            self.persist_ui_state(cx);
+            cx.notify();
+        }
+    }
+
+    /// 解析指定检出页签的已知 HEAD（优先当前快照，其次后台缓存快照）。
+    fn head_for_tab<'a>(p: &'a GitPage, co: &CheckoutIdentity) -> Option<&'a gitspace_domain::Head> {
+        if co == &p.query.checkout {
+            Some(&p.snapshot.head)
+        } else {
+            p.inactive
+                .iter()
+                .find(|t| &t.query.checkout == co)
+                .and_then(|t| t.cached.as_ref())
+                .map(|c| &c.snapshot.head)
+        }
+    }
+
+    /// 获取某页签对应的需求组信息（供渲染与右键菜单使用）。
+    pub(super) fn checkout_req_group(
+        &self,
+        p: &GitPage,
+        co: &CheckoutIdentity,
+    ) -> Option<(String, String)> {
+        let head = Self::head_for_tab(p, co);
+        resolve_req_for_checkout(self.board.as_ref(), co, head)
     }
 
     /// 订阅当前仓库全部文件过滤输入框事件。
@@ -1216,6 +1520,84 @@ impl WorkspacePreview {
         })
     }
 
+    /// 当前检出是否正在后台执行 AI 提交说明生成。
+    pub(super) fn is_ai_generating_for(&self, co: &CheckoutIdentity) -> bool {
+        matches!(
+            self.ai_commit_jobs.get(&co.git_dir),
+            Some(AiCommitJobState::Running { .. })
+        )
+    }
+
+    /// 当前检出是否已有在后台生成完毕、待切回自动回填的 AI 提交说明。
+    pub(super) fn has_ready_ai_commit_for(&self, co: &CheckoutIdentity) -> bool {
+        matches!(
+            self.ai_commit_jobs.get(&co.git_dir),
+            Some(AiCommitJobState::Ready { .. })
+        )
+    }
+
+    /// 返回当前正在后台运行中的 AI 提交说明状态文案（供顶部状态胶囊展示）。
+    pub(super) fn running_ai_commit_label(&self) -> Option<String> {
+        format_running_ai_commit_label(&self.ai_commit_jobs)
+    }
+
+    /// 将当前提交框草稿按 `git_dir` 持久化到工作区内存缓存，避免切仓或刷新丢失。
+    fn save_commit_draft(
+        &mut self,
+        co: &CheckoutIdentity,
+        msg: &Entity<TextareaState>,
+        amend: bool,
+        cx: &App,
+    ) {
+        let text = msg.read(cx).value().to_string();
+        if text.is_empty() && !amend {
+            self.commit_drafts.remove(&co.git_dir);
+        } else {
+            self.commit_drafts.insert(co.git_dir.clone(), (text, amend));
+        }
+    }
+
+    /// 切回检出时优先回填后台已完成的 AI 提交说明，其次恢复之前保存的草稿。
+    fn restore_or_apply_commit_draft(
+        &mut self,
+        co: &CheckoutIdentity,
+        msg: &Entity<TextareaState>,
+        amend: &mut bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.ai_commit_jobs.get(&co.git_dir).cloned() {
+            Some(AiCommitJobState::Ready {
+                agent_name,
+                message,
+            }) => {
+                self.ai_commit_jobs.remove(&co.git_dir);
+                let saved_amend = self
+                    .commit_drafts
+                    .get(&co.git_dir)
+                    .map_or(*amend, |(_, a)| *a);
+                *amend = saved_amend;
+                msg.update(cx, |s, cx| s.set_value(message.clone(), w, cx));
+                self.commit_drafts
+                    .insert(co.git_dir.clone(), (message, saved_amend));
+                self.receipt = Some(format!("已回填 {agent_name} 生成的提交说明"));
+                self.error = None;
+                return;
+            }
+            Some(AiCommitJobState::Failed(err)) => {
+                self.ai_commit_jobs.remove(&co.git_dir);
+                self.error = Some(format!("AI 生成失败 · {err}"));
+            }
+            Some(AiCommitJobState::Running { .. }) | None => {}
+        }
+        if msg.read(cx).value().is_empty()
+            && let Some((draft, saved_amend)) = self.commit_drafts.get(&co.git_dir).cloned()
+        {
+            msg.update(cx, |s, cx| s.set_value(draft, w, cx));
+            *amend = saved_amend;
+        }
+    }
+
     /// 切到已有缓存的仓库页签时零延迟显示，并在后台静默核验最新引用与状态。
     fn switch_git_tab(&mut self, query: Query, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = &mut self.git
@@ -1228,8 +1610,15 @@ impl WorkspacePreview {
             if let Some(cached) = target.cached {
                 let mut tabs = std::mem::take(&mut page.tabs);
                 let mut inactive = std::mem::take(&mut page.inactive);
+                let mut collapsed_tab_groups = std::mem::take(&mut page.collapsed_tab_groups);
                 let old_page = self.git.take();
                 if let Some(old) = old_page {
+                    self.save_commit_draft(
+                        &old.query.checkout,
+                        &old.commit_msg,
+                        old.commit_amend,
+                        cx,
+                    );
                     inactive.push(old.save_tab());
                 }
                 // 限制后台缓存的仓库快照数量，防止长会话内存无限增长。
@@ -1237,8 +1626,25 @@ impl WorkspacePreview {
                 for slot in inactive.iter_mut().take(excess) {
                     slot.cached = None;
                 }
+                let board = self.board.as_ref();
+                let target_head = Some(&cached.snapshot.head);
+                let req_of = |co: &CheckoutIdentity| -> Option<String> {
+                    let head = if co == &query.checkout {
+                        target_head
+                    } else {
+                        inactive
+                            .iter()
+                            .find(|t| &t.query.checkout == co)
+                            .and_then(|t| t.cached.as_ref())
+                            .map(|c| &c.snapshot.head)
+                    };
+                    resolve_req_for_checkout(board, co, head).map(|(id, _)| id)
+                };
+                if let Some(req_id) = req_of(&query.checkout) {
+                    collapsed_tab_groups.remove(&req_id);
+                }
                 if !tabs.contains(&query.checkout) {
-                    tabs.push(query.checkout.clone());
+                    insert_tab_grouped(&mut tabs, query.checkout.clone(), req_of);
                 }
                 let badges = cached.badges;
                 let search = target.search;
@@ -1271,6 +1677,7 @@ impl WorkspacePreview {
                     query: target.query.clone(),
                     tabs,
                     inactive,
+                    collapsed_tab_groups,
                     snapshot: cached.snapshot,
                     tree: cached.tree,
                     nav: target.nav,
@@ -1288,6 +1695,7 @@ impl WorkspacePreview {
                     action_target: None,
                     action_multiline: None,
                     commit_msg_expanded: false,
+                    focused_ref_key: None,
                     graph: cached.graph,
                     mode: cached.mode,
                     search,
@@ -1301,7 +1709,6 @@ impl WorkspacePreview {
                     parameter,
                     commit_msg,
                     commit_amend: false,
-                    ai_generating: false,
                     changes_filter,
                     _changes_filter_sub: changes_filter_sub,
                     changes_folded_dirs: BTreeSet::new(),
@@ -1339,6 +1746,13 @@ impl WorkspacePreview {
                     annotations_open: false,
                     annotations_scope_all: false,
                 };
+                self.restore_or_apply_commit_draft(
+                    &next.query.checkout,
+                    &next.commit_msg,
+                    &mut next.commit_amend,
+                    w,
+                    cx,
+                );
                 next.filter(cx);
                 let snap_for_bus = next.snapshot.clone();
                 self.git = Some(next);
@@ -1485,6 +1899,8 @@ impl WorkspacePreview {
             GitMode::Changes => {
                 self.refresh_changes_context(w, cx);
                 self.git_detail(None, 0, w, cx);
+                // 切入「工作区变更」后立即静默重扫磁盘，避免展示外部修改前的陈旧快照。
+                self.refresh_active_git_background(w, cx);
             }
             GitMode::History => {
                 if let Some(i) = self.git.as_ref().and_then(|p| p.visible.first().copied()) {
@@ -1496,6 +1912,40 @@ impl WorkspacePreview {
                 }
             }
             GitMode::Files => self.load_repo_files(w, cx),
+        }
+    }
+
+    /// 静默刷新当前激活 Git 检出，保留未提交草稿、筛选条件与当前所处模式。
+    pub(super) fn refresh_active_git_background(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tab_active || self.busy() || w.has_active_dialog(cx) {
+            return;
+        }
+        let Some(q) = self.git.as_ref().map(|p| p.query.for_refresh()) else {
+            return;
+        };
+        self.last_git_auto_refresh = Some(std::time::Instant::now());
+        self.git_cache.clear_checkout(&q.checkout);
+        self.open_git_with_silence(q, true, w, cx);
+    }
+
+    /// 使匹配提示（或全部）的后台非激活 Git 页签缓存失效，确保切换回去时拉取最新实况。
+    pub(super) fn invalidate_inactive_git_tabs(&mut self, repo_hint: Option<&str>) {
+        let Some(p) = &mut self.git else {
+            return;
+        };
+        for slot in &mut p.inactive {
+            let matched = match repo_hint {
+                None => true,
+                Some(hint) => checkout_matches_hint(&slot.query.checkout, hint),
+            };
+            if matched {
+                slot.cached = None;
+                self.git_cache.clear_checkout(&slot.query.checkout);
+            }
         }
     }
 
@@ -1682,6 +2132,7 @@ impl WorkspacePreview {
                     location: prev,
                     annotations,
                     silent,
+                    locate: None,
                 }
                 .outcome())
             },
@@ -1772,36 +2223,104 @@ impl WorkspacePreview {
                 location,
                 annotations,
                 silent,
+                locate,
             } => {
                 let query = *query;
-                let (mut tabs, mut inactive) = (vec![], vec![]);
+                struct PreservedCheckoutUi {
+                    mode: GitMode,
+                    location: Location,
+                    commit_msg: Entity<TextareaState>,
+                    commit_amend: bool,
+                    changes_filter: Entity<InputState>,
+                    changes_folded_dirs: BTreeSet<String>,
+                    staged_folded: bool,
+                    unstaged_folded: bool,
+                    selected_req_id: Option<String>,
+                    annotations_open: bool,
+                    annotations_scope_all: bool,
+                }
+                let (mut tabs, mut inactive, mut collapsed_tab_groups) =
+                    (vec![], vec![], BTreeSet::new());
                 let mut prev_term = None;
+                let mut prev_live: Option<PreservedCheckoutUi> = None;
                 if let Some(mut page) = self
                     .git
                     .take()
                     .filter(|p| p.query.checkout.repo.workspace == query.checkout.repo.workspace)
                 {
                     if Self::same_checkout(&page.query.checkout, &query.checkout) {
+                        let head_changed = page.snapshot.oid != snapshot.oid;
+                        let (keep_msg, keep_amend) = if head_changed {
+                            self.commit_drafts.remove(&query.checkout.git_dir);
+                            (
+                                cx.new(|cx| {
+                                    TextareaState::new(w, cx)
+                                        .rows(5)
+                                        .placeholder("输入提交说明（首行为标题，空一行后可写多行正文）")
+                                }),
+                                false,
+                            )
+                        } else {
+                            (page.commit_msg.clone(), page.commit_amend)
+                        };
                         prev_term = Some((
                             page.term_open,
                             page.active_bg_run,
                             std::mem::take(&mut page.term_history),
                         ));
+                        prev_live = Some(PreservedCheckoutUi {
+                            mode: page.mode,
+                            location: page.location(),
+                            commit_msg: keep_msg,
+                            commit_amend: keep_amend,
+                            changes_filter: page.changes_filter.clone(),
+                            changes_folded_dirs: std::mem::take(&mut page.changes_folded_dirs),
+                            staged_folded: page.staged_folded,
+                            unstaged_folded: page.unstaged_folded,
+                            selected_req_id: page.selected_req_id.clone(),
+                            annotations_open: page.annotations_open,
+                            annotations_scope_all: page.annotations_scope_all,
+                        });
+                    } else {
+                        self.save_commit_draft(
+                            &page.query.checkout,
+                            &page.commit_msg,
+                            page.commit_amend,
+                            cx,
+                        );
                     }
                     tabs = std::mem::take(&mut page.tabs);
                     inactive = std::mem::take(&mut page.inactive);
+                    collapsed_tab_groups = std::mem::take(&mut page.collapsed_tab_groups);
                     inactive.push(page.save_tab());
                 }
                 let excess = inactive.len().saturating_sub(MAX_CACHED_REPO_TABS);
                 for slot in inactive.iter_mut().take(excess) {
                     slot.cached = None;
                 }
+                let board = self.board.as_ref();
+                let incoming_head = Some(&snapshot.head);
+                let req_of = |co: &CheckoutIdentity| -> Option<String> {
+                    let head = if co == &query.checkout {
+                        incoming_head
+                    } else {
+                        inactive
+                            .iter()
+                            .find(|t| &t.query.checkout == co)
+                            .and_then(|t| t.cached.as_ref())
+                            .map(|c| &c.snapshot.head)
+                    };
+                    resolve_req_for_checkout(board, co, head).map(|(id, _)| id)
+                };
+                if let Some(req_id) = req_of(&query.checkout) {
+                    collapsed_tab_groups.remove(&req_id);
+                }
                 if !self.ui_state.git_reuse_tab
                     || !tabs
                         .iter()
                         .any(|co| Self::same_checkout(co, &query.checkout))
                 {
-                    tabs.push(query.checkout.clone());
+                    insert_tab_grouped(&mut tabs, query.checkout.clone(), req_of);
                 }
                 let old = inactive
                     .iter()
@@ -1844,13 +2363,51 @@ impl WorkspacePreview {
                 let events = self.subscribe_git_search(&search, w, cx);
                 let action = GitAction::Fetch;
                 let parameter = GitPage::input(&snapshot, &query, action, w, cx);
-                let commit_msg = cx.new(|cx| {
-                    TextareaState::new(w, cx)
-                        .rows(5)
-                        .placeholder("输入提交说明（首行为标题，空一行后可写多行正文）")
-                });
-                let changes_filter =
-                    cx.new(|cx| InputState::new(w, cx).placeholder("过滤变更文件…"));
+                let (
+                    live_mode,
+                    live_location,
+                    commit_msg,
+                    commit_amend,
+                    changes_filter,
+                    changes_folded_dirs,
+                    staged_folded,
+                    unstaged_folded,
+                    selected_req_id,
+                    annotations_open,
+                    annotations_scope_all,
+                ) = if let Some(keep) = prev_live {
+                    (
+                        Some(keep.mode),
+                        Some(keep.location),
+                        keep.commit_msg,
+                        keep.commit_amend,
+                        keep.changes_filter,
+                        keep.changes_folded_dirs,
+                        keep.staged_folded,
+                        keep.unstaged_folded,
+                        keep.selected_req_id,
+                        keep.annotations_open,
+                        keep.annotations_scope_all,
+                    )
+                } else {
+                    (
+                        None,
+                        None,
+                        cx.new(|cx| {
+                            TextareaState::new(w, cx)
+                                .rows(5)
+                                .placeholder("输入提交说明（首行为标题，空一行后可写多行正文）")
+                        }),
+                        false,
+                        cx.new(|cx| InputState::new(w, cx).placeholder("过滤变更文件…")),
+                        BTreeSet::new(),
+                        false,
+                        false,
+                        None,
+                        false,
+                        false,
+                    )
+                };
                 let changes_filter_sub = self.subscribe_changes_filter(&changes_filter, cx);
                 let repo_files_search =
                     cx.new(|cx| InputState::new(w, cx).placeholder("搜索仓库文件路径…"));
@@ -1858,10 +2415,20 @@ impl WorkspacePreview {
                 let diff_find_input =
                     cx.new(|cx| InputState::new(w, cx).placeholder("在差异内容中查找…"));
                 let diff_find_sub = self.subscribe_diff_find(&diff_find_input, cx);
-                let mode = location.as_ref().map_or(GitMode::History, |p| p.mode);
-                let selected_oid = location.as_ref().and_then(|p| p.commit.clone());
-                let prev_parent = location.as_ref().map_or(0, |p| p.parent);
-                let prev_file = location.and_then(|p| p.file);
+                let effective_loc = if silent {
+                    live_location.or(location)
+                } else {
+                    location
+                };
+                let mode = if silent {
+                    live_mode.or_else(|| effective_loc.as_ref().map(|p| p.mode))
+                } else {
+                    effective_loc.as_ref().map(|p| p.mode)
+                }
+                .unwrap_or(GitMode::History);
+                let selected_oid = effective_loc.as_ref().and_then(|p| p.commit.clone());
+                let prev_parent = effective_loc.as_ref().map_or(0, |p| p.parent);
+                let prev_file = effective_loc.and_then(|p| p.file);
                 let commit_index = if mode == GitMode::History && !snapshot.commits.is_empty() {
                     Some(
                         selected_oid
@@ -1899,6 +2466,7 @@ impl WorkspacePreview {
                 let mut page = GitPage {
                     tabs,
                     inactive,
+                    collapsed_tab_groups,
                     query,
                     snapshot,
                     tree,
@@ -1917,6 +2485,7 @@ impl WorkspacePreview {
                     action_target: None,
                     action_multiline: None,
                     commit_msg_expanded: false,
+                    focused_ref_key: None,
                     graph,
                     mode,
                     search,
@@ -1929,15 +2498,14 @@ impl WorkspacePreview {
                     action,
                     parameter,
                     commit_msg,
-                    commit_amend: false,
-                    ai_generating: false,
+                    commit_amend,
                     changes_filter,
                     _changes_filter_sub: changes_filter_sub,
-                    changes_folded_dirs: BTreeSet::new(),
+                    changes_folded_dirs,
                     changes_selected: BTreeSet::new(),
                     changes_anchor: None,
-                    staged_folded: false,
-                    unstaged_folded: false,
+                    staged_folded,
+                    unstaged_folded,
                     repo_files: Arc::new(vec![]),
                     repo_files_filtered: vec![],
                     repo_files_search,
@@ -1963,12 +2531,40 @@ impl WorkspacePreview {
                     active_bg_run,
                     term_history,
                     quick_cmds: vec![],
-                    selected_req_id: None,
+                    selected_req_id,
                     annotations,
-                    annotations_open: false,
-                    annotations_scope_all: false,
+                    annotations_open,
+                    annotations_scope_all,
                 };
+                self.restore_or_apply_commit_draft(
+                    &page.query.checkout,
+                    &page.commit_msg,
+                    &mut page.commit_amend,
+                    w,
+                    cx,
+                );
                 page.filter(cx);
+                let mut cleared_filter = false;
+                if let Some(hint) = locate.as_ref()
+                    && hint.center_commit
+                    && let Some(idx) = commit_index
+                    && !page.visible.contains(&idx)
+                {
+                    if let Some(c) = page.snapshot.commits.get(idx)
+                        && page.author.as_ref().is_some_and(|a| a != &c.author)
+                    {
+                        page.author = None;
+                        cleared_filter = true;
+                    }
+                    if !page.search.read(cx).value().is_empty() {
+                        page.search.update(cx, |s, cx| s.set_value("", w, cx));
+                        cleared_filter = true;
+                    }
+                    if page.found.take().is_some() {
+                        cleared_filter = true;
+                    }
+                    page.filter(cx);
+                }
                 let snap_for_bus = page.snapshot.clone();
                 self.git = Some(page);
                 self.publish_git_projection(&snap_for_bus);
@@ -1988,6 +2584,29 @@ impl WorkspacePreview {
                     }
                     GitMode::Files => self.load_repo_files(w, cx),
                 }
+                if let Some(hint) = locate {
+                    if let Some(p) = &mut self.git {
+                        p.focused_ref_key = hint.ref_key;
+                        if hint.center_commit
+                            && let Some(idx) = commit_index
+                            && let Some(pos) = p.visible.iter().position(|i| *i == idx)
+                        {
+                            p.scroll.scroll_to_item(pos, ScrollStrategy::Center);
+                        }
+                    }
+                    if let Some(msg) = hint.receipt {
+                        self.receipt = Some(if cleared_filter {
+                            format!("{msg}（已清空提交筛选）")
+                        } else {
+                            msg
+                        });
+                    }
+                    cx.notify();
+                }
+            }
+            Response::LocateMissed(msg) => {
+                self.receipt = Some(msg);
+                cx.notify();
             }
             Response::MoreCommits {
                 checkout,
@@ -2458,6 +3077,7 @@ impl WorkspacePreview {
         p.action_target = None;
         if p.detail.commit != commit {
             p.commit_msg_expanded = false;
+            p.focused_ref_key = None;
         }
         p.detail.commit = commit;
         p.detail.parent = parent;
@@ -2511,6 +3131,9 @@ impl WorkspacePreview {
             return;
         }
         p.detail.files.clear();
+        if let Some(pos) = p.visible.iter().position(|i| *i == idx) {
+            p.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
+        }
         cx.notify();
         let catalog = self.session.catalog.clone();
         let dedup = Some(format!(
@@ -2845,6 +3468,205 @@ impl WorkspacePreview {
         }
     }
 
+    /// 在右侧提交历史中定位指定工作树或引用的最新提交：内存命中即时居中选中，未命中则扩页或临时单分支只读加载。
+    pub(super) fn locate_ref_commit(
+        &mut self,
+        row_key: String,
+        target_oid: Oid,
+        anchor: Option<Anchor>,
+        label: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hit = {
+            let Some(p) = &mut self.git else { return };
+            p.snapshot.commits.iter().position(|c| c.oid == target_oid)
+        };
+        if let Some(idx) = hit {
+            let mut cleared_filter = false;
+            if let Some(p) = &mut self.git
+                && !p.visible.contains(&idx)
+            {
+                if let Some(c) = p.snapshot.commits.get(idx)
+                    && p.author.as_ref().is_some_and(|a| a != &c.author)
+                {
+                    p.author = None;
+                    cleared_filter = true;
+                }
+                if !p.search.read(cx).value().is_empty() {
+                    p.search.update(cx, |s, cx| s.set_value("", w, cx));
+                    cleared_filter = true;
+                }
+                if p.found.take().is_some() {
+                    cleared_filter = true;
+                }
+                p.filter(cx);
+            }
+            self.git_detail(Some(idx), 0, w, cx);
+            if let Some(p) = &mut self.git {
+                p.focused_ref_key = (!row_key.is_empty()).then_some(row_key);
+                if let Some(pos) = p.visible.iter().position(|i| *i == idx) {
+                    p.scroll.scroll_to_item(pos, ScrollStrategy::Center);
+                }
+            }
+            let suffix = if cleared_filter {
+                "（已清空提交筛选）"
+            } else {
+                ""
+            };
+            self.receipt = Some(format!(
+                "已定位至「{label}」最新提交 {}{suffix}",
+                target_oid.short()
+            ));
+            cx.notify();
+            return;
+        }
+        let (base_query, current_len, can_expand_current) = {
+            let Some(p) = &mut self.git else { return };
+            p.focused_ref_key = (!row_key.is_empty()).then_some(row_key.clone());
+            let expand = p.snapshot.has_more
+                && p.snapshot.commits.len() < 2000
+                && anchor
+                    .as_ref()
+                    .is_none_or(|a| refs::ref_included_in_query(&a.name, &p.query));
+            (p.query.clone(), p.snapshot.commits.len(), expand)
+        };
+        let dedup = Some(format!(
+            "locate:{}:{}",
+            base_query.checkout.git_dir.display(),
+            target_oid.as_str()
+        ));
+        self.tasks.cancel_lane(Lane::GitPageMore);
+        self.tasks.cancel_lane(Lane::GitCommit);
+        self.tasks.cancel_lane(Lane::GitDiff);
+        self.tasks.cancel_lane(Lane::GitBlame);
+        self.tasks.cancel_lane(Lane::GitSearch);
+        let catalog = self.session.catalog.clone();
+        let ref_prefs = self.ui_state.clone();
+        let ws_key = self.workspace_key();
+        let focus_key = (!row_key.is_empty()).then_some(row_key);
+        let short_oid = target_oid.short().to_owned();
+        cx.notify();
+        self.run_read(
+            Lane::GitRepo,
+            "定位最新提交",
+            dedup,
+            w,
+            cx,
+            move |db, cancel| {
+                let reader = LocalWorkspace::with_cancel(db.clone(), catalog, cancel);
+                let build_loaded = |query: Query,
+                                    h: History,
+                                    commit_oid: Oid,
+                                    receipt: String|
+                 -> io::Result<Outcome> {
+                    let graph = lanes(&h.commits);
+                    let max_lane = compute_max_lane(&graph);
+                    let authors = compute_authors(&h.commits);
+                    let tree = tree_with_prefs(&h, reader.action_records(&h.checkout)?, &ref_prefs);
+                    let annotations = ws_key
+                        .and_then(|k| db.load_git_annotations(k).ok())
+                        .unwrap_or_default();
+                    Ok(Response::Loaded {
+                        query: Box::new(query),
+                        snapshot: Arc::new(h),
+                        graph,
+                        tree,
+                        authors,
+                        max_lane,
+                        location: Some(Location {
+                            mode: GitMode::History,
+                            commit: Some(commit_oid),
+                            parent: 0,
+                            file: None,
+                        }),
+                        annotations,
+                        silent: false,
+                        locate: Some(LocateHint {
+                            ref_key: focus_key.clone(),
+                            center_commit: true,
+                            receipt: Some(receipt),
+                        }),
+                    }
+                    .outcome())
+                };
+                if can_expand_current {
+                    let mut q = base_query.for_refresh();
+                    q.limit = (current_len + 800).clamp(1000, 2000);
+                    if !q.excluded_ref_names.is_empty() {
+                        let (kept, actually_excluded) = reader
+                            .resolve_all_refs_excluding(&q.checkout, &q.excluded_ref_names)?;
+                        q.pending_anchor_names.clear();
+                        if actually_excluded && !kept.is_empty() {
+                            q.anchors = kept
+                                .into_iter()
+                                .map(|(name, oid)| Anchor { name, oid })
+                                .collect();
+                        } else {
+                            q.anchors.clear();
+                        }
+                    } else if !q.pending_anchor_names.is_empty() {
+                        let resolved =
+                            reader.resolve_ref_anchors(&q.checkout, &q.pending_anchor_names)?;
+                        q.anchors = resolved
+                            .into_iter()
+                            .map(|(name, oid)| Anchor { name, oid })
+                            .collect();
+                        q.pending_anchor_names.clear();
+                    }
+                    let h = reader.history_tips(&q.checkout, &q.tips(), q.limit)?;
+                    q.validate(&h)?;
+                    let effective_oid = anchor
+                        .as_ref()
+                        .filter(|a| a.name.starts_with("refs/"))
+                        .and_then(|a| {
+                            h.refs
+                                .iter()
+                                .find(|r| r.name == a.name)
+                                .and_then(|r| r.commit.clone())
+                        })
+                        .unwrap_or_else(|| target_oid.clone());
+                    if h.commits.iter().any(|c| c.oid == effective_oid) {
+                        let shown_short = effective_oid.short().to_owned();
+                        return build_loaded(
+                            q,
+                            h,
+                            effective_oid,
+                            format!("已扩页并定位至「{label}」最新提交 {shown_short}"),
+                        );
+                    }
+                }
+                if let Some(mut a) = anchor {
+                    let mut q = Query::new(base_query.checkout.clone());
+                    let mut effective_oid = target_oid.clone();
+                    if a.name.starts_with("refs/") {
+                        let resolved =
+                            reader.resolve_ref_anchors(&q.checkout, std::slice::from_ref(&a.name))?;
+                        if let Some((name, oid)) = resolved.into_iter().next() {
+                            effective_oid = oid.clone();
+                            a = Anchor { name, oid };
+                        }
+                    }
+                    q.anchors = vec![a];
+                    q.limit = 200;
+                    let h = reader.history_tips(&q.checkout, &q.tips(), q.limit)?;
+                    q.validate(&h)?;
+                    let shown_short = effective_oid.short().to_owned();
+                    return build_loaded(
+                        q,
+                        h,
+                        effective_oid,
+                        format!("已临时切换至「{label}」视图并定位最新提交 {shown_short}"),
+                    );
+                }
+                Ok(Response::LocateMissed(format!(
+                    "工作树「{label}」处于游离提交 {short_oid}，不在当前已载入的 2000 条历史范围内"
+                ))
+                .outcome())
+            },
+        );
+    }
+
     /// 按工作区最新的左侧分组排序、显隐配置立即重建引用树。
     pub(super) fn rebuild_ref_tree(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.git else { return };
@@ -2877,6 +3699,7 @@ impl WorkspacePreview {
                     location: Some(location),
                     annotations,
                     silent: true,
+                    locate: None,
                 }
                 .outcome())
             },
@@ -4219,23 +5042,26 @@ impl WorkspacePreview {
         self.open_path_in_external(cwd, &rel, branch.as_deref(), None, true, cx);
     }
 
-    /// 调用全局默认第三方 AI Agent，基于当前仓库暂存/工作区变更异步生成多行提交说明。
+    /// 调用全局默认第三方 AI Agent，基于当前仓库暂存/工作区变更在工作区级后台任务中异步生成多行提交说明。
+    /// 切换仓库页签或一级视图不会中止请求，完成后会通知并自动回填至原仓库提交框。
     pub(super) fn generate_commit_message(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Ok(db) = self.workspace_db() else {
             return;
         };
-        let (Some(p), Some(prof)) = (&mut self.git, &self.session.profile) else {
+        let (Some(p), Some(prof)) = (&self.git, &self.session.profile) else {
             return;
         };
-        if p.ai_generating {
+        let expected_checkout = p.snapshot.checkout.clone();
+        if self.is_ai_generating_for(&expected_checkout) {
             return;
         }
         let repo_root = prof
             .workspace
             .root
             .path
-            .join(&p.snapshot.checkout.relative_path);
-        let expected_checkout = p.snapshot.checkout.clone();
+            .join(&expected_checkout.relative_path);
+        let job_key = expected_checkout.git_dir.clone();
+        let repo_label = self.repo_short_name(expected_checkout.relative_path.as_path());
         let expected_ticket = self.ticket;
         let branch = match &p.snapshot.head {
             gitspace_domain::Head::Branch(name) => name.clone(),
@@ -4244,8 +5070,13 @@ impl WorkspacePreview {
                 format!("HEAD@{short}")
             }
         };
-        p.ai_generating = true;
-        self.receipt = Some("正在调用第三方 AI Agent 生成提交说明…".into());
+        self.ai_commit_jobs.insert(
+            job_key.clone(),
+            AiCommitJobState::Running {
+                repo_label: repo_label.clone(),
+            },
+        );
+        self.receipt = Some(format!("已在后台启动 AI 生成提交说明 · {repo_label}"));
         cx.notify();
 
         let task = cx.background_spawn(async move {
@@ -4268,20 +5099,81 @@ impl WorkspacePreview {
                     if v.ticket != expected_ticket {
                         return;
                     }
-                    let Some(p) = &mut v.git else { return };
-                    if p.snapshot.checkout != expected_checkout {
-                        p.ai_generating = false;
-                        return;
-                    }
-                    p.ai_generating = false;
-                    match result {
-                        Ok((agent_name, text)) => {
-                            p.commit_msg.update(cx, |s, cx| s.set_value(text, w, cx));
-                            v.receipt = Some(format!("已由 {agent_name} 生成提交说明"));
-                            v.error = None;
+                    v.ai_commit_jobs.remove(&job_key);
+                    let is_active = v
+                        .git
+                        .as_ref()
+                        .is_some_and(|p| p.snapshot.checkout.git_dir == job_key);
+                    if is_active {
+                        if let Some(p) = &mut v.git {
+                            match result {
+                                Ok((agent_name, text)) => {
+                                    let amend = p.commit_amend;
+                                    p.commit_msg
+                                        .update(cx, |s, cx| s.set_value(text.clone(), w, cx));
+                                    v.commit_drafts.insert(job_key, (text, amend));
+                                    v.receipt = Some(format!("已由 {agent_name} 生成提交说明"));
+                                    v.error = None;
+                                    if v.active_view != PrimaryView::Git {
+                                        cx.emit(WorkspaceEvent::Notify {
+                                            level: spatial::NotifyLevel::Success,
+                                            title: format!("AI 已生成提交说明 · {repo_label}"),
+                                            message: format!(
+                                                "已由 {agent_name} 生成并回填至当前仓库提交框。"
+                                            ),
+                                            action: spatial::NotifyAction::None,
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    let err_text = e.to_string();
+                                    v.error = Some(format!("AI 生成失败 · {err_text}"));
+                                    if v.active_view != PrimaryView::Git {
+                                        cx.emit(WorkspaceEvent::Notify {
+                                            level: spatial::NotifyLevel::Error,
+                                            title: format!("AI 生成提交说明失败 · {repo_label}"),
+                                            message: err_text,
+                                            action: spatial::NotifyAction::None,
+                                        });
+                                    }
+                                }
+                            }
                         }
-                        Err(e) => {
-                            v.error = Some(format!("AI 生成失败 · {e}"));
+                    } else {
+                        match result {
+                            Ok((agent_name, text)) => {
+                                let saved_amend = v
+                                    .commit_drafts
+                                    .get(&job_key)
+                                    .is_some_and(|(_, a)| *a);
+                                v.ai_commit_jobs.insert(
+                                    job_key.clone(),
+                                    AiCommitJobState::Ready {
+                                        agent_name: agent_name.clone(),
+                                        message: text.clone(),
+                                    },
+                                );
+                                v.commit_drafts.insert(job_key, (text, saved_amend));
+                                cx.emit(WorkspaceEvent::Notify {
+                                    level: spatial::NotifyLevel::Success,
+                                    title: format!("AI 已生成提交说明 · {repo_label}"),
+                                    message: format!(
+                                        "已由 {agent_name} 在后台生成完成，切回该仓库页签即可查看并提交。"
+                                    ),
+                                    action: spatial::NotifyAction::None,
+                                });
+                            }
+                            Err(e) => {
+                                let err_text = e.to_string();
+                                v.ai_commit_jobs
+                                    .insert(job_key, AiCommitJobState::Failed(err_text.clone()));
+                                cx.emit(WorkspaceEvent::Notify {
+                                    level: spatial::NotifyLevel::Error,
+                                    title: format!("AI 生成提交说明失败 · {repo_label}"),
+                                    message: err_text,
+                                    action: spatial::NotifyAction::None,
+                                });
+                            }
                         }
                     }
                     cx.notify();
@@ -4519,5 +5411,221 @@ mod tests {
         );
         assert_eq!(extract_repo_location("at /abs/path/file.rs:8"), None);
         assert_eq!(extract_repo_location("at ../secret/file.rs:8"), None);
+    }
+
+    fn test_checkout(rel: &str, primary: bool) -> CheckoutIdentity {
+        let ws = gitspace_domain::WorkspaceKey::fresh();
+        let common_path = PathBuf::from(format!("/tmp/ws-demo/.git/{rel}"));
+        let git_dir = if primary {
+            common_path.clone()
+        } else {
+            PathBuf::from(format!("/tmp/ws-demo/.git/worktrees/{rel}"))
+        };
+        CheckoutIdentity {
+            repo: gitspace_domain::RepoKey {
+                workspace: ws,
+                common: gitspace_domain::DirectoryIdentity {
+                    path: common_path,
+                    inode: 1,
+                    created: None,
+                },
+            },
+            git_dir,
+            relative_path: PathBuf::from(rel),
+        }
+    }
+
+    /// 验证同需求工作树自动插入到既有页签组末尾，并且只有 ≥2 成员时才成组。
+    #[::core::prelude::v1::test]
+    fn git_tab_grouping_inserts_adjacent_and_dissolves_singletons() {
+        let req_map = |co: &CheckoutIdentity| -> Option<(String, String)> {
+            let s = co.relative_path.display().to_string();
+            if s.contains("REQ-20261222-001") {
+                Some(("REQ-20261222-001".to_owned(), "联调".to_owned()))
+            } else if s.contains("REQ-20261222-002") {
+                Some(("REQ-20261222-002".to_owned(), "单仓".to_owned()))
+            } else {
+                None
+            }
+        };
+        let a1 = test_checkout(".worktrees/REQ-20261222-001__联调/repo-a", false);
+        let primary = test_checkout("repo-main", true);
+        let a2 = test_checkout(".worktrees/REQ-20261222-001__联调/repo-b", false);
+        let b1 = test_checkout(".worktrees/REQ-20261222-002__单仓/repo-c", false);
+
+        let mut tabs = vec![];
+        insert_tab_grouped(&mut tabs, a1.clone(), |c| req_map(c).map(|(id, _)| id));
+        insert_tab_grouped(&mut tabs, primary.clone(), |c| req_map(c).map(|(id, _)| id));
+        insert_tab_grouped(&mut tabs, a2.clone(), |c| req_map(c).map(|(id, _)| id));
+        insert_tab_grouped(&mut tabs, b1.clone(), |c| req_map(c).map(|(id, _)| id));
+        // a2 应紧跟在 a1 后面，位于 primary 之前。
+        assert_eq!(tabs, vec![a1.clone(), a2.clone(), primary, b1]);
+
+        let items = plan_tab_strip(&tabs, req_map);
+        assert_eq!(
+            items,
+            vec![
+                TabStripItem::Group {
+                    req_id: "REQ-20261222-001".to_owned(),
+                    title: "联调".to_owned(),
+                    members: vec![0, 1],
+                },
+                TabStripItem::Standalone(2),
+                TabStripItem::Standalone(3),
+            ]
+        );
+
+        // 移除 a2 后，REQ-20261222-001 只剩 1 个成员，应自动退回独立页签。
+        tabs.retain(|t| t != &a2);
+        let items_after = plan_tab_strip(&tabs, req_map);
+        assert_eq!(
+            items_after,
+            vec![
+                TabStripItem::Standalone(0),
+                TabStripItem::Standalone(1),
+                TabStripItem::Standalone(2),
+            ]
+        );
+    }
+
+    /// 验证页签组短标题与颜色映射稳定且处理空标题回退。
+    #[::core::prelude::v1::test]
+    fn short_req_group_label_and_color_index() {
+        assert_eq!(
+            short_req_group_label("REQ-20261222-006", "工艺卡补选"),
+            "#006 工艺卡补选"
+        );
+        assert_eq!(
+            short_req_group_label("REQ-20261222-006", "   "),
+            "REQ-20261222-006"
+        );
+        assert!(req_group_color_index("REQ-20261222-006") < 6);
+        assert_eq!(
+            req_group_color_index("REQ-20261222-006"),
+            req_group_color_index("REQ-20261222-006")
+        );
+    }
+
+    /// 验证刷新信号仓库提示能匹配主仓相对路径、工作树末段名与绝对路径。
+    #[::core::prelude::v1::test]
+    fn checkout_matches_hint_handles_rel_short_and_abs_paths() {
+        let wt = test_checkout(".worktrees/REQ-20261222-001__demo/app", false);
+        assert!(checkout_matches_hint(
+            &wt,
+            ".worktrees/REQ-20261222-001__demo/app"
+        ));
+        assert!(checkout_matches_hint(&wt, "app"));
+        assert!(!checkout_matches_hint(&wt, "other-repo"));
+        let primary = test_checkout("backend", true);
+        assert!(checkout_matches_hint(&primary, "backend"));
+        assert!(checkout_matches_hint(&primary, "backend/"));
+    }
+
+    /// 验证多仓并发 AI 提交说明任务的胶囊文案与状态流转隔离。
+    #[::core::prelude::v1::test]
+    fn ai_commit_jobs_track_concurrent_repos_and_labels() {
+        let mut jobs = BTreeMap::new();
+        assert_eq!(format_running_ai_commit_label(&jobs), None);
+
+        jobs.insert(
+            PathBuf::from("/tmp/repo-a/.git"),
+            AiCommitJobState::Running {
+                repo_label: "repo-a".to_owned(),
+            },
+        );
+        assert_eq!(
+            format_running_ai_commit_label(&jobs).as_deref(),
+            Some("AI 生成提交说明 · repo-a")
+        );
+
+        jobs.insert(
+            PathBuf::from("/tmp/repo-b/.git"),
+            AiCommitJobState::Ready {
+                agent_name: "demo".to_owned(),
+                message: "feat: demo".to_owned(),
+            },
+        );
+        // Ready 状态不计入正在运行个数。
+        assert_eq!(
+            format_running_ai_commit_label(&jobs).as_deref(),
+            Some("AI 生成提交说明 · repo-a")
+        );
+
+        jobs.insert(
+            PathBuf::from("/tmp/repo-c/.git"),
+            AiCommitJobState::Running {
+                repo_label: "repo-c".to_owned(),
+            },
+        );
+        assert_eq!(
+            format_running_ai_commit_label(&jobs).as_deref(),
+            Some("AI 生成提交说明 (2 个仓库)")
+        );
+    }
+
+    /// 验证工作树最新提交解析覆盖本地分支、未提交分支、游离提交与无头记录。
+    #[::core::prelude::v1::test]
+    fn resolve_worktree_tip_handles_branch_detached_and_unborn() {
+        let sha_main = "1111111111111111111111111111111111111111";
+        let sha_det = "2222222222222222222222222222222222222222";
+        let oid_main = Oid::parse(sha_main);
+        let oid_det = Oid::parse(sha_det);
+        assert!(oid_main.is_some() && oid_det.is_some());
+        let refs_list = vec![gitspace_domain::history::Reference {
+            name: "refs/heads/main".to_owned(),
+            oid: oid_main.clone().unwrap_or_else(Oid::uncommitted),
+            commit: oid_main.clone(),
+            upstream: None,
+            symbolic: None,
+        }];
+        let branch_head = gitspace_domain::Head::Branch("main".to_owned());
+        assert_eq!(
+            refs::resolve_worktree_tip(Some(&branch_head), &refs_list),
+            (oid_main, Some("refs/heads/main".to_owned()))
+        );
+        let unborn_head = gitspace_domain::Head::Branch("unborn".to_owned());
+        assert_eq!(
+            refs::resolve_worktree_tip(Some(&unborn_head), &refs_list),
+            (None, Some("refs/heads/unborn".to_owned()))
+        );
+        let detached_head = gitspace_domain::Head::Detached(sha_det.to_owned());
+        assert_eq!(
+            refs::resolve_worktree_tip(Some(&detached_head), &refs_list),
+            (oid_det, None)
+        );
+        assert_eq!(refs::resolve_worktree_tip(None, &refs_list), (None, None));
+    }
+
+    /// 验证当前历史查询范围判定覆盖全选、黑名单、白名单以及储藏/引用日志选择器。
+    #[::core::prelude::v1::test]
+    fn ref_included_in_query_handles_all_blacklist_whitelist_and_stash() {
+        let co = test_checkout("repo-a", true);
+        let oid = Oid::parse("3333333333333333333333333333333333333333")
+            .unwrap_or_else(Oid::uncommitted);
+        let q_all = Query::new(co.clone());
+        assert!(refs::ref_included_in_query("refs/heads/main", &q_all));
+        assert!(!refs::ref_included_in_query("stash@{0}", &q_all));
+
+        let mut q_black = Query::new(co.clone());
+        q_black.excluded_ref_names.insert("refs/heads/tmp/".to_owned());
+        q_black.excluded_ref_names.insert("refs/heads/old".to_owned());
+        assert!(!refs::ref_included_in_query("refs/heads/tmp/a", &q_black));
+        assert!(!refs::ref_included_in_query("refs/heads/old", &q_black));
+        assert!(refs::ref_included_in_query("refs/heads/main", &q_black));
+        assert!(!refs::ref_included_in_query("HEAD@{1}", &q_black));
+
+        let mut q_white = Query::new(co);
+        q_white.anchors.push(Anchor {
+            name: "refs/heads/dev".to_owned(),
+            oid: oid.clone(),
+        });
+        q_white.anchors.push(Anchor {
+            name: "stash@{0}".to_owned(),
+            oid,
+        });
+        assert!(refs::ref_included_in_query("refs/heads/dev", &q_white));
+        assert!(!refs::ref_included_in_query("refs/heads/main", &q_white));
+        assert!(refs::ref_included_in_query("stash@{0}", &q_white));
+        assert!(!refs::ref_included_in_query("stash@{1}", &q_white));
     }
 }

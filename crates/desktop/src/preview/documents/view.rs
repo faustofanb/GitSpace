@@ -308,7 +308,14 @@ impl WorkspacePreview {
         let tree_mode = desk.tree_mode;
         let active_filter = desk.doc_filter;
         let show_hidden = desk.show_hidden;
-        let mut filter_bar = h_flex().px_2().pb_1p5().gap_1().flex_wrap();
+        let mut filter_bar = h_flex()
+            .w_full()
+            .px_2()
+            .pb_1p5()
+            .gap(px(3.))
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.55));
         for (i, flt) in [
             DocFilter::All,
             DocFilter::Requirements,
@@ -332,6 +339,69 @@ impl WorkspacePreview {
                     cx.notify();
                 }
             })));
+        }
+        if !desk.available_tags.is_empty() {
+            let owner_read = cx.weak_entity();
+            let owner_toggle = cx.weak_entity();
+            let owner_clear = cx.weak_entity();
+            let owner_mode = cx.weak_entity();
+            filter_bar = filter_bar.child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .child(shell::tag_filter_inline(
+                        "doc-tag-filter",
+                        disabled,
+                        &desk.available_tags,
+                        &desk.tag_filters,
+                        desk.tag_match_all,
+                        move |cx| {
+                            owner_read
+                                .upgrade()
+                                .and_then(|ent| {
+                                    ent.read(cx).desk.as_ref().map(|d| {
+                                        (
+                                            d.available_tags.clone(),
+                                            d.tag_filters.clone(),
+                                            d.tag_match_all,
+                                        )
+                                    })
+                                })
+                                .unwrap_or_default()
+                        },
+                        move |key, _, cx| {
+                            let _ = owner_toggle.update(cx, |v, cx| {
+                                if let Some(d) = &mut v.desk {
+                                    if !d.tag_filters.remove(&key) {
+                                        d.tag_filters.insert(key);
+                                    }
+                                    d.filter(cx);
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        move |_, cx| {
+                            let _ = owner_clear.update(cx, |v, cx| {
+                                if let Some(d) = &mut v.desk {
+                                    d.tag_filters.clear();
+                                    d.filter(cx);
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        move |_, cx| {
+                            let _ = owner_mode.update(cx, |v, cx| {
+                                if let Some(d) = &mut v.desk {
+                                    d.tag_match_all = !d.tag_match_all;
+                                    d.filter(cx);
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        cx,
+                    )),
+            );
         }
         let mut list = shell::pane(cx)
             .child(
@@ -422,64 +492,7 @@ impl WorkspacePreview {
                         .prefix(shell::icon("search")),
                 ),
             )
-            .child(filter_bar)
-            .when(!desk.available_tags.is_empty(), |panel| {
-                let owner_read = cx.weak_entity();
-                let owner_toggle = cx.weak_entity();
-                let owner_clear = cx.weak_entity();
-                let owner_mode = cx.weak_entity();
-                panel.child(shell::tag_filter_bar(
-                    "doc-tag-filter",
-                    disabled,
-                    &desk.available_tags,
-                    &desk.tag_filters,
-                    desk.tag_match_all,
-                    move |cx| {
-                        owner_read
-                            .upgrade()
-                            .and_then(|ent| {
-                                ent.read(cx).desk.as_ref().map(|d| {
-                                    (
-                                        d.available_tags.clone(),
-                                        d.tag_filters.clone(),
-                                        d.tag_match_all,
-                                    )
-                                })
-                            })
-                            .unwrap_or_default()
-                    },
-                    move |key, _, cx| {
-                        let _ = owner_toggle.update(cx, |v, cx| {
-                            if let Some(d) = &mut v.desk {
-                                if !d.tag_filters.remove(&key) {
-                                    d.tag_filters.insert(key);
-                                }
-                                d.filter(cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = owner_clear.update(cx, |v, cx| {
-                            if let Some(d) = &mut v.desk {
-                                d.tag_filters.clear();
-                                d.filter(cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                    move |_, cx| {
-                        let _ = owner_mode.update(cx, |v, cx| {
-                            if let Some(d) = &mut v.desk {
-                                d.tag_match_all = !d.tag_match_all;
-                                d.filter(cx);
-                                cx.notify();
-                            }
-                        });
-                    },
-                    cx,
-                ))
-            });
+            .child(filter_bar);
         if desk.editor.is_some() || desk.opened.drafts.present() {
             list = list.child(self.draft_bar(cx));
         }

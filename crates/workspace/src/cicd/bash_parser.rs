@@ -460,9 +460,10 @@ fn extract_flags_from_line(line: &str, next_line: &str) -> Vec<BashScriptFlag> {
     out
 }
 
-/// 静态提取 Bash 数组元素（如 `TARGETS=(api web admin)` 或多行数组）。
-fn extract_bash_arrays(text: &str, var_names: &[&str]) -> Vec<String> {
-    let mut items = BTreeSet::new();
+/// 静态提取 Bash 数组元素并保留脚本声明先后顺序（按首现去重）。
+fn extract_bash_array_ordered(text: &str, var_names: &[&str]) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut seen = BTreeSet::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
     while i < lines.len() {
@@ -492,14 +493,22 @@ fn extract_bash_arrays(text: &str, var_names: &[&str]) -> Vec<String> {
                     && clean
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    && seen.insert(clean.to_owned())
                 {
-                    items.insert(clean.to_owned());
+                    items.push(clean.to_owned());
                 }
             }
         }
         i += 1;
     }
-    items.into_iter().collect()
+    items
+}
+
+/// 静态提取 Bash 数组元素（如 `TARGETS=(api web admin)` 或多行数组）。
+fn extract_bash_arrays(text: &str, var_names: &[&str]) -> Vec<String> {
+    let mut items = extract_bash_array_ordered(text, var_names);
+    items.sort();
+    items
 }
 
 /// 静态识别常见的脚本路径/文件引用。
@@ -839,6 +848,8 @@ struct ExtractedCdBlueprint {
     frontend_projects: Vec<String>,
     /// 显式提取的仓库名/路径 → 部署项目键映射。
     repo_to_deploy_key: BTreeMap<String, String>,
+    /// 从脚本目标数组保序提取的目标键列表（用于非破坏性回填 `deploy_order`）。
+    ordered_target_keys: Vec<String>,
 }
 
 impl ExtractedCdBlueprint {
@@ -850,6 +861,7 @@ impl ExtractedCdBlueprint {
             || self.frontend_args_template.is_some()
             || self.jar_dest_template.is_some()
             || self.frontend_dest_template.is_some()
+            || !self.ordered_target_keys.is_empty()
     }
 }
 
@@ -1228,6 +1240,21 @@ fn extract_cd_blueprint_from_scripts(scripts: &[ParsedBashScript]) -> ExtractedC
         let Some(text) = read_script_text_bounded(&sc.path) else {
             continue;
         };
+        if bp.ordered_target_keys.is_empty() {
+            let ordered = extract_bash_array_ordered(
+                &text,
+                &[
+                    "TARGET_KEYS",
+                    "TARGETS",
+                    "ALL_TARGETS",
+                    "MODULES",
+                    "SERVICES",
+                ],
+            );
+            if ordered.len() >= 2 {
+                bp.ordered_target_keys = ordered;
+            }
+        }
         // 提取项目数组变量
         for arr_item in extract_bash_arrays(
             &text,
@@ -1638,6 +1665,27 @@ fn apply_blueprint_to_target(t: &mut CicdTargetConfig, bp: &ExtractedCdBlueprint
         }
         if can_replace_dest && let Some(ref dest) = bp.frontend_dest_template {
             t.remote_dest_path = Some(dest.clone());
+            changed = true;
+        }
+    }
+    if t.deploy_order == 0 && !bp.ordered_target_keys.is_empty() {
+        let key_lower = t.deploy_target_key.trim().to_ascii_lowercase();
+        let pos = bp
+            .ordered_target_keys
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(&key_lower))
+            .or_else(|| {
+                if is_jar_target(t) {
+                    bp.ordered_target_keys.iter().position(|k| {
+                        let lk = k.to_ascii_lowercase();
+                        matches!(lk.as_str(), "backend" | "jar" | "server" | "api")
+                    })
+                } else {
+                    None
+                }
+            });
+        if let Some(i) = pos {
+            t.deploy_order = ((i + 1) * 10) as i32;
             changed = true;
         }
     }

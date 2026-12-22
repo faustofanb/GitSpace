@@ -1,4 +1,4 @@
-//! 引用导航。折叠目录只影响左栏，眼睛控制历史起点，单击名称单独查看。
+//! 引用导航。折叠目录只影响左栏，眼睛控制历史起点，单击工作树或分支定位对应最新提交。
 use super::*;
 use gitspace_domain::Head;
 use gitspace_workspace::ActionRecord;
@@ -53,6 +53,43 @@ struct WorktreeMeta {
     req: Option<(String, String)>,
     locked: bool,
     prunable: bool,
+    /// 工作树当前检出指向的最新提交对象（来自 `refs/heads/<branch>` 或游离 HEAD）。
+    tip_oid: Option<Oid>,
+    /// 工作树检出本地分支时对应的完整引用名（`refs/heads/<branch>`），游离或无分支时为 `None`。
+    ref_name: Option<String>,
+}
+
+/// 根据工作树占用记录的 HEAD 与当前引用列表解析其最新提交对象和完整引用名。
+pub(super) fn resolve_worktree_tip(
+    head: Option<&Head>,
+    refs: &[gitspace_domain::history::Reference],
+) -> (Option<Oid>, Option<String>) {
+    match head {
+        Some(Head::Branch(name)) => {
+            let full = format!("refs/heads/{name}");
+            let oid = refs
+                .iter()
+                .find(|r| r.name == full)
+                .and_then(|r| r.commit.clone());
+            (oid, Some(full))
+        }
+        Some(Head::Detached(sha)) => (Oid::parse(sha), None),
+        None => (None, None),
+    }
+}
+
+/// 判断给定引用名或选择器是否包含在当前历史查询范围内。
+pub(super) fn ref_included_in_query(ref_name: &str, query: &Query) -> bool {
+    if !ref_name.starts_with("refs/") {
+        return query.anchors.iter().any(|a| a.name == ref_name);
+    }
+    if !query.excluded_ref_names.is_empty() {
+        return !gitspace_workspace::ref_matches_exclusion(ref_name, &query.excluded_ref_names);
+    }
+    if query.anchors.is_empty() {
+        return true;
+    }
+    query.anchors.iter().any(|a| a.name == ref_name)
 }
 
 /// 每个目录及叶子保留独立的完整路径，防止不同类型的同名引用互相覆盖。
@@ -290,7 +327,16 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
         } else {
             format!("{dir_name} {branch}")
         };
-        let hint = format!("分支：{branch}\n路径：{}\n状态：{state}", t.path.display());
+        let (tip_oid, ref_name) = resolve_worktree_tip(t.head.as_ref(), &h.refs);
+        let hint = if let Some(oid) = &tip_oid {
+            format!(
+                "分支：{branch}\n提交：{}\n路径：{}\n状态：{state}",
+                oid.short(),
+                t.path.display()
+            )
+        } else {
+            format!("分支：{branch}\n路径：{}\n状态：{state}", t.path.display())
+        };
         rows.push(TreeRow {
             key: format!("trees/{i}"),
             label: search_label,
@@ -308,6 +354,8 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
                 req,
                 locked: t.locked,
                 prunable: t.prunable,
+                tip_oid,
+                ref_name,
             }),
         });
     }
@@ -447,6 +495,55 @@ impl Navigator {
 }
 
 impl WorkspacePreview {
+    /// 单独查看指定引用锚点的历史视图（保留原右键/显式筛选语义）。
+    fn isolate_ref_anchor(&mut self, anchor: Anchor, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.git else { return };
+        let mut query = p.query.clone();
+        query.excluded_ref_names.clear();
+        query.pending_anchor_names.clear();
+        query.anchors = vec![anchor.clone()];
+        query.limit = 200;
+        self.save_git_ref_filter(&query.checkout, vec![anchor.name], BTreeSet::new(), cx);
+        self.open_git(query, w, cx);
+    }
+
+    /// 单击工作树行时在右侧提交历史中定位其最新提交。
+    fn locate_worktree_commit(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.git else { return };
+        let Some(r) = p.tree.get(index) else { return };
+        let Some(wt) = &r.worktree else { return };
+        let label = if wt.is_template {
+            format!("模板 {}", wt.branch)
+        } else if let Some((id, _)) = &wt.req {
+            format!("{id} ({})", wt.branch)
+        } else {
+            wt.branch.clone()
+        };
+        let Some(tip_oid) = wt.tip_oid.clone() else {
+            self.receipt = Some(format!("工作树「{label}」尚无提交记录，无法定位"));
+            cx.notify();
+            return;
+        };
+        let row_key = r.key.clone();
+        let anchor = wt.ref_name.clone().map(|name| Anchor {
+            name,
+            oid: tip_oid.clone(),
+        });
+        self.locate_ref_commit(row_key, tip_oid, anchor, label, w, cx);
+    }
+
+    /// 单击分支/远端/标签/储藏/引用日志行时在右侧提交历史中定位其最新提交。
+    fn locate_tree_ref_commit(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.git else { return };
+        let Some(r) = p.tree.get(index) else { return };
+        let Some(anchor) = r.target.clone() else {
+            return;
+        };
+        let row_key = r.key.clone();
+        let label = r.label.clone();
+        self.locate_ref_commit(row_key, anchor.oid.clone(), Some(anchor), label, w, cx);
+    }
+
     /// 只改变查询视角，不执行 checkout。默认全选下隐藏分支走黑名单模式，后续新分支仍默认可见。
     fn select_ref(&mut self, index: usize, toggle: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.git else { return };
@@ -454,12 +551,7 @@ impl WorkspacePreview {
         let mut query = p.query.clone();
         if !toggle {
             let Some(a) = r.target.clone() else { return };
-            query.excluded_ref_names.clear();
-            query.pending_anchor_names.clear();
-            query.anchors = vec![a.clone()];
-            query.limit = 200;
-            self.save_git_ref_filter(&query.checkout, vec![a.name], BTreeSet::new(), cx);
-            self.open_git(query, w, cx);
+            self.isolate_ref_anchor(a, w, cx);
             return;
         }
         let targets = if r.count.is_some() {
@@ -612,25 +704,37 @@ impl WorkspacePreview {
         self.open_git(query, w, cx);
     }
 
-    /// 定位当前分支时只展开相应路径，不改变历史范围。
+    /// 定位当前分支时展开左侧相应路径，并同步在右侧历史中定位当前 HEAD 提交。
     pub(super) fn locate_head(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = &mut self.git else { return };
-        p.nav.search.update(cx, |s, cx| s.set_value("", w, cx));
-        for r in p
-            .tree
-            .iter()
-            .filter(|r| r.current || r.key == "refs/heads/")
-        {
-            p.nav.folded.remove(&r.key);
-        }
-        p.nav.filter(&p.tree, cx);
-        if let Some(at) = p
-            .nav
-            .visible
-            .iter()
-            .position(|i| p.tree[*i].current && p.tree[*i].count.is_none())
-        {
-            p.nav.scroll.scroll_to_reveal_item(at);
+        let head_target = {
+            let Some(p) = &mut self.git else { return };
+            p.nav.search.update(cx, |s, cx| s.set_value("", w, cx));
+            for r in p
+                .tree
+                .iter()
+                .filter(|r| r.current || r.key == "refs/heads/")
+            {
+                p.nav.folded.remove(&r.key);
+            }
+            p.nav.filter(&p.tree, cx);
+            if let Some(at) = p
+                .nav
+                .visible
+                .iter()
+                .position(|i| p.tree[*i].current && p.tree[*i].count.is_none())
+            {
+                p.nav.scroll.scroll_to_reveal_item(at);
+            }
+            let head_row = p.tree.iter().find(|r| r.current && r.count.is_none());
+            p.snapshot.oid.clone().map(|oid| {
+                let key = head_row.map(|r| r.key.clone()).unwrap_or_default();
+                let anchor = head_row.and_then(|r| r.target.clone());
+                (key, oid, anchor)
+            })
+        };
+        if let Some((key, oid, anchor)) = head_target {
+            self.locate_ref_commit(key, oid, anchor, "当前 HEAD".into(), w, cx);
+            return;
         }
         cx.notify();
     }
@@ -676,7 +780,7 @@ impl WorkspacePreview {
                     .small()
                     .ghost()
                     .label(title)
-                    .tooltip("重置为所有引用 · 名称可单独查看，眼睛可增减分支")
+                    .tooltip("重置为所有引用 · 单击工作树或分支定位最新提交，眼睛可显隐分支")
                     .disabled(busy)
                     .on_click(cx.listener(move |v, _, w, cx| {
                         v.save_git_ref_filter(&q.checkout, Vec::new(), BTreeSet::new(), cx);
@@ -898,10 +1002,12 @@ impl WorkspacePreview {
             folded: bool,
             shown: bool,
             selected: bool,
+            focused: bool,
             has_group_targets: bool,
             target: Option<Anchor>,
             worktree: Option<WorktreeMeta>,
         }
+        let in_whitelist = !p.query.anchors.is_empty() && p.query.excluded_ref_names.is_empty();
         let snaps: Arc<Vec<RowSnap>> = Arc::new(
             p.nav
                 .visible
@@ -910,7 +1016,8 @@ impl WorkspacePreview {
                     let r = p.tree.get(i)?;
                     let shown = r.shown(&p.query);
                     let in_blacklist = !p.query.excluded_ref_names.is_empty();
-                    let selected = shown && !all;
+                    let focused = p.focused_ref_key.as_deref() == Some(r.key.as_str());
+                    let selected = focused || (shown && in_whitelist);
                     let folded = !searching && p.nav.folded.contains(&r.key);
                     let group_visible = if all {
                         true
@@ -974,6 +1081,7 @@ impl WorkspacePreview {
                             shown
                         },
                         selected,
+                        focused,
                         has_group_targets,
                         target: r.target.clone(),
                         worktree,
@@ -1259,6 +1367,11 @@ impl WorkspacePreview {
                 if let Some(wt) = r.worktree.clone() {
                     let wt_path = wt.path.clone();
                     let can_open = !wt.prunable;
+                    let has_wt_tip = wt.tip_oid.is_some();
+                    let wt_focused = r.focused;
+                    let wt_anchor = wt.ref_name.clone().zip(wt.tip_oid.clone()).map(|(name, oid)| {
+                        Anchor { name, oid }
+                    });
                     let open_click = wt_path.clone();
                     let open_btn = wt_path.clone();
                     let open_menu = wt_path.clone();
@@ -1273,8 +1386,12 @@ impl WorkspacePreview {
                     } else {
                         None
                     };
-                    let tip_suffix = if can_open {
-                        "\n双击打开此工作树"
+                    let tip_suffix = if can_open && has_wt_tip {
+                        "\n单击定位最新提交 · 双击打开此工作树"
+                    } else if can_open {
+                        "\n双击打开此工作树（当前尚无提交）"
+                    } else if has_wt_tip {
+                        "\n单击定位最新提交 · 目录待核实"
                     } else {
                         "\n目录不可访问或待核实"
                     };
@@ -1389,8 +1506,9 @@ impl WorkspacePreview {
                             .into_any_element()
                     };
                     return row
-                        .when(can_open, |e| e.cursor_pointer())
-                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .when(wt_focused, |e| e.bg(cx.theme().list_active))
+                        .when(!wt_focused, |e| e.hover(|s| s.bg(cx.theme().list_hover)))
+                        .when(!busy && (can_open || has_wt_tip), |e| e.cursor_pointer())
                         .child(
                             shell::icon(r.icon)
                                 .size(px(15.))
@@ -1426,20 +1544,49 @@ impl WorkspacePreview {
                         .tooltip(move |w, cx| {
                             Tooltip::new(format!("{hint}{tip_suffix}")).build(w, cx)
                         })
-                        .when(can_open, |e| {
+                        .when(!busy && (can_open || has_wt_tip), |e| {
                             e.on_click(move |event: &ClickEvent, w, cx| {
-                                if event.click_count() >= 2 {
+                                if event.click_count() >= 2 && can_open {
                                     let _ = o_click.update(cx, |v, cx| {
                                         v.open_worktree(open_click.clone(), w, cx);
+                                    });
+                                } else {
+                                    let _ = o_click.update(cx, |v, cx| {
+                                        v.locate_worktree_commit(i, w, cx);
                                     });
                                 }
                             })
                         })
                         .context_menu(move |menu, _, _| {
                             let o = o_menu.clone();
+                            let o_loc = o_menu.clone();
+                            let o_iso = o_menu.clone();
                             let p_open = open_menu.clone();
                             let p_copy = copy_path.clone();
+                            let iso_anchor = wt_anchor.clone();
                             menu.item(
+                                PopupMenuItem::new("定位最新提交")
+                                    .disabled(!has_wt_tip || busy)
+                                    .icon(shell::menu_icon("locate-fixed"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_loc.update(cx, |v, cx| {
+                                            v.locate_worktree_commit(i, w, cx);
+                                        });
+                                    }),
+                            )
+                            .when_some(iso_anchor, |m, anchor| {
+                                m.item(
+                                    PopupMenuItem::new("仅查看此分支历史")
+                                        .disabled(busy)
+                                        .icon(shell::menu_icon("filter"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o_iso.update(cx, |v, cx| {
+                                                v.isolate_ref_anchor(anchor.clone(), w, cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .item(
                                 PopupMenuItem::new("打开工作树")
                                     .disabled(!can_open)
                                     .icon(shell::menu_icon("folder-open"))
@@ -1541,10 +1688,22 @@ impl WorkspacePreview {
                 let selected = r.selected;
                 let has_target = r.target.is_some();
                 let o_sel = owner_list.clone();
+                let row_tip = if has_target {
+                    format!("{hint}\n单击定位最新提交")
+                } else {
+                    hint
+                };
                 let row = row
                     .when(selected, |e| e.bg(cx.theme().list_active))
                     .when(!selected && !busy, |e| {
                         e.hover(|s| s.bg(cx.theme().list_hover))
+                    })
+                    .when(!busy && has_target, |e| {
+                        e.cursor_pointer().on_click(move |_, w, cx| {
+                            let _ = o_sel.update(cx, |v, cx| {
+                                v.locate_tree_ref_commit(i, w, cx);
+                            });
+                        })
                     })
                     .child(shell::icon(r.icon).size(px(15.)).text_color(if r.current {
                         cx.theme().success
@@ -1559,14 +1718,7 @@ impl WorkspacePreview {
                             .truncate()
                             .child(r.label.clone())
                             .when(r.current, |e| e.font_weight(FontWeight::SEMIBOLD))
-                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                            .when(!busy && has_target, |e| {
-                                e.cursor_pointer().on_click(move |_, w, cx| {
-                                    let _ = o_sel.update(cx, |v, cx| {
-                                        v.select_ref(i, false, w, cx);
-                                    });
-                                })
-                            }),
+                            .tooltip(move |w, cx| Tooltip::new(row_tip.clone()).build(w, cx)),
                     );
                 let Some(a) = &r.target else {
                     return row.into_any_element();
@@ -1597,6 +1749,7 @@ impl WorkspacePreview {
                                         "加入当前历史范围"
                                     })
                                     .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
                                         let _ = o_eye.update(cx, |v, cx| {
                                             v.select_ref(i, true, w, cx);
                                         });
@@ -1607,8 +1760,33 @@ impl WorkspacePreview {
                 let owner_ctx = owner_list.clone();
                 let ws_hidden_row = ws_hidden_set.clone();
                 row.context_menu(move |menu, _, cx| {
+                    let o_loc = owner_ctx.clone();
+                    let o_iso = owner_ctx.clone();
+                    let iso_anchor = anchor.clone();
+                    let m = menu
+                        .item(
+                            PopupMenuItem::new("定位最新提交")
+                                .disabled(busy)
+                                .icon(shell::menu_icon("locate-fixed"))
+                                .on_click(move |_, w, cx| {
+                                    let _ = o_loc.update(cx, |v, cx| {
+                                        v.locate_tree_ref_commit(i, w, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("仅查看此分支历史")
+                                .disabled(busy)
+                                .icon(shell::menu_icon("filter"))
+                                .on_click(move |_, w, cx| {
+                                    let _ = o_iso.update(cx, |v, cx| {
+                                        v.isolate_ref_anchor(iso_anchor.clone(), w, cx);
+                                    });
+                                }),
+                        )
+                        .separator();
                     let mut m = super::commands::object_menu(
-                        menu,
+                        m,
                         owner_ctx.clone(),
                         ticket,
                         anchor.oid.clone(),

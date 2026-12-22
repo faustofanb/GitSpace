@@ -6,12 +6,14 @@ use super::*;
 use gitspace_application::Registry;
 use gitspace_workspace::{
     CdToolOverrides, CheckoutOption, CicdEvent, CicdResources, CicdRunContext, CicdRunMode,
-    CicdRunRecord, CicdSource, CicdTargetRequest, CicdWorkspaceConfig, DeployEnv,
-    DirtyBranchPolicy, EnvServerCredentials, EnvServerPreview, ParsedBashScript, RemoteOpKind,
-    ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage, discover_bash_deploy_scripts,
+    CicdRunRecord, CicdSource, CicdTargetRequest, CicdWorkspaceConfig, DeployEnv, DeployStage,
+    DirtyBranchPolicy, EnvServerCredentials, EnvServerPreview, MiseTasksSnapshot, ParsedBashScript,
+    RemoteOpKind, ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage,
+    discover_bash_deploy_scripts, discover_mise_tasks, effective_deploy_stage,
     execute_cicd_run_with_context, extract_cicd_config_from_deploy_dir, format_bytes,
     load_env_from_conf, normalize_conf_prefix, read_log_tail_lines, reconcile_cicd_targets,
-    resolve_env_server_preview, seed_cicd_targets, sync_env_to_conf, validate_server_ssh_config,
+    resolve_build_plan, resolve_deploy_plan, resolve_env_server_preview, seed_cicd_targets,
+    sync_env_to_conf, validate_server_ssh_config,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
@@ -49,14 +51,46 @@ pub(super) enum CicdTab {
     Remote,
 }
 
-/// 右侧日志区当前激活的视图标签。
+/// 单个仓库日志视图中的阶段选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum RepoLogStage {
+    Build,
+    Upload,
+    Cd,
+}
+
+impl RepoLogStage {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Build => "构建",
+            Self::Upload => "上传",
+            Self::Cd => "CD",
+        }
+    }
+
+    pub(super) fn menu_label(self) -> &'static str {
+        match self {
+            Self::Build => "构建日志",
+            Self::Upload => "上传日志",
+            Self::Cd => "CD 部署日志",
+        }
+    }
+
+    pub(super) fn path_for(self, rec: &TargetRunRecord) -> Option<&str> {
+        match self {
+            Self::Build => rec.build_log_path.as_deref(),
+            Self::Upload => rec.upload_log_path.as_deref(),
+            Self::Cd => rec.cd_log_path.as_deref(),
+        }
+    }
+}
+
+/// 右侧日志区当前激活的视图标签（总日志或按仓库聚合的单标签）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum LogViewTab {
     #[default]
     Summary,
-    TargetBuild(String),
-    TargetUpload(String),
-    TargetCd(String),
+    Repo(String),
 }
 
 /// 本区本地 CI/CD 运行时状态（严格隔离在单一工作区内）。
@@ -79,10 +113,18 @@ pub(in crate::preview) struct CicdState {
     pub(in crate::preview) runs: Vec<CicdRunRecord>,
     /// 静态发现的外部独立 Bash CI/CD 脚本列表。
     pub(in crate::preview) bash_scripts: Vec<ParsedBashScript>,
+    /// 本地 `mise` 任务扫描快照（打开「流水线」编排弹窗时按需刷新）。
+    pub(in crate::preview) mise_tasks: MiseTasksSnapshot,
     /// 各环境对应的非敏感服务器部署目标预览缓存（与 `config.environments` 等长）。
     pub(in crate::preview) env_previews: Vec<Option<EnvServerPreview>>,
-    /// 日志区当前展示的分目标标签。
+    /// 日志区当前展示的标签（总日志或单个仓库标签）。
     pub(super) log_tab: LogViewTab,
+    /// 当前日志栏打开的仓库目标 ID 顺序列表。
+    pub(super) open_log_repos: Vec<String>,
+    /// 用户主动关闭的仓库目标 ID（同步时不会强行重开，点击「看日志」或 `+` 可重开）。
+    pub(super) closed_log_repos: BTreeSet<String>,
+    /// 各仓库手动锁定的日志阶段；`None` 表示自动跟随最新阶段。
+    pub(super) repo_log_stages: BTreeMap<String, Option<RepoLogStage>>,
     /// 当前分目标日志标签读取的日志尾部行。
     pub(super) tab_log_lines: Vec<String>,
     /// 执行日志容器滚动句柄。
@@ -228,7 +270,7 @@ impl CicdState {
             .iter()
             .map(resolve_env_server_preview)
             .collect();
-        Self {
+        let mut st = Self {
             tab: CicdTab::Local,
             config,
             active_env: 0,
@@ -241,8 +283,12 @@ impl CicdState {
             active_run,
             runs,
             bash_scripts,
+            mise_tasks: MiseTasksSnapshot::default(),
             env_previews,
             log_tab: LogViewTab::Summary,
+            open_log_repos: Vec::new(),
+            closed_log_repos: BTreeSet::new(),
+            repo_log_stages: BTreeMap::new(),
             tab_log_lines: Vec::new(),
             log_scroll: ScrollHandle::new(),
             log_follow: true,
@@ -261,7 +307,9 @@ impl CicdState {
             running: false,
             cancelling: false,
             cancel: None,
-        }
+        };
+        st.sync_open_log_repos();
+        st
     }
 
     /// 重新载入时保留用户当前已选的来源与勾选。
@@ -323,6 +371,144 @@ impl CicdState {
         self.config.environments.get(self.active_env)
     }
 
+    /// 同步打开的仓库日志标签（自动纳入新生成日志的目标，尊重用户手动关闭集合）。
+    pub(super) fn sync_open_log_repos(&mut self) {
+        let valid_ids: BTreeSet<&str> = self
+            .live_targets
+            .iter()
+            .filter(|r| target_has_any_log(r))
+            .map(|r| r.id.as_str())
+            .collect();
+        self.open_log_repos
+            .retain(|id| valid_ids.contains(id.as_str()));
+        self.closed_log_repos
+            .retain(|id| valid_ids.contains(id.as_str()));
+        for rec in &self.live_targets {
+            if target_has_any_log(rec)
+                && !self.closed_log_repos.contains(&rec.id)
+                && !self.open_log_repos.iter().any(|x| x == &rec.id)
+            {
+                self.open_log_repos.push(rec.id.clone());
+            }
+        }
+        if let LogViewTab::Repo(ref active_id) = self.log_tab
+            && !self.open_log_repos.iter().any(|x| x == active_id)
+        {
+            self.log_tab = LogViewTab::Summary;
+            self.tab_log_lines.clear();
+        }
+    }
+
+    /// 清空全部仓库日志标签状态并切回「总日志」。
+    pub(super) fn reset_log_tabs(&mut self) {
+        self.log_tab = LogViewTab::Summary;
+        self.tab_log_lines.clear();
+        self.open_log_repos.clear();
+        self.closed_log_repos.clear();
+        self.repo_log_stages.clear();
+    }
+
+    /// 计算当前激活仓库日志标签实际生效的 `(target_id, 阶段, 日志文件路径)`。
+    pub(super) fn resolved_active_log_source(&self) -> Option<(String, RepoLogStage, String)> {
+        let LogViewTab::Repo(ref id) = self.log_tab else {
+            return None;
+        };
+        let rec = self.live_targets.iter().find(|r| &r.id == id)?;
+        let pinned = self.repo_log_stages.get(id).copied().flatten();
+        resolve_repo_log_stage(rec, pinned).map(|(stage, path)| (id.clone(), stage, path))
+    }
+
+    /// 重新加载指定仓库标签对应阶段的日志内容并跳到底部跟随。
+    fn reload_repo_log_lines(&mut self, target_id: &str) {
+        if let Some(rec) = self.live_targets.iter().find(|r| r.id == target_id) {
+            let pinned = self.repo_log_stages.get(target_id).copied().flatten();
+            if let Some((stage, path)) = resolve_repo_log_stage(rec, pinned) {
+                self.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
+                    .unwrap_or_else(|e| vec![format!("读取{}日志失败 · {e}", stage.label())]);
+            } else {
+                self.tab_log_lines.clear();
+            }
+        } else {
+            self.tab_log_lines.clear();
+        }
+        self.log_follow = true;
+        self.log_just_jumped = true;
+        self.log_scroll.scroll_to_bottom();
+    }
+
+    /// 打开并聚焦指定仓库日志标签；`stage_override` 为 `Some` 时锁定该阶段，为 `None` 时保留现有偏好（默认自动最新）。
+    pub(super) fn open_repo_log_tab(
+        &mut self,
+        target_id: &str,
+        stage_override: Option<RepoLogStage>,
+    ) {
+        self.closed_log_repos.remove(target_id);
+        if !self.open_log_repos.iter().any(|x| x == target_id) {
+            self.open_log_repos.push(target_id.to_owned());
+        }
+        if let Some(stage) = stage_override {
+            self.repo_log_stages
+                .insert(target_id.to_owned(), Some(stage));
+        }
+        self.log_tab = LogViewTab::Repo(target_id.to_owned());
+        self.reload_repo_log_lines(target_id);
+    }
+
+    /// 设置指定仓库的阶段显示模式（`None` = 自动跟随最新阶段），并刷新当前视图。
+    pub(super) fn set_repo_log_stage(&mut self, target_id: &str, pinned: Option<RepoLogStage>) {
+        self.closed_log_repos.remove(target_id);
+        if !self.open_log_repos.iter().any(|x| x == target_id) {
+            self.open_log_repos.push(target_id.to_owned());
+        }
+        self.repo_log_stages.insert(target_id.to_owned(), pinned);
+        self.log_tab = LogViewTab::Repo(target_id.to_owned());
+        self.reload_repo_log_lines(target_id);
+    }
+
+    /// 关闭指定仓库日志标签；若关闭的是当前激活标签则平滑切换到相邻标签或「总日志」。
+    pub(super) fn close_repo_log_tab(&mut self, target_id: &str) {
+        let Some(pos) = self.open_log_repos.iter().position(|x| x == target_id) else {
+            return;
+        };
+        self.open_log_repos.remove(pos);
+        self.closed_log_repos.insert(target_id.to_owned());
+        if self.log_tab == LogViewTab::Repo(target_id.to_owned()) {
+            let next_id = self
+                .open_log_repos
+                .get(pos)
+                .or_else(|| pos.checked_sub(1).and_then(|p| self.open_log_repos.get(p)))
+                .cloned();
+            if let Some(nid) = next_id {
+                self.log_tab = LogViewTab::Repo(nid.clone());
+                self.reload_repo_log_lines(&nid);
+            } else {
+                self.log_tab = LogViewTab::Summary;
+                self.tab_log_lines.clear();
+                self.log_follow = true;
+                self.log_just_jumped = true;
+                self.log_scroll.scroll_to_bottom();
+            }
+        }
+    }
+
+    /// 重新打开所有已有日志文件的仓库标签。
+    pub(super) fn reopen_all_log_repos(&mut self) {
+        self.closed_log_repos.clear();
+        self.sync_open_log_repos();
+    }
+
+    /// 关闭全部仓库日志标签并回到「总日志」。
+    pub(super) fn close_all_log_repos(&mut self) {
+        for id in self.open_log_repos.drain(..) {
+            self.closed_log_repos.insert(id);
+        }
+        self.log_tab = LogViewTab::Summary;
+        self.tab_log_lines.clear();
+        self.log_follow = true;
+        self.log_just_jumped = true;
+        self.log_scroll.scroll_to_bottom();
+    }
+
     /// 构造本次待执行的目标请求（若传入 `only_ids` 则仅包含失败重试子集）。
     fn build_requests(&self, only_ids: Option<&BTreeSet<String>>) -> Vec<CicdTargetRequest> {
         let mut reqs = Vec::new();
@@ -364,6 +550,7 @@ pub(in crate::preview) fn stage_tone(stage: TargetStage) -> shell::Tone {
         TargetStage::Failed => shell::Tone::Danger,
         TargetStage::Building
         | TargetStage::Uploading
+        | TargetStage::Uploaded
         | TargetStage::Deploying
         | TargetStage::Preflight
         | TargetStage::Verifying => shell::Tone::Primary,
@@ -515,9 +702,11 @@ impl WorkspacePreview {
             dirty_branch_policy: old_cfg.dirty_branch_policy,
             external_bash_scripts: old_cfg.external_bash_scripts,
             toolchain: old_cfg.toolchain,
+            enforce_backend_before_frontend: old_cfg.enforce_backend_before_frontend,
         };
         ops.cicd.bash_scripts =
             discover_bash_deploy_scripts(&entry.root.path, &ops.cicd.config.external_bash_scripts);
+        ops.cicd.mise_tasks = discover_mise_tasks(&entry.root.path, &ops.cicd.config.toolchain);
         self.persist_cicd_config("已按当前仓库清单重新探测构建目标与外部脚本", cx);
     }
 
@@ -570,12 +759,40 @@ impl WorkspacePreview {
             cx.notify();
             return;
         };
-        let requests = ops.cicd.build_requests(only_ids.as_ref());
+        let mut requests = ops.cicd.build_requests(only_ids.as_ref());
         if requests.is_empty() {
             self.error = Some("请至少勾选一个仓库目标".into());
             cx.notify();
             return;
         }
+        let target_refs: Vec<_> = requests.iter().map(|r| &r.config).collect();
+        if let Err(msg) = resolve_build_plan(
+            &target_refs,
+            ops.cicd.config.enforce_backend_before_frontend,
+        ) {
+            self.error = Some(msg);
+            cx.notify();
+            return;
+        }
+        let deploy_plan = match resolve_deploy_plan(
+            &target_refs,
+            ops.cicd.config.enforce_backend_before_frontend,
+        ) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.error = Some(msg);
+                cx.notify();
+                return;
+            }
+        };
+        let ordered_requests: Vec<_> = deploy_plan
+            .ordered_indices
+            .iter()
+            .map(|&idx| requests[idx].clone())
+            .collect();
+        let wave_count = deploy_plan.waves.len();
+        let enforce_be_first = ops.cicd.config.enforce_backend_before_frontend;
+        requests = ordered_requests;
         let is_real_deploy = matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly);
         if is_real_deploy && ops.manual {
             self.error =
@@ -623,15 +840,16 @@ impl WorkspacePreview {
                 "按本机并发与堆内存预算在选定工作树或临时隔离分支目录内构建并校验制品，不触发发布。"
             }
         } else if mode == CicdRunMode::DeployOnly {
-            "跳过编译构建，直接校验既有制品后执行并发上传与串行远端部署。"
+            "跳过编译构建，直接校验既有制品后按编排顺序执行并发上传与串行远端部署。"
         } else if any_pull_primary {
-            "按五段式流水线顺序执行：预检（含主检出 ff-only 拉取） → 全部构建 → 制品校验 → 并发上传 → 串行发布。"
+            "按五段式流水线顺序执行：预检（含主检出 ff-only 拉取） → 依赖构建 → 制品校验 → 并发上传 → 拓扑串行发布。"
         } else {
-            "按五段式流水线顺序执行：预检 → 全部构建 → 制品校验 → 并发上传 → 串行发布。"
+            "按五段式流水线顺序执行：预检 → 依赖构建 → 制品校验 → 并发上传 → 拓扑串行发布。"
         };
         let summary: Vec<(String, String, bool, bool)> = requests
             .iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(order_idx, r)| {
                 let extra = if r.include_extra {
                     format!(
                         " + {}",
@@ -652,8 +870,14 @@ impl WorkspacePreview {
                             CicdSource::CurrentCheckout { path, .. } => path == &co.path,
                             _ => false,
                         });
+                let stage_tag = effective_deploy_stage(&r.config).short_label();
                 (
-                    format!("{}{extra}", r.config.label),
+                    format!(
+                        "#{} · {} · {}{extra}",
+                        order_idx + 1,
+                        stage_tag,
+                        r.config.label
+                    ),
                     r.source.label(),
                     matches!(
                         r.source,
@@ -797,6 +1021,17 @@ impl WorkspacePreview {
                             },
                             cx,
                         ))
+                        .when(wave_count > 0, |row| {
+                            row.child(shell::badge(
+                                if enforce_be_first {
+                                    format!("后端优先 · 共 {wave_count} 波")
+                                } else {
+                                    format!("按依赖 · 共 {wave_count} 波")
+                                },
+                                shell::Tone::Success,
+                                cx,
+                            ))
+                        })
                         .when(any_discard_dirty, |row| {
                             row.child(shell::badge(
                                 "脏工作区将自动丢弃",
@@ -920,6 +1155,7 @@ impl WorkspacePreview {
             pull_before_primary_build: ops.cicd.config.pull_before_primary_build,
             fail_fast: ops.cicd.config.fail_fast,
             dirty_branch_policy: ops.cicd.config.dirty_branch_policy,
+            enforce_backend_before_frontend: ops.cicd.config.enforce_backend_before_frontend,
         };
         let resources = ops.cicd.config.resources.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -936,8 +1172,7 @@ impl WorkspacePreview {
         ops.cicd.war_room = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
         ops.cicd.live_logs.clear();
-        ops.cicd.log_tab = LogViewTab::Summary;
-        ops.cicd.tab_log_lines.clear();
+        ops.cicd.reset_log_tabs();
         ops.cicd.log_follow = true;
         ops.cicd.log_just_jumped = true;
         ops.cicd.log_scroll.scroll_to_bottom();
@@ -974,7 +1209,7 @@ impl WorkspacePreview {
         cx.spawn_in(w, async move |_, cx| {
             let mut finished: Option<CicdRunRecord> = None;
             let mut poll_tick = 0u32;
-            let mut last_tab_meta: Option<(LogViewTab, String, u64)> = None;
+            let mut last_tab_meta: Option<(String, RepoLogStage, String, u64)> = None;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
@@ -1023,6 +1258,7 @@ impl WorkspacePreview {
                                         }
                                         ops.cicd.live_logs.push(l);
                                     }
+                                    let had_target_updates = !targets_batch.is_empty();
                                     for t in targets_batch {
                                         if let Some(slot) =
                                             ops.cicd.live_targets.iter_mut().find(|x| x.id == t.id)
@@ -1032,23 +1268,25 @@ impl WorkspacePreview {
                                             ops.cicd.live_targets.push(t);
                                         }
                                     }
+                                    if had_target_updates {
+                                        ops.cicd.sync_open_log_repos();
+                                    }
                                     let mut tab_log_updated = false;
                                     if check_tab_log
                                         && fin.is_none()
-                                        && ops.cicd.log_tab != LogViewTab::Summary
-                                        && let Some(path) = log_tab_path_for(
-                                            &ops.cicd.live_targets,
-                                            &ops.cicd.log_tab,
-                                        )
+                                        && let Some((active_id, active_stage, path)) =
+                                            ops.cicd.resolved_active_log_source()
                                     {
                                         let file_len =
                                             std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                                        let changed =
-                                            last_tab_meta.as_ref().is_none_or(|(lt, lp, ll)| {
-                                                lt != &ops.cicd.log_tab
+                                        let changed = last_tab_meta.as_ref().is_none_or(
+                                            |(lid, lstage, lp, ll)| {
+                                                lid != &active_id
+                                                    || *lstage != active_stage
                                                     || lp != &path
                                                     || *ll != file_len
-                                            });
+                                            },
+                                        );
                                         if changed {
                                             if ops.cicd.log_follow {
                                                 if ops.cicd.log_just_jumped {
@@ -1067,7 +1305,7 @@ impl WorkspacePreview {
                                                 ui_changed = true;
                                             }
                                             last_tab_meta =
-                                                Some((ops.cicd.log_tab.clone(), path, file_len));
+                                                Some((active_id, active_stage, path, file_len));
                                         }
                                     } else if ops.cicd.log_tab == LogViewTab::Summary {
                                         last_tab_meta = None;
@@ -1083,6 +1321,7 @@ impl WorkspacePreview {
                                         ops.cicd.cancelling = false;
                                         ops.cicd.cancel = None;
                                         ops.cicd.live_targets = rec.targets.clone();
+                                        ops.cicd.sync_open_log_repos();
                                         ops.cicd.live_logs = rec.log_tail.clone();
                                         ops.cicd.active_run = Some(rec.clone());
                                         ops.cicd.runs.insert(0, rec.clone());
@@ -1128,17 +1367,8 @@ impl WorkspacePreview {
                                             .iter()
                                             .find(|t| t.stage == TargetStage::Failed)
                                         {
-                                            let jump_tab = failed_log_tab_for(failed);
-                                            if let Some((tab, path)) = &jump_tab {
-                                                ops.cicd.log_tab = tab.clone();
-                                                ops.cicd.tab_log_lines =
-                                                    read_log_tail_lines(Path::new(path), 1500)
-                                                        .unwrap_or_else(|e| {
-                                                            vec![format!("读取失败日志失败 · {e}")]
-                                                        });
-                                                ops.cicd.log_follow = true;
-                                                ops.cicd.log_just_jumped = true;
-                                                ops.cicd.log_scroll.scroll_to_bottom();
+                                            if let Some((stage, _)) = failed_log_stage_for(failed) {
+                                                ops.cicd.open_repo_log_tab(&failed.id, Some(stage));
                                             }
                                             let reason = failed
                                                 .error
@@ -1250,9 +1480,8 @@ impl WorkspacePreview {
                 .map(|r| r.run_id.clone());
             ops.cicd.live_targets.clear();
             ops.cicd.live_logs.clear();
-            ops.cicd.tab_log_lines.clear();
             ops.cicd.active_run = None;
-            ops.cicd.log_tab = LogViewTab::Summary;
+            ops.cicd.reset_log_tabs();
             ops.cicd.log_maximized = false;
             ops.cicd.war_room = false;
             ops.cicd.summary_height = None;
@@ -1379,6 +1608,19 @@ impl WorkspacePreview {
                 .default_value(target.post_deploy_health_url.clone().unwrap_or_default())
                 .placeholder("留空继承环境健康检查 URL")
         });
+        let deploy_order_in =
+            cx.new(|cx| InputState::new(w, cx).default_value(target.deploy_order.to_string()));
+        let deploy_deps_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.deploy_depends_on.join(", "))
+                .placeholder("前置发布目标 ID，逗号分隔（如 backend-api）")
+        });
+        let build_deps_in = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(target.build_depends_on.join(", "))
+                .placeholder("前置构建目标 ID，逗号分隔（留空可并行构建）")
+        });
+        let stage_state = std::rc::Rc::new(std::cell::Cell::new(target.deploy_stage));
         let verify_state = std::rc::Rc::new(std::cell::Cell::new(target.verify_archive));
         let req_pri_state = std::rc::Rc::new(std::cell::Cell::new(target.extra_requires_primary));
         let zip_state = std::rc::Rc::new(std::cell::Cell::new(target.package_as_zip));
@@ -1418,7 +1660,7 @@ impl WorkspacePreview {
             })
             .unwrap_or_else(|| "当前环境尚未配置原生 SSH/SCP 服务器信息".into());
         w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let (owner, verify_s, req_s, zip_s, nosym_s, cache_s, pull_s, dirty_s) = (
+            let (owner, verify_s, req_s, zip_s, nosym_s, cache_s, pull_s, dirty_s, stage_s) = (
                 owner.clone(),
                 verify_state.clone(),
                 req_pri_state.clone(),
@@ -1427,6 +1669,12 @@ impl WorkspacePreview {
                 cache_state.clone(),
                 pull_state.clone(),
                 dirty_state.clone(),
+                stage_state.clone(),
+            );
+            let (do_i, dd_i, bd_i) = (
+                deploy_order_in.clone(),
+                deploy_deps_in.clone(),
+                build_deps_in.clone(),
             );
             let (l, pb, b, a, el, ec, ea, k, d) = (
                 label_in.clone(),
@@ -1750,6 +1998,50 @@ impl WorkspacePreview {
                         .border_color(cx.theme().border.opacity(0.6))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .child("流水线编排与依赖"),
+                )
+                .child({
+                    let cur_stage = stage_s.get();
+                    v_flex().gap_1().child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("发布阶段角色"),
+                    ).child(
+                        shell::segmented_wrap(cx).children(DeployStage::ALL.into_iter().map(
+                            |st| {
+                                let sc = stage_s.clone();
+                                let o_st = owner.clone();
+                                shell::segmented_item(
+                                    SharedString::from(format!("cicd-t-stage-{}", st.rank())),
+                                    cur_stage == st,
+                                    cx,
+                                )
+                                .child(st.short_label())
+                                .on_click(move |_, w, cx| {
+                                    sc.set(st);
+                                    let _ = o_st.update(cx, |_, cx| cx.notify());
+                                    w.refresh();
+                                })
+                            },
+                        )),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .child(div().w(px(140.)).child(field("同阶段顺序（越小越先）", &deploy_order_in)))
+                        .child(div().flex_1().child(field("发布前置依赖 ID（逗号分隔）", &deploy_deps_in))),
+                )
+                .child(field("构建前置依赖 ID（逗号分隔，留空并行）", &build_deps_in))
+                .child(
+                    div()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(cx.theme().border.opacity(0.6))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child("附属产物（可选）"),
                 )
                 .child(field("附属产物名称（可选，留空禁用）", &extra_label_in))
@@ -1840,6 +2132,29 @@ impl WorkspacePreview {
                                     let ucache = cache_s.get();
                                     let pull_override = pull_s.get();
                                     let dirty_override = dirty_s.get();
+                                    let stage_val = stage_s.get();
+                                    let order_val = do_i
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<i32>()
+                                        .unwrap_or(0);
+                                    let deploy_deps: Vec<String> = dd_i
+                                        .read(cx)
+                                        .value()
+                                        .split([',', '，', ' '])
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                        .collect();
+                                    let build_deps: Vec<String> = bd_i
+                                        .read(cx)
+                                        .value()
+                                        .split([',', '，', ' '])
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                        .collect();
                                     w.close_dialog(cx);
                                     let _ = owner.update(cx, |v, cx| {
                                         if let Some(ops) = &mut v.ops
@@ -1863,6 +2178,10 @@ impl WorkspacePreview {
                                             t.use_build_cache = ucache;
                                             t.pull_before_primary_build = pull_override;
                                             t.dirty_branch_policy = dirty_override;
+                                            t.deploy_stage = stage_val;
+                                            t.deploy_order = order_val;
+                                            t.deploy_depends_on = deploy_deps;
+                                            t.build_depends_on = build_deps;
                                             t.dev_branch = (!dev_br.is_empty()).then_some(dev_br);
                                             t.remote_name = if rname.is_empty() {
                                                 "origin".into()
@@ -3385,27 +3704,22 @@ impl WorkspacePreview {
                                     o.cicd.active_run = Some(rc.clone());
                                     o.cicd.live_targets = rc.targets.clone();
                                     o.cicd.live_logs = rc.log_tail.clone();
+                                    o.cicd.reset_log_tabs();
+                                    o.cicd.sync_open_log_repos();
                                     if !rc.passed
                                         && !rc.cancelled
                                         && let Some(failed) = rc
                                             .targets
                                             .iter()
                                             .find(|t| t.stage == TargetStage::Failed)
-                                        && let Some((tab, path)) = failed_log_tab_for(failed)
+                                        && let Some((stage, _)) = failed_log_stage_for(failed)
                                     {
-                                        o.cicd.log_tab = tab;
-                                        o.cicd.tab_log_lines =
-                                            read_log_tail_lines(Path::new(&path), 1500)
-                                                .unwrap_or_else(|e| {
-                                                    vec![format!("读取失败日志失败 · {e}")]
-                                                });
+                                        o.cicd.open_repo_log_tab(&failed.id, Some(stage));
                                     } else {
-                                        o.cicd.log_tab = LogViewTab::Summary;
-                                        o.cicd.tab_log_lines.clear();
+                                        o.cicd.log_follow = true;
+                                        o.cicd.log_just_jumped = true;
+                                        o.cicd.log_scroll.scroll_to_bottom();
                                     }
-                                    o.cicd.log_follow = true;
-                                    o.cicd.log_just_jumped = true;
-                                    o.cicd.log_scroll.scroll_to_bottom();
                                     cx.notify();
                                 }
                             });
@@ -4311,6 +4625,19 @@ impl WorkspacePreview {
             )
             .child(shell::divider_v(cx))
             .child(
+                Button::new("cicd-pipeline-orch")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("layers").size(px(12.)))
+                    .label("流水线")
+                    .tooltip("配置发布阶段、目标顺序、依赖关系与 mise 任务编排")
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(|v, _, w, cx| v.open_pipeline_orchestration_dialog(w, cx)),
+                    ),
+            )
+            .child(shell::divider_v(cx))
+            .child(
                 Button::new("cicd-bash-scripts")
                     .xsmall()
                     .ghost()
@@ -4924,10 +5251,24 @@ impl WorkspacePreview {
                 live.and_then(|r| {
                     r.error
                         .as_ref()
-                        .map(|err| (err.clone(), failed_log_tab_for(r)))
+                        .map(|err| (err.clone(), failed_log_stage_for(r)))
                 })
             } else {
                 None
+            };
+            let eff_dep_stage = effective_deploy_stage(t);
+            let dep_count = t.deploy_depends_on.len() + t.build_depends_on.len();
+            let dep_tip = if dep_count > 0 {
+                let mut parts = Vec::new();
+                if !t.deploy_depends_on.is_empty() {
+                    parts.push(format!("发布依赖: {}", t.deploy_depends_on.join(", ")));
+                }
+                if !t.build_depends_on.is_empty() {
+                    parts.push(format!("构建依赖: {}", t.build_depends_on.join(", ")));
+                }
+                parts.join(" · ")
+            } else {
+                String::new()
             };
 
             let row_top = h_flex()
@@ -4959,6 +5300,33 @@ impl WorkspacePreview {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(t.label.clone()),
                 )
+                .when(eff_dep_stage != DeployStage::Auto, |h| {
+                    h.child(div().flex_shrink_0().child(shell::badge(
+                        eff_dep_stage.short_label(),
+                        match eff_dep_stage {
+                            DeployStage::Infra => shell::Tone::Warning,
+                            DeployStage::Backend => shell::Tone::Primary,
+                            DeployStage::Frontend => shell::Tone::Neutral,
+                            DeployStage::Post => shell::Tone::Success,
+                            DeployStage::Auto => shell::Tone::Neutral,
+                        },
+                        cx,
+                    )))
+                })
+                .when(dep_count > 0, |h| {
+                    let tip = dep_tip.clone();
+                    h.child(
+                        div()
+                            .id(("cicd-dep-badge", idx))
+                            .flex_shrink_0()
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .child(shell::badge(
+                                format!("依赖 {dep_count}"),
+                                shell::Tone::Neutral,
+                                cx,
+                            )),
+                    )
+                })
                 .when_some(live, |h, rec| {
                     let st = eff_stage_of(rec.stage);
                     h.child(div().flex_shrink_0().child(shell::badge(
@@ -5051,6 +5419,7 @@ impl WorkspacePreview {
                             | TargetStage::Building
                             | TargetStage::Verifying
                             | TargetStage::Uploading
+                            | TargetStage::Uploaded
                             | TargetStage::Deploying
                     )
                 });
@@ -5134,13 +5503,10 @@ impl WorkspacePreview {
 
             let target_log_active = matches!(
                 &state.log_tab,
-                LogViewTab::TargetBuild(id)
-                    | LogViewTab::TargetUpload(id)
-                    | LogViewTab::TargetCd(id)
-                    if id == &t.id
+                LogViewTab::Repo(id) if id == &t.id
             );
-            let war_jump = if war_room {
-                live.and_then(preferred_log_tab_for)
+            let war_jump_id = if war_room {
+                live.filter(|r| target_has_any_log(r)).map(|r| r.id.clone())
             } else {
                 None
             };
@@ -5257,9 +5623,12 @@ impl WorkspacePreview {
             }
 
             if fail_pres.should_render()
-                && let Some((err_text, tab_opt)) = fail_jump
+                && let Some((err_text, fail_stage_opt)) = fail_jump
             {
                 let err_tip = err_text.clone();
+                let fail_tid = t.id.clone();
+                let fail_stage = fail_stage_opt.map(|(st, _)| st);
+                let has_fail_stage = fail_stage.is_some();
                 let fail_el = h_flex()
                     .id(("cicd-row-err", idx))
                     .w_full()
@@ -5269,19 +5638,12 @@ impl WorkspacePreview {
                     .items_center()
                     .text_xs()
                     .text_color(cx.theme().danger)
-                    .when(tab_opt.is_some(), |el| {
-                        let tab_opt = tab_opt.clone();
+                    .when(has_fail_stage, |el| {
+                        let tid = fail_tid.clone();
                         el.cursor_pointer()
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                if let (Some(o), Some((tab, path))) = (&mut v.ops, &tab_opt) {
-                                    o.cicd.log_tab = tab.clone();
-                                    o.cicd.tab_log_lines =
-                                        read_log_tail_lines(Path::new(path), 1500).unwrap_or_else(
-                                            |e| vec![format!("读取日志失败 · {e}")],
-                                        );
-                                    o.cicd.log_follow = true;
-                                    o.cicd.log_just_jumped = true;
-                                    o.cicd.log_scroll.scroll_to_bottom();
+                                if let Some(o) = &mut v.ops {
+                                    o.cicd.open_repo_log_tab(&tid, fail_stage);
                                     cx.notify();
                                 }
                             }))
@@ -5289,7 +5651,7 @@ impl WorkspacePreview {
                     .tooltip(move |w, cx| Tooltip::new(err_tip.clone()).build(w, cx))
                     .child(shell::icon("circle-alert").size(px(12.)).flex_shrink_0())
                     .child(div().flex_1().min_w_0().truncate().child(err_text))
-                    .when(tab_opt.is_some(), |el| {
+                    .when(has_fail_stage, |el| {
                         el.child(
                             div()
                                 .flex_shrink_0()
@@ -5312,17 +5674,15 @@ impl WorkspacePreview {
                     .tooltip(|w, cx| Tooltip::new("点击切换右侧日志到该目标").build(w, cx))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(o) = &mut v.ops {
-                            if let Some((tab, path)) = &war_jump {
-                                o.cicd.log_tab = tab.clone();
-                                o.cicd.tab_log_lines = read_log_tail_lines(Path::new(path), 1500)
-                                    .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
+                            if let Some(ref tid) = war_jump_id {
+                                o.cicd.open_repo_log_tab(tid, None);
                             } else {
                                 o.cicd.log_tab = LogViewTab::Summary;
                                 o.cicd.tab_log_lines.clear();
+                                o.cicd.log_follow = true;
+                                o.cicd.log_just_jumped = true;
+                                o.cicd.log_scroll.scroll_to_bottom();
                             }
-                            o.cicd.log_follow = true;
-                            o.cicd.log_just_jumped = true;
-                            o.cicd.log_scroll.scroll_to_bottom();
                             cx.notify();
                         }
                     }))
@@ -5355,7 +5715,7 @@ impl WorkspacePreview {
                 TargetStage::Preflight => 1,
                 TargetStage::Building => 2,
                 TargetStage::Verifying => 3,
-                TargetStage::Uploading => 4,
+                TargetStage::Uploading | TargetStage::Uploaded => 4,
                 TargetStage::Deploying => 5,
                 TargetStage::Passed => 6,
                 TargetStage::Failed => 9,
@@ -5411,8 +5771,16 @@ impl WorkspacePreview {
             .border_color(cx.theme().border);
         let t_prog = cx.theme();
         for (si, (rank, stage_enum, label)) in steps.iter().enumerate() {
-            let is_active =
-                state.running && state.live_targets.iter().any(|t| t.stage == *stage_enum);
+            let is_active = state.running
+                && state.live_targets.iter().any(|t| {
+                    t.stage == *stage_enum
+                        || (*stage_enum == TargetStage::Uploading
+                            && t.stage == TargetStage::Uploaded
+                            && !state
+                                .live_targets
+                                .iter()
+                                .any(|x| x.stage == TargetStage::Deploying))
+                });
             let is_fail_here = any_failed && !is_active && (*rank as u8 == fail_rank);
             let is_done =
                 all_passed || (!is_active && !is_fail_here && (*rank as u8) < completed_frontier);
@@ -5588,12 +5956,16 @@ impl WorkspacePreview {
                     .tooltip("跳转到最新一行并恢复自动跟随")
                     .on_click(cx.listener(|v, _, _, cx| {
                         if let Some(o) = &mut v.ops {
-                            if o.cicd.log_tab != LogViewTab::Summary
-                                && let Some(path) =
-                                    log_tab_path_for(&o.cicd.live_targets, &o.cicd.log_tab)
-                                && let Ok(lines) = read_log_tail_lines(Path::new(&path), 1500)
+                            if let Some((active_id, active_stage, path)) =
+                                o.cicd.resolved_active_log_source()
                             {
-                                o.cicd.tab_log_lines = lines;
+                                let _ = active_id;
+                                if let Ok(lines) = read_log_tail_lines(Path::new(&path), 1500) {
+                                    o.cicd.tab_log_lines = lines;
+                                } else {
+                                    o.cicd.tab_log_lines =
+                                        vec![format!("读取{}日志失败", active_stage.label())];
+                                }
                             }
                             o.cicd.log_follow = true;
                             o.cicd.log_just_jumped = true;
@@ -5713,6 +6085,7 @@ impl WorkspacePreview {
                                     | TargetStage::Building
                                     | TargetStage::Verifying
                                     | TargetStage::Uploading
+                                    | TargetStage::Uploaded
                                     | TargetStage::Deploying
                             )
                         })
@@ -5739,7 +6112,7 @@ impl WorkspacePreview {
                     .live_targets
                     .iter()
                     .find(|r| r.stage == TargetStage::Failed)
-                    .and_then(failed_log_tab_for);
+                    .and_then(|r| failed_log_stage_for(r).map(|(stage, _)| (r.id.clone(), stage)));
                 let kpi_bar = h_flex()
                     .w_full()
                     .flex_shrink_0()
@@ -5761,21 +6134,14 @@ impl WorkspacePreview {
                         shell::Tone::Primary,
                         cx,
                     ))
-                    .child(if let Some((tab, path)) = first_fail_jump {
+                    .child(if let Some((fail_id, fail_stage)) = first_fail_jump {
                         div()
                             .id("cicd-war-kpi-fail")
                             .cursor_pointer()
                             .tooltip(|w, cx| Tooltip::new("点击定位首个失败目标日志").build(w, cx))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if let Some(o) = &mut v.ops {
-                                    o.cicd.log_tab = tab.clone();
-                                    o.cicd.tab_log_lines =
-                                        read_log_tail_lines(Path::new(&path), 1500).unwrap_or_else(
-                                            |e| vec![format!("读取日志失败 · {e}")],
-                                        );
-                                    o.cicd.log_follow = true;
-                                    o.cicd.log_just_jumped = true;
-                                    o.cicd.log_scroll.scroll_to_bottom();
+                                    o.cicd.open_repo_log_tab(&fail_id, Some(fail_stage));
                                     cx.notify();
                                 }
                             }))
@@ -5818,15 +6184,14 @@ impl WorkspacePreview {
                                 | TargetStage::Building
                                 | TargetStage::Verifying
                                 | TargetStage::Uploading
+                                | TargetStage::Uploaded
                                 | TargetStage::Deploying
                         );
-                    let jump_opt = preferred_log_tab_for(rec);
+                    let can_jump = target_has_any_log(rec);
+                    let jump_id = rec.id.clone();
                     let card_active = matches!(
                         &state.log_tab,
-                        LogViewTab::TargetBuild(id)
-                            | LogViewTab::TargetUpload(id)
-                            | LogViewTab::TargetCd(id)
-                            if id == &rec.id
+                        LogViewTab::Repo(id) if id == &rec.id
                     );
                     let card = v_flex()
                         .id(("cicd-war-card", sidx))
@@ -5851,21 +6216,13 @@ impl WorkspacePreview {
                         } else {
                             cx.theme().muted.opacity(0.18)
                         })
-                        .when(jump_opt.is_some(), |c| {
-                            let jump_opt = jump_opt.clone();
+                        .when(can_jump, |c| {
+                            let jid = jump_id.clone();
                             c.cursor_pointer()
                                 .hover(|s| s.border_color(cx.theme().primary.opacity(0.55)))
                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                    if let (Some(o), Some((tab, path))) = (&mut v.ops, &jump_opt) {
-                                        o.cicd.log_tab = tab.clone();
-                                        o.cicd.tab_log_lines =
-                                            read_log_tail_lines(Path::new(path), 1500)
-                                                .unwrap_or_else(|e| {
-                                                    vec![format!("读取日志失败 · {e}")]
-                                                });
-                                        o.cicd.log_follow = true;
-                                        o.cicd.log_just_jumped = true;
-                                        o.cicd.log_scroll.scroll_to_bottom();
+                                    if let Some(o) = &mut v.ops {
+                                        o.cicd.open_repo_log_tab(&jid, None);
                                         cx.notify();
                                     }
                                 }))
@@ -5920,7 +6277,7 @@ impl WorkspacePreview {
                                     .child(err.clone()),
                             )
                         })
-                        .when(jump_opt.is_some() || rec.artifact_bytes.is_some(), |c| {
+                        .when(can_jump || rec.artifact_bytes.is_some(), |c| {
                             c.child(
                                 h_flex()
                                     .w_full()
@@ -5935,7 +6292,7 @@ impl WorkspacePreview {
                                         )
                                     })
                                     .child(div().flex_1())
-                                    .when(jump_opt.is_some(), |row| {
+                                    .when(can_jump, |row| {
                                         row.child(
                                             div()
                                                 .text_size(px(10.5))
@@ -5980,7 +6337,8 @@ impl WorkspacePreview {
                     let eff_stage = eff_stage_of(rec.stage);
                     let is_fail = eff_stage == TargetStage::Failed;
                     let is_skip = eff_stage == TargetStage::Skipped;
-                    let fail_tab = is_fail.then(|| failed_log_tab_for(rec)).flatten();
+                    let fail_stage_opt = is_fail.then(|| failed_log_stage_for(rec)).flatten();
+                    let fail_tid = rec.id.clone();
                     let header = h_flex()
                         .w_full()
                         .min_w_0()
@@ -6010,7 +6368,8 @@ impl WorkspacePreview {
                             )
                         })
                         .child(div().flex_1())
-                        .when_some(fail_tab, |r, (tab, path)| {
+                        .when_some(fail_stage_opt, |r, (stage, _)| {
+                            let tid = fail_tid.clone();
                             r.child(
                                 Button::new(("cicd-sum-log", sidx))
                                     .xsmall()
@@ -6018,12 +6377,7 @@ impl WorkspacePreview {
                                     .label("查看日志")
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         if let Some(o) = &mut v.ops {
-                                            o.cicd.log_tab = tab.clone();
-                                            o.cicd.tab_log_lines =
-                                                read_log_tail_lines(Path::new(&path), 1500)
-                                                    .unwrap_or_else(|e| {
-                                                        vec![format!("读取日志失败 · {e}")]
-                                                    });
+                                            o.cicd.open_repo_log_tab(&tid, Some(stage));
                                             cx.notify();
                                         }
                                     })),
@@ -6066,22 +6420,48 @@ impl WorkspacePreview {
             None
         };
 
+        let t_log = cx.theme();
+        let summary_active = state.log_tab == LogViewTab::Summary;
         let mut log_tabs = h_flex()
             .id("cicd-log-tabs")
+            .h(px(36.))
             .flex_shrink_0()
-            .px_3()
-            .py_1()
-            .gap_1()
+            .px_2p5()
+            .gap(px(5.))
             .items_center()
             .overflow_x_scroll()
+            .bg(t_log.muted.opacity(0.24))
             .border_b_1()
-            .border_color(cx.theme().border.opacity(0.6))
+            .border_color(t_log.border.opacity(0.6))
             .child(
-                Button::new("cicd-log-tab-summary")
-                    .xsmall()
-                    .when(state.log_tab == LogViewTab::Summary, |b| b.primary())
-                    .when(state.log_tab != LogViewTab::Summary, |b| b.ghost())
-                    .label("总日志")
+                h_flex()
+                    .id("cicd-log-tab-summary")
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if summary_active {
+                        t_log.border.opacity(0.88)
+                    } else {
+                        transparent_black()
+                    })
+                    .bg(if summary_active {
+                        t_log.popover
+                    } else {
+                        transparent_black()
+                    })
+                    .when(summary_active, |el| el.shadow_xs())
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if summary_active {
+                            s
+                        } else {
+                            s.bg(t_log.list_hover)
+                        }
+                    })
                     .on_click(cx.listener(|v, _, _, cx| {
                         if let Some(o) = &mut v.ops {
                             o.cicd.log_tab = LogViewTab::Summary;
@@ -6091,102 +6471,341 @@ impl WorkspacePreview {
                             o.cicd.log_scroll.scroll_to_bottom();
                             cx.notify();
                         }
-                    })),
+                    }))
+                    .child(
+                        shell::icon("terminal")
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(if summary_active {
+                                t_log.primary
+                            } else {
+                                t_log.muted_foreground
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if summary_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if summary_active {
+                                t_log.foreground
+                            } else {
+                                t_log.muted_foreground
+                            })
+                            .child("总日志"),
+                    ),
             );
-        for (tidx, rec) in state.live_targets.iter().enumerate() {
-            let failed_tab_key = (rec.stage == TargetStage::Failed)
-                .then(|| failed_log_tab_for(rec).map(|(k, _)| k))
+
+        let closed_log_items: Vec<(String, String)> = state
+            .live_targets
+            .iter()
+            .filter(|r| target_has_any_log(r) && !state.open_log_repos.iter().any(|x| x == &r.id))
+            .map(|r| (r.id.clone(), r.label.clone()))
+            .collect();
+        let owner_tabs = cx.weak_entity();
+        for (tidx, open_id) in state.open_log_repos.iter().enumerate() {
+            let Some(rec) = state.live_targets.iter().find(|r| &r.id == open_id) else {
+                continue;
+            };
+            let tab_active = matches!(&state.log_tab, LogViewTab::Repo(id) if id == open_id);
+            let pinned_stage = state.repo_log_stages.get(open_id).copied().flatten();
+            let resolved_stage = resolve_repo_log_stage(rec, pinned_stage);
+            let latest_auto_stage = resolve_repo_log_stage(rec, None).map(|(st, _)| st);
+            let current_stage = resolved_stage
+                .as_ref()
+                .map(|(st, _)| *st)
+                .unwrap_or(RepoLogStage::Build);
+            let eff_stage = eff_stage_of(rec.stage);
+            let is_fail = eff_stage == TargetStage::Failed;
+            let is_passed = eff_stage == TargetStage::Passed;
+            let is_skip = matches!(eff_stage, TargetStage::Skipped | TargetStage::Cancelled);
+            let is_live_dot = state.running
+                && matches!(
+                    eff_stage,
+                    TargetStage::Preflight
+                        | TargetStage::Building
+                        | TargetStage::Verifying
+                        | TargetStage::Uploading
+                        | TargetStage::Uploaded
+                        | TargetStage::Deploying
+                );
+            let dot_color = if is_fail {
+                t_log.danger
+            } else if is_passed {
+                t_log.success
+            } else if is_skip {
+                t_log.warning
+            } else if is_live_dot {
+                t_log.primary
+            } else {
+                t_log.muted_foreground.opacity(0.55)
+            };
+            let failed_stage_only = is_fail
+                .then(|| failed_log_stage_for(rec).map(|(s, _)| s))
                 .flatten();
-            if let Some(path) = rec.build_log_path.clone() {
-                let tab_key = LogViewTab::TargetBuild(rec.id.clone());
-                let active = state.log_tab == tab_key;
-                let tab_failed = failed_tab_key.as_ref() == Some(&tab_key);
-                let tlabel = rec.label.clone();
-                log_tabs = log_tabs.child(
-                    Button::new(("cicd-log-tab-b", tidx))
+            let stage_avail = [
+                (RepoLogStage::Build, rec.build_log_path.is_some()),
+                (RepoLogStage::Upload, rec.upload_log_path.is_some()),
+                (RepoLogStage::Cd, rec.cd_log_path.is_some()),
+            ];
+            let tid_select = open_id.clone();
+            let tid_mid = open_id.clone();
+            let tid_close = open_id.clone();
+            let tid_menu = open_id.clone();
+            let owner_menu = owner_tabs.clone();
+            let tlabel = rec.label.clone();
+            let tlabel_tip = format!(
+                "{} · 当前阶段：{}{}（中键或点击 × 关闭标签）",
+                rec.label,
+                current_stage.label(),
+                if pinned_stage.is_none() {
+                    "（自动最新）"
+                } else {
+                    "（已锁定）"
+                }
+            );
+            let stage_btn_label = format!("{} ▾", current_stage.label());
+            let stage_btn = div()
+                .id(("cicd-log-stage-wrap", tidx))
+                .flex_shrink_0()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    Button::new(("cicd-log-stage-dd", tidx))
                         .xsmall()
-                        .when(active && tab_failed, |b| b.danger())
-                        .when(active && !tab_failed, |b| b.primary())
-                        .when(!active, |b| b.ghost())
-                        .when(tab_failed && !active, |b| b.outline())
-                        .label(if tab_failed {
-                            format!("● {tlabel}·构建")
+                        .ghost()
+                        .label(stage_btn_label)
+                        .tooltip("切换该仓库的日志阶段（默认跟随最新阶段）")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let auto_label = match latest_auto_stage {
+                                Some(st) => format!("最新阶段（自动 · {}）", st.label()),
+                                None => "最新阶段（自动）".into(),
+                            };
+                            let o_auto = owner_menu.clone();
+                            let t_auto = tid_menu.clone();
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new(if pinned_stage.is_none() {
+                                        format!("✓ {auto_label}")
+                                    } else {
+                                        auto_label
+                                    })
+                                    .icon(shell::menu_icon("sparkles"))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ = o_auto.update(cx, |v, cx| {
+                                                if let Some(o) = &mut v.ops {
+                                                    o.cicd.set_repo_log_stage(&t_auto, None);
+                                                    cx.notify();
+                                                }
+                                            });
+                                        },
+                                    ),
+                                )
+                                .separator();
+                            for (st, exists) in stage_avail {
+                                let is_cur_pinned = pinned_stage == Some(st);
+                                let is_st_fail = failed_stage_only == Some(st);
+                                let mut text = st.menu_label().to_owned();
+                                if is_st_fail {
+                                    text.push_str("（失败）");
+                                }
+                                if !exists {
+                                    text.push_str("（暂无）");
+                                } else if is_cur_pinned {
+                                    text = format!("✓ {text}");
+                                }
+                                let o_st = owner_menu.clone();
+                                let t_st = tid_menu.clone();
+                                menu =
+                                    menu.item(PopupMenuItem::new(text).disabled(!exists).on_click(
+                                        move |_, _, cx| {
+                                            let _ = o_st.update(cx, |v, cx| {
+                                                if let Some(o) = &mut v.ops {
+                                                    o.cicd.set_repo_log_stage(&t_st, Some(st));
+                                                    cx.notify();
+                                                }
+                                            });
+                                        },
+                                    ));
+                            }
+                            menu
+                        }),
+                );
+
+            let close_btn = div()
+                .id(("cicd-log-tab-close", tidx))
+                .flex_shrink_0()
+                .size(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_color(t_log.muted_foreground)
+                .hover(|s| s.bg(t_log.muted).text_color(t_log.foreground))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(o) = &mut v.ops {
+                        o.cicd.close_repo_log_tab(&tid_close);
+                        cx.notify();
+                    }
+                }))
+                .child(shell::icon("x").size(px(11.)));
+
+            log_tabs = log_tabs.child(
+                h_flex()
+                    .id(("cicd-log-repo-tab", tidx))
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .pl_2()
+                    .pr_1()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if tab_active && is_fail {
+                        t_log.danger.opacity(0.46)
+                    } else if tab_active {
+                        t_log.primary.opacity(0.42)
+                    } else if is_fail {
+                        t_log.danger.opacity(0.30)
+                    } else {
+                        transparent_black()
+                    })
+                    .bg(if tab_active {
+                        t_log.popover
+                    } else if is_fail {
+                        t_log.danger.opacity(0.06)
+                    } else {
+                        transparent_black()
+                    })
+                    .when(tab_active, |el| el.shadow_xs())
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if tab_active {
+                            s
                         } else {
-                            format!("{tlabel}·构建")
-                        })
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                            s.bg(t_log.list_hover)
+                        }
+                    })
+                    .tooltip(move |w, cx| Tooltip::new(tlabel_tip.clone()).build(w, cx))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
                             if let Some(o) = &mut v.ops {
-                                o.cicd.log_tab = tab_key.clone();
-                                o.cicd.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
-                                    .unwrap_or_else(|e| vec![format!("读取构建日志失败 · {e}")]);
-                                o.cicd.log_follow = true;
-                                o.cicd.log_just_jumped = true;
-                                o.cicd.log_scroll.scroll_to_bottom();
+                                o.cicd.close_repo_log_tab(&tid_mid);
                                 cx.notify();
                             }
-                        })),
-                );
-            }
-            if let Some(path) = rec.upload_log_path.clone() {
-                let tab_key = LogViewTab::TargetUpload(rec.id.clone());
-                let active = state.log_tab == tab_key;
-                let tab_failed = failed_tab_key.as_ref() == Some(&tab_key);
-                let tlabel = rec.label.clone();
-                log_tabs = log_tabs.child(
-                    Button::new(("cicd-log-tab-u", tidx))
-                        .xsmall()
-                        .when(active && tab_failed, |b| b.danger())
-                        .when(active && !tab_failed, |b| b.primary())
-                        .when(!active, |b| b.ghost())
-                        .when(tab_failed && !active, |b| b.outline())
-                        .label(if tab_failed {
-                            format!("● {tlabel}·上传")
-                        } else {
-                            format!("{tlabel}·上传")
-                        })
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(o) = &mut v.ops {
-                                o.cicd.log_tab = tab_key.clone();
-                                o.cicd.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
-                                    .unwrap_or_else(|e| vec![format!("读取上传日志失败 · {e}")]);
-                                o.cicd.log_follow = true;
-                                o.cicd.log_just_jumped = true;
-                                o.cicd.log_scroll.scroll_to_bottom();
-                                cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(o) = &mut v.ops {
+                            o.cicd.open_repo_log_tab(&tid_select, None);
+                            cx.notify();
+                        }
+                    }))
+                    .child(if is_live_dot {
+                        shell::pulse_dot(("cicd-log-tab-dot", tidx), dot_color).into_any_element()
+                    } else {
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_color)
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .max_w(px(160.))
+                            .truncate()
+                            .text_xs()
+                            .font_weight(if tab_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if tab_active && is_fail {
+                                t_log.danger
+                            } else if tab_active {
+                                t_log.foreground
+                            } else {
+                                t_log.muted_foreground
+                            })
+                            .child(tlabel),
+                    )
+                    .child(stage_btn)
+                    .child(close_btn),
+            );
+        }
+
+        if !closed_log_items.is_empty() || state.open_log_repos.len() > 1 {
+            let owner_mgr = owner_tabs.clone();
+            let closed_list = closed_log_items.clone();
+            let has_open = !state.open_log_repos.is_empty();
+            log_tabs = log_tabs.child(
+                Button::new("cicd-log-tab-more")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("plus").size(px(12.)))
+                    .tooltip("重新打开已关闭仓库日志或批量管理标签")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        if !closed_list.is_empty() {
+                            menu = menu.label("已关闭的仓库日志");
+                            for (cid, clabel) in &closed_list {
+                                let o_re = owner_mgr.clone();
+                                let id_re = cid.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(clabel.clone())
+                                        .icon(shell::menu_icon("file-text"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = o_re.update(cx, |v, cx| {
+                                                if let Some(o) = &mut v.ops {
+                                                    o.cicd.open_repo_log_tab(&id_re, None);
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }),
+                                );
                             }
-                        })),
-                );
-            }
-            if let Some(path) = rec.cd_log_path.clone() {
-                let tab_key = LogViewTab::TargetCd(rec.id.clone());
-                let active = state.log_tab == tab_key;
-                let tab_failed = failed_tab_key.as_ref() == Some(&tab_key);
-                let tlabel = rec.label.clone();
-                log_tabs = log_tabs.child(
-                    Button::new(("cicd-log-tab-c", tidx))
-                        .xsmall()
-                        .when(active && tab_failed, |b| b.danger())
-                        .when(active && !tab_failed, |b| b.primary())
-                        .when(!active, |b| b.ghost())
-                        .when(tab_failed && !active, |b| b.outline())
-                        .label(if tab_failed {
-                            format!("● {tlabel}·CD")
-                        } else {
-                            format!("{tlabel}·CD")
-                        })
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(o) = &mut v.ops {
-                                o.cicd.log_tab = tab_key.clone();
-                                o.cicd.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
-                                    .unwrap_or_else(|e| vec![format!("读取 CD 日志失败 · {e}")]);
-                                o.cicd.log_follow = true;
-                                o.cicd.log_just_jumped = true;
-                                o.cicd.log_scroll.scroll_to_bottom();
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
+                            menu = menu.separator();
+                            let o_all = owner_mgr.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("打开全部仓库标签")
+                                    .icon(shell::menu_icon("layers"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o_all.update(cx, |v, cx| {
+                                            if let Some(o) = &mut v.ops {
+                                                o.cicd.reopen_all_log_repos();
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            );
+                        }
+                        if has_open {
+                            let o_cls = owner_mgr.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("关闭全部仓库标签")
+                                    .icon(shell::menu_icon("x"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o_cls.update(cx, |v, cx| {
+                                            if let Some(o) = &mut v.ops {
+                                                o.cicd.close_all_log_repos();
+                                                cx.notify();
+                                            }
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
         }
 
         let mut log_el = v_flex()
@@ -6235,17 +6854,12 @@ impl WorkspacePreview {
             let mut h = DefaultHasher::new();
             match &state.log_tab {
                 LogViewTab::Summary => 0u8.hash(&mut h),
-                LogViewTab::TargetBuild(id) => {
+                LogViewTab::Repo(id) => {
                     1u8.hash(&mut h);
                     id.hash(&mut h);
-                }
-                LogViewTab::TargetUpload(id) => {
-                    2u8.hash(&mut h);
-                    id.hash(&mut h);
-                }
-                LogViewTab::TargetCd(id) => {
-                    3u8.hash(&mut h);
-                    id.hash(&mut h);
+                    if let Some((_, st, _)) = state.resolved_active_log_source() {
+                        st.hash(&mut h);
+                    }
                 }
             }
             h.finish()
@@ -6592,6 +7206,7 @@ fn effective_target_stage(
             | TargetStage::Building
             | TargetStage::Verifying
             | TargetStage::Uploading
+            | TargetStage::Uploaded
             | TargetStage::Deploying
     ) {
         if run_cancelled {
@@ -6611,7 +7226,7 @@ fn failed_stage_rank(rec: &TargetRunRecord) -> u8 {
             TargetStage::Preflight => 1,
             TargetStage::Building => 2,
             TargetStage::Verifying => 3,
-            TargetStage::Uploading => 4,
+            TargetStage::Uploading | TargetStage::Uploaded => 4,
             TargetStage::Deploying => 5,
             _ => 1,
         };
@@ -6619,7 +7234,10 @@ fn failed_stage_rank(rec: &TargetRunRecord) -> u8 {
     if rec.cd_log_path.is_some() || rec.cd_exit_code.is_some() {
         return 5;
     }
-    if rec.upload_log_path.is_some() || rec.remote_staged_path.is_some() {
+    if rec.upload_log_path.is_some()
+        || rec.remote_staged_path.is_some()
+        || rec.stage == TargetStage::Uploaded
+    {
         return 4;
     }
     if rec.artifact_bytes.is_some() {
@@ -6641,36 +7259,22 @@ fn failed_stage_rank(rec: &TargetRunRecord) -> u8 {
     1
 }
 
-/// 根据日志标签定位对应的分目标日志文件路径。
-fn log_tab_path_for(targets: &[TargetRunRecord], tab: &LogViewTab) -> Option<String> {
-    match tab {
-        LogViewTab::Summary => None,
-        LogViewTab::TargetBuild(id) => targets
-            .iter()
-            .find(|t| &t.id == id)
-            .and_then(|t| t.build_log_path.clone()),
-        LogViewTab::TargetUpload(id) => targets
-            .iter()
-            .find(|t| &t.id == id)
-            .and_then(|t| t.upload_log_path.clone()),
-        LogViewTab::TargetCd(id) => targets
-            .iter()
-            .find(|t| &t.id == id)
-            .and_then(|t| t.cd_log_path.clone()),
-    }
+/// 判断目标是否已产生任意阶段的日志文件。
+fn target_has_any_log(rec: &TargetRunRecord) -> bool {
+    rec.build_log_path.is_some() || rec.upload_log_path.is_some() || rec.cd_log_path.is_some()
 }
 
-/// 按目标失败阶段选择对应的日志标签与日志文件路径。
-fn failed_log_tab_for(rec: &TargetRunRecord) -> Option<(LogViewTab, String)> {
+/// 按目标失败阶段选择对应的日志阶段与文件路径。
+fn failed_log_stage_for(rec: &TargetRunRecord) -> Option<(RepoLogStage, String)> {
     if rec.cd_exit_code.is_some_and(|c| c != 0)
         && let Some(path) = rec.cd_log_path.clone()
     {
-        return Some((LogViewTab::TargetCd(rec.id.clone()), path));
+        return Some((RepoLogStage::Cd, path));
     }
     if let Some(path) = rec.upload_log_path.clone()
         && rec.cd_log_path.is_none()
     {
-        return Some((LogViewTab::TargetUpload(rec.id.clone()), path));
+        return Some((RepoLogStage::Upload, path));
     }
     if let Some(path) = rec.cd_log_path.clone()
         && rec
@@ -6678,29 +7282,34 @@ fn failed_log_tab_for(rec: &TargetRunRecord) -> Option<(LogViewTab, String)> {
             .as_deref()
             .is_some_and(|e| e.contains("CD") || e.contains("部署") || e.contains("健康检查"))
     {
-        return Some((LogViewTab::TargetCd(rec.id.clone()), path));
+        return Some((RepoLogStage::Cd, path));
     }
     rec.build_log_path
         .clone()
-        .map(|path| (LogViewTab::TargetBuild(rec.id.clone()), path))
+        .map(|path| (RepoLogStage::Build, path))
 }
 
-/// 为战情态目标跳转选取最相关的日志标签与路径（失败优先失败阶段，否则 CD → 上传 → 构建）。
-fn preferred_log_tab_for(rec: &TargetRunRecord) -> Option<(LogViewTab, String)> {
-    if rec.stage == TargetStage::Failed
-        && let Some(tab) = failed_log_tab_for(rec)
+/// 解析仓库标签生效的日志阶段与文件路径（显式锁定优先，否则失败阶段或最新 `CD → 上传 → 构建`）。
+fn resolve_repo_log_stage(
+    rec: &TargetRunRecord,
+    pinned: Option<RepoLogStage>,
+) -> Option<(RepoLogStage, String)> {
+    if let Some(stage) = pinned
+        && let Some(path) = stage.path_for(rec)
     {
-        return Some(tab);
+        return Some((stage, path.to_owned()));
     }
-    if let Some(path) = rec.cd_log_path.clone() {
-        return Some((LogViewTab::TargetCd(rec.id.clone()), path));
+    if rec.stage == TargetStage::Failed
+        && let Some(pair) = failed_log_stage_for(rec)
+    {
+        return Some(pair);
     }
-    if let Some(path) = rec.upload_log_path.clone() {
-        return Some((LogViewTab::TargetUpload(rec.id.clone()), path));
+    for stage in [RepoLogStage::Cd, RepoLogStage::Upload, RepoLogStage::Build] {
+        if let Some(path) = stage.path_for(rec) {
+            return Some((stage, path.to_owned()));
+        }
     }
-    rec.build_log_path
-        .clone()
-        .map(|path| (LogViewTab::TargetBuild(rec.id.clone()), path))
+    None
 }
 
 /// 按 Unicode 字符数温和截断长按钮标签，避免撑爆目标矩阵行宽。
@@ -6711,5 +7320,77 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        LogViewTab, RepoLogStage, TargetRunRecord, TargetStage, resolve_repo_log_stage,
+        target_has_any_log,
+    };
+    use std::collections::BTreeSet;
+
+    fn sample_rec(id: &str, b: bool, u: bool, c: bool) -> TargetRunRecord {
+        TargetRunRecord {
+            id: id.into(),
+            repo_rel: id.into(),
+            label: id.into(),
+            build_log_path: b.then(|| format!("/tmp/{id}-build.log")),
+            upload_log_path: u.then(|| format!("/tmp/{id}-upload.log")),
+            cd_log_path: c.then(|| format!("/tmp/{id}-cd.log")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_repo_log_stage_prefers_pinned_then_failed_then_latest() {
+        let mut rec = sample_rec("api", true, true, true);
+        rec.stage = TargetStage::Passed;
+        assert_eq!(
+            resolve_repo_log_stage(&rec, None).map(|(s, _)| s),
+            Some(RepoLogStage::Cd)
+        );
+        assert_eq!(
+            resolve_repo_log_stage(&rec, Some(RepoLogStage::Build)).map(|(s, _)| s),
+            Some(RepoLogStage::Build)
+        );
+        let up_only = sample_rec("web", true, true, false);
+        assert_eq!(
+            resolve_repo_log_stage(&up_only, None).map(|(s, _)| s),
+            Some(RepoLogStage::Upload)
+        );
+        assert_eq!(
+            resolve_repo_log_stage(&up_only, Some(RepoLogStage::Cd)).map(|(s, _)| s),
+            Some(RepoLogStage::Upload)
+        );
+        let mut fail_build = sample_rec("pad", true, false, false);
+        fail_build.stage = TargetStage::Failed;
+        assert_eq!(
+            resolve_repo_log_stage(&fail_build, None).map(|(s, _)| s),
+            Some(RepoLogStage::Build)
+        );
+        assert!(!target_has_any_log(&sample_rec(
+            "empty", false, false, false
+        )));
+    }
+
+    #[test]
+    fn close_tab_helper_invariants_match_neighbor_selection() {
+        let mut open = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let mut closed = BTreeSet::new();
+        let mut active = LogViewTab::Repo("b".into());
+        if let Some(pos) = open.iter().position(|x| x == "b") {
+            open.remove(pos);
+            closed.insert("b".to_owned());
+            active = open
+                .get(pos)
+                .or_else(|| pos.checked_sub(1).and_then(|p| open.get(p)))
+                .cloned()
+                .map_or(LogViewTab::Summary, LogViewTab::Repo);
+        }
+        assert_eq!(open, vec!["a", "c"]);
+        assert!(closed.contains("b"));
+        assert_eq!(active, LogViewTab::Repo("c".into()));
     }
 }

@@ -2072,9 +2072,10 @@ impl WorkspaceMcpHandler<'_> {
 
 impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
     fn invoke(&self, client: Uuid, name: &str, args: &Value) -> Result<Value, String> {
-        match name {
+        let result = match name {
             "workspace_list" => self.tool_workspace_list(),
             "workspace_overview" => self.tool_workspace_overview(args),
+            "workspace_refresh" => self.tool_workspace_refresh(args),
             "requirement_list" => self.tool_requirement_list(args),
             "requirement_get" => self.tool_requirement_get(args),
             "requirement_create" => self.tool_requirement_create(client, args),
@@ -2103,11 +2104,87 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
             "cicd_status" => self.tool_cicd_status(args),
             "cicd_run_logs" => self.tool_cicd_run_logs(args),
             _ => Err(format!("未知工具：{name}")),
+        };
+        if let Ok(ref val) = result {
+            let scopes: Option<&[&str]> = match name {
+                "worktree_create" | "ops_command_run" => Some(&["git", "ops"]),
+                "ops_command_upsert" | "ops_command_set_state" => Some(&["ops", "git"]),
+                "requirement_create"
+                | "requirement_set_state"
+                | "requirement_set_tags"
+                | "requirement_plan_draft"
+                | "requirement_doc_upsert"
+                | "requirement_handoff_compact"
+                | "requirement_asset_attach" => Some(&["work", "documents"]),
+                "doc_upsert" => Some(&["documents"]),
+                _ => None,
+            };
+            if let Some(scopes) = scopes
+                && let Some(ws_str) = val["workspace"].as_str()
+                && let Ok(uuid) = Uuid::parse_str(ws_str)
+            {
+                let repo_hint = opt_str(args, "repo")
+                    .or_else(|| val["repo"].as_str())
+                    .or_else(|| val["path"].as_str());
+                let _ = self.db.emit_refresh_signal(
+                    WorkspaceKey(uuid),
+                    scopes,
+                    repo_hint,
+                    Some(name),
+                );
+            }
         }
+        result
     }
 }
 
 impl WorkspaceMcpHandler<'_> {
+    fn tool_workspace_refresh(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let mut scopes: Vec<&str> = Vec::new();
+        if let Some(raw_arr) = args.get("scopes") {
+            let arr = raw_arr
+                .as_array()
+                .ok_or_else(|| "参数 scopes 必须是字符串数组".to_owned())?;
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or_else(|| "参数 scopes 元素必须是字符串".to_owned())?;
+                if !matches!(s, "git" | "work" | "documents" | "ops" | "all") {
+                    return Err(format!(
+                        "不支持的刷新范围 '{s}'，仅允许 git / work / documents / ops / all"
+                    ));
+                }
+                if !scopes.contains(&s) {
+                    scopes.push(s);
+                }
+            }
+        }
+        if scopes.is_empty() {
+            scopes.push("git");
+        }
+        let repo = opt_str(args, "repo")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reason = opt_str(args, "reason")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sig = self
+            .db
+            .emit_refresh_signal(entry.key, &scopes, repo, reason)
+            .map_err(|e| format!("写入刷新信号失败 · {e}"))?;
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "seq": sig.seq,
+            "updated_at_ms": sig.updated_at_ms,
+            "scopes": sig.scopes,
+            "repo": sig.repo,
+            "reason": sig.reason,
+            "notified": true,
+        }))
+    }
+
     fn tool_requirement_handoff_get(&self, args: &Value) -> Result<Value, String> {
         let req_id = req_str(args, "req_id")?;
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
@@ -3110,7 +3187,7 @@ mod tests {
         assert_eq!(replies.len(), 18);
         assert_eq!(
             replies[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(29)
+            Some(30)
         );
 
         let ws_list = call_payload(&replies[2]).map_err(io::Error::other)?;
@@ -3950,6 +4027,27 @@ mod tests {
         assert_eq!(replies3[2]["result"]["isError"], true);
         let cleared = call_payload(&replies3[3]).map_err(io::Error::other)?;
         assert_eq!(cleared["tags"], json!([]));
+
+        // 写工具应自动递增刷新信号；workspace_refresh 支持显式指定范围并拒绝非法范围。
+        let before_write = db.load_refresh_signal(entry.key)?;
+        assert!(before_write.as_ref().is_some_and(|s| s.seq >= 1));
+        let prev_seq = before_write.map_or(0, |s| s.seq);
+
+        let init4 = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies4 = send(
+            &db,
+            &[
+                init4,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_refresh","arguments":{"scopes":["git"],"repo":"app","reason":"code updated"}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_refresh","arguments":{"scopes":["invalid_scope"]}}}),
+            ],
+        )?;
+        let refreshed = call_payload(&replies4[1]).map_err(io::Error::other)?;
+        assert_eq!(refreshed["notified"], true);
+        assert_eq!(refreshed["seq"], prev_seq + 1);
+        assert_eq!(refreshed["scopes"], json!(["git"]));
+        assert_eq!(refreshed["repo"], "app");
+        assert_eq!(replies4[2]["result"]["isError"], true);
         Ok(())
     }
 }
