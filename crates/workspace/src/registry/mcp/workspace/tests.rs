@@ -1,0 +1,1018 @@
+//! 工作区级 MCP 协议、生命周期、刷新信号与参数 DTO 单元测试。
+
+use super::*;
+use crate::identity;
+use gitspace_application::Registration;
+use gitspace_domain::{
+    CheckoutIdentity, DirectoryIdentity, RepoKey,
+    discovery::Override,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+    fn run_git(dir: &Path, args: &[&str]) -> io::Result<()> {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(())
+    }
+
+    fn send(db: &LocalRegistry, reqs: &[Value]) -> io::Result<Vec<Value>> {
+        let mut input = String::new();
+        for r in reqs {
+            input.push_str(&serde_json::to_string(r)?);
+            input.push('\n');
+        }
+        let mut output = Vec::new();
+        serve_workspace(db, io::Cursor::new(input.as_bytes()), &mut output)?;
+        let text = String::from_utf8(output).map_err(io::Error::other)?;
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).map_err(io::Error::other))
+            .collect()
+    }
+
+    fn call_payload(resp: &Value) -> Result<Value, String> {
+        if resp["result"]["isError"].as_bool() == Some(true) {
+            return Err(resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_owned());
+        }
+        let txt = resp["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| "missing content text".to_owned())?;
+        serde_json::from_str(txt).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn full_workspace_mcp_lifecycle_on_temp_git_repo() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_dir = temp.path().join("DemoWS");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+
+        run_git(&ws_canon, &["init", "-b", "main"])?;
+        fs::write(ws_canon.join("README.md"), "# DemoWS\n\n架构说明文档\n")?;
+        run_git(&ws_canon, &["add", "README.md"])?;
+        run_git(&ws_canon, &["commit", "-m", "init"])?;
+
+        let db = LocalRegistry::at(data_dir);
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let common: DirectoryIdentity = identity(&ws_canon.join(".git"))?;
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common.clone(),
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = Registration {
+            workspace: entry.clone(),
+            repositories: vec![co],
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(ws_key);
+        next.workspaces.push(entry.clone());
+        db.publish(&before, &next, Some(&profile))?;
+
+        let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+            return Err(io::Error::other("expected proposed vault"));
+        };
+        let _vault = db.enable_vault(plan)?;
+
+        let replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_list","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"workspace_overview","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261220-101","title":"MCP自测需求","body":"验证创建需求文档","state":"active"}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"requirement_list","arguments":{"state":"active"}}}),
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"requirement_get","arguments":{"id":"REQ-20261220-101"}}}),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"requirement_set_state","arguments":{"id":"REQ-20261220-101","state":"review"}}}),
+                json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"KNOW-001","title":"协议笔记","body":"常驻 MCP 说明"}}}),
+                json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"KNOW-001","title":"协议笔记","body":"常驻 MCP 已更新说明"}}}),
+                json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"doc_search","arguments":{"query":"MCP"}}}),
+                json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"KNOW-001"}}}),
+                json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261220-101","slug":"mcp_smoke"}}}),
+                json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261220-101","slug":"mcp_smoke"}}}),
+                json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"worktree_list","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"repo_status","arguments":{"repo":"."}}}),
+                json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"workspace_overview","arguments":{"workspace":"not-registered"}}}),
+                json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"@project/README.md","title":"hack","body":"nope"}}}),
+            ],
+        )?;
+
+        assert_eq!(replies.len(), 18);
+        assert_eq!(
+            replies[1]["result"]["tools"].as_array().map(Vec::len),
+            Some(30)
+        );
+
+        let ws_list = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(ws_list["total"], 1);
+
+        let created = call_payload(&replies[4]).map_err(io::Error::other)?;
+        assert_eq!(created["id"], "REQ-20261220-101");
+        assert_eq!(created["state"], "active");
+
+        let req_list = call_payload(&replies[5]).map_err(io::Error::other)?;
+        assert_eq!(req_list["total"], 1);
+
+        let req_get = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(req_get["state"], "active");
+
+        let set_st = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(set_st["state"], "review");
+
+        let doc_create = call_payload(&replies[8]).map_err(io::Error::other)?;
+        assert_eq!(doc_create["action"], "created");
+        let doc_update = call_payload(&replies[9]).map_err(io::Error::other)?;
+        assert_eq!(doc_update["action"], "updated");
+
+        let search = call_payload(&replies[10]).map_err(io::Error::other)?;
+        assert!(search["total"].as_u64().unwrap_or(0) >= 1);
+
+        let read = call_payload(&replies[11]).map_err(io::Error::other)?;
+        assert!(read["body"].as_str().unwrap_or("").contains("已更新"));
+
+        let wt1 = call_payload(&replies[12]).map_err(io::Error::other)?;
+        assert_eq!(wt1["reused"], false);
+        assert_eq!(wt1["branch"], "task/REQ-20261220-101__mcp_smoke");
+
+        let wt2 = call_payload(&replies[13]).map_err(io::Error::other)?;
+        assert_eq!(wt2["reused"], true);
+
+        let wt_list = call_payload(&replies[14]).map_err(io::Error::other)?;
+        assert_eq!(wt_list["total"], 2);
+
+        let status = call_payload(&replies[15]).map_err(io::Error::other)?;
+        assert_eq!(status["branch"], "main");
+
+        // 未登记工作区与 @project 写入均须被拒绝
+        assert!(call_payload(&replies[16]).is_err());
+        assert!(call_payload(&replies[17]).is_err());
+
+        // 验证写入审计已落盘
+        let audit = db.mcp_history(ws_key)?;
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "requirement_create" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "requirement_set_state" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "doc_upsert" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "worktree_create" && e.state == "ok")
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_enforces_zh_short_slug_and_allows_non_active_workspace() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_a_dir = temp.path().join("AlphaWS");
+        let ws_b_dir = temp.path().join("BetaWS");
+        fs::create_dir_all(&ws_a_dir)?;
+        fs::create_dir_all(&ws_b_dir)?;
+        let ws_a = ws_a_dir.canonicalize()?;
+        let ws_b = ws_b_dir.canonicalize()?;
+        run_git(&ws_a, &["init", "-b", "main"])?;
+        fs::write(ws_a.join("README.md"), "# AlphaWS\n")?;
+        run_git(&ws_a, &["add", "README.md"])?;
+        run_git(&ws_a, &["commit", "-m", "init"])?;
+        run_git(&ws_b, &["init", "-b", "main"])?;
+        fs::write(ws_b.join("README.md"), "# BetaWS\n")?;
+        run_git(&ws_b, &["add", "README.md"])?;
+        run_git(&ws_b, &["commit", "-m", "init"])?;
+
+        let db = LocalRegistry::at(data_dir);
+        let key_a = WorkspaceKey(Uuid::new_v4());
+        let key_b = WorkspaceKey(Uuid::new_v4());
+        let entry_a = WorkspaceRef {
+            key: key_a,
+            root: identity(&ws_a)?,
+            version: Uuid::new_v4(),
+        };
+        let entry_b = WorkspaceRef {
+            key: key_b,
+            root: identity(&ws_b)?,
+            version: Uuid::new_v4(),
+        };
+        let co_a = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: key_a,
+                common: identity(&ws_a.join(".git"))?,
+            },
+            git_dir: ws_a.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let co_b = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: key_b,
+                common: identity(&ws_b.join(".git"))?,
+            },
+            git_dir: ws_b.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let before = db.load()?;
+        let mut next_a = before.clone();
+        next_a.active = Some(key_a);
+        next_a.workspaces.push(entry_a.clone());
+        db.publish(
+            &before,
+            &next_a,
+            Some(&Registration {
+                workspace: entry_a.clone(),
+                repositories: vec![co_a],
+            }),
+        )?;
+        let before2 = db.load()?;
+        let mut next_b = before2.clone();
+        next_b.active = Some(key_b);
+        next_b.workspaces.push(entry_b.clone());
+        db.publish(
+            &before2,
+            &next_b,
+            Some(&Registration {
+                workspace: entry_b.clone(),
+                repositories: vec![co_b],
+            }),
+        )?;
+        let VaultStatus::Proposed(plan) = db.scoped(entry_a.clone()).inspect_vault(&entry_a)?
+        else {
+            return Err(io::Error::other("expected proposed vault"));
+        };
+        let _vault = db.scoped(entry_a.clone()).enable_vault(plan)?;
+
+        // 配置 AlphaWS 策略草稿为强制简短中文（上限 10 字）与 feature/{id}__{slug}
+        let mut pol = Policy::default();
+        pol.workspace.insert(
+            "task.slug_style".into(),
+            Override::Set(vec!["zh_short".into()]),
+        );
+        pol.workspace.insert(
+            "task.slug_max_chars".into(),
+            Override::Set(vec!["10".into()]),
+        );
+        pol.workspace.insert(
+            "task.branch".into(),
+            Override::Set(vec!["feature/{id}__{slug}".into()]),
+        );
+        pol.workspace.insert(
+            "task.path".into(),
+            Override::Set(vec![".worktrees/{id}__{slug}".into()]),
+        );
+        db.save_policy_draft_text(key_a, &LocalRegistry::format_policy(&pol))?;
+
+        let replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"workspace":"AlphaWS","id":"REQ-20261220-201","title":"工作树简述强校验，支持配置","slug":"cicd-upgrade","body":"验证"}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"workspace":"AlphaWS","id":"REQ-20261220-201","title":"工作树简述强校验，支持配置","body":"验证"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"worktree_create","arguments":{"workspace":"AlphaWS","req_id":"REQ-20261220-201","slug":"cicd-upgrade"}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"worktree_create","arguments":{"workspace":"AlphaWS","req_id":"REQ-20261220-201","slug":"超过十个字上限的中文需求简称"}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"worktree_create","arguments":{"workspace":"AlphaWS","req_id":"REQ-20261220-201"}}}),
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"worktree_list","arguments":{"workspace":"AlphaWS"}}}),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"repo_status","arguments":{"workspace":"AlphaWS","repo":"."}}}),
+            ],
+        )?;
+
+        assert_eq!(replies[1]["result"]["isError"], true);
+        assert!(
+            replies[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("不含中文")
+        );
+        let created = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(created["slug"], "工作树简述强校验");
+        assert_eq!(replies[3]["result"]["isError"], true);
+        assert!(
+            replies[3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("重新生成")
+        );
+        assert_eq!(replies[4]["result"]["isError"], true);
+        assert!(
+            replies[4]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("不超过 10 字")
+        );
+        let wt = call_payload(&replies[5]).map_err(io::Error::other)?;
+        assert_eq!(wt["slug"], "工作树简述强校验");
+        assert_eq!(wt["branch"], "feature/REQ-20261220-201__工作树简述强校验");
+        assert_eq!(wt["reused"], false);
+        let wt_list = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(wt_list["total"], 2);
+        let status = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(status["branch"], "main");
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_ops_command_list_upsert_run_and_guards() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_dir = temp.path().join("OpsWS");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+
+        run_git(&ws_canon, &["init", "-b", "main"])?;
+        fs::write(ws_canon.join("README.md"), "# OpsWS\n")?;
+        run_git(&ws_canon, &["add", "README.md"])?;
+        run_git(&ws_canon, &["commit", "-m", "init"])?;
+
+        // 创建一条独立工作树，验证在非主检出目录执行命令
+        let wt_dir = ws_canon.join(".worktrees").join("REQ-20261221-901__smoke");
+        fs::create_dir_all(wt_dir.parent().unwrap_or(&ws_canon))?;
+        run_git(
+            &ws_canon,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/REQ-20261221-901__smoke",
+                &wt_dir.display().to_string(),
+                "main",
+            ],
+        )?;
+
+        let db = LocalRegistry::at(data_dir);
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let common = identity(&ws_canon.join(".git"))?;
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common,
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(ws_key);
+        next.workspaces.push(entry.clone());
+        db.publish(
+            &before,
+            &next,
+            Some(&Registration {
+                workspace: entry,
+                repositories: vec![co],
+            }),
+        )?;
+
+        let outside_dir = temp.path().join("outside");
+        fs::create_dir_all(&outside_dir)?;
+
+        let replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                // 2. 新增 compile 命令
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["printf","ok-v1"]}}}),
+                // 3. 编辑同一命令
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_build","kind":"compile","args":["printf","ok-v2"]}}}),
+                // 4. 新增 check 命令（用于测试人工验收保护拦截）
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"smoke_check","kind":"check","args":["printf","chk"]}}}),
+                // 5. 新增 service 命令（用于测试长驻进程拦截）
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"dev_srv","kind":"service","args":["printf","srv"]}}}),
+                // 6. 拒绝禁用 shell 包装器
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ops_command_upsert","arguments":{"name":"bad_sh","kind":"check","args":["bash","-c","echo hi"]}}}),
+                // 7. 列出命令
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ops_command_list","arguments":{}}}),
+                // 8. 主检出执行
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
+                // 9. 工作树内执行
+                json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"smoke_build","worktree_path":wt_dir.display().to_string()}}}),
+                // 10. 拒绝工作区外路径
+                json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build","worktree_path":outside_dir.display().to_string()}}}),
+                // 11. 拒绝 service 长驻命令
+                json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"service.dev_srv"}}}),
+            ],
+        )?;
+
+        let created = call_payload(&replies[1]).map_err(io::Error::other)?;
+        assert_eq!(created["action"], "created");
+        assert_eq!(created["policy_key"], "job.smoke_build");
+        let updated = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(updated["action"], "updated");
+        assert!(call_payload(&replies[3]).is_ok());
+        assert!(call_payload(&replies[4]).is_ok());
+        // 禁止 bash
+        assert!(call_payload(&replies[5]).is_err());
+
+        let listed = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(
+            listed["repos"][0]["commands"].as_array().map(Vec::len),
+            Some(3)
+        );
+
+        let run_primary = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(run_primary["passed"], true);
+        assert_eq!(run_primary["is_primary"], true);
+        assert_eq!(run_primary["output"], "ok-v2");
+
+        let run_wt = call_payload(&replies[8]).map_err(io::Error::other)?;
+        assert_eq!(run_wt["passed"], true);
+        assert_eq!(run_wt["is_primary"], false);
+        assert_eq!(run_wt["output"], "ok-v2");
+
+        // 拒绝工作区外路径与 service 命令
+        assert!(call_payload(&replies[9]).is_err());
+        assert!(call_payload(&replies[10]).is_err());
+
+        // 开启人工验收保护：允许 compile，拦截 check
+        db.protect_acceptance(ws_key, false)?;
+        let guard_replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_check"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ops_command_set_state","arguments":{"key":"smoke_build","action":"disable"}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ops_command_run","arguments":{"key":"job.smoke_build"}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ops_command_set_state","arguments":{"key":"job.smoke_build","action":"reset"}}}),
+            ],
+        )?;
+        assert_eq!(
+            call_payload(&guard_replies[1]).map_err(io::Error::other)?["passed"],
+            true
+        );
+        assert!(call_payload(&guard_replies[2]).is_err());
+        assert_eq!(
+            call_payload(&guard_replies[3]).map_err(io::Error::other)?["action"],
+            "disable"
+        );
+        assert!(call_payload(&guard_replies[4]).is_err());
+        let reset = call_payload(&guard_replies[5]).map_err(io::Error::other)?;
+        assert_eq!(reset["action"], "reset");
+        assert_eq!(reset["changed"], true);
+
+        // 验证三项写工具均记录审计
+        let audit = db.mcp_history(ws_key)?;
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "ops_command_upsert" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "ops_command_set_state" && e.state == "ok")
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|e| e.command == "ops_command_run" && e.state == "ok")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_session_docs_numbering_scripts_and_extra_dirs() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_dir = temp.path().join("DocsWS");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+
+        run_git(&ws_canon, &["init", "-b", "main"])?;
+        fs::write(ws_canon.join("README.md"), "# DocsWS\n")?;
+        run_git(&ws_canon, &["add", "README.md"])?;
+        run_git(&ws_canon, &["commit", "-m", "init"])?;
+
+        // 创建工作区内额外脚本目录
+        let extra_sql = ws_canon.join("sql-scripts");
+        fs::create_dir_all(&extra_sql)?;
+        fs::write(extra_sql.join("00-seed.sql"), "SELECT 'seed';\n")?;
+
+        let db = LocalRegistry::at(data_dir);
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: identity(&ws_canon.join(".git"))?,
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(ws_key);
+        next.workspaces.push(entry.clone());
+        db.publish(
+            &before,
+            &next,
+            Some(&Registration {
+                workspace: entry.clone(),
+                repositories: vec![co],
+            }),
+        )?;
+        let VaultStatus::Proposed(plan) = db.inspect_vault(&entry)? else {
+            return Err(io::Error::other("expected proposed vault"));
+        };
+        let _vault = db.enable_vault(plan)?;
+
+        // 配置 extra_dirs（只读）与自定义编号
+        db.mutate_document_layout(ws_key, |layout| {
+            layout
+                .extra_dirs
+                .push(gitspace_domain::documents::ExtraDocDir {
+                    id: "sql_repo".into(),
+                    label: "SQL脚本".into(),
+                    path: "sql-scripts".into(),
+                    writable: false,
+                    visible: true,
+                    extensions: vec!["sql".into()],
+                });
+            Ok(())
+        })?;
+
+        let replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"doc_config_get","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261221-010","title":"会话目录化验证","body":"测试会话目录"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_doc_upsert","arguments":{"req_id":"REQ-20261221-010","name":"调研分析","content":"第一篇调研","link_from_primary":true}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_doc_upsert","arguments":{"req_id":"REQ-20261221-010","name":"存量清理","extension":"sql","content":"-- 关联 [[REQ-20261221-010]]\nSELECT 1;\n","link_from_primary":true}}}),
+                json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"requirement_doc_upsert","arguments":{"req_id":"REQ-20261221-010","name":"存量清理","extension":"sql","content":"-- 关联 [[REQ-20261221-010]]\nSELECT 2;\n"}}}),
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"requirement_doc_list","arguments":{"req_id":"REQ-20261221-010"}}}),
+                json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"doc_search","arguments":{"query":"SELECT 2","format":"script","req_id":"REQ-20261221-010"}}}),
+                json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"doc_upsert","arguments":{"id":"try_ro","title":"ro","extension":"sql","dir":"@extra/sql_repo","body":"SELECT 3;"}}}),
+                json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"doc_read","arguments":{"id_or_path":"@extra/sql_repo/00-seed.sql"}}}),
+            ],
+        )?;
+
+        let cfg = call_payload(&replies[1]).map_err(io::Error::other)?;
+        assert_eq!(cfg["layout"]["session_docs"]["number_width"], 2);
+        assert_eq!(
+            cfg["layout"]["extra_dirs"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        assert!(call_payload(&replies[2]).is_ok());
+
+        let doc1 = call_payload(&replies[3]).map_err(io::Error::other)?;
+        assert_eq!(doc1["action"], "created");
+        assert!(
+            doc1["path"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("01-调研分析.md")
+        );
+        assert_eq!(doc1["linked_from_primary"], true);
+
+        let sql1 = call_payload(&replies[4]).map_err(io::Error::other)?;
+        assert_eq!(sql1["action"], "created");
+        assert_eq!(sql1["format"], "script");
+        assert!(
+            sql1["path"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("02-存量清理.sql")
+        );
+
+        let sql2 = call_payload(&replies[5]).map_err(io::Error::other)?;
+        assert_eq!(sql2["action"], "updated");
+
+        let list = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(list["total"], 3);
+        assert_eq!(list["next_seq"], 3);
+
+        let search = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert_eq!(search["total"], 1);
+        assert_eq!(search["results"][0]["format"], "script");
+
+        // 只读 extra_dirs 必须拒绝写入，但允许读取
+        assert!(call_payload(&replies[8]).is_err());
+        let ro_seed = call_payload(&replies[9]).map_err(io::Error::other)?;
+        assert_eq!(ro_seed["readonly"], true);
+        assert!(ro_seed["body"].as_str().unwrap_or("").contains("seed"));
+
+        // 验证脚本文件内容原样保存，无 YAML 或 H1 污染
+        let sql_disk = PathBuf::from(sql2["disk_path"].as_str().unwrap_or(""));
+        let sql_raw = fs::read_to_string(&sql_disk)?;
+        assert!(sql_raw.starts_with("-- 关联"));
+        assert!(!sql_raw.contains("schema_version"));
+        Ok(())
+    }
+
+    /// 验证 `requirement_plan_draft` 仅写入待人工确认草案、支持幂等更新且绝不自批 `vault.approved`。
+    #[test]
+    fn mcp_requirement_plan_draft_persists_without_self_approval() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let db = LocalRegistry::at(root.join("registry"));
+        let ws = root.join("ws");
+        let backend = ws.join("backend");
+        let web = ws.join("web");
+        fs::create_dir_all(&backend)?;
+        fs::create_dir_all(&web)?;
+        for repo in [&backend, &web] {
+            let status = std::process::Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(repo)
+                .status()?;
+            assert!(status.success());
+        }
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: crate::identity(&ws)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = gitspace_application::Registration {
+            workspace: entry.clone(),
+            repositories: vec![
+                CheckoutIdentity {
+                    repo: gitspace_domain::RepoKey {
+                        workspace: ws_key,
+                        common: crate::identity(&backend.join(".git"))?,
+                    },
+                    git_dir: backend.join(".git"),
+                    relative_path: "backend".into(),
+                },
+                CheckoutIdentity {
+                    repo: gitspace_domain::RepoKey {
+                        workspace: ws_key,
+                        common: crate::identity(&web.join(".git"))?,
+                    },
+                    git_dir: web.join(".git"),
+                    relative_path: "web".into(),
+                },
+            ],
+        };
+        let catalog = gitspace_application::Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        db.publish(
+            &gitspace_application::Catalog::default(),
+            &catalog,
+            Some(&profile),
+        )?;
+        let plan = match db.inspect_vault(&entry)? {
+            VaultStatus::Proposed(p) => p,
+            VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
+        };
+        let vault = db.enable_vault(plan)?;
+
+        let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"跨仓立项测试","slug":"立项测试","state":"active","body":"跨仓诉求"}}});
+        let first_lines = send(&db, &[init_msg.clone(), create_req])?;
+        let created = call_payload(&first_lines[1]).map_err(io::Error::other)?;
+        let req_id = created["id"].as_str().unwrap_or("").to_owned();
+        assert!(!req_id.is_empty());
+
+        let d1_msg = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["backend: 新增接口","web: 对接页面"]}}});
+        let d2_msg = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["backend: 补充单测"]}}});
+        let d_bad = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":req_id,"repos":["nonexistent: bad"]}}});
+        let lines2 = send(&db, &[init_msg, d1_msg, d2_msg, d_bad])?;
+        let r1 = call_payload(&lines2[1]).map_err(io::Error::other)?;
+        assert_eq!(r1["action"], "created");
+        assert_eq!(r1["status"], "draft_pending_human_confirmation");
+        assert_eq!(r1["repos"].as_array().map(Vec::len), Some(2));
+        let r2 = call_payload(&lines2[2]).map_err(io::Error::other)?;
+        assert_eq!(r2["action"], "updated");
+        assert_eq!(r2["draft_token"], r1["draft_token"]);
+        assert_eq!(r2["repos"].as_array().map(Vec::len), Some(1));
+        assert!(call_payload(&lines2[3]).is_err());
+
+        // 绝不签发审批收据或篡改原文为已立项
+        let book = vault.notebook()?;
+        assert_eq!(book.drafts.len(), 1);
+        let shelf = vault.refresh(None, false)?;
+        let page = &shelf.library.pages[&req_id];
+        assert!(page.document.project.is_none());
+        assert!(!gitspace_application::work::WorkStore::approved(
+            &vault, page
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_handoff_assets_git_and_cicd_tools() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let ws = temp.path().join("ws");
+        fs::create_dir_all(&ws)?;
+        let ws = ws.canonicalize()?;
+        let repo = ws.join("app");
+        fs::create_dir_all(&repo)?;
+        run_git(&repo, &["init", "-b", "main"])?;
+        run_git(&repo, &["config", "user.email", "t@example.com"])?;
+        run_git(&repo, &["config", "user.name", "Tester"])?;
+        fs::write(repo.join("README.md"), "# Demo\n")?;
+        run_git(&repo, &["add", "."])?;
+        run_git(&repo, &["commit", "-m", "feat: initial"])?;
+        fs::write(repo.join("README.md"), "# Demo\nupdated\n")?;
+
+        let db = LocalRegistry::at(temp.path().join("data"));
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: crate::identity(&ws)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = gitspace_application::Registration {
+            workspace: entry.clone(),
+            repositories: vec![CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: ws_key,
+                    common: crate::identity(&repo.join(".git"))?,
+                },
+                git_dir: repo.join(".git"),
+                relative_path: "app".into(),
+            }],
+        };
+        let catalog = gitspace_application::Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        db.publish(
+            &gitspace_application::Catalog::default(),
+            &catalog,
+            Some(&profile),
+        )?;
+        let plan = match db.inspect_vault(&entry)? {
+            VaultStatus::Proposed(p) => p,
+            VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
+        };
+        let _vault = db.enable_vault(plan)?;
+
+        // 构造含敏感密码的 `.conf` 与 ANSI 日志，验证 `cicd_status` 不泄露密码且 `cicd_run_logs` 脱敏去 ANSI。
+        let secret_pw = "SUPER_SECRET_PW_987";
+        let conf_path = temp.path().join("deploy.conf");
+        fs::write(
+            &conf_path,
+            format!(
+                "TEST_SERVER_HOST=127.0.0.1\nTEST_SERVER_USER=deploy\nTEST_SERVER_PASSWORD={secret_pw}\n"
+            ),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600))?;
+        }
+        let log_dir = db.cicd_log_root(ws_key);
+        fs::create_dir_all(&log_dir)?;
+        let log_file = log_dir.join("run-1.log");
+        fs::write(&log_file, format!("\x1b[32mOK\x1b[0m pw={secret_pw}\n"))?;
+        let mut cfg = crate::cicd::CicdWorkspaceConfig::default();
+        cfg.environments[0].config_path = Some(conf_path.display().to_string());
+        db.save_cicd_config(ws_key, &cfg)?;
+        let rec = crate::cicd::CicdRunRecord {
+            run_id: "run-1".into(),
+            env_id: "test".into(),
+            env_name: "测试环境".into(),
+            mode: crate::cicd::CicdRunMode::BuildOnly,
+            started_at: "2026-12-21 21:00:00".into(),
+            passed: false,
+            cancelled: false,
+            targets: vec![],
+            log_tail: vec![],
+            run_log_path: Some(log_file.display().to_string()),
+            log_dir: Some(log_dir.display().to_string()),
+            artifact_dir: None,
+        };
+        db.append_cicd_run(ws_key, rec)?;
+
+        let img = temp.path().join("shot.png");
+        fs::write(&img, b"\x89PNG\r\n\x1a\nimg")?;
+
+        let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let create_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"新工具测试","slug":"新工具","state":"active","body":"测试"}}});
+        let r_init = send(&db, &[init_msg.clone(), create_req])?;
+        let created = call_payload(&r_init[1]).map_err(io::Error::other)?;
+        let req_id = created["id"].as_str().unwrap_or("").to_owned();
+
+        let calls = vec![
+            init_msg,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_handoff_compact","arguments":{"req_id":req_id,"goal":"完成 8 个 MCP 工具","completed":["handoff"],"decisions":[],"next_actions":["验证"]}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_handoff_get","arguments":{"req_id":req_id}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_asset_attach","arguments":{"req_id":req_id,"text":"原始说明","image_paths":[img.display().to_string()]}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"git_sync_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"git_diff_summary","arguments":{"repo":"app","staged":false}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"git_log_recent","arguments":{"repo":"app","limit":5}}}),
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"cicd_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"cicd_run_logs","arguments":{"run_id":"run-1","kind":"summary","tail":50}}}),
+        ];
+        let replies = send(&db, &calls)?;
+        let h_compact = call_payload(&replies[1]).map_err(io::Error::other)?;
+        assert!(h_compact["handoff_lines"].as_u64().unwrap_or(999) <= 120);
+        let h_get = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(h_get["exists"], true);
+        let attached = call_payload(&replies[3]).map_err(io::Error::other)?;
+        assert_eq!(attached["saved_assets"].as_array().map(Vec::len), Some(1));
+        let sync = call_payload(&replies[4]).map_err(io::Error::other)?;
+        assert_eq!(sync["repos"][0]["dirty_count"], 1);
+        let diff = call_payload(&replies[5]).map_err(io::Error::other)?;
+        assert_eq!(diff["total_files"], 1);
+        let log = call_payload(&replies[6]).map_err(io::Error::other)?;
+        assert_eq!(log["commits"].as_array().map(Vec::len), Some(1));
+        let cicd_st = call_payload(&replies[7]).map_err(io::Error::other)?;
+        assert!(!cicd_st.to_string().contains(secret_pw));
+        let cicd_logs = call_payload(&replies[8]).map_err(io::Error::other)?;
+        let log_str = cicd_logs["lines"].to_string();
+        assert!(!log_str.contains(secret_pw), "secret leaked: {log_str}");
+        assert!(!log_str.contains("\\u001b"), "ANSI leaked: {log_str}");
+        assert!(log_str.contains("OK"));
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_requirement_business_tags_create_filter_relate_and_update() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("ws");
+        fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
+        let app = root.join("app");
+        fs::create_dir_all(&app)?;
+        run_git(&app, &["init", "-b", "main"])?;
+        run_git(&app, &["config", "user.email", "t@example.com"])?;
+        run_git(&app, &["config", "user.name", "Tester"])?;
+        fs::write(app.join("README.md"), "hello\n")?;
+        run_git(&app, &["add", "."])?;
+        run_git(&app, &["commit", "-m", "init"])?;
+
+        let db = LocalRegistry::at(temp.path().join("native"));
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: crate::identity(&root)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = gitspace_application::Registration {
+            workspace: entry.clone(),
+            repositories: vec![CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: ws_key,
+                    common: crate::identity(&app.join(".git"))?,
+                },
+                git_dir: app.join(".git"),
+                relative_path: "app".into(),
+            }],
+        };
+        let catalog = gitspace_application::Catalog {
+            active: Some(ws_key),
+            workspaces: vec![entry.clone()],
+        };
+        db.publish(
+            &gitspace_application::Catalog::default(),
+            &catalog,
+            Some(&profile),
+        )?;
+        let plan = match db.inspect_vault(&entry)? {
+            VaultStatus::Proposed(p) => p,
+            VaultStatus::Ready(_) => return Err(io::Error::other("预期尚未初始化文档库")),
+        };
+        let _vault = db.enable_vault(plan)?;
+        let init_msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies = send(
+            &db,
+            &[
+                init_msg,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"质检报工防重","slug":"质检防重","tags":["质检","报工"],"body":"内容一"}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_create","arguments":{"title":"质检看板筛选","slug":"质检看板","tags":["质检"],"body":"内容二"}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_list","arguments":{"tag":"质检"}}}),
+            ],
+        )?;
+        let c1 = call_payload(&replies[1]).map_err(io::Error::other)?;
+        let c2 = call_payload(&replies[2]).map_err(io::Error::other)?;
+        let r1_id = c1["id"].as_str().unwrap_or("").to_owned();
+        let r2_id = c2["id"].as_str().unwrap_or("").to_owned();
+        assert_eq!(c1["tags"], json!(["质检", "报工"]));
+        let list = call_payload(&replies[3]).map_err(io::Error::other)?;
+        assert_eq!(list["total"], 2);
+        assert_eq!(list["available_tags"]["质检"], 2);
+        assert_eq!(list["available_tags"]["报工"], 1);
+
+        let init2 = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies2 = send(
+            &db,
+            &[
+                init2,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_get","arguments":{"id":r1_id}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_set_tags","arguments":{"id":r2_id,"tags":["库存","盘点"]}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_list","arguments":{"tag":"库存"}}}),
+            ],
+        )?;
+        let detail = call_payload(&replies2[1]).map_err(io::Error::other)?;
+        assert_eq!(detail["related_by_tags"][0]["id"], r2_id);
+        let upd = call_payload(&replies2[2]).map_err(io::Error::other)?;
+        assert_eq!(upd["tags"], json!(["库存", "盘点"]));
+        let inv = call_payload(&replies2[3]).map_err(io::Error::other)?;
+        assert_eq!(inv["total"], 1);
+        assert_eq!(inv["requirements"][0]["id"], r2_id);
+
+        // 省略 tags 或传 null 必须被拒绝，不能误清空既有标签；空数组可显式清空。
+        let init3 = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies3 = send(
+            &db,
+            &[
+                init3,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_set_tags","arguments":{"id":r2_id}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_set_tags","arguments":{"id":r2_id,"tags":null}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_set_tags","arguments":{"id":r2_id,"tags":[]}}}),
+            ],
+        )?;
+        assert_eq!(replies3[1]["result"]["isError"], true);
+        assert_eq!(replies3[2]["result"]["isError"], true);
+        let cleared = call_payload(&replies3[3]).map_err(io::Error::other)?;
+        assert_eq!(cleared["tags"], json!([]));
+
+        // 写工具应自动递增刷新信号；workspace_refresh 支持显式指定范围并拒绝非法范围。
+        let before_write = db.load_refresh_signal(entry.key)?;
+        assert!(before_write.as_ref().is_some_and(|s| s.seq >= 1));
+        let prev_seq = before_write.map_or(0, |s| s.seq);
+
+        let init4 = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+        let replies4 = send(
+            &db,
+            &[
+                init4,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"workspace_refresh","arguments":{"scopes":["git"],"repo":"app","reason":"code updated"}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"workspace_refresh","arguments":{"scopes":["invalid_scope"]}}}),
+            ],
+        )?;
+        let refreshed = call_payload(&replies4[1]).map_err(io::Error::other)?;
+        assert_eq!(refreshed["notified"], true);
+        assert_eq!(refreshed["seq"], prev_seq + 1);
+        assert_eq!(refreshed["scopes"], json!(["git"]));
+        assert_eq!(refreshed["repo"], "app");
+        assert_eq!(replies4[2]["result"]["isError"], true);
+        Ok(())
+    }
+
+    /// 验证类型化 DTO 参数解析与必填字段校验行为。
+    #[test]
+    fn helpers_parse_args_and_require_arg_validate_inputs() {
+        #[derive(serde::Deserialize, Debug, PartialEq, Eq)]
+        struct Sample {
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            limit: Option<u64>,
+        }
+        let empty: Sample = super::helpers::parse_args(&serde_json::Value::Null)
+            .unwrap_or_else(|e| panic!("null should parse: {e}"));
+        assert_eq!(empty, Sample { id: None, limit: None });
+        let parsed: Sample = super::helpers::parse_args(&json!({"id": " REQ-1 ", "limit": 10}))
+            .unwrap_or_else(|e| panic!("valid json should parse: {e}"));
+        assert_eq!(super::helpers::require_arg(parsed.id, "id"), Ok("REQ-1".to_owned()));
+        assert_eq!(parsed.limit, Some(10));
+        assert!(super::helpers::require_arg(Some("   ".to_owned()), "id").is_err());
+        assert!(super::helpers::parse_args::<Sample>(&json!({"limit": "bad"})).is_err());
+    }

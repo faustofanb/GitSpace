@@ -242,8 +242,8 @@ impl WorkspacePreview {
             self.start_background_run(Some(title), display_cmd, checkout, cwd, arg, w, cx)
         };
         if let Some(p) = &mut self.git {
-            p.active_bg_run = Some(new_id);
-            p.term_open = true;
+            p.term.active_bg_run = Some(new_id);
+            p.term.open = true;
         }
         if let Some(ops) = &mut self.ops {
             if ops.selected_bg_run == Some(id) {
@@ -344,9 +344,9 @@ impl WorkspacePreview {
         }
         self.bg_runs.remove(pos);
         if let Some(p) = &mut self.git
-            && p.active_bg_run == Some(id)
+            && p.term.active_bg_run == Some(id)
         {
-            p.active_bg_run = self
+            p.term.active_bg_run = self
                 .bg_runs
                 .iter()
                 .rev()
@@ -361,10 +361,10 @@ impl WorkspacePreview {
     pub(super) fn clear_finished_bg_runs(&mut self, cx: &mut Context<Self>) {
         self.bg_runs.retain(|r| r.is_running());
         if let Some(p) = &mut self.git
-            && let Some(id) = p.active_bg_run
+            && let Some(id) = p.term.active_bg_run
             && !self.bg_runs.iter().any(|r| r.id == id)
         {
-            p.active_bg_run = None;
+            p.term.active_bg_run = None;
         }
         self.publish_bg_projection();
         cx.notify();
@@ -427,8 +427,8 @@ impl WorkspacePreview {
             .is_some_and(|p| Self::same_checkout(&p.query.checkout, &checkout));
         if same_active {
             if let Some(p) = &mut self.git {
-                p.active_bg_run = Some(id);
-                p.term_open = true;
+                p.term.active_bg_run = Some(id);
+                p.term.open = true;
             }
             w.focus(&focus, cx);
             self.set_active_view(PrimaryView::Git, cx);

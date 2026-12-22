@@ -21,7 +21,6 @@ use gitspace_domain::{
     },
 };
 use gitspace_workspace::ActionPlan;
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu};
 use gpui_kit::component::spinner::Spinner;
@@ -165,6 +164,32 @@ impl Query {
         } else {
             anchors_key(&self.anchors)
         }
+    }
+
+    /// 按最新本地引用解析黑名单或待解析白名单，消除多处重复的引用展开逻辑。
+    fn resolve(&mut self, reader: &LocalWorkspace) -> io::Result<()> {
+        if !self.excluded_ref_names.is_empty() {
+            let (kept, actually_excluded) =
+                reader.resolve_all_refs_excluding(&self.checkout, &self.excluded_ref_names)?;
+            self.pending_anchor_names.clear();
+            if actually_excluded && !kept.is_empty() {
+                self.anchors = kept
+                    .into_iter()
+                    .map(|(name, oid)| Anchor { name, oid })
+                    .collect();
+            } else {
+                self.anchors.clear();
+            }
+        } else if !self.pending_anchor_names.is_empty() {
+            let resolved =
+                reader.resolve_ref_anchors(&self.checkout, &self.pending_anchor_names)?;
+            self.anchors = resolved
+                .into_iter()
+                .map(|(name, oid)| Anchor { name, oid })
+                .collect();
+            self.pending_anchor_names.clear();
+        }
+        Ok(())
     }
 
     /// 多个引用可以指向同一提交。显示名称分别保留，传给 Git 的对象去重。
@@ -435,6 +460,251 @@ fn format_running_ai_commit_label(jobs: &BTreeMap<PathBuf, AiCommitJobState>) ->
     }
 }
 
+/// 「工作区变更」模式的筛选、折叠与多选状态。
+pub(super) struct ChangesPaneState {
+    pub(super) filter: Entity<InputState>,
+    _filter_sub: Subscription,
+    pub(super) folded_dirs: BTreeSet<String>,
+    pub(super) selected: BTreeSet<usize>,
+    pub(super) anchor: Option<usize>,
+    pub(super) staged_folded: bool,
+    pub(super) unstaged_folded: bool,
+}
+
+impl ChangesPaneState {
+    /// 构建工作区变更子状态并持有过滤输入订阅。
+    fn new(filter: Entity<InputState>, sub: Subscription) -> Self {
+        Self {
+            filter,
+            _filter_sub: sub,
+            folded_dirs: BTreeSet::new(),
+            selected: BTreeSet::new(),
+            anchor: None,
+            staged_folded: false,
+            unstaged_folded: false,
+        }
+    }
+
+    /// 清空变更列表的多选集合与 Shift 连选锚点。
+    pub(super) fn reset_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+}
+
+/// 「仓库文件」浏览与预览模式的完整子状态。
+pub(super) struct RepoFilesState {
+    pub(super) all: Arc<Vec<PathBuf>>,
+    pub(super) filtered: Vec<PathBuf>,
+    pub(super) search: Entity<InputState>,
+    _search_sub: Subscription,
+    pub(super) folded: BTreeSet<String>,
+    pub(super) list_scroll: UniformListScrollHandle,
+    pub(super) selected: Option<PathBuf>,
+    pub(super) preview: Option<gitspace_workspace::RepoFilePreview>,
+    pub(super) preview_scroll: UniformListScrollHandle,
+    pub(in crate::preview::git) selection: diff_selection::PlainSelectionState,
+    pub(super) loaded_oid: Option<Oid>,
+    pub(super) loaded: bool,
+    pub(super) origins: Vec<LineOrigin>,
+    pub(super) annotate: bool,
+}
+
+impl RepoFilesState {
+    /// 构建仓库文件浏览子状态并持有检索框订阅。
+    fn new(search: Entity<InputState>, sub: Subscription) -> Self {
+        Self {
+            all: Arc::new(vec![]),
+            filtered: vec![],
+            search,
+            _search_sub: sub,
+            folded: BTreeSet::new(),
+            list_scroll: UniformListScrollHandle::new(),
+            selected: None,
+            preview: None,
+            preview_scroll: UniformListScrollHandle::new(),
+            selection: diff_selection::PlainSelectionState::default(),
+            loaded_oid: None,
+            loaded: false,
+            origins: vec![],
+            annotate: false,
+        }
+    }
+
+    /// 根据检索词过滤仓库全部文件列表。
+    pub(super) fn filter(&mut self, cx: &App) {
+        let q = self.search.read(cx).value().trim().to_lowercase();
+        if q.is_empty() {
+            self.filtered = (*self.all).clone();
+        } else {
+            self.filtered = self
+                .all
+                .iter()
+                .filter(|p| p.display().to_string().to_lowercase().contains(&q))
+                .cloned()
+                .collect();
+        }
+    }
+
+    /// 计算「仓库文件」树或平铺列表中的目标行下标并滚动到可见区域。
+    pub(super) fn scroll_to_file(&self, target: &Path, file_tree_mode: bool) {
+        let Some(idx) = self.filtered.iter().position(|p| p == target) else {
+            return;
+        };
+        let row = if file_tree_mode {
+            let synthetic: Vec<Change> = self
+                .filtered
+                .iter()
+                .map(|path| Change {
+                    side: Side::Working,
+                    code: ' ',
+                    path: path.clone(),
+                    previous: None,
+                })
+                .collect();
+            let entries = build_file_tree(&synthetic, &self.folded);
+            entries
+                .iter()
+                .position(|e| matches!(e, FileEntry::File { index, .. } if *index == idx))
+                .unwrap_or(idx)
+        } else {
+            idx
+        };
+        self.list_scroll.scroll_to_item(row, ScrollStrategy::Center);
+    }
+}
+
+/// 差异视图页内搜索条状态。
+pub(super) struct DiffFindState {
+    pub(super) open: bool,
+    pub(super) input: Entity<InputState>,
+    _sub: Subscription,
+    pub(super) matches: Vec<(usize, std::ops::Range<usize>)>,
+    pub(super) cursor: usize,
+}
+
+impl DiffFindState {
+    /// 构建差异页内搜索状态并持有输入订阅。
+    fn new(input: Entity<InputState>, sub: Subscription) -> Self {
+        Self {
+            open: false,
+            input,
+            _sub: sub,
+            matches: vec![],
+            cursor: 0,
+        }
+    }
+
+    /// 按当前差异搜索框重新扫描命中区间（大小写不敏感，上限 10,000 条）。
+    pub(super) fn recompute(&mut self, patch: &Patch, cx: &App) {
+        let query = self.input.read(cx).value().to_string();
+        let needle = query.trim();
+        if !self.open || needle.is_empty() {
+            self.matches.clear();
+            self.cursor = 0;
+            return;
+        }
+        self.matches = patch.find_matches(needle);
+        if self.cursor >= self.matches.len() {
+            self.cursor = 0;
+        }
+    }
+
+    /// 关闭页内搜索条并清空命中结果。
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.matches.clear();
+        self.cursor = 0;
+    }
+}
+
+/// 行级审阅批注侧栏状态。
+pub(super) struct AnnotationPaneState {
+    pub(super) items: Vec<gitspace_workspace::GitLineAnnotation>,
+    pub(super) open: bool,
+    pub(super) scope_all: bool,
+}
+
+impl AnnotationPaneState {
+    /// 构建批注侧栏状态。
+    fn new(items: Vec<gitspace_workspace::GitLineAnnotation>, open: bool, scope_all: bool) -> Self {
+        Self {
+            items,
+            open,
+            scope_all,
+        }
+    }
+}
+
+/// Git 写操作参数输入抽屉与多行提交说明状态。
+pub(super) struct ActionModalState {
+    pub(super) open: bool,
+    pub(super) target: Option<Oid>,
+    /// 保留提交/修补时的完整多行说明（单行 `InputState` 会剥离换行符）。
+    pub(super) multiline: Option<String>,
+    pub(super) kind: GitAction,
+    pub(super) parameter: Entity<InputState>,
+}
+
+impl ActionModalState {
+    /// 构建默认关闭的写操作参数抽屉状态。
+    fn new(kind: GitAction, parameter: Entity<InputState>) -> Self {
+        Self {
+            open: false,
+            target: None,
+            multiline: None,
+            kind,
+            parameter,
+        }
+    }
+
+    /// 关闭参数抽屉并清空目标提交。
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.target = None;
+    }
+}
+
+/// Git 页面底部内嵌命令与终端抽屉状态。
+pub(in crate::preview) struct TermDrawerState {
+    pub(in crate::preview) open: bool,
+    pub(in crate::preview) expanded: bool,
+    pub(in crate::preview) active_bg_run: Option<u64>,
+    pub(in crate::preview) history: Vec<String>,
+}
+
+/// 统一构造 `GitPage` 所需的装配参数，消除多处重复结构体字面量初始化。
+struct GitPageInit {
+    query: Query,
+    tabs: Vec<CheckoutIdentity>,
+    inactive: Vec<SavedTab>,
+    collapsed_tab_groups: BTreeSet<String>,
+    snapshot: Arc<History>,
+    tree: Vec<TreeRow>,
+    nav: Navigator,
+    layout: Layout,
+    badges: BTreeMap<Oid, Vec<String>>,
+    authors: Arc<Vec<(String, usize)>>,
+    max_lane: usize,
+    author: Option<String>,
+    compare_base: Option<Oid>,
+    file_tree_mode: bool,
+    graph: Vec<GraphLane>,
+    mode: GitMode,
+    search: Entity<InputState>,
+    detail: Details,
+    scroll: UniformListScrollHandle,
+    commit_msg: Entity<TextareaState>,
+    commit_amend: bool,
+    changes_filter: Entity<InputState>,
+    changes_folded_dirs: BTreeSet<String>,
+    staged_folded: bool,
+    unstaged_folded: bool,
+    term: TermDrawerState,
+    selected_req_id: Option<String>,
+    annotations: AnnotationPaneState,
+}
+
 /// 前台视图。筛选不修改图的拓扑关系。
 pub(super) struct GitPage {
     pub(super) query: Query,
@@ -455,10 +725,6 @@ pub(super) struct GitPage {
     pub(super) file_tree_mode: bool,
     folded_dirs: BTreeSet<String>,
     page_error: Option<String>,
-    action_open: bool,
-    action_target: Option<Oid>,
-    /// 保留提交/修补时的完整多行说明（单行 `InputState` 会剥离换行符）。
-    action_multiline: Option<String>,
     /// 详情顶部提交消息区是否展开显示全部正文。
     pub(super) commit_msg_expanded: bool,
     /// 当前在左侧引用/工作树栏中定位高亮的行键。
@@ -472,46 +738,23 @@ pub(super) struct GitPage {
     scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
     patch_scroll: UniformListScrollHandle,
-    action: GitAction,
-    parameter: Entity<InputState>,
     commit_msg: Entity<TextareaState>,
     commit_amend: bool,
-    changes_filter: Entity<InputState>,
-    _changes_filter_sub: Subscription,
-    changes_folded_dirs: BTreeSet<String>,
-    changes_selected: BTreeSet<usize>,
-    changes_anchor: Option<usize>,
-    staged_folded: bool,
-    unstaged_folded: bool,
-    repo_files: Arc<Vec<PathBuf>>,
-    repo_files_filtered: Vec<PathBuf>,
-    repo_files_search: Entity<InputState>,
-    _repo_files_sub: Subscription,
-    repo_files_folded: BTreeSet<String>,
-    repo_files_scroll: UniformListScrollHandle,
-    repo_file_selected: Option<PathBuf>,
-    repo_file_preview: Option<gitspace_workspace::RepoFilePreview>,
-    repo_file_scroll: UniformListScrollHandle,
-    repo_file_sel: diff_selection::PlainSelectionState,
-    repo_files_loaded_oid: Option<Oid>,
-    repo_files_loaded: bool,
-    repo_file_origins: Vec<LineOrigin>,
-    repo_file_annotate: bool,
-    diff_find_open: bool,
-    diff_find_input: Entity<InputState>,
-    _diff_find_sub: Subscription,
-    diff_find_matches: Vec<(usize, std::ops::Range<usize>)>,
-    diff_find_cursor: usize,
     file_history: Option<FileHistoryState>,
-    pub(super) term_open: bool,
-    pub(super) term_expanded: bool,
-    pub(super) active_bg_run: Option<u64>,
-    term_history: Vec<String>,
     quick_cmds: Vec<super::ops::repo_ops::RepoCommand>,
     selected_req_id: Option<String>,
-    annotations: Vec<gitspace_workspace::GitLineAnnotation>,
-    annotations_open: bool,
-    annotations_scope_all: bool,
+    /// 写操作参数抽屉子状态。
+    pub(super) action_modal: ActionModalState,
+    /// 「工作区变更」筛选、折叠与多选子状态。
+    pub(super) changes: ChangesPaneState,
+    /// 「仓库文件」浏览与预览子状态。
+    pub(super) repo_files: RepoFilesState,
+    /// 差异页内搜索子状态。
+    pub(super) diff_find: DiffFindState,
+    /// 底部内嵌命令与终端抽屉子状态。
+    pub(in crate::preview) term: TermDrawerState,
+    /// 行级审阅批注侧栏子状态。
+    pub(super) annotations: AnnotationPaneState,
 }
 
 impl GitPage {
@@ -554,67 +797,9 @@ impl GitPage {
         state.git_detail_bottom = self.layout.bottom;
     }
 
-    /// 根据检索词过滤仓库全部文件列表。
-    fn filter_repo_files(&mut self, cx: &App) {
-        let q = self
-            .repo_files_search
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        if q.is_empty() {
-            self.repo_files_filtered = (*self.repo_files).clone();
-        } else {
-            self.repo_files_filtered = self
-                .repo_files
-                .iter()
-                .filter(|p| p.display().to_string().to_lowercase().contains(&q))
-                .cloned()
-                .collect();
-        }
-    }
-
-    /// 计算「仓库文件」树或平铺列表中的目标行下标并滚动到可见区域。
-    fn scroll_to_repo_file(&self, target: &Path) {
-        let Some(idx) = self.repo_files_filtered.iter().position(|p| p == target) else {
-            return;
-        };
-        let row = if self.file_tree_mode {
-            let synthetic: Vec<Change> = self
-                .repo_files_filtered
-                .iter()
-                .map(|path| Change {
-                    side: Side::Working,
-                    code: ' ',
-                    path: path.clone(),
-                    previous: None,
-                })
-                .collect();
-            let entries = build_file_tree(&synthetic, &self.repo_files_folded);
-            entries
-                .iter()
-                .position(|e| matches!(e, FileEntry::File { index, .. } if *index == idx))
-                .unwrap_or(idx)
-        } else {
-            idx
-        };
-        self.repo_files_scroll
-            .scroll_to_item(row, ScrollStrategy::Center);
-    }
-
     /// 按当前差异搜索框重新扫描命中区间（大小写不敏感，上限 10,000 条）。
     fn recompute_diff_find(&mut self, cx: &App) {
-        let query = self.diff_find_input.read(cx).value().to_string();
-        let needle = query.trim();
-        if !self.diff_find_open || needle.is_empty() {
-            self.diff_find_matches.clear();
-            self.diff_find_cursor = 0;
-            return;
-        }
-        self.diff_find_matches = self.detail.patch.find_matches(needle);
-        if self.diff_find_cursor >= self.diff_find_matches.len() {
-            self.diff_find_cursor = 0;
-        }
+        self.diff_find.recompute(&self.detail.patch, cx);
     }
 
     /// 从提交引用集合构建提交徽标映射。
@@ -774,7 +959,8 @@ impl GitPage {
     /// 提交搜索或仓库文件过滤框聚焦。
     pub(super) fn focus_search(&self, window: &mut Window, cx: &mut App) {
         if self.mode == GitMode::Files {
-            self.repo_files_search
+            self.repo_files
+                .search
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
@@ -1502,6 +1688,70 @@ impl WorkspacePreview {
         resolve_req_for_checkout(self.board.as_ref(), co, head)
     }
 
+    /// 统一创建子状态订阅并组装 `GitPage`，避免页签切换与异步加载重复维护字段初始化。
+    fn assemble_git_page(
+        &self,
+        init: GitPageInit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> GitPage {
+        let events = self.subscribe_git_search(&init.search, w, cx);
+        let action_kind = GitAction::Fetch;
+        let parameter = GitPage::input(&init.snapshot, &init.query, action_kind, w, cx);
+        let changes_filter_sub = self.subscribe_changes_filter(&init.changes_filter, cx);
+        let mut changes = ChangesPaneState::new(init.changes_filter, changes_filter_sub);
+        changes.folded_dirs = init.changes_folded_dirs;
+        changes.staged_folded = init.staged_folded;
+        changes.unstaged_folded = init.unstaged_folded;
+        let repo_files_search =
+            cx.new(|cx| InputState::new(w, cx).placeholder("搜索仓库文件路径…"));
+        let repo_files_sub = self.subscribe_repo_files_search(&repo_files_search, cx);
+        let diff_find_input =
+            cx.new(|cx| InputState::new(w, cx).placeholder("在差异内容中查找…"));
+        let diff_find_sub = self.subscribe_diff_find(&diff_find_input, cx);
+        GitPage {
+            query: init.query,
+            tabs: init.tabs,
+            inactive: init.inactive,
+            collapsed_tab_groups: init.collapsed_tab_groups,
+            snapshot: init.snapshot,
+            tree: init.tree,
+            nav: init.nav,
+            layout: init.layout,
+            badges: init.badges,
+            authors: init.authors,
+            max_lane: init.max_lane,
+            found: None,
+            author: init.author,
+            compare_base: init.compare_base,
+            file_tree_mode: init.file_tree_mode,
+            folded_dirs: BTreeSet::new(),
+            page_error: None,
+            commit_msg_expanded: false,
+            focused_ref_key: None,
+            graph: init.graph,
+            mode: init.mode,
+            search: init.search,
+            _events: events,
+            visible: vec![],
+            detail: init.detail,
+            scroll: init.scroll,
+            files_scroll: UniformListScrollHandle::new(),
+            patch_scroll: UniformListScrollHandle::new(),
+            commit_msg: init.commit_msg,
+            commit_amend: init.commit_amend,
+            file_history: None,
+            quick_cmds: vec![],
+            selected_req_id: init.selected_req_id,
+            action_modal: ActionModalState::new(action_kind, parameter),
+            changes,
+            repo_files: RepoFilesState::new(repo_files_search, repo_files_sub),
+            diff_find: DiffFindState::new(diff_find_input, diff_find_sub),
+            term: init.term,
+            annotations: init.annotations,
+        }
+    }
+
     /// 订阅当前仓库全部文件过滤输入框事件。
     fn subscribe_repo_files_search(
         &self,
@@ -1511,10 +1761,12 @@ impl WorkspacePreview {
         cx.subscribe(input, |v, src, e: &InputEvent, cx| {
             if matches!(e, InputEvent::Change)
                 && let Some(p) = &mut v.git
-                && src == p.repo_files_search
+                && src == p.repo_files.search
             {
-                p.filter_repo_files(cx);
-                p.repo_files_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                p.repo_files.filter(cx);
+                p.repo_files
+                    .list_scroll
+                    .scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
         })
@@ -1523,7 +1775,7 @@ impl WorkspacePreview {
     /// 当前检出是否正在后台执行 AI 提交说明生成。
     pub(super) fn is_ai_generating_for(&self, co: &CheckoutIdentity) -> bool {
         matches!(
-            self.ai_commit_jobs.get(&co.git_dir),
+            self.commit_hub.jobs.get(&co.git_dir),
             Some(AiCommitJobState::Running { .. })
         )
     }
@@ -1531,14 +1783,14 @@ impl WorkspacePreview {
     /// 当前检出是否已有在后台生成完毕、待切回自动回填的 AI 提交说明。
     pub(super) fn has_ready_ai_commit_for(&self, co: &CheckoutIdentity) -> bool {
         matches!(
-            self.ai_commit_jobs.get(&co.git_dir),
+            self.commit_hub.jobs.get(&co.git_dir),
             Some(AiCommitJobState::Ready { .. })
         )
     }
 
     /// 返回当前正在后台运行中的 AI 提交说明状态文案（供顶部状态胶囊展示）。
     pub(super) fn running_ai_commit_label(&self) -> Option<String> {
-        format_running_ai_commit_label(&self.ai_commit_jobs)
+        format_running_ai_commit_label(&self.commit_hub.jobs)
     }
 
     /// 将当前提交框草稿按 `git_dir` 持久化到工作区内存缓存，避免切仓或刷新丢失。
@@ -1551,9 +1803,11 @@ impl WorkspacePreview {
     ) {
         let text = msg.read(cx).value().to_string();
         if text.is_empty() && !amend {
-            self.commit_drafts.remove(&co.git_dir);
+            self.commit_hub.drafts.remove(&co.git_dir);
         } else {
-            self.commit_drafts.insert(co.git_dir.clone(), (text, amend));
+            self.commit_hub
+                .drafts
+                .insert(co.git_dir.clone(), (text, amend));
         }
     }
 
@@ -1566,32 +1820,34 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.ai_commit_jobs.get(&co.git_dir).cloned() {
+        match self.commit_hub.jobs.get(&co.git_dir).cloned() {
             Some(AiCommitJobState::Ready {
                 agent_name,
                 message,
             }) => {
-                self.ai_commit_jobs.remove(&co.git_dir);
+                self.commit_hub.jobs.remove(&co.git_dir);
                 let saved_amend = self
-                    .commit_drafts
+                    .commit_hub
+                    .drafts
                     .get(&co.git_dir)
                     .map_or(*amend, |(_, a)| *a);
                 *amend = saved_amend;
                 msg.update(cx, |s, cx| s.set_value(message.clone(), w, cx));
-                self.commit_drafts
+                self.commit_hub
+                    .drafts
                     .insert(co.git_dir.clone(), (message, saved_amend));
                 self.receipt = Some(format!("已回填 {agent_name} 生成的提交说明"));
                 self.error = None;
                 return;
             }
             Some(AiCommitJobState::Failed(err)) => {
-                self.ai_commit_jobs.remove(&co.git_dir);
+                self.commit_hub.jobs.remove(&co.git_dir);
                 self.error = Some(format!("AI 生成失败 · {err}"));
             }
             Some(AiCommitJobState::Running { .. }) | None => {}
         }
         if msg.read(cx).value().is_empty()
-            && let Some((draft, saved_amend)) = self.commit_drafts.get(&co.git_dir).cloned()
+            && let Some((draft, saved_amend)) = self.commit_hub.drafts.get(&co.git_dir).cloned()
         {
             msg.update(cx, |s, cx| s.set_value(draft, w, cx));
             *amend = saved_amend;
@@ -1647,10 +1903,6 @@ impl WorkspacePreview {
                     insert_tab_grouped(&mut tabs, query.checkout.clone(), req_of);
                 }
                 let badges = cached.badges;
-                let search = target.search;
-                let events = self.subscribe_git_search(&search, w, cx);
-                let action = GitAction::Fetch;
-                let parameter = GitPage::input(&cached.snapshot, &target.query, action, w, cx);
                 let commit_msg = cx.new(|cx| {
                     TextareaState::new(w, cx)
                         .rows(5)
@@ -1658,13 +1910,6 @@ impl WorkspacePreview {
                 });
                 let changes_filter =
                     cx.new(|cx| InputState::new(w, cx).placeholder("过滤变更文件…"));
-                let changes_filter_sub = self.subscribe_changes_filter(&changes_filter, cx);
-                let repo_files_search =
-                    cx.new(|cx| InputState::new(w, cx).placeholder("搜索仓库文件路径…"));
-                let repo_files_sub = self.subscribe_repo_files_search(&repo_files_search, cx);
-                let diff_find_input =
-                    cx.new(|cx| InputState::new(w, cx).placeholder("在差异内容中查找…"));
-                let diff_find_sub = self.subscribe_diff_find(&diff_find_input, cx);
                 let pending_bg = self.pending_bg_run.take();
                 let active_bg_run = pending_bg
                     .filter(|id| self.bg_run_by_id(*id).is_some())
@@ -1673,79 +1918,45 @@ impl WorkspacePreview {
                     || active_bg_run
                         .and_then(|id| self.bg_run_by_id(id))
                         .is_some_and(|r| r.is_running());
-                let mut next = GitPage {
-                    query: target.query.clone(),
-                    tabs,
-                    inactive,
-                    collapsed_tab_groups,
-                    snapshot: cached.snapshot,
-                    tree: cached.tree,
-                    nav: target.nav,
-                    layout: target.layout,
-                    badges,
-                    authors: cached.authors,
-                    max_lane: cached.max_lane,
-                    found: None,
-                    author: target.author,
-                    compare_base: target.compare_base,
-                    file_tree_mode: self.ui_state.git_file_tree,
-                    folded_dirs: BTreeSet::new(),
-                    page_error: None,
-                    action_open: false,
-                    action_target: None,
-                    action_multiline: None,
-                    commit_msg_expanded: false,
-                    focused_ref_key: None,
-                    graph: cached.graph,
-                    mode: cached.mode,
-                    search,
-                    _events: events,
-                    visible: vec![],
-                    detail: cached.detail,
-                    scroll: target.scroll,
-                    files_scroll: UniformListScrollHandle::new(),
-                    patch_scroll: UniformListScrollHandle::new(),
-                    action,
-                    parameter,
-                    commit_msg,
-                    commit_amend: false,
-                    changes_filter,
-                    _changes_filter_sub: changes_filter_sub,
-                    changes_folded_dirs: BTreeSet::new(),
-                    changes_selected: BTreeSet::new(),
-                    changes_anchor: None,
-                    staged_folded: false,
-                    unstaged_folded: false,
-                    repo_files: Arc::new(vec![]),
-                    repo_files_filtered: vec![],
-                    repo_files_search,
-                    _repo_files_sub: repo_files_sub,
-                    repo_files_folded: BTreeSet::new(),
-                    repo_files_scroll: UniformListScrollHandle::new(),
-                    repo_file_selected: None,
-                    repo_file_preview: None,
-                    repo_file_scroll: UniformListScrollHandle::new(),
-                    repo_file_sel: diff_selection::PlainSelectionState::default(),
-                    repo_files_loaded_oid: None,
-                    repo_files_loaded: false,
-                    repo_file_origins: vec![],
-                    repo_file_annotate: false,
-                    diff_find_open: false,
-                    diff_find_input,
-                    _diff_find_sub: diff_find_sub,
-                    diff_find_matches: vec![],
-                    diff_find_cursor: 0,
-                    file_history: None,
-                    term_open,
-                    term_expanded: false,
-                    active_bg_run,
-                    term_history: vec![],
-                    quick_cmds: vec![],
-                    selected_req_id: None,
-                    annotations: vec![],
-                    annotations_open: false,
-                    annotations_scope_all: false,
-                };
+                let mut next = self.assemble_git_page(
+                    GitPageInit {
+                        query: target.query.clone(),
+                        tabs,
+                        inactive,
+                        collapsed_tab_groups,
+                        snapshot: cached.snapshot,
+                        tree: cached.tree,
+                        nav: target.nav,
+                        layout: target.layout,
+                        badges,
+                        authors: cached.authors,
+                        max_lane: cached.max_lane,
+                        author: target.author,
+                        compare_base: target.compare_base,
+                        file_tree_mode: self.ui_state.git_file_tree,
+                        graph: cached.graph,
+                        mode: cached.mode,
+                        search: target.search,
+                        detail: cached.detail,
+                        scroll: target.scroll,
+                        commit_msg,
+                        commit_amend: false,
+                        changes_filter,
+                        changes_folded_dirs: BTreeSet::new(),
+                        staged_folded: false,
+                        unstaged_folded: false,
+                        term: TermDrawerState {
+                            open: term_open,
+                            expanded: false,
+                            active_bg_run,
+                            history: vec![],
+                        },
+                        selected_req_id: None,
+                        annotations: AnnotationPaneState::new(vec![], false, false),
+                    },
+                    w,
+                    cx,
+                );
                 self.restore_or_apply_commit_draft(
                     &next.query.checkout,
                     &next.commit_msg,
@@ -1772,7 +1983,7 @@ impl WorkspacePreview {
     ) -> Subscription {
         cx.subscribe(input, |v, src, event: &InputEvent, cx| {
             if let Some(p) = &mut v.git
-                && src == p.changes_filter
+                && src == p.changes.filter
                 && matches!(event, InputEvent::Change)
             {
                 cx.notify();
@@ -1787,7 +1998,7 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) -> Subscription {
         cx.subscribe(input, |v, src, event: &InputEvent, cx| {
-            let is_match = v.git.as_ref().is_some_and(|p| src == p.diff_find_input);
+            let is_match = v.git.as_ref().is_some_and(|p| src == p.diff_find.input);
             if !is_match {
                 return;
             }
@@ -1809,9 +2020,9 @@ impl WorkspacePreview {
     /// 打开并聚焦差异页内搜索条。
     pub(super) fn open_diff_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = &mut self.git {
-            p.diff_find_open = true;
+            p.diff_find.open = true;
             p.recompute_diff_find(cx);
-            let input = p.diff_find_input.clone();
+            let input = p.diff_find.input.clone();
             input.update(cx, |s, cx| s.focus(w, cx));
             cx.notify();
         }
@@ -1819,14 +2030,12 @@ impl WorkspacePreview {
 
     /// 关闭差异页内搜索条并恢复焦点。
     pub(super) fn close_diff_find(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let was_open = self.git.as_ref().is_some_and(|p| p.diff_find_open);
+        let was_open = self.git.as_ref().is_some_and(|p| p.diff_find.open);
         if !was_open {
             return false;
         }
         if let Some(p) = &mut self.git {
-            p.diff_find_open = false;
-            p.diff_find_matches.clear();
-            p.diff_find_cursor = 0;
+            p.diff_find.close();
         }
         w.focus(&self.focus, cx);
         cx.notify();
@@ -1836,12 +2045,12 @@ impl WorkspacePreview {
     /// 在差异页内搜索命中项间循环跳转，必要时自动展开所在折叠区间并居中滚动。
     pub(super) fn step_diff_find(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(p) = &mut self.git else { return };
-        let count = p.diff_find_matches.len();
+        let count = p.diff_find.matches.len();
         if count == 0 {
             return;
         }
-        p.diff_find_cursor = (p.diff_find_cursor + if forward { 1 } else { count - 1 }) % count;
-        if let Some(line_idx) = p.diff_find_matches.get(p.diff_find_cursor).map(|(i, _)| *i)
+        p.diff_find.cursor = (p.diff_find.cursor + if forward { 1 } else { count - 1 }) % count;
+        if let Some(line_idx) = p.diff_find.matches.get(p.diff_find.cursor).map(|(i, _)| *i)
             && let Some(row_idx) = p.detail.patch.reveal_and_row_for_line_idx(line_idx)
         {
             p.patch_scroll
@@ -1927,7 +2136,7 @@ impl WorkspacePreview {
         let Some(q) = self.git.as_ref().map(|p| p.query.for_refresh()) else {
             return;
         };
-        self.last_git_auto_refresh = Some(std::time::Instant::now());
+        self.watch.last_git_auto_refresh = Some(std::time::Instant::now());
         self.git_cache.clear_checkout(&q.checkout);
         self.open_git_with_silence(q, true, w, cx);
     }
@@ -2007,8 +2216,8 @@ impl WorkspacePreview {
                         .bg_run_by_id(bg_id)
                         .map(|r| r.terminal.read(cx).focus_handle());
                     if let Some(p) = &mut self.git {
-                        p.active_bg_run = Some(bg_id);
-                        p.term_open = true;
+                        p.term.active_bg_run = Some(bg_id);
+                        p.term.open = true;
                     }
                     if let Some(fh) = focus {
                         w.focus(&fh, cx);
@@ -2092,36 +2301,20 @@ impl WorkspacePreview {
             move |db, cancel| {
                 let mut query = query;
                 let reader = LocalWorkspace::with_cancel(db.clone(), catalog, cancel);
-                if !query.excluded_ref_names.is_empty() {
-                    let (kept, actually_excluded) = reader
-                        .resolve_all_refs_excluding(&query.checkout, &query.excluded_ref_names)?;
-                    query.pending_anchor_names.clear();
-                    if actually_excluded && !kept.is_empty() {
-                        query.anchors = kept
-                            .into_iter()
-                            .map(|(name, oid)| Anchor { name, oid })
-                            .collect();
-                    } else {
-                        query.anchors.clear();
-                    }
-                } else if !query.pending_anchor_names.is_empty() {
-                    let resolved =
-                        reader.resolve_ref_anchors(&query.checkout, &query.pending_anchor_names)?;
-                    query.anchors = resolved
-                        .into_iter()
-                        .map(|(name, oid)| Anchor { name, oid })
-                        .collect();
-                    query.pending_anchor_names.clear();
-                }
+                query.resolve(&reader)?;
                 let h = reader.history_tips(&query.checkout, &query.tips(), query.limit)?;
                 query.validate(&h)?;
                 let graph = lanes(&h.commits);
                 let max_lane = compute_max_lane(&graph);
                 let authors = compute_authors(&h.commits);
-                let refs = tree_with_prefs(&h, reader.action_records(&h.checkout)?, &ref_prefs);
-                let annotations = ws_key
-                    .and_then(|k| db.load_git_annotations(k).ok())
-                    .unwrap_or_default();
+                let (records, annotations) =
+                    gitspace_workspace::facade::load_checkout_records_and_annotations(
+                        &db,
+                        &reader,
+                        &h.checkout,
+                        ws_key,
+                    )?;
+                let refs = tree_with_prefs(&h, records, &ref_prefs);
                 Ok(Response::Loaded {
                     query: Box::new(query),
                     snapshot: Arc::new(h),
@@ -2251,7 +2444,7 @@ impl WorkspacePreview {
                     if Self::same_checkout(&page.query.checkout, &query.checkout) {
                         let head_changed = page.snapshot.oid != snapshot.oid;
                         let (keep_msg, keep_amend) = if head_changed {
-                            self.commit_drafts.remove(&query.checkout.git_dir);
+                            self.commit_hub.drafts.remove(&query.checkout.git_dir);
                             (
                                 cx.new(|cx| {
                                     TextareaState::new(w, cx)
@@ -2264,22 +2457,22 @@ impl WorkspacePreview {
                             (page.commit_msg.clone(), page.commit_amend)
                         };
                         prev_term = Some((
-                            page.term_open,
-                            page.active_bg_run,
-                            std::mem::take(&mut page.term_history),
+                            page.term.open,
+                            page.term.active_bg_run,
+                            std::mem::take(&mut page.term.history),
                         ));
                         prev_live = Some(PreservedCheckoutUi {
                             mode: page.mode,
                             location: page.location(),
                             commit_msg: keep_msg,
                             commit_amend: keep_amend,
-                            changes_filter: page.changes_filter.clone(),
-                            changes_folded_dirs: std::mem::take(&mut page.changes_folded_dirs),
-                            staged_folded: page.staged_folded,
-                            unstaged_folded: page.unstaged_folded,
+                            changes_filter: page.changes.filter.clone(),
+                            changes_folded_dirs: std::mem::take(&mut page.changes.folded_dirs),
+                            staged_folded: page.changes.staged_folded,
+                            unstaged_folded: page.changes.unstaged_folded,
                             selected_req_id: page.selected_req_id.clone(),
-                            annotations_open: page.annotations_open,
-                            annotations_scope_all: page.annotations_scope_all,
+                            annotations_open: page.annotations.open,
+                            annotations_scope_all: page.annotations.scope_all,
                         });
                     } else {
                         self.save_commit_draft(
@@ -2360,9 +2553,6 @@ impl WorkspacePreview {
                 };
                 nav.filter(&tree, cx);
                 let badges = GitPage::build_badges(&snapshot, &query.anchors);
-                let events = self.subscribe_git_search(&search, w, cx);
-                let action = GitAction::Fetch;
-                let parameter = GitPage::input(&snapshot, &query, action, w, cx);
                 let (
                     live_mode,
                     live_location,
@@ -2408,13 +2598,6 @@ impl WorkspacePreview {
                         false,
                     )
                 };
-                let changes_filter_sub = self.subscribe_changes_filter(&changes_filter, cx);
-                let repo_files_search =
-                    cx.new(|cx| InputState::new(w, cx).placeholder("搜索仓库文件路径…"));
-                let repo_files_sub = self.subscribe_repo_files_search(&repo_files_search, cx);
-                let diff_find_input =
-                    cx.new(|cx| InputState::new(w, cx).placeholder("在差异内容中查找…"));
-                let diff_find_sub = self.subscribe_diff_find(&diff_find_input, cx);
                 let effective_loc = if silent {
                     live_location.or(location)
                 } else {
@@ -2463,79 +2646,49 @@ impl WorkspacePreview {
                             .is_some_and(|r| r.is_running());
                         (open, resolved, vec![])
                     };
-                let mut page = GitPage {
-                    tabs,
-                    inactive,
-                    collapsed_tab_groups,
-                    query,
-                    snapshot,
-                    tree,
-                    nav,
-                    layout,
-                    author,
-                    compare_base,
-                    badges,
-                    authors,
-                    max_lane,
-                    found: None,
-                    file_tree_mode: ui.git_file_tree,
-                    folded_dirs: BTreeSet::new(),
-                    page_error: None,
-                    action_open: false,
-                    action_target: None,
-                    action_multiline: None,
-                    commit_msg_expanded: false,
-                    focused_ref_key: None,
-                    graph,
-                    mode,
-                    search,
-                    _events: events,
-                    visible: vec![],
-                    detail: Details::default(),
-                    scroll,
-                    files_scroll: UniformListScrollHandle::new(),
-                    patch_scroll: UniformListScrollHandle::new(),
-                    action,
-                    parameter,
-                    commit_msg,
-                    commit_amend,
-                    changes_filter,
-                    _changes_filter_sub: changes_filter_sub,
-                    changes_folded_dirs,
-                    changes_selected: BTreeSet::new(),
-                    changes_anchor: None,
-                    staged_folded,
-                    unstaged_folded,
-                    repo_files: Arc::new(vec![]),
-                    repo_files_filtered: vec![],
-                    repo_files_search,
-                    _repo_files_sub: repo_files_sub,
-                    repo_files_folded: BTreeSet::new(),
-                    repo_files_scroll: UniformListScrollHandle::new(),
-                    repo_file_selected: None,
-                    repo_file_preview: None,
-                    repo_file_scroll: UniformListScrollHandle::new(),
-                    repo_file_sel: diff_selection::PlainSelectionState::default(),
-                    repo_files_loaded_oid: None,
-                    repo_files_loaded: false,
-                    repo_file_origins: vec![],
-                    repo_file_annotate: false,
-                    diff_find_open: false,
-                    diff_find_input,
-                    _diff_find_sub: diff_find_sub,
-                    diff_find_matches: vec![],
-                    diff_find_cursor: 0,
-                    file_history: None,
-                    term_open,
-                    term_expanded: false,
-                    active_bg_run,
-                    term_history,
-                    quick_cmds: vec![],
-                    selected_req_id,
-                    annotations,
-                    annotations_open,
-                    annotations_scope_all,
-                };
+                let mut page = self.assemble_git_page(
+                    GitPageInit {
+                        query,
+                        tabs,
+                        inactive,
+                        collapsed_tab_groups,
+                        snapshot,
+                        tree,
+                        nav,
+                        layout,
+                        badges,
+                        authors,
+                        max_lane,
+                        author,
+                        compare_base,
+                        file_tree_mode: ui.git_file_tree,
+                        graph,
+                        mode,
+                        search,
+                        detail: Details::default(),
+                        scroll,
+                        commit_msg,
+                        commit_amend,
+                        changes_filter,
+                        changes_folded_dirs,
+                        staged_folded,
+                        unstaged_folded,
+                        term: TermDrawerState {
+                            open: term_open,
+                            expanded: false,
+                            active_bg_run,
+                            history: term_history,
+                        },
+                        selected_req_id,
+                        annotations: AnnotationPaneState::new(
+                            annotations,
+                            annotations_open,
+                            annotations_scope_all,
+                        ),
+                    },
+                    w,
+                    cx,
+                );
                 self.restore_or_apply_commit_draft(
                     &page.query.checkout,
                     &page.commit_msg,
@@ -2779,10 +2932,10 @@ impl WorkspacePreview {
                 }
                 if let Some(p) = &mut self.git
                     && p.query.checkout == checkout
-                    && p.repo_file_selected.as_ref() == Some(&path)
+                    && p.repo_files.selected.as_ref() == Some(&path)
                 {
-                    p.repo_file_origins = (*origins).clone();
-                    p.repo_file_annotate = true;
+                    p.repo_files.origins = (*origins).clone();
+                    p.repo_files.annotate = true;
                 }
             }
             Response::FileHistory {
@@ -2834,14 +2987,16 @@ impl WorkspacePreview {
                 if let Some(p) = &mut self.git
                     && p.query.checkout == checkout
                 {
-                    p.repo_files = files;
-                    p.repo_files_loaded_oid = oid;
-                    p.repo_files_loaded = true;
-                    p.filter_repo_files(cx);
-                    if let Some(sel) = p.repo_file_selected.clone() {
-                        p.scroll_to_repo_file(&sel);
+                    p.repo_files.all = files;
+                    p.repo_files.loaded_oid = oid;
+                    p.repo_files.loaded = true;
+                    p.repo_files.filter(cx);
+                    if let Some(sel) = p.repo_files.selected.clone() {
+                        p.repo_files.scroll_to_file(&sel, p.file_tree_mode);
                     } else {
-                        p.repo_files_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        p.repo_files
+                            .list_scroll
+                            .scroll_to_item(0, ScrollStrategy::Top);
                     }
                 }
             }
@@ -2852,11 +3007,13 @@ impl WorkspacePreview {
             } => {
                 if let Some(p) = &mut self.git
                     && p.query.checkout == checkout
-                    && p.repo_file_selected.as_ref() == Some(&path)
+                    && p.repo_files.selected.as_ref() == Some(&path)
                 {
-                    p.repo_file_preview = Some(preview);
-                    p.repo_file_sel.clear();
-                    p.repo_file_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    p.repo_files.preview = Some(preview);
+                    p.repo_files.selection.clear();
+                    p.repo_files
+                        .preview_scroll
+                        .scroll_to_item(0, ScrollStrategy::Top);
                 }
             }
             Response::CopiedText { text, receipt } => {
@@ -2884,8 +3041,7 @@ impl WorkspacePreview {
                         let prev_row = p.detail.row;
                         let prev_change = prev_row.and_then(|i| p.detail.files.get(i)).cloned();
                         p.detail.files = p.snapshot.status.changes.clone();
-                        p.changes_selected.clear();
-                        p.changes_anchor = None;
+                        p.changes.reset_selection();
                         if p.detail.files.is_empty() {
                             p.detail.row = None;
                             p.detail.patch = Patch::default();
@@ -3073,8 +3229,7 @@ impl WorkspacePreview {
             GitMode::Changes
         };
         p.mode = mode;
-        p.action_open = false;
-        p.action_target = None;
+        p.action_modal.close();
         if p.detail.commit != commit {
             p.commit_msg_expanded = false;
             p.focused_ref_key = None;
@@ -3315,7 +3470,7 @@ impl WorkspacePreview {
             .and_then(|i| p.snapshot.commits.get(i))
             .map(|c| c.oid.clone())
             .or_else(|| p.snapshot.oid.clone());
-        if p.repo_files_loaded && p.repo_files_loaded_oid == oid {
+        if p.repo_files.loaded && p.repo_files.loaded_oid == oid {
             cx.notify();
             return;
         }
@@ -3354,13 +3509,13 @@ impl WorkspacePreview {
     ) {
         let Some(p) = &mut self.git else { return };
         p.mode = GitMode::Files;
-        p.repo_file_selected = Some(path.clone());
-        p.repo_file_preview = None;
-        p.repo_file_sel.clear();
-        p.repo_file_origins.clear();
-        p.repo_file_annotate = false;
+        p.repo_files.selected = Some(path.clone());
+        p.repo_files.preview = None;
+        p.repo_files.selection.clear();
+        p.repo_files.origins.clear();
+        p.repo_files.annotate = false;
         let checkout = p.query.checkout.clone();
-        let oid = p.repo_files_loaded_oid.clone();
+        let oid = p.repo_files.loaded_oid.clone();
         let catalog = self.session.catalog.clone();
         let dedup = Some(format!(
             "file:{}:{}:{}",
@@ -3563,10 +3718,14 @@ impl WorkspacePreview {
                     let graph = lanes(&h.commits);
                     let max_lane = compute_max_lane(&graph);
                     let authors = compute_authors(&h.commits);
-                    let tree = tree_with_prefs(&h, reader.action_records(&h.checkout)?, &ref_prefs);
-                    let annotations = ws_key
-                        .and_then(|k| db.load_git_annotations(k).ok())
-                        .unwrap_or_default();
+                    let (records, annotations) =
+                        gitspace_workspace::facade::load_checkout_records_and_annotations(
+                            &db,
+                            &reader,
+                            &h.checkout,
+                            ws_key,
+                        )?;
+                    let tree = tree_with_prefs(&h, records, &ref_prefs);
                     Ok(Response::Loaded {
                         query: Box::new(query),
                         snapshot: Arc::new(h),
@@ -3593,27 +3752,7 @@ impl WorkspacePreview {
                 if can_expand_current {
                     let mut q = base_query.for_refresh();
                     q.limit = (current_len + 800).clamp(1000, 2000);
-                    if !q.excluded_ref_names.is_empty() {
-                        let (kept, actually_excluded) = reader
-                            .resolve_all_refs_excluding(&q.checkout, &q.excluded_ref_names)?;
-                        q.pending_anchor_names.clear();
-                        if actually_excluded && !kept.is_empty() {
-                            q.anchors = kept
-                                .into_iter()
-                                .map(|(name, oid)| Anchor { name, oid })
-                                .collect();
-                        } else {
-                            q.anchors.clear();
-                        }
-                    } else if !q.pending_anchor_names.is_empty() {
-                        let resolved =
-                            reader.resolve_ref_anchors(&q.checkout, &q.pending_anchor_names)?;
-                        q.anchors = resolved
-                            .into_iter()
-                            .map(|(name, oid)| Anchor { name, oid })
-                            .collect();
-                        q.pending_anchor_names.clear();
-                    }
+                    q.resolve(&reader)?;
                     let h = reader.history_tips(&q.checkout, &q.tips(), q.limit)?;
                     q.validate(&h)?;
                     let effective_oid = anchor
@@ -3678,7 +3817,7 @@ impl WorkspacePreview {
         let graph = p.graph.clone();
         let max_lane = p.max_lane;
         let authors = p.authors.clone();
-        let annotations = p.annotations.clone();
+        let annotations = p.annotations.items.clone();
         self.run_read(
             Lane::GitRepo,
             "更新左侧分栏",
@@ -3748,13 +3887,14 @@ impl WorkspacePreview {
                     if let Some(p) = &mut self.git {
                         if p.mode == GitMode::Files {
                             let lines: Vec<String> = p
-                                .repo_file_preview
+                                .repo_files
+                                .preview
                                 .as_ref()
                                 .filter(|prev| !prev.binary)
                                 .and_then(|prev| prev.text.as_deref())
                                 .map(|t| t.lines().map(str::to_owned).collect())
                                 .unwrap_or_default();
-                            if p.repo_file_sel.select_all(&lines) {
+                            if p.repo_files.selection.select_all(&lines) {
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -3792,10 +3932,11 @@ impl WorkspacePreview {
             ),
             GitMode::Changes => (p.detail.row, p.detail.files.len()),
             GitMode::Files => (
-                p.repo_file_selected
+                p.repo_files
+                    .selected
                     .as_ref()
-                    .and_then(|sel| p.repo_files_filtered.iter().position(|x| x == sel)),
-                p.repo_files_filtered.len(),
+                    .and_then(|sel| p.repo_files.filtered.iter().position(|x| x == sel)),
+                p.repo_files.filtered.len(),
             ),
         };
         if len == 0 {
@@ -3810,7 +3951,7 @@ impl WorkspacePreview {
             GitMode::History => self.git_detail(Some(p.visible[next]), 0, w, cx),
             GitMode::Changes => self.git_patch(next, w, cx),
             GitMode::Files => {
-                if let Some(path) = p.repo_files_filtered.get(next).cloned() {
+                if let Some(path) = p.repo_files.filtered.get(next).cloned() {
                     self.load_repo_file_preview(path, w, cx);
                 }
             }
@@ -3838,21 +3979,21 @@ impl WorkspacePreview {
     /// 在「仓库文件」视图按需切换当前文件的逐行提交信息（Blame）。
     pub(super) fn toggle_repo_file_origins(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.git else { return };
-        let Some(path) = p.repo_file_selected.clone() else {
+        let Some(path) = p.repo_files.selected.clone() else {
             return;
         };
-        if !p.repo_file_origins.is_empty() {
-            p.repo_file_annotate = !p.repo_file_annotate;
+        if !p.repo_files.origins.is_empty() {
+            p.repo_files.annotate = !p.repo_files.annotate;
             cx.notify();
             return;
         }
         let checkout = p.query.checkout.clone();
-        let oid = p.repo_files_loaded_oid.clone();
+        let oid = p.repo_files.loaded_oid.clone();
         if let Some(id) = &oid
             && let Some(cached) = self.git_cache.get_origins(&checkout, id, &path)
         {
-            p.repo_file_origins = (*cached).clone();
-            p.repo_file_annotate = true;
+            p.repo_files.origins = (*cached).clone();
+            p.repo_files.annotate = true;
             cx.notify();
             return;
         }
@@ -3992,16 +4133,21 @@ impl WorkspacePreview {
         let catalog = self.session.catalog.clone();
         let fetch_scope = self.fetch_scope();
         let intent = Intent {
-            action: p.action,
-            parameter: if matches!(p.action, GitAction::CommitIndex | GitAction::AmendCommit) {
-                p.action_multiline
+            action: p.action_modal.kind,
+            parameter: if matches!(
+                p.action_modal.kind,
+                GitAction::CommitIndex | GitAction::AmendCommit
+            ) {
+                p.action_modal
+                    .multiline
                     .clone()
-                    .unwrap_or_else(|| p.parameter.read(cx).value().to_string())
+                    .unwrap_or_else(|| p.action_modal.parameter.read(cx).value().to_string())
             } else {
-                p.parameter.read(cx).value().to_string()
+                p.action_modal.parameter.read(cx).value().to_string()
             },
             commit: p
-                .action_target
+                .action_modal
+                .target
                 .clone()
                 .or_else(|| p.detail.commit.map(|i| h.commits[i].oid.clone())),
         };
@@ -4306,6 +4452,7 @@ impl WorkspacePreview {
             return;
         };
         let existing = p
+            .term
             .active_bg_run
             .filter(|id| self.bg_run_by_id(*id).is_some())
             .or_else(|| {
@@ -4317,8 +4464,8 @@ impl WorkspacePreview {
                 .bg_run_by_id(id)
                 .map(|r| r.terminal.read(cx).focus_handle());
             if let Some(p) = &mut self.git {
-                p.active_bg_run = Some(id);
-                p.term_open = true;
+                p.term.active_bg_run = Some(id);
+                p.term.open = true;
             }
             if let Some(fh) = focus {
                 w.focus(&fh, cx);
@@ -4330,8 +4477,8 @@ impl WorkspacePreview {
         let cwd = prof.workspace.root.path.join(&checkout.relative_path);
         let id = self.start_terminal_session(checkout, cwd, w, cx);
         if let Some(p) = &mut self.git {
-            p.active_bg_run = Some(id);
-            p.term_open = true;
+            p.term.active_bg_run = Some(id);
+            p.term.open = true;
         }
         cx.notify();
     }
@@ -4350,7 +4497,7 @@ impl WorkspacePreview {
 
     /// 中止当前正在查看的单仓终端命令。
     pub(super) fn stop_repo_terminal(&mut self, cx: &mut Context<Self>) {
-        let target = self.git.as_ref().and_then(|p| p.active_bg_run);
+        let target = self.git.as_ref().and_then(|p| p.term.active_bg_run);
         if let Some(id) = target {
             self.stop_background_run(id, cx);
         }
@@ -4379,11 +4526,11 @@ impl WorkspacePreview {
             cx,
         );
         if let Some(p) = &mut self.git {
-            p.term_history.retain(|s| s != &display_cmd);
-            p.term_history.insert(0, display_cmd);
-            p.term_history.truncate(16);
-            p.active_bg_run = Some(id);
-            p.term_open = true;
+            p.term.history.retain(|s| s != &display_cmd);
+            p.term.history.insert(0, display_cmd);
+            p.term.history.truncate(16);
+            p.term.active_bg_run = Some(id);
+            p.term.open = true;
         }
         cx.notify();
     }
@@ -4602,6 +4749,7 @@ impl WorkspacePreview {
                                             if let Some(old) = ex {
                                                 if let Some(slot) = p
                                                     .annotations
+                                                    .items
                                                     .iter_mut()
                                                     .find(|n| n.id == old.id)
                                                 {
@@ -4609,6 +4757,7 @@ impl WorkspacePreview {
                                                 }
                                             } else {
                                                 p.annotations
+                                                    .items
                                                     .push(gitspace_workspace::GitLineAnnotation {
                                                     id: gitspace_application::review::Uuid::new_v4(
                                                     ),
@@ -4623,8 +4772,8 @@ impl WorkspacePreview {
                                                     created_at: Self::now_annotation_timestamp(),
                                                 });
                                             }
-                                            p.annotations_open = true;
-                                            Some(p.annotations.clone())
+                                            p.annotations.open = true;
+                                            Some(p.annotations.items.clone())
                                         } else {
                                             None
                                         };
@@ -4647,10 +4796,10 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         let next_items = if let Some(p) = &mut self.git {
-            if let Some(slot) = p.annotations.iter_mut().find(|n| n.id == id) {
+            if let Some(slot) = p.annotations.items.iter_mut().find(|n| n.id == id) {
                 slot.resolved = !slot.resolved;
             }
-            Some(p.annotations.clone())
+            Some(p.annotations.items.clone())
         } else {
             None
         };
@@ -4667,8 +4816,8 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) {
         let next_items = if let Some(p) = &mut self.git {
-            p.annotations.retain(|n| n.id != id);
-            Some(p.annotations.clone())
+            p.annotations.items.retain(|n| n.id != id);
+            Some(p.annotations.items.clone())
         } else {
             None
         };
@@ -4718,6 +4867,7 @@ impl WorkspacePreview {
         let co_rel = p.query.checkout.relative_path.display().to_string();
         let open: Vec<&gitspace_workspace::GitLineAnnotation> = p
             .annotations
+            .items
             .iter()
             .filter(|n| n.checkout_rel == co_rel && !n.resolved)
             .collect();
@@ -5070,7 +5220,7 @@ impl WorkspacePreview {
                 format!("HEAD@{short}")
             }
         };
-        self.ai_commit_jobs.insert(
+        self.commit_hub.jobs.insert(
             job_key.clone(),
             AiCommitJobState::Running {
                 repo_label: repo_label.clone(),
@@ -5080,16 +5230,7 @@ impl WorkspacePreview {
         cx.notify();
 
         let task = cx.background_spawn(async move {
-            let cfg = db.load_ai_agents()?;
-            let agent = gitspace_workspace::resolve_default_agent(&cfg).ok_or_else(|| {
-                io::Error::other(
-                    "未配置可用的 AI Agent，请前往「设置 → 第三方 AI Agent」添加或选择",
-                )
-            })?;
-            let prompt =
-                gitspace_workspace::build_commit_prompt(&repo_root, &branch, &cfg.commit_prompt)?;
-            let generated = gitspace_workspace::invoke_ai_agent(&agent, &prompt, &repo_root)?;
-            Ok::<_, io::Error>((agent.name, generated))
+            gitspace_workspace::facade::generate_ai_commit_message(&db, &repo_root, &branch)
         });
 
         cx.spawn_in(w, async move |owner, cx| {
@@ -5099,11 +5240,12 @@ impl WorkspacePreview {
                     if v.ticket != expected_ticket {
                         return;
                     }
-                    v.ai_commit_jobs.remove(&job_key);
+                    v.commit_hub.jobs.remove(&job_key);
                     let is_active = v
                         .git
                         .as_ref()
                         .is_some_and(|p| p.snapshot.checkout.git_dir == job_key);
+                    let is_ok = result.is_ok();
                     if is_active {
                         if let Some(p) = &mut v.git {
                             match result {
@@ -5111,7 +5253,7 @@ impl WorkspacePreview {
                                     let amend = p.commit_amend;
                                     p.commit_msg
                                         .update(cx, |s, cx| s.set_value(text.clone(), w, cx));
-                                    v.commit_drafts.insert(job_key, (text, amend));
+                                    v.commit_hub.drafts.insert(job_key, (text, amend));
                                     v.receipt = Some(format!("已由 {agent_name} 生成提交说明"));
                                     v.error = None;
                                     if v.active_view != PrimaryView::Git {
@@ -5143,17 +5285,18 @@ impl WorkspacePreview {
                         match result {
                             Ok((agent_name, text)) => {
                                 let saved_amend = v
-                                    .commit_drafts
+                                    .commit_hub
+                                    .drafts
                                     .get(&job_key)
                                     .is_some_and(|(_, a)| *a);
-                                v.ai_commit_jobs.insert(
+                                v.commit_hub.jobs.insert(
                                     job_key.clone(),
                                     AiCommitJobState::Ready {
                                         agent_name: agent_name.clone(),
                                         message: text.clone(),
                                     },
                                 );
-                                v.commit_drafts.insert(job_key, (text, saved_amend));
+                                v.commit_hub.drafts.insert(job_key, (text, saved_amend));
                                 cx.emit(WorkspaceEvent::Notify {
                                     level: spatial::NotifyLevel::Success,
                                     title: format!("AI 已生成提交说明 · {repo_label}"),
@@ -5165,7 +5308,8 @@ impl WorkspacePreview {
                             }
                             Err(e) => {
                                 let err_text = e.to_string();
-                                v.ai_commit_jobs
+                                v.commit_hub
+                                    .jobs
                                     .insert(job_key, AiCommitJobState::Failed(err_text.clone()));
                                 cx.emit(WorkspaceEvent::Notify {
                                     level: spatial::NotifyLevel::Error,
@@ -5176,7 +5320,14 @@ impl WorkspacePreview {
                             }
                         }
                     }
-                    cx.notify();
+                    v.dispatch_domain_event(
+                        runtime::DomainEvent::AiCommitFinished {
+                            repo_rel: repo_label,
+                            success: is_ok,
+                        },
+                        w,
+                        cx,
+                    );
                 });
             });
         })

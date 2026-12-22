@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::preview::settings::SettingsSection;
-use gitspace_application::Registry;
 use gitspace_domain::{discovery::Override, jobs::command as valid_command};
 use gitspace_workspace::{
     CommandOrigin, apply_command_origins, apply_repo_command_order, upsert_repo_command_policy,
@@ -122,51 +121,24 @@ impl RepoOpsState {
         preferred_rel: Option<&str>,
         preferred_checkout: Option<&Path>,
     ) -> io::Result<(Vec<RepoOpsEntry>, usize)> {
-        let entry = catalog.find(key)?;
-        let profile = db.read(entry)?;
-        let policy = db
-            .read_policy_draft_text(key)
-            .ok()
-            .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
-            .unwrap_or_default();
-        let ui_state = db.load_ui_state(key).unwrap_or_default();
-        let origins = db.load_command_origins(key).unwrap_or_default();
-        let port = LocalWorkspace::new(db.clone(), catalog.clone());
-        let canon_want = preferred_checkout.and_then(|p| p.canonicalize().ok());
-        let mut repos = Vec::with_capacity(profile.repositories.len());
-        for co in &profile.repositories {
-            let rel = co.relative_path.display().to_string();
-            let checkouts = port
-                .repo_checkouts(co)
-                .unwrap_or_else(|_| vec![(rel.clone(), entry.root.path.join(&co.relative_path))]);
-            let root = checkouts
-                .first()
-                .map(|(_, p)| p.clone())
-                .unwrap_or_else(|| entry.root.path.join(&co.relative_path));
-            let active_co = preferred_checkout
-                .and_then(|want| {
-                    checkouts.iter().position(|(_, p)| {
-                        p == want || canon_want.is_some() && p.canonicalize().ok() == canon_want
-                    })
-                })
-                .unwrap_or(0);
-            let (mut commands, detected) = assemble_repo_commands(&root, &rel, &policy);
-            apply_command_origins(&mut commands, &rel, &origins);
-            if let Some(order) = ui_state.repo_command_order.get(&rel) {
-                apply_repo_command_order(&mut commands, order);
-            }
-            repos.push(RepoOpsEntry {
-                rel,
-                checkout: co.clone(),
-                checkouts,
-                active_co,
-                commands,
-                detected,
-            });
-        }
-        let active_repo = preferred_rel
-            .and_then(|want| repos.iter().position(|r| r.rel == want))
-            .unwrap_or(0);
+        let (items, active_repo) = gitspace_workspace::facade::scan_repo_ops_workspace(
+            db,
+            catalog,
+            key,
+            preferred_rel,
+            preferred_checkout,
+        )?;
+        let repos = items
+            .into_iter()
+            .map(|item| RepoOpsEntry {
+                rel: item.rel,
+                checkout: item.checkout,
+                checkouts: item.checkouts,
+                active_co: item.active_co,
+                commands: item.commands,
+                detected: item.detected,
+            })
+            .collect();
         Ok((repos, active_repo))
     }
 

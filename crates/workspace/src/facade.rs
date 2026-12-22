@@ -1,0 +1,276 @@
+//! 跨桌面端与 MCP 复用的工作区复合业务门面（Facade）。
+//! 将涉及多模块协作的工作流（AI 提交说明生成、仓库运维命令扫描、Git 扩展元数据装载）
+//! 收敛在此处，降低表现层对 `LocalRegistry` / `LocalWorkspace` 内部组合细节的直接耦合。
+
+use crate::{
+    ActionRecord, CheckoutOption, CicdRunRecord, CicdWorkspaceConfig, GitLineAnnotation,
+    LocalRegistry, LocalWorkspace, ParsedBashScript, RepoCommand, apply_command_origins,
+    apply_repo_command_order, assemble_repo_commands, build_commit_prompt,
+    discover_bash_deploy_scripts, invoke_ai_agent, reconcile_cicd_targets, resolve_default_agent,
+    seed_cicd_targets,
+};
+use gitspace_application::{Catalog, Registry};
+use gitspace_domain::{CheckoutIdentity, WorkspaceKey};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+};
+
+/// 单个已登记仓库在运维命令扫描后的复合快照。
+#[derive(Clone, Debug)]
+pub struct RepoOpsSnapshotEntry {
+    /// 仓库相对路径键（策略覆写键）。
+    pub rel: String,
+    /// 主检出身份（供「在 Git 中查看」联动）。
+    pub checkout: CheckoutIdentity,
+    /// 可执行目录列表：`[(标签, 绝对路径)]`（主检出 + 全部有效工作树）。
+    pub checkouts: Vec<(String, PathBuf)>,
+    /// 当前命中的检出下标。
+    pub active_co: usize,
+    /// 已合并自动装配、工作区/单仓覆写、来源标签与用户排序的命令清单。
+    pub commands: Vec<RepoCommand>,
+    /// 探测到的技术栈特征文件名。
+    pub detected: Vec<String>,
+}
+
+/// 统一执行「读取 AI 配置 → 解析默认 Agent → 构建提交提示词 → 调用生成」完整流程。
+pub fn generate_ai_commit_message(
+    db: &LocalRegistry,
+    repo_root: &Path,
+    branch: &str,
+) -> io::Result<(String, String)> {
+    let cfg = db.load_ai_agents()?;
+    let agent = resolve_default_agent(&cfg).ok_or_else(|| {
+        io::Error::other("未配置可用的 AI Agent，请前往「设置 → 第三方 AI Agent」添加或选择")
+    })?;
+    let prompt = build_commit_prompt(repo_root, branch, &cfg.commit_prompt)?;
+    let generated = invoke_ai_agent(&agent, &prompt, repo_root)?;
+    Ok((agent.name, generated))
+}
+
+/// 统一扫描工作区全部已登记仓库的检出目录、命令装配、来源标记与持久化排序。
+pub fn scan_repo_ops_workspace(
+    db: &LocalRegistry,
+    catalog: &Catalog,
+    key: WorkspaceKey,
+    preferred_rel: Option<&str>,
+    preferred_checkout: Option<&Path>,
+) -> io::Result<(Vec<RepoOpsSnapshotEntry>, usize)> {
+    let entry = catalog.find(key)?;
+    let profile = db.read(entry)?;
+    let policy = db
+        .read_policy_draft_text(key)
+        .ok()
+        .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
+        .unwrap_or_default();
+    let ui_state = db.load_ui_state(key).unwrap_or_default();
+    let origins = db.load_command_origins(key).unwrap_or_default();
+    let port = LocalWorkspace::new(db.clone(), catalog.clone());
+    let canon_want = preferred_checkout.and_then(|p| p.canonicalize().ok());
+    let mut repos = Vec::with_capacity(profile.repositories.len());
+    for co in &profile.repositories {
+        let rel = co.relative_path.display().to_string();
+        let checkouts = port
+            .repo_checkouts(co)
+            .unwrap_or_else(|_| vec![(rel.clone(), entry.root.path.join(&co.relative_path))]);
+        let root = checkouts
+            .first()
+            .map(|(_, p)| p.clone())
+            .unwrap_or_else(|| entry.root.path.join(&co.relative_path));
+        let active_co = preferred_checkout
+            .and_then(|want| {
+                checkouts.iter().position(|(_, p)| {
+                    p == want || canon_want.is_some() && p.canonicalize().ok() == canon_want
+                })
+            })
+            .unwrap_or(0);
+        let (mut commands, detected) = assemble_repo_commands(&root, &rel, &policy);
+        apply_command_origins(&mut commands, &rel, &origins);
+        if let Some(order) = ui_state.repo_command_order.get(&rel) {
+            apply_repo_command_order(&mut commands, order);
+        }
+        repos.push(RepoOpsSnapshotEntry {
+            rel,
+            checkout: co.clone(),
+            checkouts,
+            active_co,
+            commands,
+            detected,
+        });
+    }
+    let active_repo = preferred_rel
+        .and_then(|want| repos.iter().position(|r| r.rel == want))
+        .unwrap_or(0);
+    Ok((repos, active_repo))
+}
+
+/// 一次性读取检出位置的操作记录与工作区级代码行批注，避免视图层拼装多次查询。
+pub fn load_checkout_records_and_annotations(
+    db: &LocalRegistry,
+    reader: &LocalWorkspace,
+    checkout: &CheckoutIdentity,
+    ws_key: Option<WorkspaceKey>,
+) -> io::Result<(Vec<ActionRecord>, Vec<GitLineAnnotation>)> {
+    let records = reader.action_records(checkout)?;
+    let annotations = ws_key
+        .and_then(|k| db.load_git_annotations(k).ok())
+        .unwrap_or_default();
+    Ok((records, annotations))
+}
+
+/// 单个仓库在 CI/CD 视图中可选的检出目录与全部本地分支快照。
+#[derive(Clone, Debug, Default)]
+pub struct CicdRepoChoices {
+    /// 仓库根目录绝对路径。
+    pub repo_root: PathBuf,
+    /// 可切换的检出目录（主检出与有效工作树）。
+    pub checkouts: Vec<CheckoutOption>,
+    /// 全部本地分支名列表。
+    pub branches: Vec<String>,
+}
+
+/// 工作区 CI/CD 初始化与刷新所需的复合只读快照。
+#[derive(Clone, Debug)]
+pub struct CicdWorkspaceSnapshot {
+    /// 已与仓库清单对齐的 CI/CD 工作区配置。
+    pub config: CicdWorkspaceConfig,
+    /// 各仓库对应的检出与分支选择集合（键：`repo_rel`）。
+    pub choices: BTreeMap<String, CicdRepoChoices>,
+    /// 已持久化的最近运行历史记录。
+    pub runs: Vec<CicdRunRecord>,
+    /// 静态发现的外部独立 Bash 部署脚本。
+    pub bash_scripts: Vec<ParsedBashScript>,
+}
+
+/// 统一执行「读取 CI/CD 配置与策略 → 扫描仓库检出与分支 → 对齐构建目标 → 发现部署脚本」复合流程。
+pub fn scan_cicd_workspace(
+    db: &LocalRegistry,
+    catalog: &Catalog,
+    key: WorkspaceKey,
+) -> io::Result<CicdWorkspaceSnapshot> {
+    let entry = catalog.find(key)?;
+    let profile = db.read(entry)?;
+    let policy = db
+        .read_policy_draft_text(key)
+        .ok()
+        .and_then(|s| LocalRegistry::parse_policy(&s).ok());
+    let port = LocalWorkspace::new(db.clone(), catalog.clone());
+    let mut repo_pairs = Vec::with_capacity(profile.repositories.len());
+    let mut choices = BTreeMap::new();
+    for co in &profile.repositories {
+        let rel = co.relative_path.display().to_string();
+        let display = if rel.is_empty() || rel == "." {
+            entry
+                .root
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry.root.path.display().to_string())
+        } else {
+            rel.clone()
+        };
+        let root = entry.root.path.join(&co.relative_path);
+        repo_pairs.push((rel.clone(), root.clone()));
+        let checkouts = port.repo_checkout_options(co).unwrap_or_else(|_| {
+            vec![CheckoutOption {
+                label: format!("主检出 · {display}"),
+                path: root.clone(),
+                branch: "当前".into(),
+                is_primary: true,
+            }]
+        });
+        let branches = port.repo_local_branches(co).unwrap_or_default();
+        choices.insert(
+            rel,
+            CicdRepoChoices {
+                repo_root: root,
+                checkouts,
+                branches,
+            },
+        );
+    }
+    let raw_cfg = db.load_cicd_config(key).unwrap_or_default();
+    let config = if raw_cfg.targets.is_empty() {
+        seed_cicd_targets(&entry.root.path, &repo_pairs, policy.as_ref())
+    } else {
+        reconcile_cicd_targets(raw_cfg, &entry.root.path, &repo_pairs, policy.as_ref())
+    };
+    let runs = db.load_cicd_runs(key).unwrap_or_default();
+    let bash_scripts = discover_bash_deploy_scripts(&entry.root.path, &config.external_bash_scripts);
+    Ok(CicdWorkspaceSnapshot {
+        config,
+        choices,
+        runs,
+        bash_scripts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity;
+    use gitspace_application::{Registration, WorkspaceRef};
+    use tempfile::tempdir;
+    use uuid::Uuid;
+
+    #[test]
+    fn facade_returns_clear_error_when_workspace_or_agent_missing() -> io::Result<()> {
+        let dir = tempdir()?;
+        let db = LocalRegistry::at(dir.path().to_path_buf());
+        let empty_catalog = Catalog {
+            active: None,
+            workspaces: Vec::new(),
+        };
+        let missing_key = WorkspaceKey::fresh();
+        assert!(scan_repo_ops_workspace(&db, &empty_catalog, missing_key, None, None).is_err());
+        assert!(scan_cicd_workspace(&db, &empty_catalog, missing_key).is_err());
+        assert!(generate_ai_commit_message(&db, dir.path(), "main").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scan_cicd_workspace_loads_minimal_registered_repo() -> io::Result<()> {
+        let dir = tempdir()?;
+        let ws_root = dir.path().join("demo-ws");
+        std::fs::create_dir_all(&ws_root)?;
+        let ws_canon = ws_root.canonicalize()?;
+        let status = std::process::Command::new("git")
+            .current_dir(&ws_canon)
+            .args(["init", "-b", "main"])
+            .status()?;
+        assert!(status.success());
+        let db = LocalRegistry::at(dir.path().join("registry"));
+        let key = WorkspaceKey::fresh();
+        let common = identity(&ws_canon.join(".git"))?;
+        let co = CheckoutIdentity {
+            repo: gitspace_domain::RepoKey {
+                workspace: key,
+                common,
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = Registration {
+            workspace: entry.clone(),
+            repositories: vec![co],
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(key);
+        next.workspaces.push(entry);
+        db.publish(&before, &next, Some(&profile))?;
+        let snap = scan_cicd_workspace(&db, &next, key)?;
+        assert_eq!(snap.choices.len(), 1);
+        assert!(snap.choices.contains_key("."));
+        assert!(snap.runs.is_empty());
+        assert!(snap.bash_scripts.is_empty());
+        Ok(())
+    }
+}

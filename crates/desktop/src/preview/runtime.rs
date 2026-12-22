@@ -37,6 +37,31 @@ pub(crate) enum DomainEvent {
     },
     /// 配置或策略已保存。
     ConfigUpdated,
+    /// 外部工具（如 MCP）发出按范围刷新的信号。
+    ExternalRefreshSignaled {
+        seq: u64,
+        scopes: Vec<String>,
+        repo_hint: Option<String>,
+    },
+    /// 后台 AI 提交说明生成结束。
+    AiCommitFinished { repo_rel: String, success: bool },
+}
+
+/// 由领域事件统一推导的跨视图协调动作（Mediator 反应计划）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EventReactions {
+    /// 需要标记过期的非当前 Git 页签：`Some(None)` 为全部，`Some(Some(hint))` 为按仓库匹配。
+    pub(super) invalidate_git_repo: Option<Option<String>>,
+    /// 需要后台轻刷当前激活 Git 页签：`Some(None)` 为无条件，`Some(Some(hint))` 为匹配时触发。
+    pub(super) refresh_active_git: Option<Option<String>>,
+    /// 是否需要后台刷新需求看板。
+    pub(super) refresh_work: bool,
+    /// 是否需要后台刷新文档库。
+    pub(super) refresh_documents: bool,
+    /// 是否需要刷新当前打开的运维视图。
+    pub(super) refresh_ops: bool,
+    /// 是否需要通知工作区根视图重绘投影摘要。
+    pub(super) notify_view: bool,
 }
 
 /// 异步请求代际守卫：防止旧请求晚返回覆盖最新视图状态。
@@ -139,7 +164,10 @@ impl WorkspaceEventBus {
                 self.projection.docs.doc_count = *doc_count;
                 self.projection.docs.req_count = *req_count;
             }
-            DomainEvent::RequirementUpdated { .. } | DomainEvent::ConfigUpdated => {}
+            DomainEvent::RequirementUpdated { .. }
+            | DomainEvent::ConfigUpdated
+            | DomainEvent::ExternalRefreshSignaled { .. }
+            | DomainEvent::AiCommitFinished { .. } => {}
             DomainEvent::CicdStageUpdated {
                 running, passed, ..
             } => {
@@ -161,6 +189,45 @@ impl WorkspaceEventBus {
             self.history.pop_front();
         }
         self.history.push_back(event);
+    }
+
+    /// 发布领域事件，同步更新读投影并返回跨视图反应计划。
+    pub(super) fn publish_and_plan(&mut self, event: DomainEvent) -> EventReactions {
+        let reactions = match &event {
+            DomainEvent::GitHeadChanged { repo_rel } => EventReactions {
+                invalidate_git_repo: Some(Some(repo_rel.clone())),
+                refresh_active_git: Some(Some(repo_rel.clone())),
+                notify_view: true,
+                ..EventReactions::default()
+            },
+            DomainEvent::ExternalRefreshSignaled {
+                scopes, repo_hint, ..
+            } => {
+                let wants = |scope: &str| scopes.iter().any(|s| s == "all" || s == scope);
+                let git = wants("git");
+                EventReactions {
+                    invalidate_git_repo: git.then(|| repo_hint.clone()),
+                    refresh_active_git: git.then(|| repo_hint.clone()),
+                    refresh_work: wants("work"),
+                    refresh_documents: wants("documents"),
+                    refresh_ops: wants("ops"),
+                    notify_view: true,
+                }
+            }
+            DomainEvent::GitFetchCompleted { .. }
+            | DomainEvent::GitWorkingTreeChanged { .. }
+            | DomainEvent::DocVaultUpdated { .. }
+            | DomainEvent::RequirementUpdated { .. }
+            | DomainEvent::CicdStageUpdated { .. }
+            | DomainEvent::BgJobChanged { .. }
+            | DomainEvent::ConfigUpdated
+            | DomainEvent::AiCommitFinished { .. } => EventReactions {
+                notify_view: true,
+                ..EventReactions::default()
+            },
+        };
+        self.publish(event);
+        reactions
     }
 
     /// 将最新 Git 快照写入仓库投影并推进修订号。
@@ -269,5 +336,48 @@ mod tests {
             });
         }
         assert_eq!(bus.history.len(), MAX_EVENT_HISTORY);
+    }
+
+    #[test]
+    fn publish_and_plan_routes_cross_view_reactions() {
+        let mut bus = WorkspaceEventBus::default();
+
+        let head_rx = bus.publish_and_plan(DomainEvent::GitHeadChanged {
+            repo_rel: "backend".into(),
+        });
+        assert_eq!(head_rx.invalidate_git_repo, Some(Some("backend".into())));
+        assert_eq!(head_rx.refresh_active_git, Some(Some("backend".into())));
+        assert!(!head_rx.refresh_documents);
+        assert!(head_rx.notify_view);
+
+        let all_rx = bus.publish_and_plan(DomainEvent::ExternalRefreshSignaled {
+            seq: 5,
+            scopes: vec!["all".into()],
+            repo_hint: None,
+        });
+        assert_eq!(all_rx.invalidate_git_repo, Some(None));
+        assert_eq!(all_rx.refresh_active_git, Some(None));
+        assert!(all_rx.refresh_work);
+        assert!(all_rx.refresh_documents);
+        assert!(all_rx.refresh_ops);
+        assert!(all_rx.notify_view);
+
+        let scoped_rx = bus.publish_and_plan(DomainEvent::ExternalRefreshSignaled {
+            seq: 6,
+            scopes: vec!["documents".into()],
+            repo_hint: Some("web".into()),
+        });
+        assert_eq!(scoped_rx.invalidate_git_repo, None);
+        assert_eq!(scoped_rx.refresh_active_git, None);
+        assert!(!scoped_rx.refresh_work);
+        assert!(scoped_rx.refresh_documents);
+        assert!(!scoped_rx.refresh_ops);
+
+        let ai_rx = bus.publish_and_plan(DomainEvent::AiCommitFinished {
+            repo_rel: "backend".into(),
+            success: true,
+        });
+        assert!(ai_rx.notify_view);
+        assert_eq!(ai_rx.refresh_active_git, None);
     }
 }

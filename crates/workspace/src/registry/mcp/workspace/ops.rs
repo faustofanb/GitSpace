@@ -1,0 +1,442 @@
+//! 工作区级 MCP 运维命令装配、配置维护与受控执行工具。
+
+use super::{
+    DEFAULT_OPS_TIMEOUT_SECS, MAX_OPS_OUTPUT_BYTES, MAX_OPS_OUTPUT_LINES, WorkspaceMcpHandler,
+    helpers::{opt_str, pick_repo, repo_command_json, req_str, truncate_utf8},
+};
+use crate::{
+    LocalRegistry, LocalWorkspace,
+    registry::mcp::audit::record_workspace_event,
+    repo_ops::{
+        CommandOrigin, RepoCommand, apply_command_origins, assemble_repo_commands,
+        normalize_repo_command_spec, run_repo_command_blocking, upsert_repo_command_policy,
+    },
+};
+use gitspace_application::{Registry, WorkspaceRef};
+use gitspace_domain::{CheckoutIdentity, discovery::Override, policy::Policy};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+impl WorkspaceMcpHandler<'_> {
+    fn load_ops_policy(&self, entry: &WorkspaceRef) -> Policy {
+        self.db
+            .read_policy_draft_text(entry.key)
+            .ok()
+            .and_then(|raw| LocalRegistry::parse_policy(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn resolve_ops_checkout(
+        &self,
+        entry: &WorkspaceRef,
+        profile: &gitspace_application::Registration,
+        repo_arg: Option<&str>,
+        wt_arg: Option<&str>,
+    ) -> Result<(String, PathBuf, bool), String> {
+        let ws_root = entry
+            .root
+            .path
+            .canonicalize()
+            .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
+        let wt_arg = wt_arg.map(str::trim).filter(|s| !s.is_empty());
+        let repo_arg = repo_arg.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(wt) = wt_arg {
+            let candidate = if Path::new(wt).is_absolute() {
+                PathBuf::from(wt)
+            } else {
+                ws_root.join(wt)
+            };
+            let cand_canon = candidate
+                .canonicalize()
+                .map_err(|e| format!("工作树目录不可访问 · {e}"))?;
+            if !cand_canon.starts_with(&ws_root) {
+                return Err("目标路径不在当前工作区内，拒绝操作".into());
+            }
+            let scoped = self.db.scoped(entry.clone());
+            let catalog = scoped
+                .load()
+                .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let port = LocalWorkspace::new(scoped, catalog);
+            let mut matched = None;
+            for co in &profile.repositories {
+                if let Ok(opts) = port.repo_checkout_options(co)
+                    && let Some(opt) = opts
+                        .iter()
+                        .find(|o| o.path.canonicalize().ok().as_ref() == Some(&cand_canon))
+                {
+                    let rel = co.relative_path.display().to_string();
+                    if let Some(want_repo) = repo_arg
+                        && rel != want_repo
+                    {
+                        return Err(format!(
+                            "worktree_path 属于仓库 {rel}，与传入的 repo={want_repo} 不一致"
+                        ));
+                    }
+                    matched = Some((rel, cand_canon, opt.is_primary));
+                    break;
+                }
+            }
+            matched.ok_or_else(|| "指定目录不是本区已登记仓库的有效检出".to_owned())
+        } else {
+            let primary = pick_repo(&profile.repositories, repo_arg)?;
+            let rel = primary.relative_path.display().to_string();
+            let dir = ws_root.join(&primary.relative_path);
+            let canon = dir.canonicalize().unwrap_or(dir);
+            Ok((rel, canon, true))
+        }
+    }
+
+    pub(super) fn tool_ops_command_list(&self, args: &Value) -> Result<Value, String> {
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let profile = self.read_profile(&entry)?;
+        let policy = self.load_ops_policy(&entry);
+        let manual_protected = self.db.manual(entry.key).unwrap_or(false);
+        let scoped = self.db.scoped(entry.clone());
+        let catalog = scoped
+            .load()
+            .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let port = LocalWorkspace::new(scoped, catalog);
+        let repo_filter = opt_str(args, "repo")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let selected: Vec<&CheckoutIdentity> = if repo_filter.is_some() {
+            vec![pick_repo(&profile.repositories, repo_filter)?]
+        } else {
+            profile.repositories.iter().collect()
+        };
+        let mut repos_out = Vec::with_capacity(selected.len());
+        for co in selected {
+            let rel = co.relative_path.display().to_string();
+            let checkouts: Vec<Value> = port
+                .repo_checkout_options(co)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| {
+                    json!({
+                        "label": o.label,
+                        "branch": o.branch,
+                        "path": o.path.display().to_string(),
+                        "is_primary": o.is_primary,
+                    })
+                })
+                .collect();
+            let root = entry.root.path.join(&co.relative_path);
+            let (mut commands, detected) = assemble_repo_commands(&root, &rel, &policy);
+            let origins = self.db.load_command_origins(entry.key).unwrap_or_default();
+            apply_command_origins(&mut commands, &rel, &origins);
+            let cmds_json: Vec<Value> = commands.iter().map(repo_command_json).collect();
+            repos_out.push(json!({
+                "repo": rel,
+                "detected": detected,
+                "checkouts": checkouts,
+                "commands": cmds_json,
+            }));
+        }
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "manual_protected": manual_protected,
+            "repos": repos_out,
+        }))
+    }
+
+    pub(super) fn tool_ops_command_upsert(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let name = req_str(args, "name")?;
+        let kind = req_str(args, "kind")?;
+        let scope = opt_str(args, "scope")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo");
+        if !matches!(scope, "repo" | "workspace") {
+            return Err(format!(
+                "不支持的 scope：{scope}（仅允许 repo / workspace）"
+            ));
+        }
+        let cmd_args: Vec<String> = args
+            .get("args")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "参数 args 必须是字符串数组".to_owned())?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (policy_key, values) = normalize_repo_command_spec(name, kind, &cmd_args)?;
+            let is_repo_scope = scope == "repo";
+            let repo_rel = if is_repo_scope {
+                let profile = self.read_profile(&entry)?;
+                pick_repo(&profile.repositories, opt_str(args, "repo"))?
+                    .relative_path
+                    .display()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let existed = upsert_repo_command_policy(
+                self.db,
+                entry.key,
+                &repo_rel,
+                is_repo_scope,
+                &policy_key,
+                Some(Override::Set(values)),
+            )
+            .map_err(|e| format!("写入策略草稿失败 · {e}"))?;
+            let scope_key = if is_repo_scope { &repo_rel } else { "" };
+            let _ = self.db.set_command_origin(
+                entry.key,
+                scope_key,
+                &policy_key,
+                Some(CommandOrigin::Ai),
+            );
+            let command = if is_repo_scope {
+                let policy = self.load_ops_policy(&entry);
+                let root = entry.root.path.join(&repo_rel);
+                let (mut commands, _) = assemble_repo_commands(&root, &repo_rel, &policy);
+                let origins = self.db.load_command_origins(entry.key).unwrap_or_default();
+                apply_command_origins(&mut commands, &repo_rel, &origins);
+                commands
+                    .iter()
+                    .find(|c| c.key == policy_key)
+                    .map(repo_command_json)
+            } else {
+                None
+            };
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "scope": scope,
+                "repo": is_repo_scope.then_some(repo_rel),
+                "policy_key": policy_key,
+                "action": if existed { "updated" } else { "created" },
+                "command": command,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "ops_command_upsert",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    pub(super) fn tool_ops_command_set_state(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let raw_key = req_str(args, "key")?.trim();
+        let action = req_str(args, "action")?.trim();
+        if !matches!(action, "disable" | "reset") {
+            return Err(format!(
+                "不支持的 action：{action}（仅允许 disable / reset）"
+            ));
+        }
+        let scope = opt_str(args, "scope")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("repo");
+        if !matches!(scope, "repo" | "workspace") {
+            return Err(format!(
+                "不支持的 scope：{scope}（仅允许 repo / workspace）"
+            ));
+        }
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let is_repo_scope = scope == "repo";
+            let repo_rel = if is_repo_scope {
+                let profile = self.read_profile(&entry)?;
+                pick_repo(&profile.repositories, opt_str(args, "repo"))?
+                    .relative_path
+                    .display()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let policy_key = if raw_key.contains('.') {
+                if !(raw_key.starts_with("job.")
+                    || raw_key.starts_with("service.")
+                    || raw_key.starts_with("terminal."))
+                {
+                    return Err(format!(
+                        "不支持的策略键前缀：{raw_key}（仅允许 job./service./terminal.）"
+                    ));
+                }
+                raw_key.to_owned()
+            } else if is_repo_scope {
+                let policy = self.load_ops_policy(&entry);
+                let root = entry.root.path.join(&repo_rel);
+                let (commands, _) = assemble_repo_commands(&root, &repo_rel, &policy);
+                let matches: Vec<&RepoCommand> =
+                    commands.iter().filter(|c| c.name == raw_key).collect();
+                if matches.len() == 1 {
+                    matches[0].key.clone()
+                } else if matches.len() > 1 {
+                    return Err(format!(
+                        "短名 '{raw_key}' 匹配多个命令，请传入完整策略键（如 job.{raw_key}）"
+                    ));
+                } else {
+                    format!("job.{raw_key}")
+                }
+            } else {
+                format!("job.{raw_key}")
+            };
+            let value = (action == "disable").then_some(Override::Disable);
+            let existed = upsert_repo_command_policy(
+                self.db,
+                entry.key,
+                &repo_rel,
+                is_repo_scope,
+                &policy_key,
+                value,
+            )
+            .map_err(|e| format!("更新策略草稿失败 · {e}"))?;
+            if action == "reset" {
+                let scope_key = if is_repo_scope { &repo_rel } else { "" };
+                let _ = self
+                    .db
+                    .set_command_origin(entry.key, scope_key, &policy_key, None);
+            }
+            let changed = if action == "reset" { existed } else { true };
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "scope": scope,
+                "repo": is_repo_scope.then_some(repo_rel),
+                "policy_key": policy_key,
+                "action": action,
+                "changed": changed,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "ops_command_set_state",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    pub(super) fn tool_ops_command_run(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let raw_key = req_str(args, "key")?.trim();
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_OPS_TIMEOUT_SECS)
+            .clamp(1, 600);
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let profile = self.read_profile(&entry)?;
+            let (repo_rel, target_dir, is_primary) = self.resolve_ops_checkout(
+                &entry,
+                &profile,
+                opt_str(args, "repo"),
+                opt_str(args, "worktree_path"),
+            )?;
+            let policy = self.load_ops_policy(&entry);
+            let (mut commands, _) = assemble_repo_commands(&target_dir, &repo_rel, &policy);
+            let origins = self.db.load_command_origins(entry.key).unwrap_or_default();
+            apply_command_origins(&mut commands, &repo_rel, &origins);
+            let cmd = if let Some(exact) = commands.iter().find(|c| c.key == raw_key) {
+                exact
+            } else {
+                let by_name: Vec<&RepoCommand> =
+                    commands.iter().filter(|c| c.name == raw_key).collect();
+                match by_name.as_slice() {
+                    [only] => *only,
+                    [] => {
+                        return Err(format!(
+                            "仓库 {repo_rel} 未找到命令：{raw_key}（可先调用 ops_command_list 查看）"
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "短名 '{raw_key}' 在仓库 {repo_rel} 存在多个匹配，请传入完整策略键"
+                        ));
+                    }
+                }
+            };
+            if cmd.disabled || cmd.args.is_empty() {
+                return Err(format!("命令 {} 已被禁用或清空，无法执行", cmd.key));
+            }
+            if cmd.is_long_running() {
+                return Err(format!(
+                    "命令 {} 属于 {} 类长驻/交互进程，不允许通过 MCP 阻塞执行",
+                    cmd.key, cmd.kind_key
+                ));
+            }
+            let manual_protected = self.db.manual(entry.key).unwrap_or(false);
+            if manual_protected && !cmd.allowed_under_manual() {
+                return Err(format!(
+                    "当前工作区处于人工验收保护期，仅允许执行 compile 类命令，已拦截 {}（类别：{}）",
+                    cmd.key, cmd.kind_key
+                ));
+            }
+            let toolchain = self
+                .db
+                .load_cicd_config(entry.key)
+                .map(|c| c.toolchain)
+                .unwrap_or_default();
+            let out = run_repo_command_blocking(
+                &target_dir,
+                &cmd.args,
+                &toolchain,
+                Some(Duration::from_secs(timeout_secs)),
+                None,
+            )
+            .map_err(|e| format!("启动或执行命令失败 · {e}"))?;
+            let line_truncated = out.lines.len() > MAX_OPS_OUTPUT_LINES;
+            let tail_lines: Vec<String> = if line_truncated {
+                out.lines[out.lines.len() - MAX_OPS_OUTPUT_LINES..].to_vec()
+            } else {
+                out.lines
+            };
+            let joined = tail_lines.join("\n");
+            let (output_text, byte_truncated) = truncate_utf8(&joined, MAX_OPS_OUTPUT_BYTES);
+            let diagnostics: Vec<Value> = out
+                .diagnostics
+                .iter()
+                .map(|(rel, abs, line)| {
+                    json!({
+                        "file": rel,
+                        "path": abs.display().to_string(),
+                        "line": line,
+                    })
+                })
+                .collect();
+            let passed = !out.timed_out && !out.cancelled && out.exit_code == Some(0);
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "repo": repo_rel,
+                "cwd": target_dir.display().to_string(),
+                "is_primary": is_primary,
+                "key": cmd.key,
+                "kind": cmd.kind_key,
+                "args": cmd.args,
+                "passed": passed,
+                "exit_code": out.exit_code,
+                "timed_out": out.timed_out,
+                "elapsed_ms": out.elapsed_ms,
+                "lines": tail_lines,
+                "output": output_text,
+                "truncated": out.truncated || line_truncated || byte_truncated,
+                "diagnostics": diagnostics,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "ops_command_run",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+}

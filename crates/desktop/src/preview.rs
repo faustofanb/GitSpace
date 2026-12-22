@@ -326,6 +326,41 @@ enum Outcome {
     Rule(usize, PathBuf, String),
 }
 
+/// 外部文件监听、刷新信号序号与窗口激活节流状态聚合。
+struct WorkspaceWatchState {
+    /// 非递归高信号锚点监听器。
+    watcher: Option<gitspace_workspace::WorkspaceAnchorWatcher>,
+    /// 后台 500ms 防抖轮询任务句柄。
+    task: Option<Task<()>>,
+    /// 已消费的外部工作区刷新信号序号（来自 `refresh-signal.json`）。
+    last_refresh_seq: u64,
+    /// 最近一次自动后台刷新 Git 快照的时刻（用于窗口激活节流）。
+    last_git_auto_refresh: Option<std::time::Instant>,
+    /// 窗口重新激活时触发轻量刷新核对的订阅句柄。
+    window_activation: Option<Subscription>,
+}
+
+impl WorkspaceWatchState {
+    fn new(last_refresh_seq: u64) -> Self {
+        Self {
+            watcher: None,
+            task: None,
+            last_refresh_seq,
+            last_git_auto_refresh: None,
+            window_activation: None,
+        }
+    }
+}
+
+/// 按检出 `git_dir` 聚合的后台 AI 提交说明任务与提交框草稿缓存。
+#[derive(Default)]
+struct CommitJobHub {
+    /// 正在运行或待回填的 AI 提交说明后台任务。
+    jobs: BTreeMap<PathBuf, git::AiCommitJobState>,
+    /// 提交说明草稿缓存 `(正文, 是否 amend)`，切换仓库或视图不丢失。
+    drafts: BTreeMap<PathBuf, (String, bool)>,
+}
+
 /// 单工作区独占的业务状态实体。跨工作区绝不共享可变缓存、搜索词、选区或审批队列。
 pub(super) struct WorkspacePreview {
     registry: Result<LocalRegistry, String>,
@@ -370,18 +405,8 @@ pub(super) struct WorkspacePreview {
     pub(super) dragging_commit_col: Option<(u8, f32, u16)>,
     pub(super) runtime: runtime::WorkspaceEventBus,
     pub(super) gen_guard: runtime::GenerationGuard,
-    watcher: Option<gitspace_workspace::WorkspaceAnchorWatcher>,
-    _watch_task: Option<Task<()>>,
-    /// 已消费的外部工作区刷新信号序号（来自 `refresh-signal.json`）。
-    last_refresh_seq: u64,
-    /// 最近一次自动后台刷新 Git 快照的时刻（用于窗口激活节流）。
-    last_git_auto_refresh: Option<std::time::Instant>,
-    /// 窗口重新激活时触发轻量刷新核对的订阅句柄。
-    _window_activation: Option<Subscription>,
-    /// 按检出 `git_dir` 索引的工作区级 AI 提交说明后台任务状态。
-    ai_commit_jobs: BTreeMap<PathBuf, git::AiCommitJobState>,
-    /// 按检出 `git_dir` 索引的提交说明草稿缓存 `(正文, 是否 amend)`，切换仓库或视图不丢失。
-    commit_drafts: BTreeMap<PathBuf, (String, bool)>,
+    watch: WorkspaceWatchState,
+    commit_hub: CommitJobHub,
     ticket: u64,
     loaded: bool,
 }
@@ -545,21 +570,17 @@ impl WorkspacePreview {
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
             gen_guard: runtime::GenerationGuard::default(),
-            watcher: None,
-            _watch_task: None,
-            last_refresh_seq,
-            last_git_auto_refresh: None,
-            _window_activation: None,
-            ai_commit_jobs: BTreeMap::new(),
-            commit_drafts: BTreeMap::new(),
+            watch: WorkspaceWatchState::new(last_refresh_seq),
+            commit_hub: CommitJobHub::default(),
             ticket: 0,
             loaded: true,
         };
         view.focus_if_active(window, cx);
         view.ensure_anchor_watcher(window, cx);
-        view._window_activation = Some(cx.observe_window_activation(window, |v, window, cx| {
-            v.on_window_activated(window, cx);
-        }));
+        view.watch.window_activation =
+            Some(cx.observe_window_activation(window, |v, window, cx| {
+                v.on_window_activated(window, cx);
+            }));
         // 仅按需恢复当前激活的一级视图，绝不在启动或切区时全量预读所有模块。
         match active_view {
             PrimaryView::Overview => {}
@@ -632,13 +653,8 @@ impl WorkspacePreview {
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
             gen_guard: runtime::GenerationGuard::default(),
-            watcher: None,
-            _watch_task: None,
-            last_refresh_seq: 0,
-            last_git_auto_refresh: None,
-            _window_activation: None,
-            ai_commit_jobs: BTreeMap::new(),
-            commit_drafts: BTreeMap::new(),
+            watch: WorkspaceWatchState::new(0),
+            commit_hub: CommitJobHub::default(),
             ticket: 0,
             loaded: true,
         };
@@ -707,8 +723,8 @@ impl WorkspacePreview {
             }
         } else {
             // 休眠标签页释放文件监听与轮询任务，避免后台空转占用 FSEvents 句柄。
-            self.watcher = None;
-            self._watch_task = None;
+            self.watch.watcher = None;
+            self.watch.task = None;
         }
         cx.notify();
     }
@@ -721,7 +737,7 @@ impl WorkspacePreview {
         let Some(profile) = &self.session.profile else {
             return;
         };
-        if self.watcher.is_some() && self._watch_task.is_some() {
+        if self.watch.watcher.is_some() && self.watch.task.is_some() {
             return;
         }
         let ws_root = &profile.workspace.root.path;
@@ -757,7 +773,7 @@ impl WorkspacePreview {
         ) else {
             return;
         };
-        self.watcher = Some(w);
+        self.watch.watcher = Some(w);
         let task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -767,10 +783,10 @@ impl WorkspacePreview {
                     .update(|window, cx| {
                         this.update(cx, |v, cx| {
                             if !v.tab_active {
-                                v.watcher = None;
+                                v.watch.watcher = None;
                                 return false;
                             }
-                            let Some(signals) = v.watcher.as_ref().and_then(|wt| {
+                            let Some(signals) = v.watch.watcher.as_ref().and_then(|wt| {
                                 wt.take_debounced(std::time::Duration::from_millis(250))
                             }) else {
                                 return true;
@@ -783,46 +799,33 @@ impl WorkspacePreview {
                             }
                             if !signals.git_repos.is_empty() {
                                 for rel in &signals.git_repos {
-                                    v.runtime.publish(runtime::DomainEvent::GitHeadChanged {
-                                        repo_rel: rel.clone(),
-                                    });
-                                }
-                                if let Some(page) = &v.git {
-                                    let cur_rel =
-                                        page.snapshot.checkout.relative_path.display().to_string();
-                                    let cur_common = &page.snapshot.checkout.repo.common.path;
-                                    let matched_primary = v.session.profile.as_ref().is_some_and(
-                                        |prof| {
-                                            prof.repositories.iter().any(|repo| {
-                                                &repo.repo.common.path == cur_common
-                                                    && signals.git_repos.contains(
-                                                        &repo.relative_path.display().to_string(),
-                                                    )
-                                            })
+                                    v.dispatch_domain_event(
+                                        runtime::DomainEvent::GitHeadChanged {
+                                            repo_rel: rel.clone(),
                                         },
+                                        window,
+                                        cx,
                                     );
-                                    if signals.git_repos.contains(&cur_rel) || matched_primary {
-                                        let git_gen = v.gen_guard.next("git");
-                                        if v.gen_guard.is_current("git", git_gen) {
-                                            v.refresh_active_git_background(window, cx);
-                                        }
-                                    } else {
-                                        for rel in &signals.git_repos {
-                                            v.invalidate_inactive_git_tabs(Some(rel));
-                                        }
-                                    }
                                 }
                             }
                             if !v.editing() && signals.docs_changed && v.desk.is_some() {
-                                let doc_gen = v.gen_guard.next("docs");
-                                if v.gen_guard.is_current("docs", doc_gen) {
-                                    v.refresh_documents(false, false, window, cx);
-                                }
+                                v.dispatch_domain_event(
+                                    runtime::DomainEvent::ExternalRefreshSignaled {
+                                        seq: 0,
+                                        scopes: vec!["documents".into()],
+                                        repo_hint: None,
+                                    },
+                                    window,
+                                    cx,
+                                );
                             }
                             if signals.config_changed {
-                                v.runtime.publish(runtime::DomainEvent::ConfigUpdated);
+                                v.dispatch_domain_event(
+                                    runtime::DomainEvent::ConfigUpdated,
+                                    window,
+                                    cx,
+                                );
                             }
-                            cx.notify();
                             true
                         })
                         .unwrap_or(false)
@@ -833,10 +836,10 @@ impl WorkspacePreview {
                 }
             }
         });
-        self._watch_task = Some(task);
+        self.watch.task = Some(task);
     }
 
-    /// 消费外部工具（如 MCP）写入的 `refresh-signal.json` 并按范围静默刷新对应视图。
+    /// 消费外部工具（如 MCP）写入的 `refresh-signal.json` 并经事件总线按范围静默刷新对应视图。
     fn consume_external_refresh_signal(
         &mut self,
         window: &mut Window,
@@ -848,33 +851,80 @@ impl WorkspacePreview {
         let Ok(Some(sig)) = db.load_refresh_signal(ws_key) else {
             return false;
         };
-        if sig.seq <= self.last_refresh_seq {
+        if sig.seq <= self.watch.last_refresh_seq {
             return false;
         }
-        self.last_refresh_seq = sig.seq;
-        let wants = |scope: &str| sig.scopes.iter().any(|s| s == "all" || s == scope);
-        if wants("git") {
-            let repo_hint = sig.repo.as_deref();
-            self.invalidate_inactive_git_tabs(repo_hint);
-            let should_refresh_active = self.git.as_ref().is_some_and(|p| match repo_hint {
+        self.watch.last_refresh_seq = sig.seq;
+        self.dispatch_domain_event(
+            runtime::DomainEvent::ExternalRefreshSignaled {
+                seq: sig.seq,
+                scopes: sig.scopes,
+                repo_hint: sig.repo,
+            },
+            window,
+            cx,
+        );
+        true
+    }
+
+    /// 统一经工作区事件总线更新读投影并执行跨视图反应计划（Mediator）。
+    pub(super) fn dispatch_domain_event(
+        &mut self,
+        event: runtime::DomainEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_external = matches!(event, runtime::DomainEvent::ExternalRefreshSignaled { .. });
+        let reactions = self.runtime.publish_and_plan(event);
+        if let Some(hint_opt) = reactions.refresh_active_git.as_ref() {
+            let active_matches = self.git.as_ref().is_some_and(|page| match hint_opt.as_deref() {
                 None => true,
-                Some(hint) => git::checkout_matches_hint(&p.snapshot.checkout, hint),
+                Some(hint) => {
+                    if git::checkout_matches_hint(&page.snapshot.checkout, hint) {
+                        return true;
+                    }
+                    let cur_common = &page.snapshot.checkout.repo.common.path;
+                    self.session.profile.as_ref().is_some_and(|prof| {
+                        prof.repositories.iter().any(|repo| {
+                            &repo.repo.common.path == cur_common
+                                && repo.relative_path.display().to_string() == hint
+                        })
+                    })
+                }
             });
-            if should_refresh_active {
-                self.refresh_active_git_background(window, cx);
+            if is_external && let Some(inv_opt) = reactions.invalidate_git_repo.as_ref() {
+                self.invalidate_inactive_git_tabs(inv_opt.as_deref());
             }
+            if active_matches {
+                let git_gen = self.gen_guard.next("git");
+                if self.gen_guard.is_current("git", git_gen) {
+                    self.refresh_active_git_background(window, cx);
+                }
+            } else if !is_external && let Some(inv_opt) = reactions.invalidate_git_repo.as_ref() {
+                self.invalidate_inactive_git_tabs(inv_opt.as_deref());
+            }
+        } else if let Some(inv_opt) = reactions.invalidate_git_repo.as_ref() {
+            self.invalidate_inactive_git_tabs(inv_opt.as_deref());
         }
-        if wants("work") && self.board.is_some() && !self.editing() {
+        if reactions.refresh_work && self.board.is_some() && !self.editing() {
             self.read_work(false, window, cx);
         }
-        if wants("documents") && self.desk.is_some() && !self.editing() {
-            self.refresh_documents(false, false, window, cx);
+        if reactions.refresh_documents && self.desk.is_some() && !self.editing() {
+            let doc_gen = self.gen_guard.next("docs");
+            if self.gen_guard.is_current("docs", doc_gen) {
+                self.refresh_documents(false, false, window, cx);
+            }
         }
-        if wants("ops") && self.ops.is_some() && self.active_view == PrimaryView::Ops && !self.busy()
+        if reactions.refresh_ops
+            && self.ops.is_some()
+            && self.active_view == PrimaryView::Ops
+            && !self.busy()
         {
             self.open_ops(window, cx);
         }
-        true
+        if reactions.notify_view {
+            cx.notify();
+        }
     }
 
     /// 窗口重新切回前台时消费刷新信号；若当前处于 Git 视图且超过节流窗口，则静默核对最新变更。
@@ -892,6 +942,7 @@ impl WorkspacePreview {
             && self.git.is_some()
             && !self.busy()
             && self
+                .watch
                 .last_git_auto_refresh
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(1500))
         {
@@ -2657,7 +2708,7 @@ impl Render for WorkspacePreview {
         if self.active_view == PrimaryView::Git
             && let Some(p) = &self.git
         {
-            let term_open = p.term_open;
+            let term_open = p.term.open;
             let t = cx.theme();
             let toggle = h_flex()
                 .id("status-term-toggle")
@@ -2681,17 +2732,17 @@ impl Render for WorkspacePreview {
                 .tooltip(|w, cx| Tooltip::new("显示或收起底部单仓终端抽屉").build(w, cx))
                 .on_click(cx.listener(|v, _, w, cx| {
                     let open_now = if let Some(p) = &mut v.git {
-                        p.term_open = !p.term_open;
-                        if !p.term_open {
-                            p.term_expanded = false;
+                        p.term.open = !p.term.open;
+                        if !p.term.open {
+                            p.term.expanded = false;
                         }
-                        p.term_open
+                        p.term.open
                     } else {
                         false
                     };
                     if open_now
                         && let Some(p) = &v.git
-                        && p.active_bg_run.is_none()
+                        && p.term.active_bg_run.is_none()
                         && v.latest_bg_for_checkout(&p.snapshot.checkout).is_none()
                     {
                         v.ensure_active_terminal_shell(w, cx);

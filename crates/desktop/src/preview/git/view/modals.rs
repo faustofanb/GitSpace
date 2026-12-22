@@ -1,0 +1,1064 @@
+//! Git 高风险动作影响预览弹窗与脏工作区拉取对话框。
+
+use super::*;
+
+impl WorkspacePreview {
+    /// 展示计划指纹、IDEA 风格文件清单、阻断卡片与可折叠审计指纹。
+    pub(in crate::preview::git) fn impact(&self, action: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        let plan = action.preview().clone();
+        let Some(p) = &self.git else { return };
+        let has_conflict = p
+            .snapshot
+            .status
+            .changes
+            .iter()
+            .any(|c| c.side == Side::Conflict);
+        let is_dirty_only_pull = plan.intent.action == GitAction::Pull
+            && !p.snapshot.status.changes.is_empty()
+            && p.snapshot.status.operation.is_none()
+            && !has_conflict
+            && plan.reasons.len() == 1
+            && plan.reasons[0] == gitspace_domain::history::DIRTY_WORKTREE_REASON;
+        if is_dirty_only_pull {
+            self.open_dirty_pull_dialog(action, w, cx);
+            return;
+        }
+        let full_repo_title = p.title_with_root(self.workspace_root_path());
+        let repo_name_only = match self.workspace_root_path() {
+            Some(root) => super::format_repo_display(root, &p.snapshot.checkout.relative_path),
+            None => p.snapshot.checkout.relative_path.display().to_string(),
+        };
+        let head_short = p
+            .snapshot
+            .oid
+            .as_ref()
+            .map_or("无提交", Oid::short)
+            .to_owned();
+        let is_linked_wt = p.snapshot.checkout.git_dir != p.snapshot.checkout.repo.common.path;
+        let branch_label = head(&p.snapshot.head);
+        let staged_n = p
+            .snapshot
+            .status
+            .changes
+            .iter()
+            .filter(|c| c.side == Side::Index)
+            .count();
+        let unstaged_n = p
+            .snapshot
+            .status
+            .changes
+            .iter()
+            .filter(|c| matches!(c.side, Side::Working | Side::New))
+            .count();
+        let occupied_n = p.snapshot.occupied.len();
+        let counts = if staged_n > 0 || unstaged_n > 0 {
+            format!("已暂存 {staged_n} · 未暂存 {unstaged_n} · {occupied_n} 处其他检出")
+        } else {
+            format!(
+                "{} 条变更 · {occupied_n} 处其他检出",
+                p.snapshot.status.changes.len()
+            )
+        };
+        let is_commit_op = matches!(
+            plan.intent.action,
+            GitAction::CommitIndex | GitAction::AmendCommit
+        );
+        let is_drop_commit = plan.intent.action == GitAction::DropCommit;
+        let is_dirty_wt_remove =
+            plan.intent.action == GitAction::WorktreeRemove && !action.worktree_dirty().is_empty();
+        let wt_dirty_rows: Vec<Change> = if is_dirty_wt_remove {
+            action.worktree_dirty().to_vec()
+        } else {
+            vec![]
+        };
+        let show_file_list = is_dirty_wt_remove
+            || matches!(
+                plan.intent.action,
+                GitAction::CommitIndex
+                    | GitAction::AmendCommit
+                    | GitAction::StageAll
+                    | GitAction::UnstageAll
+            );
+        let parameter = plan.intent.parameter.clone();
+        let target_oid = plan.target.as_ref().map(|o| o.as_str().to_owned());
+        let target_short = plan
+            .target
+            .as_ref()
+            .map(|o| o.short().to_owned())
+            .unwrap_or_else(|| "无本地目标".into());
+        let file_rows: Vec<Change> = if is_dirty_wt_remove {
+            wt_dirty_rows
+        } else if show_file_list {
+            action
+                .shown()
+                .status
+                .changes
+                .iter()
+                .filter(|c| {
+                    if plan.intent.action == GitAction::StageAll {
+                        matches!(c.side, Side::Working | Side::New)
+                    } else {
+                        c.side == Side::Index
+                    }
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
+        let list_title = if is_dirty_wt_remove {
+            format!("待丢弃的工作树变更 · {}", file_rows.len())
+        } else if plan.intent.action == GitAction::StageAll {
+            format!("待暂存文件 · {}", file_rows.len())
+        } else if plan.intent.action == GitAction::UnstageAll {
+            format!("待取消暂存文件 · {}", file_rows.len())
+        } else {
+            format!("待提交文件 · {}", file_rows.len())
+        };
+        // 过滤掉已结构化渲染的文件裸行与 40 位指纹行，常规区域仅留可读提示。
+        let mut readable_details = Vec::new();
+        let mut tech_lines = plan.trace.clone();
+        for line in action.detail() {
+            let is_raw_file = show_file_list
+                && line.contains("   ")
+                && line
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| matches!(ch, 'M' | 'A' | 'D' | 'R' | 'C' | '?' | 'U' | 'T'));
+            let is_raw_hash_line =
+                line.starts_with("HEAD ") && (line.contains("索引 ") || line.contains("工作区 "));
+            if is_raw_file {
+                continue;
+            } else if is_raw_hash_line {
+                tech_lines.push(line.clone());
+            } else {
+                readable_details.push(line.clone());
+            }
+        }
+        let is_fetch_or_pull = matches!(plan.intent.action, GitAction::Fetch | GitAction::Pull);
+        let cur_fetch_scope = action.fetch_scope();
+        let show_tech = cx.new(|_| false);
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let owner = owner.clone();
+            let action = action.clone();
+            let expanded = *show_tech.read(cx);
+            let t = cx.theme();
+
+            // 1. 顶部概览卡片
+            let tip_full_title = full_repo_title.clone();
+            let mut summary = v_flex()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .rounded_md()
+                .border_1()
+                .border_color(t.border)
+                .bg(t.muted.opacity(0.22))
+                .p_3()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.muted_foreground)
+                                .child("Git"),
+                        )
+                        .child(
+                            div()
+                                .id("impact-repo-path")
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.foreground)
+                                .child(repo_name_only.clone())
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(tip_full_title.clone()).build(w, cx)
+                                }),
+                        )
+                        .when(is_linked_wt, |r| {
+                            r.child(shell::badge("工作树", shell::Tone::Neutral, cx))
+                        })
+                        .child(shell::badge(head_short.clone(), shell::Tone::Neutral, cx)),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .max_w(px(340.))
+                                .min_w_0()
+                                .truncate()
+                                .h(px(19.))
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .bg(t.link.opacity(0.12))
+                                .text_color(t.link)
+                                .text_size(px(11.))
+                                .line_height(px(19.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(branch_label.clone()),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(counts.clone()),
+                        ),
+                );
+            if is_commit_op {
+                let msg_trimmed = parameter.trim();
+                let mut lines = msg_trimmed.lines();
+                let title_line = lines.next().unwrap_or("").trim().to_owned();
+                let body_text: String = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+                let copy_msg = msg_trimmed.to_owned();
+                summary = summary.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(t.border.opacity(0.8))
+                        .bg(shell::elevated_bg(cx))
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if title_line.is_empty() {
+                                            t.muted_foreground
+                                        } else {
+                                            t.foreground
+                                        })
+                                        .child(if title_line.is_empty() {
+                                            "（沿用原提交说明）".to_owned()
+                                        } else {
+                                            title_line
+                                        }),
+                                )
+                                .when(!copy_msg.is_empty(), |r| {
+                                    r.child(
+                                        Button::new("impact-copy-msg")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("copy").size(px(12.)))
+                                            .tooltip("复制完整提交说明")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_msg.clone(),
+                                                ));
+                                            }),
+                                    )
+                                }),
+                        )
+                        .when(!body_text.is_empty(), |b| {
+                            b.child(
+                                div()
+                                    .w_full()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(t.border.opacity(0.5))
+                                    .text_xs()
+                                    .line_height(px(18.))
+                                    .text_color(t.muted_foreground)
+                                    .whitespace_normal()
+                                    .child(body_text),
+                            )
+                        }),
+                );
+            } else {
+                let copy_target = target_oid.clone().unwrap_or_else(|| parameter.clone());
+                summary = summary.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .flex_shrink_0()
+                                .child("目标"),
+                        )
+                        .when(!parameter.trim().is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.foreground)
+                                    .child(parameter.clone()),
+                            )
+                        })
+                        .child(shell::badge(target_short.clone(), shell::Tone::Neutral, cx))
+                        .child(div().flex_1())
+                        .when(!copy_target.is_empty(), |r| {
+                            r.child(
+                                Button::new("impact-copy-target")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("copy").size(px(12.)))
+                                    .tooltip("复制完整目标标识")
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_target.clone(),
+                                        ));
+                                    }),
+                            )
+                        }),
+                );
+            }
+
+            let mut data = v_flex()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px_1()
+                .py_1()
+                .gap_3()
+                .child(summary);
+
+            if is_fetch_or_pull {
+                let all_on = cur_fetch_scope
+                    == gitspace_domain::history::FetchScope::AllRemoteBranches;
+                let owner_cur = owner.clone();
+                let owner_all = owner.clone();
+                data = data.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.muted.opacity(0.18))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.foreground)
+                                .child("同步分支范围"),
+                        )
+                        .child(
+                            shell::segmented_wrap(cx)
+                                .child(
+                                    shell::segmented_item("impact-scope-current", !all_on, cx)
+                                        .child("仅检出分支")
+                                        .when(all_on, |el| {
+                                            el.on_click(move |_, w, cx| {
+                                                w.close_dialog(cx);
+                                                let _ = owner_cur.update(cx, |v, cx| {
+                                                    v.ui_state.git_pull_all_branches = false;
+                                                    v.persist_ui_state(cx);
+                                                    v.preview_action(w, cx);
+                                                });
+                                            })
+                                        }),
+                                )
+                                .child(
+                                    shell::segmented_item("impact-scope-all", all_on, cx)
+                                        .child("全部远端分支")
+                                        .when(!all_on, |el| {
+                                            el.on_click(move |_, w, cx| {
+                                                w.close_dialog(cx);
+                                                let _ = owner_all.update(cx, |v, cx| {
+                                                    v.ui_state.git_pull_all_branches = true;
+                                                    v.persist_ui_state(cx);
+                                                    v.preview_action(w, cx);
+                                                });
+                                            })
+                                        }),
+                                ),
+                        ),
+                );
+            }
+
+            if is_dirty_wt_remove {
+                data = data.child(shell::dialog_notice(
+                    "triangle-alert",
+                    format!(
+                        "该工作树包含 {} 项未提交或未跟踪变更。选择「丢弃变更并强制移除」将永久丢弃这些变更并移除工作树（保留分支）；如需保留请点击取消。",
+                        file_rows.len()
+                    ),
+                    shell::Tone::Danger,
+                    cx,
+                ));
+            } else if is_drop_commit && plan.reasons.is_empty() {
+                data = data.child(shell::dialog_notice(
+                    "triangle-alert",
+                    "将改写当前本地分支历史并永久移除选中提交（仅限未推送提交）。若后续提交依赖该提交，可能触发冲突并中止保留现场。",
+                    shell::Tone::Danger,
+                    cx,
+                ));
+            }
+
+            // 2. 阻断警告卡片
+            if !plan.reasons.is_empty() {
+                let mut warn = v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.danger.opacity(0.35))
+                    .bg(t.danger.opacity(0.08))
+                    .p_3()
+                    .gap_1p5();
+                for msg in &plan.reasons {
+                    warn = warn.child(
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                shell::icon("triangle-alert")
+                                    .size(px(14.))
+                                    .mt(px(2.))
+                                    .flex_shrink_0()
+                                    .text_color(t.danger),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .line_height(px(18.))
+                                    .text_color(t.danger)
+                                    .whitespace_normal()
+                                    .child(msg.clone()),
+                            ),
+                    );
+                }
+                data = data.child(warn);
+            }
+
+            // 3. 影响说明条
+            let mut info_box = v_flex()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .flex_shrink_0()
+                .rounded_md()
+                .border_1()
+                .border_color(t.border.opacity(0.75))
+                .bg(t.muted.opacity(0.16))
+                .px_3()
+                .py_2()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            shell::icon("info")
+                                .size(px(13.))
+                                .mt(px(2.))
+                                .flex_shrink_0()
+                                .text_color(t.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .line_height(px(17.))
+                                .text_color(t.foreground)
+                                .whitespace_normal()
+                                .child(plan.intent.action.effect()),
+                        ),
+                );
+            for line in &readable_details {
+                info_box = info_box.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(21.))
+                        .text_xs()
+                        .line_height(px(17.))
+                        .text_color(t.muted_foreground)
+                        .whitespace_normal()
+                        .child(line.clone()),
+                );
+            }
+            data = data.child(info_box);
+
+            // 4. IDEA 风格文件变更列表
+            if show_file_list && !file_rows.is_empty() {
+                let mut list = v_flex().w_full();
+                for (i, file) in file_rows.iter().enumerate() {
+                    let name_color = match file.code {
+                        'A' | '?' => t.success,
+                        'D' => t.danger,
+                        'M' => t.link,
+                        'R' | 'C' => t.info,
+                        _ => t.foreground,
+                    };
+                    let tone = match file.code {
+                        'A' | '?' => shell::Tone::Success,
+                        'D' => shell::Tone::Danger,
+                        'M' => shell::Tone::Primary,
+                        'R' | 'C' => shell::Tone::Warning,
+                        _ => shell::Tone::Neutral,
+                    };
+                    let fname = file
+                        .path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| file.path.display().to_string());
+                    let display_name = match &file.previous {
+                        Some(prev) => {
+                            let old_name = prev
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| prev.display().to_string());
+                            format!("{old_name} → {fname}")
+                        }
+                        None => fname,
+                    };
+                    let dir_label = file
+                        .path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    let has_dir = !dir_label.is_empty();
+                    let row = h_flex()
+                        .id(("impact-f", i))
+                        .w_full()
+                        .h(px(28.))
+                        .px_2p5()
+                        .gap_2()
+                        .items_center()
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(t.border.opacity(0.45))
+                        })
+                        .hover(|s| s.bg(t.list_hover))
+                        .child(
+                            shell::icon(shell::file_icon(&file.path))
+                                .size(px(14.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(260.))
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(name_color)
+                                .child(display_name),
+                        )
+                        .when(has_dir, |r| {
+                            r.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(dir_label),
+                            )
+                        })
+                        .when(!has_dir, |r| r.child(div().flex_1()))
+                        .child(div().flex_shrink_0().child(shell::badge(
+                            file.code.to_string(),
+                            tone,
+                            cx,
+                        )));
+                    list = list.child(row);
+                }
+                data = data.child(
+                    v_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_0p5()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.muted_foreground)
+                                .child(list_title.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(if is_dirty_wt_remove {
+                                    "impact-wt-dirty"
+                                } else {
+                                    "impact-file-list"
+                                })
+                                .w_full()
+                                .max_h(px(if is_dirty_wt_remove { 220. } else { 210. }))
+                                .overflow_y_scroll()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(shell::elevated_bg(cx))
+                                .child(list),
+                        ),
+                );
+            }
+
+            // 5. 默认折叠的技术核对与审计指纹区
+            let show_tech_btn = show_tech.clone();
+            let mut tech_card = v_flex()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .rounded_md()
+                .border_1()
+                .border_color(t.border.opacity(0.7))
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .id("impact-tech-toggle")
+                        .w_full()
+                        .h(px(30.))
+                        .px_3()
+                        .gap_1p5()
+                        .items_center()
+                        .bg(t.muted.opacity(0.2))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.muted.opacity(0.35)))
+                        .on_click(move |_, w, cx| {
+                            show_tech_btn.update(cx, |open, cx| {
+                                *open = !*open;
+                                cx.notify();
+                            });
+                            w.refresh();
+                        })
+                        .child(
+                            shell::icon(if expanded {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            })
+                            .size(px(12.))
+                            .text_color(t.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child("技术核对与审计指纹"),
+                        ),
+                );
+            if expanded {
+                let mut body = v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(t.border.opacity(0.6))
+                    .bg(shell::elevated_bg(cx));
+                for line in &tech_lines {
+                    body = body.child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .font_family(t.mono_font_family.clone())
+                            .text_color(t.muted_foreground)
+                            .whitespace_normal()
+                            .child(line.clone()),
+                    );
+                }
+                body = body
+                    .child(shell::field(3, "快照摘要", plan.before.0.clone(), cx))
+                    .child(shell::field(4, "生效配置", plan.config.0.clone(), cx))
+                    .child(shell::field(5, "预览摘要", plan.digest.0.clone(), cx));
+                tech_card = tech_card.child(body);
+            }
+            data = data.child(tech_card);
+
+            dialog
+                .title(format!("{} · 核对影响", plan.intent.action.label()))
+                .w(px(640.))
+                .child(
+                    div()
+                        .id("git-impact")
+                        .w_full()
+                        .max_h(px(460.))
+                        .overflow_y_scroll()
+                        .child(data),
+                )
+                .child(
+                    div()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child("批准仅本次有效，五分钟内复核现场。冲突或远端状态不明时保留原状。"),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("git-back")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .when(
+                            plan.intent.action == GitAction::Pull && !plan.reasons.is_empty(),
+                            |f| {
+                                let owner_go = owner.clone();
+                                f.child(
+                                    Button::new("git-pull-goto-changes")
+                                        .small()
+                                        .outline()
+                                        .label("前往工作区变更")
+                                        .on_click(move |_, w, cx| {
+                                            w.close_dialog(cx);
+                                            let _ = owner_go.update(cx, |v, cx| {
+                                                v.switch_git_mode(GitMode::Changes, w, cx);
+                                            });
+                                        }),
+                                )
+                            },
+                        )
+                        .when(plan.reasons.is_empty(), |f| {
+                            let btn = Button::new("git-approved").small();
+                            let btn = if is_dirty_wt_remove {
+                                btn.danger().label("丢弃变更并强制移除")
+                            } else if is_drop_commit {
+                                btn.danger().label("本人确认删除提交")
+                            } else {
+                                btn.primary()
+                                    .label(format!("本人确认{}", plan.intent.action.label()))
+                            };
+                            f.child(btn.on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                let _ = owner.update(cx, |v, cx| {
+                                    v.run_action(action.clone(), w, cx)
+                                });
+                            }))
+                        }),
+                )
+        });
+    }
+
+    /// 仅因本地存在未提交变更阻断拉取时，直接提供「前往未提交窗口核对」与「丢弃全部变更并拉取」选项。
+    pub(super) fn open_dirty_pull_dialog(&self, action: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
+        use gitspace_application::policy::{PolicyStore, Source};
+        let Some(p) = &self.git else { return };
+        let plan = action.preview();
+        let remote = plan.intent.parameter.clone();
+        let changes = p.snapshot.status.changes.clone();
+        let full_repo_title = p.title_with_root(self.workspace_root_path());
+        let repo_name_only = match self.workspace_root_path() {
+            Some(root) => super::format_repo_display(root, &p.snapshot.checkout.relative_path),
+            None => p.snapshot.checkout.relative_path.display().to_string(),
+        };
+        let branch_label = head(&p.snapshot.head);
+        let staged_n = changes.iter().filter(|c| c.side == Side::Index).count();
+        let unstaged_n = changes.iter().filter(|c| c.side == Side::Working).count();
+        let untracked_n = changes.iter().filter(|c| c.side == Side::New).count();
+
+        let discard_block_reason: Option<String> = (|| {
+            let db = self.workspace_db().ok()?;
+            let ws_key = p.query.checkout.repo.workspace;
+            if db.manual(ws_key).unwrap_or(false) {
+                return Some("当前工作区处于人工验收保护期，已禁止自动丢弃变更".into());
+            }
+            let profile = self.session.profile.as_ref()?;
+            let primary_name = profile
+                .repositories
+                .iter()
+                .find(|r| r.repo == p.query.checkout.repo)
+                .and_then(|r| r.relative_path.to_str())?;
+            let inputs = db.inputs(ws_key, Source::Active).ok()?;
+            inputs
+                .active
+                .allows_git_action(primary_name, GitAction::DiscardFile)
+                .err()
+                .map(|e| format!("策略不允许丢弃变更：{e}"))
+        })();
+
+        let all_branches_state = cx.new(|_| self.ui_state.git_pull_all_branches);
+        let owner = cx.weak_entity();
+        w.open_dialog(cx, move |dialog, _, cx| {
+            let t = cx.theme();
+            let owner_go = owner.clone();
+            let owner_discard = owner.clone();
+            let owner_scope_cur = owner.clone();
+            let owner_scope_all = owner.clone();
+            let st_cur = all_branches_state.clone();
+            let st_all = all_branches_state.clone();
+            let all_on = *all_branches_state.read(cx);
+            let remote_for_pull = remote.clone();
+            let tip_full_title = full_repo_title.clone();
+            let block_tip = discard_block_reason.clone();
+            let summary = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(t.border)
+                .bg(t.muted.opacity(0.22))
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .id("dirty-pull-repo")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tooltip(move |w, cx| Tooltip::new(tip_full_title.clone()).build(w, cx))
+                        .child(repo_name_only.clone()),
+                )
+                .child(shell::badge(branch_label.clone(), shell::Tone::Primary, cx))
+                .child(shell::badge(
+                    format!("远程 {remote}"),
+                    shell::Tone::Neutral,
+                    cx,
+                ));
+
+            let mut list = v_flex().w_full();
+            for (i, file) in changes.iter().enumerate() {
+                let (badge_color, name_color, _) = git_change_style(file.code, cx);
+                let side_label = match file.side {
+                    Side::Index => "已暂存",
+                    Side::Working => "未暂存",
+                    Side::New => "未跟踪",
+                    Side::Conflict => "冲突",
+                    Side::Commit { .. } => "已提交",
+                };
+                let fname = file
+                    .path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.path.display().to_string());
+                let dir_label = file
+                    .path
+                    .parent()
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_default();
+                let has_dir = !dir_label.is_empty();
+                list = list.child(
+                    h_flex()
+                        .id(("dirty-pull-f", i))
+                        .w_full()
+                        .h(px(28.))
+                        .px_2p5()
+                        .gap_2()
+                        .items_center()
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(t.border.opacity(0.45))
+                        })
+                        .hover(|s| s.bg(t.list_hover))
+                        .child(
+                            shell::icon(shell::file_icon(&file.path))
+                                .size(px(14.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(240.))
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(name_color)
+                                .child(fname),
+                        )
+                        .when(has_dir, |r| {
+                            r.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(dir_label),
+                            )
+                        })
+                        .when(!has_dir, |r| r.child(div().flex_1()))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(t.muted_foreground)
+                                .child(side_label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .rounded(px(4.))
+                                .bg(badge_color.opacity(0.14))
+                                .text_color(badge_color)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(file.code.to_string()),
+                        ),
+                );
+            }
+
+            let mut discard_btn = Button::new("dirty-pull-discard")
+                .small()
+                .danger()
+                .label("丢弃全部变更并拉取")
+                .disabled(discard_block_reason.is_some());
+            if let Some(reason) = block_tip {
+                discard_btn = discard_btn.tooltip(reason);
+            } else {
+                discard_btn = discard_btn.on_click(move |_, w, cx| {
+                    w.close_dialog(cx);
+                    let remote = remote_for_pull.clone();
+                    let _ = owner_discard.update(cx, |v, cx| {
+                        v.discard_all_and_pull(remote, w, cx);
+                    });
+                });
+            }
+
+            dialog
+                .title("工作区存在未提交变更，请选择处理方式")
+                .width(px(620.))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .child(summary)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.muted.opacity(0.18))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.foreground)
+                                        .child("同步分支范围"),
+                                )
+                                .child(
+                                    shell::segmented_wrap(cx)
+                                        .child(
+                                            shell::segmented_item("dirty-pull-scope-current", !all_on, cx)
+                                                .child("仅检出分支")
+                                                .on_click(move |_, w, cx| {
+                                                    st_cur.update(cx, |v, cx| {
+                                                        *v = false;
+                                                        cx.notify();
+                                                    });
+                                                    let _ = owner_scope_cur.update(cx, |v, cx| {
+                                                        v.ui_state.git_pull_all_branches = false;
+                                                        v.persist_ui_state(cx);
+                                                    });
+                                                    w.refresh();
+                                                }),
+                                        )
+                                        .child(
+                                            shell::segmented_item("dirty-pull-scope-all", all_on, cx)
+                                                .child("全部远端分支")
+                                                .on_click(move |_, w, cx| {
+                                                    st_all.update(cx, |v, cx| {
+                                                        *v = true;
+                                                        cx.notify();
+                                                    });
+                                                    let _ = owner_scope_all.update(cx, |v, cx| {
+                                                        v.ui_state.git_pull_all_branches = true;
+                                                        v.persist_ui_state(cx);
+                                                    });
+                                                    w.refresh();
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(shell::dialog_notice(
+                            "triangle-alert",
+                            format!(
+                                "当前有 {} 项未提交变更（已暂存 {staged_n} · 未暂存 {unstaged_n} · 未跟踪 {untracked_n}）。选择「丢弃全部变更并拉取」会永久清空这些变更并严格保留 .gitignore 忽略目录与文件。",
+                                changes.len()
+                            ),
+                            shell::Tone::Warning,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("dirty-pull-list")
+                                .w_full()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(shell::elevated_bg(cx))
+                                .child(list),
+                        )
+                        .when_some(discard_block_reason.clone(), |v, reason| {
+                            v.child(shell::dialog_notice(
+                                "shield-alert",
+                                reason,
+                                shell::Tone::Danger,
+                                cx,
+                            ))
+                        }),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("dirty-pull-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("dirty-pull-goto-changes")
+                                .small()
+                                .outline()
+                                .label("前往未提交窗口核对")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = owner_go.update(cx, |v, cx| {
+                                        v.switch_git_mode(GitMode::Changes, w, cx);
+                                    });
+                                }),
+                        )
+                        .child(discard_btn),
+                )
+        });
+    }
+}
