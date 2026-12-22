@@ -14,7 +14,7 @@ GitSpace 是面向个人的原生多仓研发工作台。以需求为首页，�
 - **Git 与高级交互** 支持主仓与关联工作树交互式变基编排（实时汇总与非法计划拦截）、二路/diff3 冲突编辑器（剩余计数、批量采纳与环绕定位）、工作区变更快捷联动栏与快捷命令管理下拉、快速暂存原地刷新、美化 Blame 边栏与可配置增删行标记（颜色 + `+-` 号 / 仅颜色 / 仅 `+-` 号）、变更行级持久批注与 Markdown 导出，以及升级后的单仓内置终端（回车执行、命令历史、中止、高度切换、自动继承交互式 Shell 与 `mise` 工具链）。
 - **工作区级 MCP 与 CI/CD** 提供 `--mcp-workspace` **19 项**常驻工具（一键同步客户端配置，含 4 项运维命令与 3 项会话/脚本文档工具）、受控审批边界、运维仓库命令下拉选择器与实时流式日志、第三方 AI Agent（自动继承交互式登录 Shell 与 `mise` 工具链环境，支持 CLI / OpenAI Chat / OpenAI Responses / Anthropic Messages 与本机 `~/.codex`、`~/.claude` 只读配置导入），以及完整本地/远端 Release CI/CD 引擎（外部 `0600` `.conf` 同步、原生 SSH/SCP/sudo、内置 Bash 脚本编辑器、交互式登录 Shell + `mise` 环境装配）。
 
-本轮工作树（`REQ-20261222-011`）已通过全仓 **353 项**单元测试（核心四库 309 项：`domain` 74 + `application` 46 + `git` 41 + `workspace` 148；桌面端 44 项）、全仓 `clippy --locked --workspace --no-deps -- -D warnings` 零警告检查与 `cargo check-desktop`；人工 GUI 交互走查（A23–A26）与真实多仓集成压测待另行验收，详见 [实施与验收](docs/03-实施与验收.md#26-需求管理工作台系统性重构与全链路体验优化req-20261222-0112026-12-22)。
+本轮合并最新 `main`（`29f5481`）并完成 `REQ-20261222-011` 全量重构与合并后复核优化，已通过全仓 **376 项**单元测试（核心四库 327 项：`domain` 79 + `application` 46 + `git` 42 + `workspace` 160；桌面端 49 项）、全仓 `clippy --locked --workspace --no-deps -- -D warnings` 零警告检查与 `cargo check-desktop`；人工 GUI 交互走查（A23–A26）与真实多仓集成压测待另行验收，详见 [实施与验收](docs/03-实施与验收.md#26-需求管理工作台系统性重构与全链路体验优化req-20261222-0112026-12-22)。
 
 ## 从这里开始
 

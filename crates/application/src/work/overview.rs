@@ -277,12 +277,11 @@ pub fn derive_delivery_signals(
                     repo_human = false;
                 }
                 ResultKind::Tests(0) => {
-                    if repo_passed == 0 {
-                        repo_zero = true;
-                    }
+                    repo_passed = 0;
+                    repo_zero = true;
                 }
                 ResultKind::Tests(n) => {
-                    repo_passed = repo_passed.max(n);
+                    repo_passed = n;
                     repo_zero = false;
                 }
                 ResultKind::Built => {
@@ -597,6 +596,19 @@ mod tests {
             (
                 Some(MachineVerdict::Failed),
                 Some(HumanAcceptanceState::Rejected),
+                false,
+            )
+        );
+
+        let f_zero_reset = make_flow(
+            "v1",
+            vec![("v1", ResultKind::Tests(3)), ("v1", ResultKind::Tests(0))],
+        );
+        assert_eq!(
+            derive_delivery_signals(Some(&f_zero_reset), &assigned, "both", true),
+            (
+                Some(MachineVerdict::ZeroTests),
+                Some(HumanAcceptanceState::Pending),
                 false,
             )
         );

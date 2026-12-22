@@ -31,7 +31,7 @@ impl WorkspacePreview {
             .w_full()
             .rounded(px(8.))
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(crate::themes::elevated_border(cx))
             .bg(shell::elevated_bg(cx))
             .overflow_hidden()
             .child(shell::section_header(
@@ -181,7 +181,7 @@ impl WorkspacePreview {
             .w_full()
             .rounded(px(8.))
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(crate::themes::elevated_border(cx))
             .bg(shell::elevated_bg(cx))
             .overflow_hidden()
             .child(shell::section_header("需求关系与同标签关联", None, cx))

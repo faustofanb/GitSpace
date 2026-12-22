@@ -68,9 +68,10 @@ impl WorkspacePreview {
                     .outline()
                     .icon(shell::icon("columns-3").size(px(13.)))
                     .label("返回三栏工作台")
-                    .on_click(cx.listener(|v, _, _, cx| {
+                    .on_click(cx.listener(|v, _, w, cx| {
                         if let Some(b) = &mut v.board {
                             b.view_mode = WorkViewMode::Workbench;
+                            w.focus(&b.list_focus, cx);
                             cx.notify();
                         }
                     })),
@@ -125,8 +126,9 @@ impl WorkspacePreview {
                         .gap_1p5()
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(cx.theme().border)
+                        .border_color(crate::themes::elevated_border(cx))
                         .bg(shell::card_bg(cx))
+                        .shadow(shell::card_shadow(cx))
                         .cursor_pointer()
                         .hover(|s| s.border_color(cx.theme().primary.opacity(0.6)))
                         .child(
@@ -137,7 +139,7 @@ impl WorkspacePreview {
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .font_family(cx.theme().mono_font_family.clone())
                                         .text_color(cx.theme().muted_foreground)
                                         .truncate()
@@ -185,6 +187,7 @@ impl WorkspacePreview {
                         .on_click(cx.listener(move |v, _, w, cx| {
                             if let Some(b) = &mut v.board {
                                 b.view_mode = WorkViewMode::Workbench;
+                                w.focus(&b.list_focus, cx);
                             }
                             v.pick_work(focus.clone(), w, cx);
                         }));

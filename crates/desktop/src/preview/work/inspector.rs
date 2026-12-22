@@ -31,7 +31,7 @@ impl WorkspacePreview {
                 .flex_shrink_0()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(cx.theme().border)
+                .border_color(crate::themes::elevated_border(cx))
                 .bg(shell::elevated_bg(cx))
                 .overflow_hidden()
                 .child(
@@ -104,7 +104,7 @@ impl WorkspacePreview {
                 .flex_shrink_0()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(cx.theme().border)
+                .border_color(crate::themes::elevated_border(cx))
                 .bg(shell::elevated_bg(cx))
                 .overflow_hidden()
                 .child(
@@ -247,7 +247,7 @@ impl WorkspacePreview {
             .overflow_hidden()
             .rounded(px(8.))
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(crate::themes::elevated_border(cx))
             .bg(shell::elevated_bg(cx))
             .child(shell::section_header("关联工作树", Some(links.len()), cx));
         for (idx, wt) in links.iter().enumerate() {
@@ -364,7 +364,7 @@ impl WorkspacePreview {
             .overflow_hidden()
             .rounded(px(8.))
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(crate::themes::elevated_border(cx))
             .bg(shell::elevated_bg(cx))
             .child(shell::section_header(
                 "本地模板开发环境",

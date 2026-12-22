@@ -175,11 +175,16 @@ impl WorkspacePreview {
                         shell::pill(id, label.into(), p.tab == tab)
                             .disabled(busy)
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                if let Some(Review::Delivery(p)) =
-                                    v.board.as_mut().and_then(|b| b.review.as_mut())
-                                {
-                                    p.tab = tab;
-                                    p.filter = None;
+                                if let Some(b) = &mut v.board {
+                                    b.active_tab = if tab == Tab::Validation {
+                                        WorkTab::Evidence
+                                    } else {
+                                        WorkTab::Delivery
+                                    };
+                                    if let Some(Review::Delivery(p)) = &mut b.review {
+                                        p.tab = tab;
+                                        p.filter = None;
+                                    }
                                     cx.notify();
                                 }
                             })),
@@ -231,9 +236,8 @@ impl WorkspacePreview {
                 if let Some(done) = &r.ledger.finish {
                     body = body.child(shell::field(1, "清理结果", done.reason.clone(), cx));
                 }
-                for (i, block) in r.blockers.iter().enumerate() {
+                for block in &r.blockers {
                     body = body.child(shell::feedback(format!("阻因：{}", block), true, cx));
-                    let _ = i;
                 }
                 if !p.execution.is_empty() {
                     body = body.child(shell::field(45, "本次执行", p.execution.join(" · "), cx));
@@ -318,7 +322,7 @@ fn evidence_center(
         .min_w(px(280.))
         .rounded(px(8.))
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(crate::themes::elevated_border(cx))
         .bg(shell::elevated_bg(cx))
         .overflow_hidden()
         .child(shell::section_header(
@@ -530,7 +534,7 @@ fn evidence_center(
         .min_w(px(280.))
         .rounded(px(8.))
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(crate::themes::elevated_border(cx))
         .bg(shell::elevated_bg(cx))
         .overflow_hidden()
         .child(shell::section_header(
@@ -611,7 +615,7 @@ fn evidence_center(
         .w_full()
         .rounded(px(8.))
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(crate::themes::elevated_border(cx))
         .bg(shell::elevated_bg(cx))
         .overflow_hidden()
         .child(
@@ -846,7 +850,7 @@ fn matrix(p: &Panel, r: &Release, locked: bool, cx: &Context<WorkspacePreview>) 
             .w_full()
             .rounded(px(8.))
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(crate::themes::elevated_border(cx))
             .bg(shell::elevated_bg(cx))
             .overflow_hidden()
             .child(
@@ -1115,7 +1119,7 @@ fn matrix(p: &Panel, r: &Release, locked: bool, cx: &Context<WorkspacePreview>) 
         .gap_2()
         .rounded(px(8.))
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(crate::themes::elevated_border(cx))
         .bg(shell::elevated_bg(cx))
         .child(
             div()

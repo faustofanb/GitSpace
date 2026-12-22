@@ -103,7 +103,7 @@ impl WorkspacePreview {
                 .items_center()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(cx.theme().border)
+                .border_color(crate::themes::elevated_border(cx))
                 .bg(shell::elevated_bg(cx))
                 .child(shell::badge(
                     format!("分工仓 {}", s.assigned_repos.len()),
@@ -174,7 +174,7 @@ impl WorkspacePreview {
                 .flex_shrink_0()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(cx.theme().border)
+                .border_color(crate::themes::elevated_border(cx))
                 .bg(shell::elevated_bg(cx))
                 .overflow_hidden()
                 .child(shell::section_header("调查结案结论", None, cx))
@@ -332,7 +332,7 @@ impl WorkspacePreview {
             .flex_shrink_0()
             .rounded(px(8.))
             .border_1()
-            .border_color(cx.theme().border)
+            .border_color(crate::themes::elevated_border(cx))
             .bg(shell::elevated_bg(cx))
             .overflow_hidden()
             .child(shell::section_header(
@@ -474,7 +474,7 @@ impl WorkspacePreview {
                 let short = w_live.latest_commit_short.as_deref().unwrap_or("");
                 row = row.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(cx.theme().muted_foreground)
                         .truncate()
                         .child(format!("最近提交：{short} {subj}")),
@@ -482,7 +482,7 @@ impl WorkspacePreview {
             } else if !item_desc.is_empty() && live.is_some() {
                 row = row.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(cx.theme().muted_foreground)
                         .truncate()
                         .child(format!("分工：{item_desc}")),

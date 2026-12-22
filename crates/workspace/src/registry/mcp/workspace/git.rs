@@ -389,10 +389,11 @@ impl WorkspaceMcpHandler<'_> {
                     Head::Detached(_) => None,
                 })
                 .or_else(|| {
-                    effective_scalar(&effective, "base.branch")
-                        .ok()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
+                    effective
+                        .template
+                        .as_ref()
+                        .and_then(|t| t.branch.as_ref().or(t.upstream.as_ref()))
+                        .map(|b| b.name().to_owned())
                 })
                 .ok_or_else(|| {
                     "主检出处于游离 HEAD 且未配置默认基线分支，请显式传入 base_branch 参数".to_owned()
@@ -571,10 +572,11 @@ impl WorkspaceMcpHandler<'_> {
                 Head::Detached(_) => None,
             })
             .or_else(|| {
-                effective_scalar(&proposed, "base.branch")
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
+                proposed
+                    .template
+                    .as_ref()
+                    .and_then(|t| t.branch.as_ref().or(t.upstream.as_ref()))
+                    .map(|b| b.name().to_owned())
             })
             .ok_or_else(|| {
                 "主检出处于游离 HEAD 且未配置默认基线分支，请显式传入 base_branch 参数".to_owned()

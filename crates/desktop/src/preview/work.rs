@@ -1669,7 +1669,6 @@ impl WorkspacePreview {
             b.form.is_some()
                 || b.inline_editor.is_some()
                 || matches!(b.review, Some(Review::Decide(_) | Review::Inspect(_)))
-                || b.changes.is_some()
         })
     }
 
@@ -1759,7 +1758,7 @@ impl WorkspacePreview {
             }
             (WorkJumpKind::Delivery, Some(repo)) => {
                 if self.switch_work_tab_only(WorkTab::Delivery, cx) {
-                    self.open_delivery(repo, window, cx);
+                    self.open_delivery_tab(repo, delivery::DeliveryViewTab::Targets, window, cx);
                 }
             }
             _ => {
@@ -2183,6 +2182,7 @@ impl WorkspacePreview {
                 if let Some(b) = &mut self.board {
                     if matches!(plan, Review::Trees(_)) {
                         b.active_tab = WorkTab::Execution;
+                        b.changes = None;
                     }
                     b.review = Some(plan);
                     b.repo = 0;
@@ -2650,7 +2650,14 @@ impl WorkspacePreview {
             return;
         }
         let key = event.keystroke.key.as_str();
-        if self.change_panel().is_some() && !self.busy() && !window.has_active_dialog(cx) {
+        if self
+            .board
+            .as_ref()
+            .is_some_and(|b| b.active_tab == WorkTab::Execution)
+            && self.change_panel().is_some()
+            && !self.busy()
+            && !window.has_active_dialog(cx)
+        {
             return self.navigate_changes(key, window, cx);
         }
         if self.busy() || self.editing_work() || window.has_active_dialog(cx) {

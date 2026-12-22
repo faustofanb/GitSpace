@@ -285,7 +285,7 @@ impl WorkspacePreview {
                 if idx > 0 {
                     bar = bar.child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(crate::themes::type_scale(cx).micro)
                             .text_color(cx.theme().muted_foreground)
                             .child("→"),
                     );
