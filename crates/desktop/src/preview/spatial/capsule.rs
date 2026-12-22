@@ -32,8 +32,6 @@ pub(crate) enum DrawerKind {
     Activity,
     /// CI/CD 运行历史记录。
     CicdHistory,
-    /// 当前环境部署服务器详情。
-    CicdServer,
     /// 远端服务器快捷运维工作台。
     RemoteOps,
 }

@@ -649,68 +649,69 @@ impl WorkspacePreview {
                     ),
             );
 
-        let cicd_res_card = {
-            let (jobs, up_jobs, node_mb, jvm_mb, pull_def, fail_fast, dirty_pol) = self
+        let unified_cicd_card = {
+            let (
+                pipe_count,
+                job_count,
+                env_count,
+                build_jobs,
+                upload_jobs,
+                node_mb,
+                jvm_mb,
+                allow_push,
+            ) = self
                 .ops
                 .as_ref()
                 .map(|o| {
-                    let c = &o.cicd.config;
+                    let v2 = &o.cicd.config_v2;
+                    let jobs = v2.active_pipeline().map(|p| p.jobs.len()).unwrap_or(0);
                     (
-                        c.resources.build_jobs.clamp(1, 8),
-                        c.resources.upload_jobs.clamp(1, 6),
-                        c.resources.node_heap_mb,
-                        c.resources.jvm_heap_mb,
-                        c.pull_before_primary_build,
-                        c.fail_fast,
-                        c.dirty_branch_policy,
+                        v2.pipelines.len(),
+                        jobs,
+                        v2.environments.len(),
+                        v2.runner.build_jobs.clamp(1, 8),
+                        v2.runner.upload_jobs.clamp(1, 6),
+                        v2.runner.node_heap_mb,
+                        v2.runner.jvm_heap_mb,
+                        v2.runner.allow_ci_git_push,
                     )
                 })
-                .unwrap_or((
-                    1,
-                    2,
-                    4096,
-                    2048,
-                    false,
-                    true,
-                    gitspace_workspace::DirtyBranchPolicy::Fail,
-                ));
+                .unwrap_or((0, 0, 0, 1, 2, 4096, 2048, false));
             card(
-                "CI/CD 资源与构建默认策略",
-                Some("控制本机构建/上传并发上限、内存预算及主检出分支构建前是否自动拉取最新代码。"),
+                "本地 CI/CD 流水线与配置",
+                Some("所有 DAG 编排、环境与多协议连接、执行器参数、推送权限、工具链与脚本均已统一收敛至 CI/CD 配置中心。"),
                 Some(
-                    Button::new("set-edit-cicd-res")
+                    Button::new("set-open-cicd-studio")
                         .xsmall()
-                        .outline()
-                        .icon(shell::icon("cpu").size(px(12.)))
-                        .label("调整资源预算")
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            if v.ops.is_some() {
-                                v.edit_cicd_resources(w, cx);
-                            } else {
-                                v.open_ops_cicd(w, cx);
-                            }
-                        }))
+                        .primary()
+                        .icon(shell::icon("rocket").size(px(12.)))
+                        .label("打开编排画布")
+                        .on_click(cx.listener(|v, _, w, cx| v.open_ops_cicd(w, cx)))
                         .into_any_element(),
                 ),
                 cx,
             )
             .child(card_row(
-                "当前预算快照",
-                format!(
-                    "构建并发 {jobs} · 上传并发 {up_jobs} · Node 堆 {}G · JVM 堆 {}G",
-                    node_mb / 1024,
-                    jvm_mb / 1024
-                ),
+                "当前流水线快照",
+                if self.ops.is_some() {
+                    format!(
+                        "流水线 {pipe_count} 条（当前 {job_count} 节点）· 环境 {env_count} 个 · 并发 {build_jobs}/{upload_jobs} · Node {}G / JVM {}G",
+                        node_mb / 1024,
+                        jvm_mb / 1024
+                    )
+                } else {
+                    "进入一次「运维 → CI/CD」后即可查看完整实时快照。".into()
+                },
                 shell::badge(
-                    if self.ops.is_some() {
-                        "已载入"
+                    if allow_push {
+                        "CI 推送已授权"
                     } else {
-                        "进入运维后生效"
+                        "CI 推送受保护"
                     },
-                    if self.ops.is_some() {
-                        shell::Tone::Success
+                    if allow_push {
+                        shell::Tone::Warning
                     } else {
-                        shell::Tone::Neutral
+                        shell::Tone::Success
                     },
                     cx,
                 ),
@@ -718,226 +719,53 @@ impl WorkspacePreview {
                 cx,
             ))
             .child(card_row(
-                "主检出构建前自动拉取远端",
-                "仅对干净工作区或已配置「丢弃变更继续」的目标生效。",
-                Switch::new("set-cicd-pull-before-build")
-                    .checked(pull_def)
-                    .disabled(self.ops.is_none())
-                    .on_click(cx.listener(|v, checked: &bool, _, cx| {
-                        if let Some(ops) = &mut v.ops {
-                            ops.cicd.config.pull_before_primary_build = *checked;
-                        }
-                        v.persist_cicd_config("已更新主检出构建前拉取策略", cx);
-                    })),
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "原子整体构建（失败即全停）",
-                "选中目标视为一体：任一目标失败立即中止其余在途与队列目标。",
-                Switch::new("set-cicd-fail-fast")
-                    .checked(fail_fast)
-                    .disabled(self.ops.is_none())
-                    .on_click(cx.listener(|v, checked: &bool, _, cx| {
-                        if let Some(ops) = &mut v.ops {
-                            ops.cicd.config.fail_fast = *checked;
-                        }
-                        v.persist_cicd_config("已更新原子构建策略", cx);
-                    })),
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "构建分支未提交变更处理",
-                "可全局配置直接失败、丢弃变更继续或保留按磁盘构建（单仓可覆写）。",
-                {
-                    let pols = [
-                        gitspace_workspace::DirtyBranchPolicy::Fail,
-                        gitspace_workspace::DirtyBranchPolicy::DiscardAndContinue,
-                        gitspace_workspace::DirtyBranchPolicy::KeepAndBuild,
-                    ];
-                    let cur_idx = pols.iter().position(|&p| p == dirty_pol).unwrap_or(0);
-                    let enabled = self.ops.is_some();
-                    let owner = cx.weak_entity();
-                    shell::segmented_bar(
-                        "set-cicd-dirty-seg",
-                        &["直接失败", "丢弃继续", "保留构建"],
-                        cur_idx,
-                        move |ix, _, cx| {
-                            let pol = pols[ix];
-                            let _ = owner.update(cx, |v, cx| {
-                                if let Some(ops) = &mut v.ops {
-                                    ops.cicd.config.dirty_branch_policy = pol;
-                                }
-                                v.persist_cicd_config("已更新脏分支构建策略", cx);
-                            });
-                        },
+                "统一配置入口",
+                "直达对应配置分区，避免在设置页与多个弹窗间重复维护。",
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(
+                        Button::new("set-goto-cicd-env")
+                            .xsmall()
+                            .outline()
+                            .label("环境与连接 →")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.open_ops_cicd_config(
+                                    crate::preview::ops::cicd::CicdConfigSection::Environments,
+                                    w,
+                                    cx,
+                                );
+                            })),
                     )
-                    .disabled(!enabled)
-                },
+                    .child(
+                        Button::new("set-goto-cicd-runner")
+                            .xsmall()
+                            .outline()
+                            .label("执行器与安全 →")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.open_ops_cicd_config(
+                                    crate::preview::ops::cicd::CicdConfigSection::Runner,
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("set-goto-cicd-tc")
+                            .xsmall()
+                            .outline()
+                            .label("工具链与脚本 →")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.open_ops_cicd_config(
+                                    crate::preview::ops::cicd::CicdConfigSection::Toolchain,
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    ),
                 true,
                 cx,
             ))
-        };
-
-        let env_mgr_card = {
-            let mut c = card(
-                "部署环境与 SSH 服务器管理",
-                Some("统一管理测试/正式环境连接信息、0600 外部凭据文件校验与快捷运维台入口。"),
-                Some(
-                    Button::new("set-env-open-cicd")
-                        .xsmall()
-                        .ghost()
-                        .label("前往 CI/CD →")
-                        .on_click(cx.listener(|v, _, w, cx| v.open_ops_cicd(w, cx)))
-                        .into_any_element(),
-                ),
-                cx,
-            );
-            if let Some(ops) = &self.ops {
-                let envs = &ops.cicd.config.environments;
-                let total = envs.len();
-                for (ei, env) in envs.iter().enumerate() {
-                    let pv = ops.cicd.env_previews.get(ei).and_then(|x| x.as_ref());
-                    let desc = if let Some(pv) = pv {
-                        format!(
-                            "{}@{}:{} · {} · {}",
-                            pv.server.user.trim(),
-                            pv.server.host.trim(),
-                            pv.server.port,
-                            pv.server.auth_mode.label(),
-                            if pv.conf_is_0600 {
-                                "0600"
-                            } else {
-                                "权限待核"
-                            }
-                        )
-                    } else if let Some(ls) = env.deploy_script.as_deref() {
-                        format!("本地脚本：{ls}")
-                    } else {
-                        "尚未配置服务器 SSH 或本地发布脚本".into()
-                    };
-                    c = c.child(card_row(
-                        format!(
-                            "{}{}",
-                            env.name,
-                            if env.production { "（正式）" } else { "" }
-                        ),
-                        desc,
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                Button::new(("set-env-ops", ei))
-                                    .xsmall()
-                                    .ghost()
-                                    .label("运维台")
-                                    .disabled(pv.is_none())
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        if let Some(ops) = &mut v.ops {
-                                            ops.cicd.active_env = ei;
-                                        }
-                                        cx.emit(WorkspaceEvent::OpenRightDrawer(
-                                            spatial::DrawerKind::RemoteOps,
-                                        ));
-                                    })),
-                            )
-                            .child(
-                                Button::new(("set-env-edit", ei))
-                                    .xsmall()
-                                    .outline()
-                                    .label("编辑")
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.edit_cicd_env_at(ei, w, cx);
-                                    })),
-                            ),
-                        ei + 1 == total,
-                        cx,
-                    ));
-                }
-            } else {
-                c = c.child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("打开一次「运维 → CI/CD」后即可在此直接编辑全部环境与服务器配置。"),
-                );
-            }
-            c
-        };
-
-        let remote_tpl_card = {
-            let tpl = self
-                .ops
-                .as_ref()
-                .and_then(|o| o.cicd.current_env())
-                .and_then(|e| e.server.as_ref())
-                .map(|s| s.remote_ops.clone());
-            let env_label = self
-                .ops
-                .as_ref()
-                .and_then(|o| o.cicd.current_env())
-                .map(|e| e.name.clone())
-                .unwrap_or_else(|| "当前环境".into());
-            let mut c = card(
-                "远端运维命令模板",
-                Some("查看当前环境快捷运维命令覆写（留空则自动按远端部署脚本标准子命令拼接）。"),
-                Some(
-                    h_flex()
-                        .gap_1p5()
-                        .child(
-                            Button::new("set-tpl-edit-cmds")
-                                .xsmall()
-                                .primary()
-                                .label("编辑模板")
-                                .disabled(self.ops.is_none())
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.open_remote_ops_templates_dialog(w, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("set-tpl-edit-env")
-                                .xsmall()
-                                .outline()
-                                .label("编辑环境与 SSH")
-                                .disabled(self.ops.is_none())
-                                .on_click(cx.listener(|v, _, w, cx| v.edit_cicd_env(w, cx))),
-                        )
-                        .into_any_element(),
-                ),
-                cx,
-            );
-            if let Some(tpl) = tpl {
-                let rows = [
-                    ("状态查询 (status_cmd)", tpl.status_cmd),
-                    ("备份列表 (list_backups_cmd)", tpl.list_backups_cmd),
-                    ("版本回滚 (rollback_cmd)", tpl.rollback_cmd),
-                    ("服务日志 (service_logs_cmd)", tpl.service_logs_cmd),
-                ];
-                for (ri, (label, val)) in rows.into_iter().enumerate() {
-                    c = c.child(card_row(
-                        label,
-                        val.filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| format!("默认调用 {env_label} 部署脚本标准子命令")),
-                        shell::badge("只读摘要", shell::Tone::Neutral, cx),
-                        ri == 3,
-                        cx,
-                    ));
-                }
-            } else {
-                c = c.child(
-                    div()
-                        .px_4()
-                        .py_3()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(
-                            "当前环境尚未配置原生 SSH 服务器模板，点击「编辑环境与模板」完成配置。",
-                        ),
-                );
-            }
-            c
         };
 
         let stack_filter_card = card(
@@ -958,60 +786,6 @@ impl WorkspacePreview {
             cx,
         ));
 
-        let toolchain_card = {
-            let script_count = self
-                .ops
-                .as_ref()
-                .map(|o| o.cicd.bash_scripts.len())
-                .unwrap_or(0);
-            card(
-                "工具链与外部部署脚本",
-                Some("检查登录 Shell / mise 运行时版本，并统一管理工作区外置 Bash 部署脚本。"),
-                None,
-                cx,
-            )
-            .child(card_row(
-                "工具链与 mise 环境",
-                "排查 Node / Java / Maven / Rust / Python 可执行文件与版本。",
-                Button::new("set-open-toolchain")
-                    .xsmall()
-                    .outline()
-                    .icon(shell::icon("wrench").size(px(12.)))
-                    .label("工具链检测")
-                    .disabled(self.ops.is_none())
-                    .on_click(cx.listener(|v, _, w, cx| v.open_toolchain_dialog(w, cx))),
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "外部 Bash 部署脚本",
-                format!("当前已静态发现 {script_count} 个受控部署脚本。"),
-                h_flex()
-                    .gap_1p5()
-                    .child(
-                        Button::new("set-open-bash-scripts")
-                            .xsmall()
-                            .outline()
-                            .icon(shell::icon("square-terminal").size(px(12.)))
-                            .label("管理脚本")
-                            .disabled(self.ops.is_none())
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.open_bash_scripts_dialog(w, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("set-open-cicd")
-                            .xsmall()
-                            .primary()
-                            .icon(shell::icon("rocket").size(px(12.)))
-                            .label("前往运维 CI/CD")
-                            .on_click(cx.listener(|v, _, w, cx| v.open_ops_cicd(w, cx))),
-                    ),
-                true,
-                cx,
-            ))
-        };
-
         v_flex()
             .flex_1()
             .min_h_0()
@@ -1023,126 +797,12 @@ impl WorkspacePreview {
                     svc_card.into_any_element(),
                     pipe_card.into_any_element(),
                     tpl_card.into_any_element(),
-                    cicd_res_card.into_any_element(),
-                    env_mgr_card.into_any_element(),
-                    remote_tpl_card.into_any_element(),
+                    unified_cicd_card.into_any_element(),
                     stack_filter_card.into_any_element(),
-                    toolchain_card.into_any_element(),
                 ],
                 cx,
             ))
             .child(self.policy_footer(cx))
-    }
-
-    /// 弹出当前环境「远端运维命令模板」快捷编辑弹窗，直接持久化至 `cicd-config.json`。
-    fn open_remote_ops_templates_dialog(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some((env_idx, env_name, tpl)) = self.ops.as_ref().and_then(|o| {
-            let idx = o.cicd.active_env;
-            let e = o.cicd.config.environments.get(idx)?;
-            let tpl = e
-                .server
-                .as_ref()
-                .map(|s| s.remote_ops.clone())
-                .unwrap_or_default();
-            Some((idx, e.name.clone(), tpl))
-        }) else {
-            return;
-        };
-        let has_server = self
-            .ops
-            .as_ref()
-            .and_then(|o| o.cicd.config.environments.get(env_idx))
-            .is_some_and(|e| e.server.is_some());
-        if !has_server {
-            self.edit_cicd_env_at(env_idx, w, cx);
-            return;
-        }
-        let status_in = cx.new(|cx| {
-            InputState::new(w, cx)
-                .default_value(tpl.status_cmd.unwrap_or_default())
-                .placeholder("留空默认调用远端脚本 status 子命令")
-        });
-        let backups_in = cx.new(|cx| {
-            InputState::new(w, cx)
-                .default_value(tpl.list_backups_cmd.unwrap_or_default())
-                .placeholder("留空默认调用远端脚本 list-backups 子命令")
-        });
-        let rollback_in = cx.new(|cx| {
-            InputState::new(w, cx)
-                .default_value(tpl.rollback_cmd.unwrap_or_default())
-                .placeholder("支持 {version} 占位符；留空默认调用 rollback 子命令")
-        });
-        let logs_in = cx.new(|cx| {
-            InputState::new(w, cx)
-                .default_value(tpl.service_logs_cmd.unwrap_or_default())
-                .placeholder("留空默认调用远端脚本 service logs 子命令")
-        });
-        let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, _, _| {
-            let o_save = owner.clone();
-            let (s_i, b_i, r_i, l_i) = (
-                status_in.clone(),
-                backups_in.clone(),
-                rollback_in.clone(),
-                logs_in.clone(),
-            );
-            let field = |label: &'static str, input: &Entity<InputState>| {
-                v_flex()
-                    .gap_1()
-                    .child(div().text_xs().child(label))
-                    .child(Input::new(input).small())
-            };
-            dialog
-                .title(format!("编辑远端运维命令模板 · {env_name}"))
-                .description("留空项将自动按环境远端部署脚本的标准子命令拼接；保存后立即生效。")
-                .width(px(600.))
-                .child(
-                    v_flex()
-                        .gap_2p5()
-                        .child(field("状态查询 (status_cmd)", &status_in))
-                        .child(field("备份列表 (list_backups_cmd)", &backups_in))
-                        .child(field("版本回滚 (rollback_cmd)", &rollback_in))
-                        .child(field("服务日志 (service_logs_cmd)", &logs_in)),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("tpl-dlg-cancel")
-                                .small()
-                                .label("取消")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("tpl-dlg-save")
-                                .small()
-                                .primary()
-                                .label("保存模板")
-                                .on_click(move |_, w, cx| {
-                                    let opt = |raw: &Entity<InputState>, cx: &App| {
-                                        let v = raw.read(cx).value().trim().to_owned();
-                                        (!v.is_empty()).then_some(v)
-                                    };
-                                    let next_tpl = gitspace_workspace::RemoteOpsTemplates {
-                                        status_cmd: opt(&s_i, cx),
-                                        list_backups_cmd: opt(&b_i, cx),
-                                        rollback_cmd: opt(&r_i, cx),
-                                        service_logs_cmd: opt(&l_i, cx),
-                                    };
-                                    w.close_dialog(cx);
-                                    let _ = o_save.update(cx, |v, cx| {
-                                        if let Some(ops) = &mut v.ops
-                                            && let Some(env) =
-                                                ops.cicd.config.environments.get_mut(env_idx)
-                                            && let Some(srv) = env.server.as_mut()
-                                        {
-                                            srv.remote_ops = next_tpl;
-                                        }
-                                        v.persist_cicd_config("已保存远端运维命令模板", cx);
-                                    });
-                                }),
-                        ),
-                )
-        });
     }
 
     /// 添加 `job.*` / `service.*` / `pipeline.*` 结构化条目并同步到 JSON 草稿。

@@ -751,6 +751,33 @@ pub fn sync_env_to_conf(
         updates.insert(key("SERVER_SUDO_PASSWORD"), "''".into());
     }
 
+    write_conf_updates(path, &updates)
+}
+
+/// 将任意环境变量键值对安全写入外部受控 `0600` `.conf` 文件（无损保留原注释与其他键，不落盘至 JSON）。
+pub fn upsert_conf_entries(path: &Path, entries: &BTreeMap<String, String>) -> io::Result<()> {
+    let mut updates: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in entries {
+        let key = k.trim();
+        let valid_key = !key.is_empty()
+            && !key.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid_key {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("凭据键名非法（仅允许字母、数字与下划线且不能以数字开头）· {key}"),
+            ));
+        }
+        updates.insert(key.to_owned(), encode_conf_single_quoted(v)?);
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    write_conf_updates(path, &updates)
+}
+
+/// 原子回写已编码的 `.conf` 键值对，保持注释/空行/其他键不变并强制锁定 `0600` 权限。
+fn write_conf_updates(path: &Path, updates: &BTreeMap<String, String>) -> io::Result<()> {
     let existing = if path.exists() {
         let meta = fs::symlink_metadata(path)?;
         if !meta.file_type().is_file() {

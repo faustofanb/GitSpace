@@ -4,7 +4,7 @@ use super::{CdToolOverrides, CicdToolchainConfig, DeployStage, ServerSshConfig};
 use crate::registry::{LocalRegistry, read_json, require_directory, write_json};
 use gitspace_domain::WorkspaceKey;
 use serde::{Deserialize, Serialize};
-use std::{io, path::PathBuf};
+use std::{fs, io, path::PathBuf};
 
 /// 部署环境定义（不含任何凭据，仅引用外部配置文件路径）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -737,14 +737,31 @@ pub struct CicdRunContext {
 }
 
 impl LocalRegistry {
-    /// 读取本区 CI/CD 配置（缺失时返回默认值）。
+    /// 读取本区 CI/CD 配置（兼容 `schema_version = 2` 并自动投影为 v1 兼容视图；缺失时返回默认值）。
     pub fn load_cicd_config(&self, key: WorkspaceKey) -> io::Result<CicdWorkspaceConfig> {
         self.check_scope(key)?;
         let dir = self.folder(key);
         if require_directory(&dir).is_err() {
             return Ok(CicdWorkspaceConfig::default());
         }
-        match read_json::<CicdWorkspaceConfig>(&dir.join("cicd-config.json")) {
+        let cfg_path = dir.join("cicd-config.json");
+        if !cfg_path.is_file() {
+            return Ok(CicdWorkspaceConfig::default());
+        }
+        let raw = fs::read_to_string(&cfg_path)?;
+        let val: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(_) => return Ok(CicdWorkspaceConfig::default()),
+        };
+        let version = val
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
+        if version == 2 {
+            let v2 = self.load_cicd_config_v2(key)?;
+            return Ok(crate::cicd::v2::project_v2_to_v1(&v2));
+        }
+        match serde_json::from_value::<CicdWorkspaceConfig>(val) {
             Ok(mut cfg) if cfg.schema_version == 1 => {
                 if cfg.environments.is_empty() {
                     cfg.environments = default_environments();
@@ -848,4 +865,3 @@ impl LocalRegistry {
         (log_root, artifact_root, cache_root)
     }
 }
-

@@ -2,37 +2,39 @@
 //! 支持每个仓库自由选取「主检出 / 任务工作树 / 任意本地分支（隔离构建）」，
 //! 具备 5 阶段状态进度、Dry-Run 预演、全构建闸门、独立流式日志实体与最近运行历史。
 
-mod dialogs;
+mod config_center;
 mod drawers;
 mod log_view;
 mod panel;
 mod remote_console;
 mod run;
+mod studio;
+mod war_room;
 
 use super::*;
+use gitspace_domain::cicd::{
+    self as cicd_v2, CicdRunEventV2, CicdWorkspaceConfigV2, ConnectionKind, ConnectionProfile,
+    DependencyTrigger, DirtyPolicyV2, EnvironmentProfile, JobDependency, JobRunRecord, JobSpec,
+    JobStatus, PipelineSpec, RunRecordV2, StepKind, StepPhase, StepRunRecord, StepSpec, StepStatus,
+};
 use gitspace_workspace::{
-    CdToolOverrides, CicdEvent, CicdResources, CicdRunContext, CicdRunMode, CicdRunRecord,
-    CicdSource, CicdTargetRequest, CicdWorkspaceConfig, DeployEnv, DeployStage, DirtyBranchPolicy,
-    EnvServerCredentials, EnvServerPreview, MiseTasksSnapshot, ParsedBashScript, RemoteOpKind,
-    ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage, discover_bash_deploy_scripts,
-    discover_mise_tasks, effective_deploy_stage, execute_cicd_run_with_context,
-    extract_cicd_config_from_deploy_dir, format_bytes, load_env_from_conf, normalize_conf_prefix,
-    read_log_tail_lines, resolve_build_plan, resolve_deploy_plan, resolve_env_server_preview,
-    seed_cicd_targets, sync_env_to_conf, validate_server_ssh_config,
+    CdToolOverrides, CicdRunContextV2, CicdRunMode, CicdRunRecord, CicdSource, CicdWorkspaceConfig,
+    DeployEnv, EnvServerCredentials, EnvServerPreview, JobSourceBinding, JobTemplateKind,
+    MiseTasksSnapshot, ParsedBashScript, RemoteOpKind, ServerSshConfig, SshAuthMode,
+    TargetRunRecord, TargetStage, build_job_from_template, discover_bash_deploy_scripts,
+    discover_mise_tasks, execute_pipeline_run, extract_v2_from_deploy_dir, format_bytes,
+    normalize_conf_prefix, project_v2_to_v1, read_log_tail_lines, reconcile_v2_config,
+    resolve_env_server_preview, seed_v2_config, sync_env_to_conf,
 };
 use gpui_kit::component::{
     checkbox::Checkbox,
-    hover_card::HoverCard,
-    input::{Input, InputState},
-    progress::ProgressCircle,
+    input::{Editor, EditorState, Input, InputState},
     scroll::{Scrollbar, ScrollbarMode},
-    shimmer::ShimmerText,
     switch::Switch,
 };
 pub(super) use log_view::{CicdLogEvent, CicdLogView};
 pub(super) use remote_console::RemoteOpsConsoleView;
 use std::hash::Hash;
-use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -94,27 +96,91 @@ pub(super) enum LogViewTab {
     Repo(String),
 }
 
+/// 本地 CI/CD 三视图模式（严格分离编排画布、战情日志与统一配置）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::preview) enum CicdViewMode {
+    /// 可视化 DAG 编排画布 + 右侧节点配置 Inspector（绝不显示日志）。
+    #[default]
+    Studio,
+    /// 实时 DAG 态势图 + Step 时间轴 + 流式日志。
+    WarRoom,
+    /// 统一 4 分类配置中心。
+    Config,
+}
+
+/// 统一配置中心左侧四大分类。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::preview) enum CicdConfigSection {
+    #[default]
+    Environments,
+    Runner,
+    Toolchain,
+    TemplatesScripts,
+}
+
+/// 画布中正在拖拽移动位置的节点快照。
+#[derive(Clone, Debug)]
+pub(in crate::preview) struct DraggingDagNode {
+    pub(in crate::preview) job_id: String,
+    pub(in crate::preview) start_mouse: (f32, f32),
+    pub(in crate::preview) start_pos: (f32, f32),
+    pub(in crate::preview) moved: bool,
+}
+
+/// 画布中正在从输出端口拉线建立依赖的状态。
+#[derive(Clone, Debug)]
+pub(in crate::preview) struct WiringDagEdge {
+    pub(in crate::preview) from_job_id: String,
+    pub(in crate::preview) cursor_canvas: (f32, f32),
+    pub(in crate::preview) hover_target_id: Option<String>,
+    pub(in crate::preview) would_cycle: bool,
+}
+
 /// 本区本地 CI/CD 运行时状态（严格隔离在单一工作区内）。
 /// 高频日志输出与远端运维控制台已拆为独立 GPUI `Entity` 以隔离局部重绘。
 pub(in crate::preview) struct CicdState {
     pub(super) tab: CicdTab,
+    pub(in crate::preview) view_mode: CicdViewMode,
     pub(in crate::preview) config: CicdWorkspaceConfig,
+    pub(in crate::preview) config_v2: CicdWorkspaceConfigV2,
     pub(in crate::preview) active_env: usize,
     /// 各仓库当前选中的打包部署源码来源（键：`repo_rel`）。
     pub(super) sources: BTreeMap<String, CicdSource>,
     /// 各仓库可切换的工作树与本地分支清单（键：`repo_rel`）。
     pub(in crate::preview) choices: BTreeMap<String, RepoSourceChoices>,
-    /// 当前勾选的主目标 ID 集合。
+    /// 当前勾选的主目标 ID 集合（兼容 v1 视图）。
     pub(super) selected: BTreeSet<String>,
-    /// 当前勾选附属产物的目标 ID 集合。
+    /// 当前勾选附属产物的目标 ID 集合（兼容 v1 视图）。
     pub(super) extras: BTreeSet<String>,
-    /// 正在运行或最近一次查看的运行记录。
+    /// 正在运行或最近一次查看的运行记录（兼容投影）。
     pub(in crate::preview) live_targets: Vec<TargetRunRecord>,
     pub(super) active_run: Option<CicdRunRecord>,
     pub(in crate::preview) runs: Vec<CicdRunRecord>,
+    /// v2 DAG 运行态与历史记录。
+    pub(in crate::preview) live_jobs: Vec<JobRunRecord>,
+    pub(in crate::preview) active_run_v2: Option<RunRecordV2>,
+    pub(in crate::preview) runs_v2: Vec<RunRecordV2>,
+    /// Studio 画布平移、缩放、原点与交互状态。
+    pub(in crate::preview) studio_pan: (f32, f32),
+    pub(in crate::preview) studio_zoom: f32,
+    pub(in crate::preview) canvas_origin: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    pub(in crate::preview) selected_job_id: Option<String>,
+    pub(in crate::preview) selected_edge: Option<(String, String)>,
+    pub(in crate::preview) inspector_tab: u8,
+    pub(in crate::preview) inspector_collapsed: bool,
+    pub(in crate::preview) expanded_step_id: Option<String>,
+    pub(in crate::preview) dragging_node: Option<DraggingDagNode>,
+    pub(in crate::preview) panning_canvas: Option<((f32, f32), (f32, f32))>,
+    pub(in crate::preview) wiring_edge: Option<WiringDagEdge>,
+    /// WarRoom 节点与步骤联动选中状态。
+    pub(in crate::preview) war_selected_job_id: Option<String>,
+    pub(in crate::preview) war_selected_step_id: Option<String>,
+    /// Config 统一配置中心导航与当前选中环境。
+    pub(in crate::preview) config_section: CicdConfigSection,
+    pub(in crate::preview) config_env_idx: usize,
     /// 静态发现的外部独立 Bash CI/CD 脚本列表。
     pub(in crate::preview) bash_scripts: Vec<ParsedBashScript>,
-    /// 本地 `mise` 任务扫描快照（打开「流水线」编排弹窗时按需刷新）。
+    /// 本地 `mise` 任务扫描快照（打开「配置 → 模板与脚本」时按需刷新）。
     pub(in crate::preview) mise_tasks: MiseTasksSnapshot,
     /// 各环境对应的非敏感服务器部署目标预览缓存（与 `config.environments` 等长）。
     pub(in crate::preview) env_previews: Vec<Option<EnvServerPreview>>,
@@ -124,7 +190,7 @@ pub(in crate::preview) struct CicdState {
     _log_sub: Subscription,
     /// 独立远端运维 ANSI 净化输出控制台实体。
     pub(super) remote_console: Entity<RemoteOpsConsoleView>,
-    /// 用户手动拖拽调整后的摘要/态势区高度（px）；`None` 时按编排/战情模式自动取默认高度。
+    /// 用户手动拖拽调整后的战情 DAG 态势区高度（px）。
     pub(in crate::preview) summary_height: Option<f32>,
     /// 当前正在拖拽日志分栏分割线时的起始 `(mouse_y, start_summary_h)`。
     pub(in crate::preview) dragging_log_split: Option<(f32, f32)>,
@@ -134,7 +200,6 @@ pub(in crate::preview) struct CicdState {
     pub(super) remote_ops_module: String,
     /// 服务器运维台当前输入的目标名或版本号。
     pub(super) remote_ops_target: String,
-    pub(in crate::preview) war_room: bool,
     pub(in crate::preview) running: bool,
     /// 用户是否已点击「立即中止」，用于防止重复点击并即时呈现中止中反馈。
     pub(super) cancelling: bool,
@@ -144,8 +209,10 @@ pub(in crate::preview) struct CicdState {
 /// `CicdState::scan` 返回的只读扫描结果元组。
 pub(super) type CicdScanOutput = (
     CicdWorkspaceConfig,
+    CicdWorkspaceConfigV2,
     BTreeMap<String, RepoSourceChoices>,
     Vec<CicdRunRecord>,
+    Vec<RunRecordV2>,
     Vec<ParsedBashScript>,
 );
 
@@ -157,14 +224,24 @@ impl CicdState {
         key: WorkspaceKey,
     ) -> io::Result<CicdScanOutput> {
         let snap = gitspace_workspace::facade::scan_cicd_workspace(db, catalog, key)?;
-        Ok((snap.config, snap.choices, snap.runs, snap.bash_scripts))
+        Ok((
+            snap.config,
+            snap.config_v2,
+            snap.choices,
+            snap.runs,
+            snap.runs_v2,
+            snap.bash_scripts,
+        ))
     }
 
     /// 构造新建状态并初始化独立的日志与远端控制台 GPUI 实体。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         config: CicdWorkspaceConfig,
+        config_v2: CicdWorkspaceConfigV2,
         choices: BTreeMap<String, RepoSourceChoices>,
         runs: Vec<CicdRunRecord>,
+        runs_v2: Vec<RunRecordV2>,
         bash_scripts: Vec<ParsedBashScript>,
         dismissed_run_id: Option<&str>,
         cx: &mut Context<WorkspacePreview>,
@@ -179,11 +256,11 @@ impl CicdState {
             if t.extra_enabled {
                 extras.insert(t.id.clone());
             }
-            if let Some(ch) = choices.get(&t.repo_rel)
-                && let Some(first) = ch.checkouts.first()
-            {
+        }
+        for (rel, ch) in &choices {
+            if let Some(first) = ch.checkouts.first() {
                 sources.insert(
-                    t.repo_rel.clone(),
+                    rel.clone(),
                     CicdSource::CurrentCheckout {
                         path: first.path.clone(),
                         label: first.label.clone(),
@@ -192,34 +269,61 @@ impl CicdState {
             }
         }
         let hide_latest = dismissed_run_id
-            .zip(runs.first())
-            .is_some_and(|(d, r)| d == r.run_id);
+            .zip(
+                runs_v2
+                    .first()
+                    .map(|r| r.run_id.as_str())
+                    .or_else(|| runs.first().map(|r| r.run_id.as_str())),
+            )
+            .is_some_and(|(d, r)| d == r);
         let active_run = if hide_latest {
             None
         } else {
             runs.first().cloned()
         };
+        let active_run_v2 = if hide_latest {
+            None
+        } else {
+            runs_v2.first().cloned()
+        };
         let live_targets = active_run
             .as_ref()
             .map(|r| r.targets.clone())
             .unwrap_or_default();
-        let live_logs = active_run
+        let live_jobs = active_run_v2
+            .as_ref()
+            .map(|r| r.jobs.clone())
+            .unwrap_or_default();
+        let live_logs = active_run_v2
             .as_ref()
             .map(|r| r.log_tail.clone())
+            .or_else(|| active_run.as_ref().map(|r| r.log_tail.clone()))
             .unwrap_or_default();
-        let header = active_run.as_ref().map(CicdLogView::format_run_header);
+        let header = active_run_v2
+            .as_ref()
+            .map(|r| {
+                format!(
+                    "{} · {} · {} · {}",
+                    r.started_at,
+                    r.pipeline_name,
+                    r.env_name,
+                    if r.passed {
+                        "通过"
+                    } else if r.cancelled {
+                        "已中止"
+                    } else {
+                        "存在失败"
+                    }
+                )
+            })
+            .or_else(|| active_run.as_ref().map(CicdLogView::format_run_header));
         let init_targets = live_targets.clone();
         let log_view = cx.new(|_| CicdLogView::new(live_logs, init_targets, header));
         let _log_sub = cx.subscribe(&log_view, |v, _, ev: &CicdLogEvent, cx| match ev {
             CicdLogEvent::AdjustSummaryHeight(delta) => {
                 if let Some(o) = &mut v.ops {
-                    let default_sum_h = if o.cicd.war_room { 152.0 } else { 196.0 };
-                    let cur = o
-                        .cicd
-                        .summary_height
-                        .unwrap_or(default_sum_h)
-                        .clamp(64.0, 520.0);
-                    o.cicd.summary_height = Some((cur + *delta).clamp(64.0, 520.0));
+                    let cur = o.cicd.summary_height.unwrap_or(240.0).clamp(110.0, 560.0);
+                    o.cicd.summary_height = Some((cur + *delta).clamp(110.0, 560.0));
                     cx.notify();
                 }
             }
@@ -233,9 +337,15 @@ impl CicdState {
             .iter()
             .map(resolve_env_server_preview)
             .collect();
+        let first_job_id = config_v2
+            .active_pipeline()
+            .and_then(|p| p.jobs.first())
+            .map(|j| j.id.clone());
         Self {
             tab: CicdTab::Local,
+            view_mode: CicdViewMode::Studio,
             config,
+            config_v2,
             active_env: 0,
             sources,
             choices,
@@ -244,6 +354,24 @@ impl CicdState {
             live_targets,
             active_run,
             runs,
+            live_jobs,
+            active_run_v2,
+            runs_v2,
+            studio_pan: (0.0, 0.0),
+            studio_zoom: 1.0,
+            canvas_origin: std::rc::Rc::new(std::cell::Cell::new((0.0, 0.0))),
+            selected_job_id: first_job_id,
+            selected_edge: None,
+            inspector_tab: 0,
+            inspector_collapsed: false,
+            expanded_step_id: None,
+            dragging_node: None,
+            panning_canvas: None,
+            wiring_edge: None,
+            war_selected_job_id: None,
+            war_selected_step_id: None,
+            config_section: CicdConfigSection::Environments,
+            config_env_idx: 0,
             bash_scripts,
             mise_tasks: MiseTasksSnapshot::default(),
             env_previews,
@@ -255,7 +383,6 @@ impl CicdState {
             remote_ops_tab: 0,
             remote_ops_module: "jar".into(),
             remote_ops_target: String::new(),
-            war_room: false,
             running: false,
             cancelling: false,
             cancel: None,
@@ -266,26 +393,31 @@ impl CicdState {
     pub(super) fn merge_refresh(
         &mut self,
         config: CicdWorkspaceConfig,
+        config_v2: CicdWorkspaceConfigV2,
         choices: BTreeMap<String, RepoSourceChoices>,
         runs: Vec<CicdRunRecord>,
+        runs_v2: Vec<RunRecordV2>,
         bash_scripts: Vec<ParsedBashScript>,
     ) {
         self.config = config;
+        self.config_v2 = config_v2;
         self.choices = choices;
         self.bash_scripts = bash_scripts;
-        if self.active_env >= self.config.environments.len() {
+        if self.active_env >= self.config_v2.environments.len() {
             self.active_env = 0;
+        }
+        if self.config_env_idx >= self.config_v2.environments.len() {
+            self.config_env_idx = 0;
         }
         let valid_ids: BTreeSet<_> = self.config.targets.iter().map(|t| t.id.clone()).collect();
         self.selected.retain(|id| valid_ids.contains(id));
         self.extras.retain(|id| valid_ids.contains(id));
-        for t in &self.config.targets {
-            if !self.sources.contains_key(&t.repo_rel)
-                && let Some(ch) = self.choices.get(&t.repo_rel)
+        for (rel, ch) in &self.choices {
+            if !self.sources.contains_key(rel)
                 && let Some(first) = ch.checkouts.first()
             {
                 self.sources.insert(
-                    t.repo_rel.clone(),
+                    rel.clone(),
                     CicdSource::CurrentCheckout {
                         path: first.path.clone(),
                         label: first.label.clone(),
@@ -295,8 +427,62 @@ impl CicdState {
         }
         if !self.running {
             self.runs = runs;
+            self.runs_v2 = runs_v2;
         }
         self.refresh_env_previews();
+    }
+
+    /// 当 `config_v2` 变更后同步投影兼容视图 `config` 与 `env_previews`。
+    pub(super) fn sync_v1_projection(&mut self) {
+        self.config = project_v2_to_v1(&self.config_v2);
+        self.refresh_env_previews();
+    }
+
+    /// 返回当前活动环境 v2 档案引用。
+    pub(in crate::preview) fn current_env_v2(&self) -> Option<&EnvironmentProfile> {
+        self.config_v2.environments.get(self.active_env)
+    }
+
+    /// 返回当前活动流水线引用。
+    pub(in crate::preview) fn active_pipeline(&self) -> Option<&PipelineSpec> {
+        self.config_v2.active_pipeline()
+    }
+
+    /// 返回当前活动流水线可变引用。
+    pub(in crate::preview) fn active_pipeline_mut(&mut self) -> Option<&mut PipelineSpec> {
+        self.config_v2.active_pipeline_mut()
+    }
+
+    /// 构造 v2 节点源码绑定映射（供 DAG 调度器使用）。
+    pub(super) fn build_job_sources(&self) -> BTreeMap<String, JobSourceBinding> {
+        let mut map = BTreeMap::new();
+        let Some(pipe) = self.active_pipeline() else {
+            return map;
+        };
+        for job in &pipe.jobs {
+            let Some(ref rb) = job.repo_binding else {
+                continue;
+            };
+            let Some(ch) = self.choices.get(&rb.repo_rel) else {
+                continue;
+            };
+            let source = self.sources.get(&rb.repo_rel).cloned().or_else(|| {
+                ch.checkouts.first().map(|c| CicdSource::CurrentCheckout {
+                    path: c.path.clone(),
+                    label: c.label.clone(),
+                })
+            });
+            if let Some(source) = source {
+                map.insert(
+                    job.id.clone(),
+                    JobSourceBinding {
+                        repo_root: ch.repo_root.clone(),
+                        source,
+                    },
+                );
+            }
+        }
+        map
     }
 
     /// 刷新各环境的非敏感服务器部署目标预览缓存。
@@ -320,39 +506,6 @@ impl CicdState {
     pub(in crate::preview) fn current_env(&self) -> Option<&DeployEnv> {
         self.config.environments.get(self.active_env)
     }
-
-    /// 构造本次待执行的目标请求（若传入 `only_ids` 则仅包含失败重试子集）。
-    fn build_requests(&self, only_ids: Option<&BTreeSet<String>>) -> Vec<CicdTargetRequest> {
-        let mut reqs = Vec::new();
-        for t in &self.config.targets {
-            let include = match only_ids {
-                Some(set) => set.contains(&t.id),
-                None => self.selected.contains(&t.id),
-            };
-            if !include {
-                continue;
-            }
-            let Some(ch) = self.choices.get(&t.repo_rel) else {
-                continue;
-            };
-            let source = self.sources.get(&t.repo_rel).cloned().or_else(|| {
-                ch.checkouts.first().map(|c| CicdSource::CurrentCheckout {
-                    path: c.path.clone(),
-                    label: c.label.clone(),
-                })
-            });
-            let Some(source) = source else { continue };
-            let include_extra = self.extras.contains(&t.id) && t.extra_label.is_some();
-            reqs.push(CicdTargetRequest {
-                config: t.clone(),
-                repo_root: ch.repo_root.clone(),
-                source,
-                include_extra,
-                explicit_artifact: None,
-            });
-        }
-        reqs
-    }
 }
 
 /// 目标状态对应的语义徽章色调。
@@ -369,11 +522,6 @@ pub(in crate::preview) fn stage_tone(stage: TargetStage) -> shell::Tone {
         TargetStage::Failed => shell::Tone::Danger,
         TargetStage::Skipped | TargetStage::Cancelled => shell::Tone::Warning,
     }
-}
-
-/// 供同级子模块复用的命令行分词辅助函数。
-pub(super) fn split_argv_pub(raw: &str) -> Vec<String> {
-    split_argv(raw)
 }
 
 /// 轻量拆分命令行参数（支持单引号与双引号）。
@@ -397,11 +545,6 @@ fn split_argv(raw: &str) -> Vec<String> {
         out.push(cur);
     }
     out
-}
-
-/// 辅助读取 `Cell<bool>`，保持弹窗闭包简明。
-fn req_s_val(cell: &std::rc::Rc<std::cell::Cell<bool>>) -> bool {
-    cell.get()
 }
 
 /// 对已完成运行中的历史遗留进行中阶段做只读归一化展示（避免结束后仍显示「上传中」）。
@@ -431,46 +574,6 @@ fn effective_target_stage(
     } else {
         stage
     }
-}
-
-/// 推导失败目标所在的流水线阶段序号（1..=5，优先使用后端持久化 `failed_stage` 并兼容历史记录）。
-fn failed_stage_rank(rec: &TargetRunRecord) -> u8 {
-    if let Some(s) = rec.failed_stage {
-        return match s {
-            TargetStage::Preflight => 1,
-            TargetStage::Building => 2,
-            TargetStage::Verifying => 3,
-            TargetStage::Uploading | TargetStage::Uploaded => 4,
-            TargetStage::Deploying => 5,
-            _ => 1,
-        };
-    }
-    if rec.cd_log_path.is_some() || rec.cd_exit_code.is_some() {
-        return 5;
-    }
-    if rec.upload_log_path.is_some()
-        || rec.remote_staged_path.is_some()
-        || rec.stage == TargetStage::Uploaded
-    {
-        return 4;
-    }
-    if rec.artifact_bytes.is_some() {
-        return 3;
-    }
-    if rec.error.as_deref().is_some_and(|e| {
-        e.contains("预检")
-            || e.contains("未提交")
-            || e.contains("SSH")
-            || e.contains("凭据")
-            || e.contains("锁定")
-            || e.contains("配置")
-    }) {
-        return 1;
-    }
-    if rec.build_log_path.is_some() {
-        return 2;
-    }
-    1
 }
 
 /// 判断目标是否已产生任意阶段的日志文件。

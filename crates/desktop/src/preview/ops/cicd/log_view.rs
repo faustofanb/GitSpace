@@ -29,6 +29,9 @@ pub(in crate::preview::ops) struct CicdLogView {
     running: bool,
     active_run_header: Option<String>,
     targets: Vec<TargetRunRecord>,
+    /// v2 战情台选中的节点/步骤日志文件覆写（`(标题, 路径)`）。
+    override_file: Option<(String, String)>,
+    override_lines: Vec<String>,
 }
 
 impl EventEmitter<CicdLogEvent> for CicdLogView {}
@@ -54,6 +57,8 @@ impl CicdLogView {
             running: false,
             active_run_header,
             targets: initial_targets,
+            override_file: None,
+            override_lines: Vec::new(),
         };
         this.sync_open_log_repos_inner();
         this
@@ -62,14 +67,6 @@ impl CicdLogView {
     /// 返回当前日志区是否最大化。
     pub(super) fn is_maximized(&self) -> bool {
         self.log_maximized
-    }
-
-    /// 返回当前激活的仓库日志标签 ID（若位于总日志则返回 `None`）。
-    pub(super) fn active_repo_id(&self) -> Option<&str> {
-        match &self.log_tab {
-            LogViewTab::Repo(id) => Some(id.as_str()),
-            LogViewTab::Summary => None,
-        }
     }
 
     /// 导出最近总日志尾部（供外部安装/脚本失败提示提取最后一行错误）。
@@ -95,6 +92,8 @@ impl CicdLogView {
 
     /// 切换回「总日志」标签并跳到底部跟随。
     pub(super) fn focus_summary(&mut self, cx: &mut Context<Self>) {
+        self.override_file = None;
+        self.override_lines.clear();
         self.log_tab = LogViewTab::Summary;
         self.tab_log_lines.clear();
         self.log_follow = true;
@@ -104,8 +103,48 @@ impl CicdLogView {
         cx.notify();
     }
 
+    /// 聚焦展示 v2 战情台选中的指定节点/步骤日志文件。
+    pub(super) fn focus_file_log(&mut self, label: String, path: String, cx: &mut Context<Self>) {
+        self.override_lines = read_log_tail_lines(Path::new(&path), 1500)
+            .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
+        self.override_file = Some((label, path));
+        self.log_follow = true;
+        self.log_just_jumped = true;
+        self.log_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// 刷新当前 v2 覆写日志文件内容（供 120ms 增量轮询使用）。
+    pub(super) fn refresh_override_file_log(
+        &mut self,
+        last_override_len: &mut Option<(String, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, ref path)) = self.override_file else {
+            *last_override_len = None;
+            return;
+        };
+        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let changed = last_override_len
+            .as_ref()
+            .is_none_or(|(p, l)| p != path || *l != len);
+        if !changed {
+            return;
+        }
+        if let Ok(lines) = read_log_tail_lines(Path::new(path), 1500) {
+            self.override_lines = lines;
+            if self.log_follow {
+                self.log_scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        }
+        *last_override_len = Some((path.clone(), len));
+    }
+
     /// 清空全部仓库日志标签状态并回到「总日志」。
     pub(super) fn reset_log_tabs_inner(&mut self) {
+        self.override_file = None;
+        self.override_lines.clear();
         self.log_tab = LogViewTab::Summary;
         self.tab_log_lines.clear();
         self.open_log_repos.clear();
@@ -175,21 +214,6 @@ impl CicdLogView {
         cx.notify();
     }
 
-    /// 同步最新目标状态快照并自动打开新生成日志的仓库标签。
-    pub(super) fn sync_targets(
-        &mut self,
-        targets: Vec<TargetRunRecord>,
-        running: bool,
-        active_run_header: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.targets = targets;
-        self.running = running;
-        self.active_run_header = active_run_header;
-        self.sync_open_log_repos_inner();
-        cx.notify();
-    }
-
     /// 在运行结束后一次性同步最终目标、日志尾部，并按需自动聚焦失败阶段日志标签。
     pub(super) fn finish_run(
         &mut self,
@@ -237,42 +261,6 @@ impl CicdLogView {
         }
         cx.emit(CicdLogEvent::ActiveTabChanged);
         cx.notify();
-    }
-
-    /// 按需轮询当前激活分目标日志的文件变化并仅在发生变化时重绘日志实体。
-    pub(super) fn refresh_active_tab_log(
-        &mut self,
-        last_meta: &mut Option<(String, RepoLogStage, String, u64)>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((active_id, active_stage, path)) = self.resolved_active_log_source() else {
-            if self.log_tab == LogViewTab::Summary {
-                *last_meta = None;
-            }
-            return;
-        };
-        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let changed = last_meta.as_ref().is_none_or(|(lid, lstage, lp, ll)| {
-            lid != &active_id || *lstage != active_stage || lp != &path || *ll != file_len
-        });
-        if !changed {
-            return;
-        }
-        if self.log_follow {
-            if self.log_just_jumped {
-                self.log_just_jumped = false;
-            } else if !shell::is_scroll_near_bottom(&self.log_scroll) {
-                self.log_follow = false;
-            }
-        }
-        if let Ok(lines) = read_log_tail_lines(Path::new(&path), 1500) {
-            self.tab_log_lines = lines;
-            if self.log_follow {
-                self.log_scroll.scroll_to_bottom();
-            }
-            cx.notify();
-        }
-        *last_meta = Some((active_id, active_stage, path, file_len));
     }
 
     /// 结束非流水线运行（外部 Bash 脚本 / mise / 远端运维）时更新运行态标志。
@@ -338,6 +326,8 @@ impl CicdLogView {
     }
 
     fn open_repo_log_tab_inner(&mut self, target_id: &str, stage_override: Option<RepoLogStage>) {
+        self.override_file = None;
+        self.override_lines.clear();
         self.closed_log_repos.remove(target_id);
         if !self.open_log_repos.iter().any(|x| x == target_id) {
             self.open_log_repos.push(target_id.to_owned());
@@ -369,6 +359,8 @@ impl CicdLogView {
         pinned: Option<RepoLogStage>,
         cx: &mut Context<Self>,
     ) {
+        self.override_file = None;
+        self.override_lines.clear();
         self.closed_log_repos.remove(target_id);
         if !self.open_log_repos.iter().any(|x| x == target_id) {
             self.open_log_repos.push(target_id.to_owned());
@@ -432,16 +424,21 @@ impl CicdLogView {
 
 impl Render for CicdLogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown_logs = if self.log_tab == LogViewTab::Summary {
+        let shown_logs = if self.override_file.is_some() {
+            &self.override_lines
+        } else if self.log_tab == LogViewTab::Summary {
             &self.live_logs
         } else {
             &self.tab_log_lines
         };
         let copy_logs = shown_logs.join("\n");
-        let has_summary_split = !self.targets.is_empty() && !self.log_maximized;
+        let has_summary_split =
+            (!self.targets.is_empty() || self.override_file.is_some()) && !self.log_maximized;
         let header_title = self
-            .active_run_header
-            .clone()
+            .override_file
+            .as_ref()
+            .map(|(lbl, _)| lbl.clone())
+            .or_else(|| self.active_run_header.clone())
             .unwrap_or_else(|| "执行日志".into());
         let log_bar = h_flex()
             .flex_shrink_0()
@@ -486,7 +483,10 @@ impl Render for CicdLogView {
                     .label("最新")
                     .tooltip("跳转到最新一行并恢复自动跟随")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some((_active_id, active_stage, path)) =
+                        if let Some((_, ref path)) = this.override_file {
+                            this.override_lines = read_log_tail_lines(Path::new(path), 1500)
+                                .unwrap_or_else(|e| vec![format!("读取日志失败 · {e}")]);
+                        } else if let Some((_active_id, active_stage, path)) =
                             this.resolved_active_log_source()
                         {
                             if let Ok(lines) = read_log_tail_lines(Path::new(&path), 1500) {
@@ -563,7 +563,9 @@ impl Render for CicdLogView {
                     .ghost()
                     .label("清空")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.log_tab == LogViewTab::Summary {
+                        if this.override_file.is_some() {
+                            this.override_lines.clear();
+                        } else if this.log_tab == LogViewTab::Summary {
                             this.live_logs.clear();
                         } else {
                             this.tab_log_lines.clear();
@@ -573,7 +575,7 @@ impl Render for CicdLogView {
             );
 
         let t_log = cx.theme();
-        let summary_active = self.log_tab == LogViewTab::Summary;
+        let summary_active = self.override_file.is_none() && self.log_tab == LogViewTab::Summary;
         let mut log_tabs = h_flex()
             .id("cicd-log-tabs")
             .h(px(36.))
@@ -643,6 +645,57 @@ impl Render for CicdLogView {
                             .child("总日志"),
                     ),
             );
+        if let Some((ref lbl, _)) = self.override_file {
+            let lbl_text = lbl.clone();
+            log_tabs = log_tabs.child(
+                h_flex()
+                    .id("cicd-log-tab-override")
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .pl_2()
+                    .pr_1()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(t_log.primary.opacity(0.45))
+                    .bg(t_log.popover)
+                    .shadow_xs()
+                    .child(
+                        shell::icon("file-text")
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(t_log.primary),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(260.))
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t_log.foreground)
+                            .child(lbl_text),
+                    )
+                    .child(
+                        div()
+                            .id("cicd-log-tab-override-close")
+                            .flex_shrink_0()
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(t_log.muted_foreground)
+                            .hover(|s| s.bg(t_log.muted).text_color(t_log.foreground))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.focus_summary(cx);
+                            }))
+                            .child(shell::icon("x").size(px(11.))),
+                    ),
+            );
+        }
 
         let closed_log_items: Vec<(String, String)> = self
             .targets

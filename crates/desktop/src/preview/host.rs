@@ -2527,9 +2527,6 @@ impl Render for AppShell {
                     spatial::DrawerKind::CicdHistory => entity
                         .read(cx)
                         .build_cicd_history_drawer_body(entity.downgrade(), cx),
-                    spatial::DrawerKind::CicdServer => entity
-                        .read(cx)
-                        .build_cicd_server_drawer_body(entity.downgrade(), cx),
                     spatial::DrawerKind::RemoteOps => entity
                         .read(cx)
                         .build_remote_ops_drawer_body(entity.downgrade(), cx),
