@@ -5,6 +5,7 @@ use super::*;
 use gitspace_workspace::{TargetStage, format_bytes};
 use gpui_kit::component::{
     animation::{EffectTransition, ease_out_cubic},
+    clipboard::Clipboard,
     input::{Input, InputEvent, InputState},
     progress::ProgressCircle,
     shimmer::ShimmerText,
@@ -280,8 +281,52 @@ pub(super) struct IslandSnapshot {
     pub(super) has_error: bool,
 }
 
+/// 按工作区名与上下文估算空闲态胶囊宽度，避免无播报时出现过长空白条。
+fn capsule_idle_width(base_w: f32, workspace: &str, context: &str, unread_count: usize) -> f32 {
+    let text_px = |s: &str| -> f32 {
+        s.chars()
+            .map(|ch| if ch.is_ascii() { 6.8 } else { 11.8 })
+            .sum()
+    };
+    let label_px = if workspace.is_empty() {
+        text_px("GitSpace · 通知")
+    } else if context.is_empty() {
+        text_px(workspace)
+    } else {
+        text_px(workspace) + 14.0 + text_px(context)
+    };
+    let chrome_px = 64.0 + if unread_count > 0 { 30.0 } else { 0.0 };
+    let desired = label_px + chrome_px;
+    let min_w = (base_w - 46.0).max(144.0);
+    let max_w = (base_w + 10.0).max(min_w);
+    desired.clamp(min_w, max_w)
+}
+
+/// 将 `solid` 材质塑造成曜石微釉双色质感（深沉曜石底仅轻染少量强调色），保留纯净强调色点亮状态球与微胶囊。
+fn capsule_solid_pair(accent: Hsla, dark: bool) -> (Hsla, Hsla) {
+    let obsidian: Hsla = if dark {
+        rgb(0x0d1016).into()
+    } else {
+        rgb(0x14171d).into()
+    };
+    let c = accent.to_rgb();
+    let is_obsidian_tint = (c.r - c.g).abs() < 0.04 && (c.g - c.b).abs() < 0.04 && c.r < 0.25;
+    if is_obsidian_tint {
+        let top = shell::mix_hsla(
+            obsidian,
+            rgb(0xffffff).into(),
+            if dark { 0.07 } else { 0.09 },
+        );
+        (top, obsidian)
+    } else {
+        let top = shell::mix_hsla(obsidian, accent, 0.26);
+        let bottom = shell::mix_hsla(obsidian, accent, 0.15);
+        (top, bottom)
+    }
+}
+
 /// 渲染嵌于标题栏右上角的物理弹簧变形信息与通知胶囊（支持圆形/方形、多套配色/自定义 `#RRGGBB`、
-/// 玻璃/着色/实色材质、语义脉冲波纹、流光文字与倒计时进度条，作为全应用统一消息窗口）。
+/// 玉质浅底/柔和渐变/深邃釉面材质、语义脉冲波纹、流光文字与倒计时进度条，作为全应用统一消息窗口）。
 pub(super) fn render_dynamic_island(
     snap: &IslandSnapshot,
     banner: Option<&AppNotification>,
@@ -295,15 +340,15 @@ pub(super) fn render_dynamic_island(
     let is_square = style.shape == "square";
     let base_w = shell::island_width_px();
     let target_w = if banner.is_some() {
-        (base_w + 110.0).clamp(320.0, 430.0)
+        (base_w + 130.0).clamp(320.0, 420.0)
     } else if snap.cicd_running {
-        (base_w + 46.0).min(400.0)
+        (base_w + 80.0).clamp(270.0, 380.0)
     } else if snap.active_task.is_some() || snap.pending_approvals > 0 {
-        (base_w + 24.0).min(380.0)
-    } else if unread_count > 0 {
-        (base_w + 18.0).min(360.0)
+        (base_w + 56.0).clamp(248.0, 350.0)
+    } else if snap.bg_running > 0 {
+        (base_w + 18.0).clamp(186.0, 300.0)
     } else {
-        base_w
+        capsule_idle_width(base_w, &snap.workspace, &snap.context, unread_count)
     };
     let w = shell::spring_f32("dynamic-island-w", target_w, 270, 0.78, 0.4, window, cx);
     let t = cx.theme();
@@ -314,7 +359,7 @@ pub(super) fn render_dynamic_island(
 
     let semantic_accent = banner.map(|n| notify_accent_and_icon(n.level, cx).0);
     let effective_accent = semantic_accent.or(if snap.cicd_running {
-        Some(t.primary)
+        Some(t.link)
     } else if snap.pending_approvals > 0 || snap.has_error {
         Some(t.danger)
     } else if snap.bg_running > 0 {
@@ -323,90 +368,206 @@ pub(super) fn render_dynamic_island(
         preset
     });
 
-    let (bg_color, border_color, fg_primary, fg_muted, solid_mode) =
-        if let Some(accent) = effective_accent {
-            if is_solid_surface {
-                let c = accent.to_rgb();
-                let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-                let ink: Hsla = if lum > 0.58 {
-                    rgb(0x111827).into()
-                } else {
-                    rgb(0xffffff).into()
-                };
-                (accent.opacity(0.94), accent, ink, ink.opacity(0.84), true)
-            } else if is_tinted_surface {
-                (
-                    accent.opacity(if dark { 0.30 } else { 0.16 }),
-                    accent.opacity(0.58),
-                    if dark { t.foreground } else { accent },
-                    t.foreground.opacity(0.85),
-                    false,
-                )
-            } else {
-                (
-                    accent.opacity(if dark { 0.19 } else { 0.10 }),
-                    accent.opacity(0.46),
-                    t.foreground,
-                    t.muted_foreground,
-                    false,
-                )
-            }
-        } else if is_solid_surface {
-            let base = if dark {
-                rgb(0x27272a).into()
-            } else {
-                rgb(0x18181b).into()
-            };
-            let white: Hsla = rgb(0xffffff).into();
-            (base, base, white, white.opacity(0.82), true)
-        } else if is_tinted_surface {
-            let tint = t.primary.opacity(if dark { 0.16 } else { 0.09 });
-            (
-                tint,
-                t.primary.opacity(0.32),
-                t.foreground,
-                t.muted_foreground,
-                false,
-            )
+    let (bg_fill, border_final, shadows, fg_primary, fg_muted, solid_mode) = if is_solid_surface {
+        let base_accent = effective_accent.unwrap_or_else(|| rgb(0x18181b).into());
+        let (top_stop, bottom_stop) = capsule_solid_pair(base_accent, dark);
+        let border_c: Hsla = if popover_open {
+            rgba(0xffffff5c).into()
         } else {
-            (
-                shell::surface_bg(cx),
-                if popover_open {
-                    t.primary.opacity(0.65)
-                } else {
-                    t.border
-                },
-                t.foreground,
-                t.muted_foreground,
-                false,
-            )
+            shell::mix_hsla(rgba(0xffffff26).into(), base_accent.opacity(0.42), 0.35)
         };
-
-    let border_final = if popover_open && !solid_mode {
-        effective_accent.unwrap_or(t.primary).opacity(0.75)
+        let sh = vec![
+            BoxShadow::new(px(0.), px(1.), rgba(0xffffff2e).into()).inset(),
+            BoxShadow::new(px(0.), px(2.), black().opacity(0.22)).blur_radius(px(8.)),
+            BoxShadow::new(px(0.), px(0.), base_accent.opacity(0.18)).blur_radius(px(10.)),
+        ];
+        (
+            linear_gradient(
+                180.,
+                linear_color_stop(top_stop, 0.0),
+                linear_color_stop(bottom_stop, 1.0),
+            ),
+            border_c,
+            sh,
+            rgb(0xffffff).into(),
+            rgba(0xffffffbf).into(),
+            true,
+        )
+    } else if is_tinted_surface {
+        let tint_accent = effective_accent.unwrap_or(t.link);
+        let top_stop = shell::mix_hsla(t.popover, tint_accent, if dark { 0.24 } else { 0.11 });
+        let bottom_stop = shell::mix_hsla(t.popover, tint_accent, if dark { 0.15 } else { 0.05 });
+        let border_c = tint_accent.opacity(if popover_open { 0.62 } else { 0.30 });
+        let sh = vec![
+            BoxShadow::new(
+                px(0.),
+                px(1.),
+                if dark {
+                    rgba(0xffffff16).into()
+                } else {
+                    rgba(0xffffffd8).into()
+                },
+            )
+            .inset(),
+            BoxShadow::new(
+                px(0.),
+                px(1.),
+                black().opacity(if dark { 0.26 } else { 0.04 }),
+            )
+            .blur_radius(px(4.)),
+        ];
+        let muted = if dark {
+            t.muted_foreground
+        } else {
+            shell::mix_hsla(t.muted_foreground, tint_accent, 0.28)
+        };
+        (
+            linear_gradient(
+                135.,
+                linear_color_stop(top_stop, 0.0),
+                linear_color_stop(bottom_stop, 1.0),
+            ),
+            border_c,
+            sh,
+            t.foreground,
+            muted,
+            false,
+        )
     } else {
-        border_color
+        let top_hi = if dark {
+            shell::mix_hsla(t.popover, rgb(0xffffff).into(), 0.05)
+        } else {
+            shell::mix_hsla(t.popover, rgb(0xffffff).into(), 0.5)
+        };
+        let bot_lo = if dark {
+            t.sidebar
+        } else {
+            shell::mix_hsla(t.popover, t.sidebar, 0.42)
+        };
+        let border_c = if popover_open {
+            effective_accent.unwrap_or(t.link).opacity(0.65)
+        } else if let Some(accent) = effective_accent {
+            shell::mix_hsla(t.border, accent, 0.38).opacity(0.88)
+        } else {
+            t.border.opacity(0.82)
+        };
+        let sh = vec![
+            BoxShadow::new(
+                px(0.),
+                px(1.),
+                if dark {
+                    rgba(0xffffff14).into()
+                } else {
+                    rgba(0xffffffec).into()
+                },
+            )
+            .inset(),
+            BoxShadow::new(
+                px(0.),
+                px(1.),
+                black().opacity(if dark { 0.28 } else { 0.05 }),
+            )
+            .blur_radius(px(4.)),
+        ];
+        (
+            linear_gradient(
+                180.,
+                linear_color_stop(top_hi, 0.0),
+                linear_color_stop(bot_lo, 1.0),
+            ),
+            border_c,
+            sh,
+            t.foreground,
+            t.muted_foreground,
+            false,
+        )
+    };
+
+    let unread_badge = |count: usize, accent_color: Hsla| -> Div {
+        let solid_lit = shell::mix_hsla(accent_color, rgb(0xffffff).into(), 0.42);
+        h_flex()
+            .flex_shrink_0()
+            .h(px(18.))
+            .px(px(6.))
+            .gap(px(3.5))
+            .items_center()
+            .justify_center()
+            .when(!is_square, |el| el.rounded_full())
+            .when(is_square, |el| el.rounded(px(4.5)))
+            .bg(if solid_mode {
+                accent_color.opacity(0.28)
+            } else {
+                accent_color.opacity(if dark { 0.22 } else { 0.12 })
+            })
+            .border_1()
+            .border_color(if solid_mode {
+                accent_color.opacity(0.46)
+            } else {
+                accent_color.opacity(if dark { 0.34 } else { 0.22 })
+            })
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if solid_mode { solid_lit } else { accent_color })
+            .child(
+                shell::icon("bell")
+                    .size(px(10.5))
+                    .flex_shrink_0()
+                    .text_color(if solid_mode { solid_lit } else { accent_color }),
+            )
+            .child(if count > 99 {
+                "99+".to_owned()
+            } else {
+                count.to_string()
+            })
+    };
+
+    let right_divider = div()
+        .w(px(1.))
+        .h(px(11.))
+        .flex_shrink_0()
+        .bg(if solid_mode {
+            rgba(0xffffff1c).into()
+        } else {
+            t.border.opacity(0.55)
+        });
+
+    let optical_orb = |orb_color: Hsla| -> Div {
+        div()
+            .size(px(14.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(orb_color.opacity(if solid_mode { 0.26 } else { 0.18 }))
+            .child(div().size(px(6.)).rounded_full().bg(orb_color))
+    };
+
+    let hover_border: Hsla = if solid_mode {
+        rgba(0xffffff44).into()
+    } else {
+        effective_accent.unwrap_or(t.link).opacity(0.62)
     };
 
     let mut capsule = h_flex()
         .id("dynamic-status-island")
         .relative()
         .w(px(w))
-        .h(px(27.))
-        .px_2p5()
-        .gap_1p5()
+        .h(px(26.))
+        .pl(px(9.))
+        .pr(px(7.))
+        .gap(px(7.))
         .flex_shrink_0()
         .items_center()
-        .justify_center()
         .overflow_hidden()
         .when(!is_square, |el| el.rounded_full())
-        .when(is_square, |el| el.rounded(px(6.)))
+        .when(is_square, |el| el.rounded(px(7.)))
         .border_1()
         .border_color(border_final)
-        .bg(bg_color)
-        .shadow_xs()
+        .bg(bg_fill)
+        .shadow(shadows)
         .cursor_pointer()
-        .hover(|s| s.border_color(effective_accent.unwrap_or(t.primary).opacity(0.78)))
+        .hover(move |s| s.border_color(hover_border))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
             cx.stop_propagation();
@@ -450,38 +611,22 @@ pub(super) fn render_dynamic_island(
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(fg_primary)
                             .child(ShimmerText::new(summary)),
                     ),
                 ("island-msg", notif.id),
             );
-        capsule = capsule.child(msg_row);
+        capsule = capsule.child(msg_row).child(right_divider);
         if unread_count > 1 {
+            capsule = capsule.child(unread_badge(unread_count, accent));
+        } else {
             capsule = capsule.child(
-                div()
+                shell::icon("bell")
+                    .size(px(11.5))
                     .flex_shrink_0()
-                    .px(px(5.))
-                    .h(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(!is_square, |el| el.rounded_full())
-                    .when(is_square, |el| el.rounded(px(4.)))
-                    .bg(if solid_mode {
-                        rgba(0xffffff33).into()
-                    } else {
-                        accent.opacity(0.18)
-                    })
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(icon_color)
-                    .child(if unread_count > 99 {
-                        "99+".to_owned()
-                    } else {
-                        unread_count.to_string()
-                    }),
+                    .text_color(fg_muted.opacity(0.75)),
             );
         }
         if notif.autohide_secs > 0 {
@@ -521,7 +666,7 @@ pub(super) fn render_dynamic_island(
         let accent = if solid_mode {
             rgb(0xffffff).into()
         } else {
-            t.primary
+            t.link
         };
         capsule = capsule
             .child(
@@ -536,7 +681,7 @@ pub(super) fn render_dynamic_island(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(accent)
                     .child(ShimmerText::new(label)),
@@ -555,14 +700,14 @@ pub(super) fn render_dynamic_island(
         let accent = if solid_mode {
             rgb(0xffffff).into()
         } else {
-            t.primary
+            t.link
         };
         capsule = capsule.child(Spinner::new().xsmall()).child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_xs()
+                .text_size(px(12.))
                 .text_color(accent)
                 .child(ShimmerText::new(format!("{task}…"))),
         );
@@ -576,9 +721,10 @@ pub(super) fn render_dynamic_island(
             .child(shell::pulse_ring("island-mcp-ring", accent))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(accent)
                     .child(format!("待审批 {} 项 · 点击处理", snap.pending_approvals)),
@@ -593,79 +739,104 @@ pub(super) fn render_dynamic_island(
             .child(shell::pulse_dot("island-bg-dot", dot_color))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_xs()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(fg_primary)
                     .child(format!("后台运行 {} 项", snap.bg_running)),
             );
     } else {
-        let dot_color = if solid_mode {
-            rgba(0xffffffcc).into()
+        let orb_color = if solid_mode {
+            let base = effective_accent.unwrap_or(t.success);
+            let c = base.to_rgb();
+            let is_neutral_dark =
+                (c.r - c.g).abs() < 0.04 && (c.g - c.b).abs() < 0.04 && c.r < 0.25;
+            if is_neutral_dark {
+                shell::mix_hsla(t.success, rgb(0xffffff).into(), 0.20)
+            } else {
+                shell::mix_hsla(base, rgb(0xffffff).into(), 0.35)
+            }
         } else if snap.has_error {
             t.danger
         } else {
-            effective_accent.unwrap_or(t.success.opacity(0.85))
+            effective_accent.unwrap_or(t.success)
         };
-        let label = if snap.workspace.is_empty() {
-            "GitSpace · 通知中心".to_owned()
+        let label_el = if snap.workspace.is_empty() {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg_primary)
+                .child("GitSpace · 通知")
+                .into_any_element()
         } else if snap.context.is_empty() {
-            snap.workspace.clone()
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if snap.has_error && !solid_mode {
+                    t.danger
+                } else {
+                    fg_primary
+                })
+                .child(snap.workspace.clone())
+                .into_any_element()
         } else {
-            format!("{} · {}", snap.workspace, snap.context)
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(5.))
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if snap.has_error && !solid_mode {
+                            t.danger
+                        } else {
+                            fg_primary
+                        })
+                        .child(snap.workspace.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(fg_muted.opacity(0.55))
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(fg_muted)
+                        .child(snap.context.clone()),
+                )
+                .into_any_element()
         };
-        capsule = capsule
-            .child(
-                div()
-                    .size(px(6.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(dot_color),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(if snap.has_error && !solid_mode {
-                        t.danger
-                    } else {
-                        fg_muted
-                    })
-                    .child(label),
-            );
+        capsule = capsule.child(optical_orb(orb_color)).child(label_el);
     }
 
+    capsule = capsule.child(right_divider);
     if unread_count > 0 {
-        let badge_bg = if solid_mode {
-            rgba(0xffffff38).into()
-        } else {
-            t.primary.opacity(0.16)
-        };
-        let badge_fg = if solid_mode {
-            rgb(0xffffff).into()
-        } else {
-            t.primary
-        };
+        capsule = capsule.child(unread_badge(
+            unread_count,
+            effective_accent.unwrap_or(t.link),
+        ));
+    } else {
         capsule = capsule.child(
-            div()
+            shell::icon("bell")
+                .size(px(11.5))
                 .flex_shrink_0()
-                .px(px(5.))
-                .h(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(!is_square, |el| el.rounded_full())
-                .when(is_square, |el| el.rounded(px(4.)))
-                .bg(badge_bg)
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(badge_fg)
-                .child(if unread_count > 99 {
-                    "99+".into()
-                } else {
-                    unread_count.to_string()
-                }),
+                .text_color(fg_muted.opacity(0.75)),
         );
     }
     capsule.into_any_element()
@@ -690,7 +861,7 @@ pub(super) fn render_notification_popover(
     let p = progress.clamp(0.0, 1.0);
     let unread = hub.unread_count();
     let msg_count = hub.items.len();
-    let radius = if is_square { px(8.) } else { px(12.) };
+    let radius = if is_square { px(10.) } else { px(14.) };
 
     let sw_backdrop = shell_weak.clone();
     let sw_close = shell_weak.clone();
@@ -718,7 +889,7 @@ pub(super) fn render_notification_popover(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_xs()
+                .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.foreground)
                 .child("通知中心"),
@@ -1390,7 +1561,25 @@ pub(super) fn render_notification_popover(
                     t.border.opacity(0.95)
                 })
                 .bg(shell::surface_bg(cx))
-                .shadow_lg()
+                .shadow(vec![
+                    BoxShadow::new(
+                        px(0.),
+                        px(1.),
+                        if dark {
+                            rgba(0xffffff1a).into()
+                        } else {
+                            rgba(0xffffffe8).into()
+                        },
+                    )
+                    .inset(),
+                    BoxShadow::new(
+                        px(0.),
+                        px(10.),
+                        black().opacity(if dark { 0.45 } else { 0.12 }),
+                    )
+                    .blur_radius(px(28.))
+                    .spread_radius(px(-4.)),
+                ])
                 .opacity(p)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -1754,6 +1943,81 @@ pub(super) fn render_command_center_overlay(
         }))
         .child(card)
         .into_any_element()
+}
+
+/// 按总仓库数与视口最大列数均分 Bento 行数，避免 `4 + 1` 孤卡错位并呈现自然大小节奏变化。
+fn bento_row_counts(count: usize, max_cols: usize) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if max_cols <= 1 || count <= max_cols {
+        return vec![count];
+    }
+    let rows = count.div_ceil(max_cols);
+    let base = count / rows;
+    let rem = count % rows;
+    (0..rows)
+        .map(|r| if r < rem { base + 1 } else { base })
+        .collect()
+}
+
+/// 将文档/需求原始状态映射为清晰的中文标签与语义色调，未知值保留原文。
+fn doc_state_meta(raw: &str) -> (&str, shell::Tone) {
+    match raw {
+        "done" => ("已完成", shell::Tone::Success),
+        "review" => ("验收中", shell::Tone::Warning),
+        "active" | "in_progress" => ("进行中", shell::Tone::Primary),
+        "new" => ("新建", shell::Tone::Neutral),
+        "知识" => ("知识", shell::Tone::Primary),
+        "项目" => ("项目", shell::Tone::Neutral),
+        other => (other, shell::Tone::Neutral),
+    }
+}
+
+/// 概览页统一高质感 Bento 卡片容器（主题自适应抬升实底、柔和描边与多层物理阴影）。
+fn overview_card(cx: &App) -> Div {
+    let t = cx.theme();
+    let dark = t.is_dark();
+    v_flex()
+        .overflow_hidden()
+        .rounded(px(14.))
+        .border_1()
+        .border_color(if dark {
+            rgba(0xffffff16).into()
+        } else {
+            t.border.opacity(0.68)
+        })
+        .bg(shell::card_bg(cx))
+        .shadow(shell::card_shadow(dark))
+}
+
+/// 柔和渐变微底与细描边的图标徽章，用于卡片头部、工作区主标与仓库标识。
+fn icon_badge(
+    glyph: &'static str,
+    accent: Hsla,
+    size_px: f32,
+    icon_px: f32,
+    radius_px: f32,
+    dark: bool,
+    popover: Hsla,
+) -> Div {
+    let top = shell::mix_hsla(popover, accent, if dark { 0.24 } else { 0.14 });
+    let bottom = shell::mix_hsla(popover, accent, if dark { 0.12 } else { 0.06 });
+    div()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(radius_px))
+        .border_1()
+        .border_color(accent.opacity(if dark { 0.34 } else { 0.22 }))
+        .bg(linear_gradient(
+            135.,
+            linear_color_stop(top, 0.0),
+            linear_color_stop(bottom, 1.0),
+        ))
+        .child(shell::icon(glyph).size(px(icon_px)).text_color(accent))
 }
 
 impl WorkspacePreview {
@@ -2284,14 +2548,16 @@ impl WorkspacePreview {
         ("空间活动中心".into(), 420.0, body.into_any_element())
     }
 
-    /// 渲染「多仓空间总览」Bento 卡片墙视图（纯只读聚合既有会话与缓存状态，零同步 Git 开销）。
+    /// 渲染「多仓空间总览」Bento 卡片墙视图（上半区动态洞察与放大排版，下半区仓库矩阵自适应均分对齐，零同步 Git 开销）。
     pub(super) fn bento_overview_body(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let t = cx.theme();
         let dark = t.is_dark();
+        let link_color = t.link;
+        let card_bg = shell::card_bg(cx);
         let Some(profile) = &self.session.profile else {
             return shell::panel(cx)
                 .flex_1()
@@ -2325,55 +2591,32 @@ impl WorkspacePreview {
             }
         });
 
-        let header = shell::toolbar(cx)
-            .child(
-                shell::icon("layout-grid")
-                    .size(px(15.))
-                    .text_color(t.primary),
-            )
-            .child(shell::title(format!("{ws_name} · 空间总览")))
-            .child(shell::badge(
-                format!("{repo_count} 仓"),
-                shell::Tone::Neutral,
-                cx,
-            ))
-            .when(bg_running > 0, |bar| {
-                bar.child(shell::badge(
-                    format!("运行中 {bg_running}"),
-                    shell::Tone::Success,
-                    cx,
-                ))
-            })
-            .when(approvals > 0, |bar| {
-                bar.child(shell::badge(
-                    format!("待审批 {approvals}"),
-                    shell::Tone::Danger,
-                    cx,
-                ))
-            })
-            .when_some(latest_run_tone, |bar, (lbl, tone)| {
-                bar.child(shell::badge(lbl, tone, cx))
-            })
-            .child(
-                Button::new("bento-goto-cicd")
-                    .small()
-                    .outline()
-                    .icon(shell::icon("rocket").size(px(12.)))
-                    .label("CI/CD 流水线")
-                    .on_click(cx.listener(|v, _, w, cx| v.open_ops_cicd(w, cx))),
-            )
-            .child(
-                Button::new("bento-refresh")
-                    .small()
-                    .ghost()
-                    .icon(shell::icon("refresh-cw").size(px(12.)))
-                    .tooltip("重新扫描工作区仓库   ⌘R")
-                    .on_click(cx.listener(|v, _, w, cx| v.refresh(w, cx))),
-            );
+        // 先行聚合仓库快照元数据，供主头栏汇总、上半区模板快启与下半区矩阵共用。
+        struct RepoCardData {
+            idx: usize,
+            co: gitspace_domain::CheckoutIdentity,
+            name: String,
+            rel: String,
+            cwd: PathBuf,
+            branch_label: String,
+            dirty_count: usize,
+            repo_checkouts: Vec<(String, PathBuf, String, bool)>,
+            repo_tpl_path: Option<PathBuf>,
+            wt_count: usize,
+            extra_wt_branches: Vec<String>,
+            cmd_count: usize,
+            cicd_live: Option<gitspace_workspace::TargetRunRecord>,
+            latest_commit: Option<(String, String)>,
+            cicd_error: Option<String>,
+            bg_live: bool,
+        }
 
-        let mut cards_grid = h_flex().w_full().flex_wrap().gap_3().items_stretch();
+        let mut repo_items: Vec<RepoCardData> = Vec::with_capacity(repo_count);
         let mut all_templates: Vec<(String, String, PathBuf, gitspace_domain::CheckoutIdentity)> =
             Vec::new();
+        let mut total_wts = 0usize;
+        let mut total_cmds = 0usize;
+
         for (idx, co) in profile.repositories.iter().enumerate() {
             let name = self.repo_display_name(&co.relative_path);
             let rel = co.relative_path.display().to_string();
@@ -2464,6 +2707,7 @@ impl WorkspacePreview {
                 .find(|(_, path, _, _)| super::git::commands::is_template_worktree_path(path))
                 .map(|(_, path, _, _)| path.clone());
             let wt_count = repo_checkouts.len().max(1);
+            total_wts += wt_count;
             let extra_wt_branches: Vec<String> = repo_checkouts
                 .iter()
                 .filter(|(_, _, _, is_primary)| !*is_primary)
@@ -2475,6 +2719,7 @@ impl WorkspacePreview {
                 .and_then(|o| o.repo_ops.repos.iter().find(|r| r.rel == rel))
                 .map(|r| r.commands.len())
                 .unwrap_or(0);
+            total_cmds += cmd_count;
             let cicd_live = self.ops.as_ref().and_then(|o| {
                 o.cicd
                     .live_targets
@@ -2511,527 +2756,131 @@ impl WorkspacePreview {
                 .and_then(|c| c.error.clone());
             let bg_live = self.running_bg_for_checkout(co).is_some();
 
-            let co_open = co.clone();
-            let co_git = co.clone();
-            let co_term = co.clone();
-            let rel_ops = rel.clone();
-            let cwd_ops = cwd.clone();
-            let cwd_term = cwd;
-            let rel_tip = rel.clone();
+            repo_items.push(RepoCardData {
+                idx,
+                co: co.clone(),
+                name,
+                rel,
+                cwd,
+                branch_label,
+                dirty_count,
+                repo_checkouts,
+                repo_tpl_path,
+                wt_count,
+                extra_wt_branches,
+                cmd_count,
+                cicd_live,
+                latest_commit,
+                cicd_error,
+                bg_live,
+            });
+        }
 
-            let card_inner = v_flex()
-                .id(("bento-card", idx))
-                .w_full()
-                .h_full()
-                .overflow_hidden()
-                .p_3()
-                .gap_2()
-                .rounded(px(12.))
-                .border_1()
-                .border_color(if dark {
-                    rgba(0xffffff16).into()
-                } else {
-                    t.border.opacity(0.88)
-                })
-                .bg(shell::elevated_bg(cx))
-                .shadow_xs()
-                .cursor_pointer()
-                .hover(|s| s.border_color(t.primary.opacity(0.55)))
-                .on_click(cx.listener(move |v, _, w, cx| {
-                    let q = v.query_for_checkout(co_open.clone());
-                    v.open_git(q, w, cx);
-                }))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            shell::icon("folder-git-2")
-                                .size(px(16.))
-                                .flex_shrink_0()
-                                .text_color(t.primary),
-                        )
-                        .child(
-                            div()
-                                .id(("bento-name", idx))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .tooltip(move |w, cx| Tooltip::new(rel_tip.clone()).build(w, cx))
-                                .child(name),
-                        )
-                        .when(bg_live, |row| {
-                            row.child(shell::pulse_dot(("bento-bg-dot", idx), t.success))
-                        })
-                        .when_some(cicd_live.as_ref(), |row, rec| {
-                            row.child(shell::badge(
-                                rec.stage.label(),
-                                super::ops::cicd::stage_tone(rec.stage),
-                                cx,
-                            ))
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child(shell::icon("git-branch").size(px(12.)).flex_shrink_0())
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(t.mono_font_family.clone())
-                                .child(branch_label),
-                        )
-                        .when(dirty_count > 0, |r| {
-                            r.child(shell::badge(
-                                format!("{dirty_count} 变更"),
-                                shell::Tone::Warning,
-                                cx,
-                            ))
-                        })
-                        .when(wt_count > 1, |r| {
-                            r.child(shell::badge(
-                                format!("{wt_count} 树"),
-                                shell::Tone::Neutral,
-                                cx,
-                            ))
-                        })
-                        .when_some(
-                            cicd_live.as_ref().and_then(|c| c.artifact_bytes),
-                            |r, sz| {
-                                r.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(t.mono_font_family.clone())
-                                        .child(format_bytes(sz)),
-                                )
-                            },
-                        )
-                        .when(cmd_count > 0, |r| {
-                            r.child(shell::badge(
-                                format!("{cmd_count} 命令"),
-                                shell::Tone::Neutral,
-                                cx,
-                            ))
-                        }),
-                )
-                .when_some(latest_commit, |card, (sha, subj)| {
-                    card.child(
-                        h_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .items_center()
-                            .text_size(px(11.))
-                            .text_color(t.muted_foreground)
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(t.mono_font_family.clone())
-                                    .text_color(t.primary.opacity(0.9))
-                                    .child(sha),
-                            )
-                            .child(div().flex_1().min_w_0().truncate().child(subj)),
-                    )
-                })
-                .when(!extra_wt_branches.is_empty(), |card| {
-                    let overflow = extra_wt_branches.len().saturating_sub(2);
-                    card.child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .flex_wrap()
-                            .items_center()
-                            .children(extra_wt_branches.into_iter().take(2).map(|br| {
-                                div()
-                                    .max_w(px(160.))
-                                    .truncate()
-                                    .px_1p5()
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(t.muted.opacity(0.5))
-                                    .text_size(px(10.5))
-                                    .font_family(t.mono_font_family.clone())
-                                    .text_color(t.muted_foreground)
-                                    .child(br)
-                            }))
-                            .when(overflow > 0, |r| {
-                                r.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(t.muted_foreground)
-                                        .child(format!("+{overflow}")),
-                                )
-                            }),
-                    )
-                })
-                .when_some(cicd_error, |card, err| {
-                    card.child(
+        let has_hdr_status = bg_running > 0 || approvals > 0 || latest_run_tone.is_some();
+        let header = h_flex()
+            .w_full()
+            .h(px(56.))
+            .flex_shrink_0()
+            .px_5()
+            .gap_3()
+            .items_center()
+            .border_b_1()
+            .border_color(t.border.opacity(0.5))
+            .bg(linear_gradient(
+                90.,
+                linear_color_stop(
+                    shell::mix_hsla(card_bg, link_color, if dark { 0.08 } else { 0.035 }),
+                    0.0,
+                ),
+                linear_color_stop(card_bg, 1.0),
+            ))
+            .child(icon_badge(
+                "layout-grid",
+                link_color,
+                32.0,
+                16.0,
+                10.0,
+                dark,
+                card_bg,
+            ))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(
                         div()
                             .w_full()
                             .truncate()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(5.))
-                            .bg(t.danger.opacity(0.08))
-                            .text_size(px(11.))
-                            .text_color(t.danger)
-                            .child(err),
+                            .text_size(px(16.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.foreground)
+                            .child(ws_name),
                     )
-                })
-                .child(div().flex_1())
-                .child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .pt_1()
-                        .gap_1p5()
-                        .items_center()
-                        .border_t_1()
-                        .border_color(t.border.opacity(0.5))
-                        .child(
-                            Button::new(("bento-git", idx))
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("git-branch").size(px(11.)))
-                                .label("Git")
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    cx.stop_propagation();
-                                    let q = v.query_for_checkout(co_git.clone());
-                                    v.open_git(q, w, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(("bento-ops", idx))
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("play").size(px(11.)))
-                                .label("命令")
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    cx.stop_propagation();
-                                    v.open_ops_for_checkout(
-                                        rel_ops.clone(),
-                                        cwd_ops.clone(),
-                                        w,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(("bento-term", idx))
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("terminal").size(px(11.)))
-                                .label("终端")
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    cx.stop_propagation();
-                                    let id = v.start_terminal_session(
-                                        co_term.clone(),
-                                        cwd_term.clone(),
-                                        w,
-                                        cx,
-                                    );
-                                    v.focus_bg_run(id, w, cx);
-                                })),
-                        )
-                        .when(repo_checkouts.len() > 1, |bar| {
-                            let wt_list = repo_checkouts.clone();
-                            let co_primary = co.clone();
-                            let rel_menu = rel.clone();
-                            let owner_menu = cx.weak_entity();
-                            bar.child(
-                                div()
-                                    .id(("bento-wt-wrap", idx))
-                                    .flex_shrink_0()
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .child(
-                                        Button::new(("bento-wt-menu", idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(shell::icon("folder-open").size(px(11.)))
-                                            .label(format!("工作树 {}", wt_list.len()))
-                                            .child(shell::icon("chevron-down").size(px(10.)))
-                                            .tooltip("快速打开主检出、模板工作树或需求工作树")
-                                            .dropdown_menu(move |mut menu, _, _| {
-                                                let primary_co: Vec<_> = wt_list
-                                                    .iter()
-                                                    .filter(|(_, _, _, p)| *p)
-                                                    .collect();
-                                                let templates: Vec<_> = wt_list
-                                                    .iter()
-                                                    .filter(|(_, path, _, p)| {
-                                                        !*p && super::git::commands::is_template_worktree_path(path)
-                                                    })
-                                                    .collect();
-                                                let reqs: Vec<_> = wt_list
-                                                    .iter()
-                                                    .filter(|(_, path, br, p)| {
-                                                        !*p && !super::git::commands::is_template_worktree_path(path)
-                                                            && super::work::extract_req_from_worktree(br, path).is_some()
-                                                    })
-                                                    .collect();
-                                                let others: Vec<_> = wt_list
-                                                    .iter()
-                                                    .filter(|(_, path, br, p)| {
-                                                        !*p && !super::git::commands::is_template_worktree_path(path)
-                                                            && super::work::extract_req_from_worktree(br, path).is_none()
-                                                    })
-                                                    .collect();
-                                                if !primary_co.is_empty() {
-                                                    menu = menu.label("主检出");
-                                                    for (lbl, path, _, _) in primary_co {
-                                                        let o = owner_menu.clone();
-                                                        let cp = co_primary.clone();
-                                                        let wp = path.clone();
-                                                        menu = menu.item(
-                                                            PopupMenuItem::new(lbl.clone())
-                                                                .icon(shell::menu_icon("folder-git-2"))
-                                                                .on_click(move |_, w, cx| {
-                                                                    let _ = o.update(cx, |v, cx| {
-                                                                        v.open_repo_worktree(
-                                                                            cp.clone(),
-                                                                            wp.clone(),
-                                                                            w,
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }),
-                                                        );
-                                                    }
-                                                }
-                                                if !templates.is_empty() {
-                                                    menu = menu
-                                                        .separator()
-                                                        .label("模板工作树（本地开发）");
-                                                    for (_, path, br, _) in templates {
-                                                        let o_g = owner_menu.clone();
-                                                        let o_o = owner_menu.clone();
-                                                        let cp = co_primary.clone();
-                                                        let wp_g = path.clone();
-                                                        let wp_o = path.clone();
-                                                        let rm = rel_menu.clone();
-                                                        menu = menu
-                                                            .item(
-                                                                PopupMenuItem::new(format!(
-                                                                    "模板环境 · {br}"
-                                                                ))
-                                                                .icon(shell::menu_icon("git-branch"))
-                                                                .on_click(move |_, w, cx| {
-                                                                    let _ = o_g.update(cx, |v, cx| {
-                                                                        v.open_repo_worktree(
-                                                                            cp.clone(),
-                                                                            wp_g.clone(),
-                                                                            w,
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(
-                                                                    "   ↳ 在运维中启动 / 执行命令",
-                                                                )
-                                                                .icon(shell::menu_icon("play"))
-                                                                .on_click(move |_, w, cx| {
-                                                                    let _ = o_o.update(cx, |v, cx| {
-                                                                        v.open_ops_for_checkout(
-                                                                            rm.clone(),
-                                                                            wp_o.clone(),
-                                                                            w,
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }),
-                                                            );
-                                                    }
-                                                }
-                                                if !reqs.is_empty() {
-                                                    menu = menu.separator().label("需求关联工作树");
-                                                    for (_, path, br, _) in reqs {
-                                                        let tag = super::work::extract_req_from_worktree(br, path)
-                                                            .map(|(id, title)| format!("{id} · {title}"))
-                                                            .unwrap_or_else(|| br.clone());
-                                                        let o = owner_menu.clone();
-                                                        let cp = co_primary.clone();
-                                                        let wp = path.clone();
-                                                        menu = menu.item(
-                                                            PopupMenuItem::new(format!(
-                                                                "{tag} ({br})"
-                                                            ))
-                                                            .icon(shell::menu_icon("link"))
-                                                            .on_click(move |_, w, cx| {
-                                                                let _ = o.update(cx, |v, cx| {
-                                                                    v.open_repo_worktree(
-                                                                        cp.clone(),
-                                                                        wp.clone(),
-                                                                        w,
-                                                                        cx,
-                                                                    );
-                                                                });
-                                                            }),
-                                                        );
-                                                    }
-                                                }
-                                                if !others.is_empty() {
-                                                    menu = menu.separator().label("其他工作树");
-                                                    for (lbl, path, _, _) in others {
-                                                        let o = owner_menu.clone();
-                                                        let cp = co_primary.clone();
-                                                        let wp = path.clone();
-                                                        menu = menu.item(
-                                                            PopupMenuItem::new(lbl.clone())
-                                                                .icon(shell::menu_icon("folder-open"))
-                                                                .on_click(move |_, w, cx| {
-                                                                    let _ = o.update(cx, |v, cx| {
-                                                                        v.open_repo_worktree(
-                                                                            cp.clone(),
-                                                                            wp.clone(),
-                                                                            w,
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }),
-                                                        );
-                                                    }
-                                                }
-                                                menu
-                                            }),
-                                    ),
-                            )
-                        })
-                        .when_some(repo_tpl_path, |bar, tpl_path| {
-                            let rel_tpl = rel.clone();
-                            bar.child(
-                                Button::new(("bento-tpl", idx))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(shell::icon("cpu").size(px(11.)))
-                                    .label("模板")
-                                    .tooltip("在运维中打开本地模板开发环境（.templates）")
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        cx.stop_propagation();
-                                        v.open_ops_for_checkout(
-                                            rel_tpl.clone(),
-                                            tpl_path.clone(),
-                                            w,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        }),
-                );
-            cards_grid = cards_grid.child(shell::stagger_enter(
-                ("bento-repo-stagger", idx),
-                idx,
-                repo_count,
-                v_flex()
-                    .flex_grow(1.0)
-                    .flex_basis(px(330.))
-                    .min_w(px(280.))
-                    .max_w(px(520.))
-                    .child(card_inner),
-            ));
-        }
-
-        // 底部双摘要卡：最近 CI/CD + 工作区动态
-        let mut cicd_summary = v_flex()
-            .flex_1()
-            .min_w(px(280.))
-            .p_3p5()
-            .gap_2()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(if dark {
-                rgba(0xffffff16).into()
-            } else {
-                t.border.opacity(0.88)
-            })
-            .bg(shell::elevated_bg(cx))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(shell::icon("rocket").size(px(14.)).text_color(t.primary))
                     .child(
                         div()
-                            .flex_1()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("近期 CI/CD 流水线"),
-                    )
-                    .child(
-                        Button::new("bento-cicd-all")
-                            .xsmall()
-                            .ghost()
-                            .label("前往 →")
-                            .on_click(cx.listener(|v, _, w, cx| v.open_ops_cicd(w, cx))),
+                            .w_full()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(t.muted_foreground)
+                            .child(format!(
+                                "空间总览 · {repo_count} 仓 · {total_wts} 工作树 · {total_cmds} 命令"
+                            )),
                     ),
+            )
+            .when(bg_running > 0, |bar| {
+                bar.child(shell::status_pill(
+                    format!("运行中 {bg_running}"),
+                    shell::Tone::Success,
+                    true,
+                    cx,
+                ))
+            })
+            .when(approvals > 0, |bar| {
+                bar.child(shell::status_pill(
+                    format!("待审批 {approvals}"),
+                    shell::Tone::Danger,
+                    true,
+                    cx,
+                ))
+            })
+            .when_some(latest_run_tone, |bar, (lbl, tone)| {
+                bar.child(
+                    div()
+                        .id("bento-hdr-run-pill")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|v, _, w, cx| v.open_ops_cicd(w, cx)))
+                        .child(shell::status_pill(lbl, tone, true, cx)),
+                )
+            })
+            .when(has_hdr_status, |bar| {
+                bar.child(
+                    div()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .flex_shrink_0()
+                        .bg(t.border.opacity(0.55)),
+                )
+            })
+            .child(
+                Button::new("bento-goto-cicd")
+                    .small()
+                    .outline()
+                    .icon(shell::icon("rocket").size(px(12.)))
+                    .label("CI/CD 流水线")
+                    .on_click(cx.listener(|v, _, w, cx| v.open_ops_cicd(w, cx))),
+            )
+            .child(
+                Button::new("bento-refresh")
+                    .small()
+                    .ghost()
+                    .icon(shell::icon("refresh-cw").size(px(13.)))
+                    .tooltip("重新扫描工作区仓库   ⌘R")
+                    .on_click(cx.listener(|v, _, w, cx| v.refresh(w, cx))),
             );
-        if recent_runs.is_empty() {
-            cicd_summary = cicd_summary.child(
-                div()
-                    .text_xs()
-                    .text_color(t.muted_foreground)
-                    .child("尚未运行过本地 CI/CD 流水线，点击右上角即可打开。"),
-            );
-        } else {
-            for (ridx, rec) in recent_runs.iter().enumerate() {
-                let ok_n = rec
-                    .targets
-                    .iter()
-                    .filter(|x| x.stage == gitspace_workspace::TargetStage::Passed)
-                    .count();
-                let fail_n = rec
-                    .targets
-                    .iter()
-                    .filter(|x| x.stage == gitspace_workspace::TargetStage::Failed)
-                    .count();
-                let abort_n = rec
-                    .targets
-                    .iter()
-                    .filter(|x| x.stage == gitspace_workspace::TargetStage::Cancelled)
-                    .count();
-                let summary = format!(
-                    "{} · {} · {}（通过 {ok_n} / 失败 {fail_n} / 中止 {abort_n}）",
-                    rec.started_at,
-                    rec.env_name,
-                    rec.mode.label(),
-                );
-                cicd_summary = cicd_summary.child(
-                    h_flex()
-                        .id(("bento-run", ridx))
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .text_xs()
-                        .child(shell::badge(
-                            if rec.passed {
-                                "通过"
-                            } else if rec.cancelled {
-                                "中止"
-                            } else {
-                                "失败"
-                            },
-                            if rec.passed {
-                                shell::Tone::Success
-                            } else if rec.cancelled {
-                                shell::Tone::Warning
-                            } else {
-                                shell::Tone::Danger
-                            },
-                            cx,
-                        ))
-                        .child(div().flex_1().min_w_0().truncate().child(summary)),
-                );
-            }
-        }
 
+        // 上半区卡片 1：文档与需求动态（主阅读卡，放大标题与行字号）。
         let desk_counts = self.desk.as_ref().map(super::documents::Desk::doc_counts);
         let work_count = desk_counts
             .map(|(_, req, _)| req)
@@ -3045,204 +2894,6 @@ impl WorkspacePreview {
                 })
             })
             .unwrap_or_else(|| self.runtime.projection().docs.req_count);
-        let mut activity_summary = v_flex()
-            .flex_1()
-            .min_w(px(280.))
-            .p_3p5()
-            .gap_2()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(if dark {
-                rgba(0xffffff16).into()
-            } else {
-                t.border.opacity(0.88)
-            })
-            .bg(shell::elevated_bg(cx))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(shell::icon("activity").size(px(14.)).text_color(t.primary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("工作区实时动态"),
-                    )
-                    .child(
-                        Button::new("bento-open-sheet")
-                            .xsmall()
-                            .ghost()
-                            .label("活动中心 →")
-                            .on_click(cx.listener(|v, _, w, cx| v.open_activity_sheet(w, cx))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .items_center()
-                    .child(shell::badge(
-                        format!("需求 {work_count}"),
-                        shell::Tone::Neutral,
-                        cx,
-                    ))
-                    .child(shell::badge(
-                        format!("后台会话 {}", self.bg_runs.len()),
-                        if bg_running > 0 {
-                            shell::Tone::Success
-                        } else {
-                            shell::Tone::Neutral
-                        },
-                        cx,
-                    ))
-                    .child(shell::badge(
-                        format!("MCP 待审批 {approvals}"),
-                        if approvals > 0 {
-                            shell::Tone::Danger
-                        } else {
-                            shell::Tone::Neutral
-                        },
-                        cx,
-                    )),
-            );
-        if !all_templates.is_empty() {
-            let mut tpl_box = v_flex()
-                .w_full()
-                .gap_1()
-                .pt_1p5()
-                .border_t_1()
-                .border_color(t.border.opacity(0.5))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.muted_foreground)
-                        .child(format!("本地模板开发环境（{}）", all_templates.len())),
-                );
-            for (tidx, (rname, br, path, co)) in all_templates.into_iter().take(6).enumerate() {
-                let rel_ops = co.relative_path.display().to_string();
-                let path_ops = path.clone();
-                let path_term = path.clone();
-                let path_git = path;
-                let co_term = co.clone();
-                let co_git = co;
-                tpl_box = tpl_box.child(
-                    h_flex()
-                        .w_full()
-                        .gap_1()
-                        .items_center()
-                        .text_xs()
-                        .child(shell::badge("模板", shell::Tone::Primary, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("{rname} · {br}")),
-                        )
-                        .child(
-                            Button::new(("bento-tpl-ops", tidx))
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("play").size(px(11.)))
-                                .label("启动")
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.open_ops_for_checkout(
-                                        rel_ops.clone(),
-                                        path_ops.clone(),
-                                        w,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(("bento-tpl-term", tidx))
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("terminal").size(px(11.)))
-                                .tooltip("在内置终端打开该模板工作树")
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    let id = v.start_terminal_session(
-                                        co_term.clone(),
-                                        path_term.clone(),
-                                        w,
-                                        cx,
-                                    );
-                                    v.focus_bg_run(id, w, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(("bento-tpl-git", tidx))
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("git-branch").size(px(11.)))
-                                .tooltip("在 Git 视图打开该模板工作树")
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.open_repo_worktree(co_git.clone(), path_git.clone(), w, cx);
-                                })),
-                        ),
-                );
-            }
-            activity_summary = activity_summary.child(tpl_box);
-        }
-        let live_runs: Vec<(u64, String, String)> = self
-            .bg_runs
-            .iter()
-            .filter(|r| r.is_running())
-            .take(4)
-            .map(|r| (r.id, r.checkout_label.clone(), r.title.clone()))
-            .collect();
-        if !live_runs.is_empty() {
-            let mut bg_box = v_flex()
-                .w_full()
-                .gap_1()
-                .pt_1p5()
-                .border_t_1()
-                .border_color(t.border.opacity(0.5))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.muted_foreground)
-                        .child("运行中的后台会话"),
-                );
-            for (bidx, (rid, label, title)) in live_runs.into_iter().enumerate() {
-                bg_box = bg_box.child(
-                    h_flex()
-                        .id(("bento-bg-live", bidx))
-                        .w_full()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .cursor_pointer()
-                        .rounded(px(4.))
-                        .px_1()
-                        .py(px(1.))
-                        .hover(|s| s.bg(t.list_hover))
-                        .on_click(cx.listener(move |v, _, w, cx| v.focus_bg_run(rid, w, cx)))
-                        .child(shell::pulse_dot(("bento-live-dot", bidx), t.success))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("{label} · {title}")),
-                        ),
-                );
-            }
-            activity_summary = activity_summary.child(bg_box);
-        }
-        activity_summary = activity_summary.child(div().flex_1()).child(
-            div()
-                .text_xs()
-                .font_family(t.mono_font_family.clone())
-                .text_color(t.muted_foreground)
-                .truncate()
-                .child(ws_path),
-        );
-
         let recent_docs: Vec<(String, String, String, Vec<String>)> = self
             .desk
             .as_ref()
@@ -3287,74 +2938,26 @@ impl WorkspacePreview {
                 })
             })
             .unwrap_or(0);
-        let mut docs_summary = v_flex()
-            .flex_1()
-            .min_w(px(280.))
-            .p_3p5()
-            .gap_2()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(if dark {
-                rgba(0xffffff16).into()
-            } else {
-                t.border.opacity(0.88)
-            })
-            .bg(shell::elevated_bg(cx))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(shell::icon("book-open").size(px(14.)).text_color(t.primary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("文档与需求动态"),
-                    )
-                    .when(active_req_count > 0, |r| {
-                        r.child(shell::badge(
-                            format!("进行中 {active_req_count}"),
-                            shell::Tone::Primary,
-                            cx,
-                        ))
-                    })
-                    .child(
-                        Button::new("bento-new-work")
-                            .xsmall()
-                            .ghost()
-                            .icon(shell::icon("plus").size(px(11.)))
-                            .label("新建需求")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.navigate_view(PrimaryView::Work.index(), w, cx);
-                                v.read_work(true, w, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("bento-goto-docs")
-                            .xsmall()
-                            .ghost()
-                            .label("文档库 →")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.navigate_view(PrimaryView::Documents.index(), w, cx)
-                            })),
-                    ),
-            );
+
+        let mut docs_body = v_flex().w_full().flex_1().p_2().gap_0();
         if recent_docs.is_empty() {
-            docs_summary = docs_summary.child(
+            docs_body = docs_body.child(
                 h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_5()
+                    .gap_3()
                     .items_center()
-                    .gap_2()
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_size(px(13.))
                             .text_color(t.muted_foreground)
                             .child("尚未加载本区文档与需求动态。"),
                     )
                     .child(
                         Button::new("bento-load-docs")
-                            .xsmall()
+                            .small()
                             .outline()
                             .label("载入文档")
                             .on_click(cx.listener(|v, _, w, cx| {
@@ -3366,49 +2969,1358 @@ impl WorkspacePreview {
         } else {
             for (didx, (did, title, state, tags)) in recent_docs.iter().enumerate() {
                 let doc_id = did.clone();
-                docs_summary = docs_summary.child(
+                let tip_text = format!("{did} · {title}");
+                let (state_label, state_tone) = doc_state_meta(state.as_str());
+                let state_color = match state_tone {
+                    shell::Tone::Success => t.success,
+                    shell::Tone::Warning => t.warning,
+                    shell::Tone::Danger => t.danger,
+                    shell::Tone::Primary => link_color,
+                    shell::Tone::Neutral => t.muted_foreground,
+                };
+                docs_body = docs_body.child(
                     h_flex()
                         .id(("bento-doc", didx))
                         .w_full()
-                        .gap_1p5()
+                        .min_h(px(38.))
+                        .px_3()
+                        .py(px(7.))
+                        .gap_2p5()
                         .items_center()
-                        .text_xs()
+                        .rounded(px(8.))
+                        .when(didx > 0, |el| {
+                            el.border_t_1().border_color(t.border.opacity(0.28))
+                        })
                         .cursor_pointer()
-                        .rounded(px(5.))
-                        .px_1()
-                        .py(px(2.))
                         .hover(|s| s.bg(t.list_hover))
+                        .tooltip(move |w, cx| Tooltip::new(tip_text.clone()).build(w, cx))
                         .on_click(cx.listener(move |v, _, w, cx| {
                             v.pending_doc_id = Some(doc_id.clone());
                             v.navigate_view(PrimaryView::Documents.index(), w, cx);
                         }))
-                        .child(shell::badge(
-                            state.clone(),
-                            if state == "done" {
-                                shell::Tone::Success
-                            } else if state == "review" {
-                                shell::Tone::Warning
-                            } else {
-                                shell::Tone::Primary
-                            },
-                            cx,
-                        ))
-                        .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                        .child(
+                            h_flex()
+                                .w(px(58.))
+                                .flex_shrink_0()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(7.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(state_color),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(state_color)
+                                        .child(state_label.to_owned()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(14.))
+                                .line_height(px(21.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.foreground)
+                                .child(title.clone()),
+                        )
                         .children(tags.iter().take(2).map(|tag| {
                             div()
                                 .flex_shrink_0()
-                                .max_w(px(64.))
+                                .h(px(21.))
+                                .max_w(px(76.))
+                                .px_2()
+                                .flex()
+                                .items_center()
                                 .truncate()
-                                .px_1()
-                                .rounded(px(4.))
-                                .bg(t.primary.opacity(0.11))
-                                .text_size(px(10.))
-                                .text_color(t.primary)
+                                .rounded(px(6.))
+                                .bg(link_color.opacity(if dark { 0.16 } else { 0.085 }))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(link_color)
                                 .child(tag.clone())
                         })),
                 );
             }
         }
+        let docs_summary = overview_card(cx)
+            .flex_grow(1.4)
+            .flex_basis(px(370.))
+            .min_w(px(300.))
+            .min_h(px(280.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(t.border.opacity(0.45))
+                    .child(icon_badge(
+                        "book-open",
+                        link_color,
+                        28.0,
+                        14.0,
+                        8.0,
+                        dark,
+                        card_bg,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.foreground)
+                            .child("文档与需求动态"),
+                    )
+                    .when(active_req_count > 0, |r| {
+                        r.child(shell::status_pill(
+                            format!("进行中 {active_req_count}"),
+                            shell::Tone::Primary,
+                            true,
+                            cx,
+                        ))
+                    })
+                    .child(
+                        Button::new("bento-new-work")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("plus").size(px(12.)))
+                            .label("新建")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.navigate_view(PrimaryView::Work.index(), w, cx);
+                                v.read_work(true, w, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("bento-goto-docs")
+                            .xsmall()
+                            .ghost()
+                            .label("文档库")
+                            .child(shell::icon("arrow-up-right").size(px(12.)))
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.navigate_view(PrimaryView::Documents.index(), w, cx)
+                            })),
+                    ),
+            )
+            .child(docs_body);
+
+        // 上半区卡片 2：近期 CI/CD 流水线（部署时间线 + 非零统计与迷你比例条）。
+        let mut cicd_body = v_flex().w_full().flex_1().p_2().gap_0();
+        if recent_runs.is_empty() {
+            cicd_body = cicd_body.child(
+                div()
+                    .px_3()
+                    .py_5()
+                    .text_size(px(13.))
+                    .text_color(t.muted_foreground)
+                    .child("尚未运行过本地 CI/CD 流水线，点击右上角即可打开。"),
+            );
+        } else {
+            for (ridx, rec) in recent_runs.iter().enumerate() {
+                let ok_n = rec
+                    .targets
+                    .iter()
+                    .filter(|x| x.stage == gitspace_workspace::TargetStage::Passed)
+                    .count();
+                let fail_n = rec
+                    .targets
+                    .iter()
+                    .filter(|x| x.stage == gitspace_workspace::TargetStage::Failed)
+                    .count();
+                let abort_n = rec
+                    .targets
+                    .iter()
+                    .filter(|x| x.stage == gitspace_workspace::TargetStage::Cancelled)
+                    .count();
+                let (st_lbl, st_color) = if rec.passed {
+                    ("通过", t.success)
+                } else if rec.cancelled {
+                    ("中止", t.warning)
+                } else {
+                    ("失败", t.danger)
+                };
+                let has_counts = ok_n > 0 || fail_n > 0 || abort_n > 0;
+                cicd_body = cicd_body.child(
+                    h_flex()
+                        .id(("bento-run", ridx))
+                        .w_full()
+                        .px_3()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .rounded(px(8.))
+                        .when(ridx > 0, |el| {
+                            el.border_t_1().border_color(t.border.opacity(0.28))
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.list_hover))
+                        .on_click(cx.listener(|v, _, w, cx| v.open_ops_cicd(w, cx)))
+                        .child(
+                            div()
+                                .w(px(3.))
+                                .h(px(28.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(st_color),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.foreground)
+                                        .child(format!("{} · {}", rec.env_name, rec.mode.label())),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .text_size(px(12.))
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(st_color)
+                                                .child(st_lbl),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_color(t.muted_foreground.opacity(0.55))
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            shell::icon("clock")
+                                                .size(px(11.))
+                                                .flex_shrink_0()
+                                                .text_color(t.muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(t.mono_font_family.clone())
+                                                .text_color(t.muted_foreground)
+                                                .child(rec.started_at.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_shrink_0()
+                                .items_end()
+                                .gap(px(5.))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .font_family(t.mono_font_family.clone())
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .when(!has_counts, |r| {
+                                            r.child(
+                                                div()
+                                                    .text_color(t.muted_foreground)
+                                                    .child("0 目标"),
+                                            )
+                                        })
+                                        .when(ok_n > 0, |r| {
+                                            r.child(
+                                                div()
+                                                    .text_color(t.success)
+                                                    .child(format!("通过 {ok_n}")),
+                                            )
+                                        })
+                                        .when(fail_n > 0, |r| {
+                                            r.child(
+                                                div()
+                                                    .text_color(t.danger)
+                                                    .child(format!("失败 {fail_n}")),
+                                            )
+                                        })
+                                        .when(abort_n > 0, |r| {
+                                            r.child(
+                                                div()
+                                                    .text_color(t.warning)
+                                                    .child(format!("中止 {abort_n}")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w(px(52.))
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(t.muted)
+                                        .when(ok_n > 0, |bar| {
+                                            bar.child(
+                                                div().h_full().flex_grow(ok_n as f32).bg(t.success),
+                                            )
+                                        })
+                                        .when(fail_n > 0, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .h_full()
+                                                    .flex_grow(fail_n as f32)
+                                                    .bg(t.danger),
+                                            )
+                                        })
+                                        .when(abort_n > 0, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .h_full()
+                                                    .flex_grow(abort_n as f32)
+                                                    .bg(t.warning),
+                                            )
+                                        }),
+                                ),
+                        ),
+                );
+            }
+        }
+        let cicd_summary = overview_card(cx)
+            .flex_grow(1.15)
+            .flex_basis(px(320.))
+            .min_w(px(280.))
+            .min_h(px(280.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(t.border.opacity(0.45))
+                    .child(icon_badge(
+                        "rocket", link_color, 28.0, 14.0, 8.0, dark, card_bg,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.foreground)
+                            .child("近期 CI/CD 流水线"),
+                    )
+                    .when(!recent_runs.is_empty(), |r| {
+                        r.child(shell::count_badge(recent_runs.len(), cx))
+                    })
+                    .child(
+                        Button::new("bento-cicd-all")
+                            .xsmall()
+                            .ghost()
+                            .label("前往")
+                            .child(shell::icon("arrow-up-right").size(px(12.)))
+                            .on_click(cx.listener(|v, _, w, cx| v.open_ops_cicd(w, cx))),
+                    ),
+            )
+            .child(cicd_body);
+
+        // 上半区卡片 3：工作区实时动态（一体式指标带 + 极简模板环境行 + 可复制路径脚条）。
+        let kpi_cell = |id: &'static str,
+                        label: &'static str,
+                        value: usize,
+                        accent: Hsla,
+                        highlight: bool,
+                        pulse: bool|
+         -> Stateful<Div> {
+            v_flex()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .px_3()
+                .py_2p5()
+                .gap(px(2.))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.list_hover.opacity(0.75)))
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .when(pulse, |r| r.child(shell::pulse_dot((id, 1usize), accent)))
+                        .child(
+                            div()
+                                .text_size(px(22.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if highlight { accent } else { t.foreground })
+                                .child(value.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(t.muted_foreground)
+                        .child(label),
+                )
+        };
+
+        let mut activity_mid = v_flex().w_full().px_3().py_2p5().gap_2();
+        if !all_templates.is_empty() {
+            let mut tpl_box = v_flex().w_full().gap_1().child(
+                h_flex()
+                    .px_1()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.muted_foreground)
+                            .child("本地模板开发环境"),
+                    )
+                    .child(shell::count_badge(all_templates.len(), cx)),
+            );
+            for (tidx, (rname, br, path, co)) in all_templates.into_iter().take(6).enumerate() {
+                let rel_ops = co.relative_path.display().to_string();
+                let path_ops = path.clone();
+                let path_term = path.clone();
+                let path_git = path;
+                let co_term = co.clone();
+                let co_git = co;
+                tpl_box = tpl_box.child(
+                    h_flex()
+                        .w_full()
+                        .min_h(px(32.))
+                        .px_2()
+                        .py(px(3.))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(7.))
+                        .hover(|s| s.bg(t.list_hover))
+                        .child(
+                            shell::icon("cpu")
+                                .size(px(13.))
+                                .flex_shrink_0()
+                                .text_color(link_color.opacity(0.85)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.foreground)
+                                .child(rname),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(72.))
+                                .truncate()
+                                .font_family(t.mono_font_family.clone())
+                                .text_size(px(11.5))
+                                .text_color(t.muted_foreground)
+                                .child(br),
+                        )
+                        .child(
+                            Button::new(("bento-tpl-ops", tidx))
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("play").size(px(11.)))
+                                .label("启动")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.open_ops_for_checkout(
+                                        rel_ops.clone(),
+                                        path_ops.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(("bento-tpl-term", tidx))
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("terminal").size(px(11.)))
+                                .tooltip("在内置终端打开该模板工作树")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    let id = v.start_terminal_session(
+                                        co_term.clone(),
+                                        path_term.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                    v.focus_bg_run(id, w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("bento-tpl-git", tidx))
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("git-branch").size(px(11.)))
+                                .tooltip("在 Git 视图打开该模板工作树")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.open_repo_worktree(co_git.clone(), path_git.clone(), w, cx);
+                                })),
+                        ),
+                );
+            }
+            activity_mid = activity_mid.child(tpl_box);
+        }
+        let live_runs: Vec<(u64, String, String)> = self
+            .bg_runs
+            .iter()
+            .filter(|r| r.is_running())
+            .take(4)
+            .map(|r| (r.id, r.checkout_label.clone(), r.title.clone()))
+            .collect();
+        if !live_runs.is_empty() {
+            let mut bg_box = v_flex()
+                .w_full()
+                .gap_1()
+                .pt_2()
+                .border_t_1()
+                .border_color(t.border.opacity(0.45))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.muted_foreground)
+                        .child("运行中的后台会话"),
+                );
+            for (bidx, (rid, label, title)) in live_runs.into_iter().enumerate() {
+                bg_box = bg_box.child(
+                    h_flex()
+                        .id(("bento-bg-live", bidx))
+                        .w_full()
+                        .px_2()
+                        .py(px(4.))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.list_hover))
+                        .on_click(cx.listener(move |v, _, w, cx| v.focus_bg_run(rid, w, cx)))
+                        .child(shell::pulse_dot(("bento-live-dot", bidx), t.success))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.))
+                                .text_color(t.foreground)
+                                .child(format!("{label} · {title}")),
+                        ),
+                );
+            }
+            activity_mid = activity_mid.child(bg_box);
+        }
+
+        let ws_path_tip = ws_path.clone();
+        let activity_summary = overview_card(cx)
+            .flex_grow(1.0)
+            .flex_basis(px(290.))
+            .min_w(px(260.))
+            .min_h(px(280.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(t.border.opacity(0.45))
+                    .child(icon_badge(
+                        "activity",
+                        if bg_running > 0 {
+                            t.success
+                        } else {
+                            link_color
+                        },
+                        28.0,
+                        14.0,
+                        8.0,
+                        dark,
+                        card_bg,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.foreground)
+                            .child("工作区实时动态"),
+                    )
+                    .child(
+                        Button::new("bento-open-sheet")
+                            .xsmall()
+                            .ghost()
+                            .label("活动中心")
+                            .child(shell::icon("arrow-up-right").size(px(12.)))
+                            .on_click(cx.listener(|v, _, w, cx| v.open_activity_sheet(w, cx))),
+                    ),
+            )
+            .child(
+                div().w_full().px_3().pt_3().child(
+                    h_flex()
+                        .w_full()
+                        .overflow_hidden()
+                        .rounded(px(11.))
+                        .border_1()
+                        .border_color(t.border.opacity(0.45))
+                        .bg(shell::mix_hsla(card_bg, t.muted, 0.5))
+                        .child(
+                            kpi_cell(
+                                "bento-kpi-work",
+                                "需求总数",
+                                work_count,
+                                link_color,
+                                false,
+                                false,
+                            )
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.navigate_view(PrimaryView::Work.index(), w, cx)
+                            })),
+                        )
+                        .child(
+                            div()
+                                .w(px(1.))
+                                .h(px(34.))
+                                .flex_shrink_0()
+                                .bg(t.border.opacity(0.45)),
+                        )
+                        .child(
+                            kpi_cell(
+                                "bento-kpi-bg",
+                                "后台会话",
+                                self.bg_runs.len(),
+                                t.success,
+                                bg_running > 0,
+                                bg_running > 0,
+                            )
+                            .on_click(cx.listener(|v, _, w, cx| v.open_activity_sheet(w, cx))),
+                        )
+                        .child(
+                            div()
+                                .w(px(1.))
+                                .h(px(34.))
+                                .flex_shrink_0()
+                                .bg(t.border.opacity(0.45)),
+                        )
+                        .child(
+                            kpi_cell(
+                                "bento-kpi-mcp",
+                                "MCP 待审批",
+                                approvals,
+                                t.danger,
+                                approvals > 0,
+                                approvals > 0,
+                            )
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.navigate_view(PrimaryView::Mcp.index(), w, cx)
+                            })),
+                        ),
+                ),
+            )
+            .child(activity_mid)
+            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(t.border.opacity(0.45))
+                    .bg(shell::mix_hsla(card_bg, t.muted, 0.3))
+                    .child(
+                        shell::icon("folder")
+                            .size(px(12.5))
+                            .flex_shrink_0()
+                            .text_color(t.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .id("bento-ws-path")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(t.mono_font_family.clone())
+                            .text_size(px(11.5))
+                            .text_color(t.muted_foreground)
+                            .tooltip(move |w, cx| Tooltip::new(ws_path_tip.clone()).build(w, cx))
+                            .child(ws_path.clone()),
+                    )
+                    .child(
+                        Clipboard::new("bento-copy-ws-path")
+                            .value(ws_path)
+                            .tooltip("复制工作区根目录路径"),
+                    ),
+            );
+
+        // 下半区：已登记仓库 Bento 卡片矩阵（按可用宽度智能均分行，例如 5 仓呈 3 + 2 齐平排布）。
+        let avail_w = (f32::from(window.viewport_size().width) - 60.0 - 56.0).max(320.0);
+        let max_cols = if avail_w >= 1220.0 {
+            4
+        } else if avail_w >= 880.0 {
+            3
+        } else if avail_w >= 580.0 {
+            2
+        } else {
+            1
+        };
+        let row_counts = bento_row_counts(repo_items.len(), max_cols);
+        let mut repo_iter = repo_items.into_iter();
+        let mut repo_rows_el = v_flex().w_full().gap_3p5();
+
+        for row_cols in row_counts {
+            let mut row_el = h_flex().w_full().gap_3p5().items_stretch();
+            for _ in 0..row_cols {
+                let Some(item) = repo_iter.next() else { break };
+                let idx = item.idx;
+                let co = item.co;
+                let rel = item.rel;
+                let is_failed = item
+                    .cicd_live
+                    .as_ref()
+                    .is_some_and(|c| c.stage == gitspace_workspace::TargetStage::Failed);
+                let has_semantic_state = is_failed || item.bg_live || item.dirty_count > 0;
+                let state_accent = if is_failed {
+                    t.danger
+                } else if item.bg_live {
+                    t.success
+                } else if item.dirty_count > 0 {
+                    t.warning
+                } else {
+                    link_color
+                };
+                let hover_shadow = shell::card_hover_shadow(dark, state_accent);
+                let max_wt_chips = if row_cols <= 2 { 3 } else { 2 };
+                let chip_max_w = if row_cols <= 2 { px(210.) } else { px(156.) };
+                let telemetry_text = match (item.wt_count > 1, item.cmd_count > 0) {
+                    (true, true) => Some(format!("{} 树 · {} 命令", item.wt_count, item.cmd_count)),
+                    (true, false) => Some(format!("{} 树", item.wt_count)),
+                    (false, true) => Some(format!("{} 命令", item.cmd_count)),
+                    (false, false) => None,
+                };
+
+                let co_open = co.clone();
+                let co_git = co.clone();
+                let co_term = co.clone();
+                let rel_ops = rel.clone();
+                let cwd_ops = item.cwd.clone();
+                let cwd_term = item.cwd;
+                let rel_tip = rel.clone();
+
+                let repo_icon_el = if has_semantic_state {
+                    icon_badge("folder-git-2", state_accent, 32.0, 15.5, 9.0, dark, card_bg)
+                } else {
+                    div()
+                        .size(px(32.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(t.border.opacity(0.5))
+                        .bg(shell::mix_hsla(card_bg, t.muted, 0.65))
+                        .child(
+                            shell::icon("folder-git-2")
+                                .size(px(15.5))
+                                .text_color(link_color),
+                        )
+                };
+
+                let card_inner = overview_card(cx)
+                    .id(("bento-card", idx))
+                    .w_full()
+                    .h_full()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.border_color(state_accent.opacity(0.48))
+                            .shadow(hover_shadow.clone())
+                    })
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        let q = v.query_for_checkout(co_open.clone());
+                        v.open_git(q, w, cx);
+                    }))
+                    .when(has_semantic_state, |card| {
+                        card.child(div().w_full().h(px(2.5)).flex_shrink_0().bg(
+                            linear_gradient(
+                                90.,
+                                linear_color_stop(state_accent.opacity(0.72), 0.0),
+                                linear_color_stop(state_accent.opacity(0.14), 1.0),
+                            ),
+                        ))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .w_full()
+                            .p_3p5()
+                            .gap_2p5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2p5()
+                                    .items_center()
+                                    .child(repo_icon_el)
+                                    .child(
+                                        div()
+                                            .id(("bento-name", idx))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.foreground)
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(rel_tip.clone()).build(w, cx)
+                                            })
+                                            .child(item.name),
+                                    )
+                                    .when_some(telemetry_text, |row, txt| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(12.))
+                                                .text_color(t.muted_foreground)
+                                                .child(txt),
+                                        )
+                                    })
+                                    .when(item.bg_live, |row| {
+                                        row.child(shell::pulse_dot(("bento-bg-dot", idx), t.success))
+                                    })
+                                    .when(item.dirty_count > 0, |row| {
+                                        row.child(shell::status_pill(
+                                            format!("{} 变更", item.dirty_count),
+                                            shell::Tone::Warning,
+                                            true,
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(item.cicd_live.as_ref(), |row, rec| {
+                                        row.child(shell::status_pill(
+                                            rec.stage.label(),
+                                            super::ops::cicd::stage_tone(rec.stage),
+                                            true,
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .h(px(24.))
+                                            .max_w(relative(0.82))
+                                            .px_2()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .rounded(px(6.))
+                                            .bg(shell::mix_hsla(card_bg, t.muted, 0.72))
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.foreground)
+                                            .child(
+                                                shell::icon("git-branch")
+                                                    .size(px(12.))
+                                                    .flex_shrink_0()
+                                                    .text_color(if has_semantic_state {
+                                                        state_accent
+                                                    } else {
+                                                        link_color
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(t.mono_font_family.clone())
+                                                    .child(item.branch_label),
+                                            ),
+                                    )
+                                    .when_some(
+                                        item.cicd_live.as_ref().and_then(|c| c.artifact_bytes),
+                                        |r, sz| {
+                                            r.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(t.mono_font_family.clone())
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.muted_foreground)
+                                                    .child(format_bytes(sz)),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .when(!item.extra_wt_branches.is_empty(), |card| {
+                                let overflow =
+                                    item.extra_wt_branches.len().saturating_sub(max_wt_chips);
+                                card.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .children(
+                                            item.extra_wt_branches
+                                                .into_iter()
+                                                .take(max_wt_chips)
+                                                .map(|br| {
+                                                    div()
+                                                        .max_w(chip_max_w)
+                                                        .truncate()
+                                                        .px_2()
+                                                        .py(px(2.))
+                                                        .rounded(px(5.))
+                                                        .bg(t.muted.opacity(0.48))
+                                                        .text_size(px(11.))
+                                                        .font_family(t.mono_font_family.clone())
+                                                        .text_color(t.muted_foreground)
+                                                        .child(br)
+                                                }),
+                                        )
+                                        .when(overflow > 0, |r| {
+                                            r.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(2.))
+                                                    .rounded(px(5.))
+                                                    .bg(t.muted.opacity(0.45))
+                                                    .text_size(px(11.))
+                                                    .text_color(t.muted_foreground)
+                                                    .child(format!("+{overflow}")),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when_some(item.latest_commit, |card, (sha, subj)| {
+                                card.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(link_color.opacity(if dark {
+                                                    0.18
+                                                } else {
+                                                    0.10
+                                                }))
+                                                .font_family(t.mono_font_family.clone())
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(link_color)
+                                                .child(sha),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .text_color(t.muted_foreground)
+                                                .child(subj),
+                                        ),
+                                )
+                            })
+                            .when_some(item.cicd_error, |card, err| {
+                                card.child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(t.danger.opacity(0.28))
+                                        .bg(t.danger.opacity(0.08))
+                                        .text_size(px(11.5))
+                                        .text_color(t.danger)
+                                        .child(err),
+                                )
+                            })
+                            .child(div().flex_1()),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_3p5()
+                            .py_2()
+                            .gap_1()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(t.border.opacity(0.42))
+                            .bg(shell::mix_hsla(card_bg, t.muted, 0.30))
+                                    .child(
+                                        Button::new(("bento-git", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("git-branch").size(px(11.)))
+                                            .label("Git")
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                cx.stop_propagation();
+                                                let q = v.query_for_checkout(co_git.clone());
+                                                v.open_git(q, w, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("bento-ops", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("play").size(px(11.)))
+                                            .label("命令")
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                cx.stop_propagation();
+                                                v.open_ops_for_checkout(
+                                                    rel_ops.clone(),
+                                                    cwd_ops.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(("bento-term", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("terminal").size(px(11.)))
+                                            .label("终端")
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                cx.stop_propagation();
+                                                let id = v.start_terminal_session(
+                                                    co_term.clone(),
+                                                    cwd_term.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                                v.focus_bg_run(id, w, cx);
+                                            })),
+                                    )
+                                    .child(div().flex_1())
+                                    .when(item.repo_checkouts.len() > 1, |bar| {
+                                        let wt_list = item.repo_checkouts.clone();
+                                        let co_primary = co.clone();
+                                        let rel_menu = rel.clone();
+                                        let owner_menu = cx.weak_entity();
+                                        bar.child(
+                                            div()
+                                                .id(("bento-wt-wrap", idx))
+                                                .flex_shrink_0()
+                                                .on_click(|_, _, cx| cx.stop_propagation())
+                                                .child(
+                                                    Button::new(("bento-wt-menu", idx))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(
+                                                            shell::icon("folder-open")
+                                                                .size(px(11.)),
+                                                        )
+                                                        .label(format!("工作树 {}", wt_list.len()))
+                                                        .child(
+                                                            shell::icon("chevron-down")
+                                                                .size(px(10.)),
+                                                        )
+                                                        .tooltip(
+                                                            "快速打开主检出、模板工作树或需求工作树",
+                                                        )
+                                                        .dropdown_menu(move |mut menu, _, _| {
+                                                            let primary_co: Vec<_> = wt_list
+                                                                .iter()
+                                                                .filter(|(_, _, _, p)| *p)
+                                                                .collect();
+                                                            let templates: Vec<_> = wt_list
+                                                                .iter()
+                                                                .filter(|(_, path, _, p)| {
+                                                                    !*p && super::git::commands::is_template_worktree_path(path)
+                                                                })
+                                                                .collect();
+                                                            let reqs: Vec<_> = wt_list
+                                                                .iter()
+                                                                .filter(|(_, path, br, p)| {
+                                                                    !*p && !super::git::commands::is_template_worktree_path(path)
+                                                                        && super::work::extract_req_from_worktree(br, path).is_some()
+                                                                })
+                                                                .collect();
+                                                            let others: Vec<_> = wt_list
+                                                                .iter()
+                                                                .filter(|(_, path, br, p)| {
+                                                                    !*p && !super::git::commands::is_template_worktree_path(path)
+                                                                        && super::work::extract_req_from_worktree(br, path).is_none()
+                                                                })
+                                                                .collect();
+                                                            if !primary_co.is_empty() {
+                                                                menu = menu.label("主检出");
+                                                                for (lbl, path, _, _) in primary_co
+                                                                {
+                                                                    let o = owner_menu.clone();
+                                                                    let cp = co_primary.clone();
+                                                                    let wp = path.clone();
+                                                                    menu = menu.item(
+                                                                        PopupMenuItem::new(
+                                                                            lbl.clone(),
+                                                                        )
+                                                                        .icon(shell::menu_icon(
+                                                                            "folder-git-2",
+                                                                        ))
+                                                                        .on_click(
+                                                                            move |_, w, cx| {
+                                                                                let _ = o.update(
+                                                                                    cx,
+                                                                                    |v, cx| {
+                                                                                        v.open_repo_worktree(
+                                                                                            cp.clone(),
+                                                                                            wp.clone(),
+                                                                                            w,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            if !templates.is_empty() {
+                                                                menu = menu.separator().label(
+                                                                    "模板工作树（本地开发）",
+                                                                );
+                                                                for (_, path, br, _) in templates {
+                                                                    let o_g = owner_menu.clone();
+                                                                    let o_o = owner_menu.clone();
+                                                                    let cp = co_primary.clone();
+                                                                    let wp_g = path.clone();
+                                                                    let wp_o = path.clone();
+                                                                    let rm = rel_menu.clone();
+                                                                    menu = menu
+                                                                        .item(
+                                                                            PopupMenuItem::new(
+                                                                                format!(
+                                                                                    "模板环境 · {br}"
+                                                                                ),
+                                                                            )
+                                                                            .icon(shell::menu_icon(
+                                                                                "git-branch",
+                                                                            ))
+                                                                            .on_click(
+                                                                                move |_, w, cx| {
+                                                                                    let _ = o_g
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |v, cx| {
+                                                                                                v.open_repo_worktree(
+                                                                                                    cp.clone(),
+                                                                                                    wp_g.clone(),
+                                                                                                    w,
+                                                                                                    cx,
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                },
+                                                                            ),
+                                                                        )
+                                                                        .item(
+                                                                            PopupMenuItem::new(
+                                                                                "   ↳ 在运维中启动 / 执行命令",
+                                                                            )
+                                                                            .icon(shell::menu_icon(
+                                                                                "play",
+                                                                            ))
+                                                                            .on_click(
+                                                                                move |_, w, cx| {
+                                                                                    let _ = o_o
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |v, cx| {
+                                                                                                v.open_ops_for_checkout(
+                                                                                                    rm.clone(),
+                                                                                                    wp_o.clone(),
+                                                                                                    w,
+                                                                                                    cx,
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                },
+                                                                            ),
+                                                                        );
+                                                                }
+                                                            }
+                                                            if !reqs.is_empty() {
+                                                                menu = menu
+                                                                    .separator()
+                                                                    .label("需求关联工作树");
+                                                                for (_, path, br, _) in reqs {
+                                                                    let tag = super::work::extract_req_from_worktree(br, path)
+                                                                        .map(|(id, title)| format!("{id} · {title}"))
+                                                                        .unwrap_or_else(|| br.clone());
+                                                                    let o = owner_menu.clone();
+                                                                    let cp = co_primary.clone();
+                                                                    let wp = path.clone();
+                                                                    menu = menu.item(
+                                                                        PopupMenuItem::new(format!(
+                                                                            "{tag} ({br})"
+                                                                        ))
+                                                                        .icon(shell::menu_icon(
+                                                                            "link",
+                                                                        ))
+                                                                        .on_click(
+                                                                            move |_, w, cx| {
+                                                                                let _ = o.update(
+                                                                                    cx,
+                                                                                    |v, cx| {
+                                                                                        v.open_repo_worktree(
+                                                                                            cp.clone(),
+                                                                                            wp.clone(),
+                                                                                            w,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            if !others.is_empty() {
+                                                                menu = menu
+                                                                    .separator()
+                                                                    .label("其他工作树");
+                                                                for (lbl, path, _, _) in others {
+                                                                    let o = owner_menu.clone();
+                                                                    let cp = co_primary.clone();
+                                                                    let wp = path.clone();
+                                                                    menu = menu.item(
+                                                                        PopupMenuItem::new(
+                                                                            lbl.clone(),
+                                                                        )
+                                                                        .icon(shell::menu_icon(
+                                                                            "folder-open",
+                                                                        ))
+                                                                        .on_click(
+                                                                            move |_, w, cx| {
+                                                                                let _ = o.update(
+                                                                                    cx,
+                                                                                    |v, cx| {
+                                                                                        v.open_repo_worktree(
+                                                                                            cp.clone(),
+                                                                                            wp.clone(),
+                                                                                            w,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            },
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            menu
+                                                        }),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(item.repo_tpl_path, |bar, tpl_path| {
+                                        let rel_tpl = rel.clone();
+                                        bar.child(
+                                            Button::new(("bento-tpl", idx))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(shell::icon("cpu").size(px(11.)))
+                                                .label("模板")
+                                                .tooltip(
+                                                    "在运维中打开本地模板开发环境（.templates）",
+                                                )
+                                                .on_click(cx.listener(move |v, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    v.open_ops_for_checkout(
+                                                        rel_tpl.clone(),
+                                                        tpl_path.clone(),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
+                    );
+                row_el = row_el.child(shell::stagger_enter(
+                    ("bento-repo-stagger", idx),
+                    idx,
+                    repo_count,
+                    v_flex().flex_1().min_w_0().child(card_inner),
+                ));
+            }
+            repo_rows_el = repo_rows_el.child(row_el);
+        }
+
+        let repos_section = v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        shell::icon("folder-git-2")
+                            .size(px(15.))
+                            .text_color(link_color),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.foreground)
+                            .child("已登记仓库"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.muted_foreground)
+                            .child("点击卡片直达 Git"),
+                    ),
+            )
+            .child(repo_rows_el);
+
+        let canvas_bg = if dark {
+            linear_gradient(
+                180.,
+                linear_color_stop(t.background, 0.0),
+                linear_color_stop(shell::mix_hsla(t.background, t.sidebar, 0.7), 1.0),
+            )
+        } else {
+            linear_gradient(
+                180.,
+                linear_color_stop(shell::mix_hsla(t.background, t.sidebar, 0.72), 0.0),
+                linear_color_stop(shell::mix_hsla(t.sidebar, t.muted, 0.35), 1.0),
+            )
+        };
 
         shell::panel(cx)
             .flex_1()
@@ -3419,23 +4331,73 @@ impl WorkspacePreview {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p_3()
-                    .gap_3()
-                    .child(cards_grid)
+                    .bg(canvas_bg)
+                    .px_5()
+                    .py_4()
+                    .gap_5()
                     .child(
                         h_flex()
                             .w_full()
-                            .flex_grow(1.0)
-                            .flex_shrink_0()
-                            .min_h(px(220.))
                             .flex_wrap()
-                            .gap_3()
+                            .gap_4()
                             .items_stretch()
                             .child(docs_summary)
                             .child(cicd_summary)
                             .child(activity_summary),
-                    ),
+                    )
+                    .child(repos_section),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bento_row_counts, capsule_idle_width, doc_state_meta, shell};
+
+    #[test]
+    fn bento_row_counts_balances_rows_without_orphan_card() {
+        assert_eq!(bento_row_counts(0, 4), Vec::<usize>::new());
+        assert_eq!(bento_row_counts(1, 4), vec![1]);
+        assert_eq!(bento_row_counts(4, 4), vec![4]);
+        assert_eq!(bento_row_counts(5, 4), vec![3, 2]);
+        assert_eq!(bento_row_counts(5, 3), vec![3, 2]);
+        assert_eq!(bento_row_counts(6, 4), vec![3, 3]);
+        assert_eq!(bento_row_counts(7, 4), vec![4, 3]);
+        assert_eq!(bento_row_counts(8, 4), vec![4, 4]);
+        assert_eq!(bento_row_counts(9, 4), vec![3, 3, 3]);
+        assert_eq!(bento_row_counts(5, 1), vec![5]);
+        for n in 1..=12 {
+            for max_c in 1..=5 {
+                let rows = bento_row_counts(n, max_c);
+                assert_eq!(rows.iter().sum::<usize>(), n);
+                assert!(rows.iter().all(|&c| c > 0));
+            }
+        }
+    }
+
+    #[test]
+    fn capsule_idle_width_stays_compact_and_respects_bounds() {
+        let base = 212.0;
+        let short_no_unread = capsule_idle_width(base, "haomei", "5 仓", 0);
+        let short_unread = capsule_idle_width(base, "haomei", "5 仓", 4);
+        assert!((166.0..=222.0).contains(&short_no_unread));
+        assert!((166.0..=222.0).contains(&short_unread));
+        assert!(short_unread > short_no_unread);
+        let long_label = capsule_idle_width(
+            base,
+            "very-long-workspace-name-example",
+            "feature/very-long-branch",
+            12,
+        );
+        assert_eq!(long_label, base + 10.0);
+    }
+
+    #[test]
+    fn doc_state_meta_maps_known_and_preserves_unknown() {
+        assert_eq!(doc_state_meta("done"), ("已完成", shell::Tone::Success));
+        assert_eq!(doc_state_meta("review"), ("验收中", shell::Tone::Warning));
+        assert_eq!(doc_state_meta("active"), ("进行中", shell::Tone::Primary));
+        assert_eq!(doc_state_meta("custom"), ("custom", shell::Tone::Neutral));
     }
 }

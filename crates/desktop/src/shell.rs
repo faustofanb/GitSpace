@@ -29,7 +29,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-static ACTIVE_ISLAND_WIDTH_PX: AtomicU16 = AtomicU16::new(270);
+static ACTIVE_ISLAND_WIDTH_PX: AtomicU16 = AtomicU16::new(212);
 static ACTIVE_CAPSULE_STYLE: OnceLock<RwLock<CapsuleStyleConfig>> = OnceLock::new();
 
 /// 右上角信息胶囊外观与动效偏好快照。
@@ -119,9 +119,9 @@ pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
 /// 设置顶部灵动状态胶囊目标宽度档位（`compact` | `standard` | `wide`）。
 pub fn set_island_width(preset: &str) {
     let w = match preset.trim() {
-        "compact" => 210,
-        "wide" => 350,
-        _ => 270,
+        "compact" => 176,
+        "wide" => 256,
+        _ => 212,
     };
     ACTIVE_ISLAND_WIDTH_PX.store(w, Ordering::Relaxed);
 }
@@ -189,38 +189,170 @@ impl Tone {
     }
 }
 
-/// 紧凑语义徽章。中性态使用静音底色，其余色调使用低透明语义底托。
-pub fn badge(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
+/// 在 RGB 空间线性混合两个颜色（`t` 自动钳制至 `0.0..=1.0`），用于生成跨主题和谐的微渐变与着色层。
+pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let k = t.clamp(0.0, 1.0);
+    let ca = a.to_rgb();
+    let cb = b.to_rgb();
+    Rgba {
+        r: ca.r + (cb.r - ca.r) * k,
+        g: ca.g + (cb.g - ca.g) * k,
+        b: ca.b + (cb.b - ca.b) * k,
+        a: ca.a + (cb.a - ca.a) * k,
+    }
+    .into()
+}
+
+/// 返回主题自适应的卡片表面底色；深色主题自动轻提亮，避免与画布背景融为一体。
+pub fn card_bg(cx: &App) -> Hsla {
+    let t = cx.theme();
+    if t.is_dark() {
+        mix_hsla(t.popover, rgb(0xffffff).into(), 0.035)
+    } else {
+        t.popover
+    }
+}
+
+/// 返回主题自适应的活动标签与导轨选中态底色，确保 `github-dark` 等主题仍有清晰抬升层次。
+pub fn elevated_tab_bg(cx: &App) -> Hsla {
+    let t = cx.theme();
+    if t.is_dark() {
+        mix_hsla(t.title_bar, rgb(0xffffff).into(), 0.075)
+    } else {
+        t.popover
+    }
+}
+
+/// 返回卡片默认的多层克制物理阴影（含顶部内高光与柔和环境抬升）。
+pub fn card_shadow(dark: bool) -> Vec<BoxShadow> {
+    if dark {
+        vec![
+            BoxShadow::new(px(0.), px(1.), rgba(0xffffff14).into()).inset(),
+            BoxShadow::new(px(0.), px(4.), black().opacity(0.32))
+                .blur_radius(px(14.))
+                .spread_radius(px(-2.)),
+        ]
+    } else {
+        vec![
+            BoxShadow::new(px(0.), px(1.), rgba(0xffffffd8).into()).inset(),
+            BoxShadow::new(px(0.), px(1.), black().opacity(0.045)).blur_radius(px(2.)),
+            BoxShadow::new(px(0.), px(4.), black().opacity(0.045))
+                .blur_radius(px(14.))
+                .spread_radius(px(-2.)),
+        ]
+    }
+}
+
+/// 返回卡片悬停态的增强浮起阴影（柔和主题色微晕 + 抬升投影）。
+pub fn card_hover_shadow(dark: bool, accent: Hsla) -> Vec<BoxShadow> {
+    if dark {
+        vec![
+            BoxShadow::new(px(0.), px(1.), rgba(0xffffff1f).into()).inset(),
+            BoxShadow::new(px(0.), px(6.), black().opacity(0.38))
+                .blur_radius(px(18.))
+                .spread_radius(px(-3.)),
+            BoxShadow::new(px(0.), px(0.), accent.opacity(0.22)).blur_radius(px(10.)),
+        ]
+    } else {
+        vec![
+            BoxShadow::new(px(0.), px(1.), rgba(0xffffffe8).into()).inset(),
+            BoxShadow::new(px(0.), px(2.), black().opacity(0.05)).blur_radius(px(4.)),
+            BoxShadow::new(px(0.), px(8.), black().opacity(0.07))
+                .blur_radius(px(20.))
+                .spread_radius(px(-4.)),
+            BoxShadow::new(px(0.), px(0.), accent.opacity(0.14)).blur_radius(px(8.)),
+        ]
+    }
+}
+
+/// 现代圆角药丸状态标签（语义柔底 + 细描边 + 可选状态圆点），适用于总览与头部关键状态。
+pub fn status_pill(label: impl Into<SharedString>, tone: Tone, with_dot: bool, cx: &App) -> Div {
+    let t = cx.theme();
+    let dark = t.is_dark();
     let fg = tone.color(cx);
-    let bg = match tone {
-        Tone::Neutral => cx.theme().muted.opacity(0.85),
-        _ => fg.opacity(0.12),
+    let (bg, border, dot_color) = match tone {
+        Tone::Neutral => (
+            t.muted.opacity(if dark { 0.7 } else { 0.72 }),
+            t.border.opacity(if dark { 0.6 } else { 0.58 }),
+            t.muted_foreground.opacity(0.75),
+        ),
+        _ => (
+            fg.opacity(if dark { 0.16 } else { 0.10 }),
+            fg.opacity(if dark { 0.34 } else { 0.24 }),
+            fg,
+        ),
     };
-    div()
+    h_flex()
         .flex_shrink_0()
-        .h(px(19.))
-        .px(px(6.))
-        .rounded(px(5.))
+        .h(px(22.))
+        .px(px(8.))
+        .gap(px(5.))
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .when(with_dot, |el| {
+            el.child(
+                div()
+                    .size(px(5.5))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(dot_color),
+            )
+        })
+        .child(label.into())
+}
+
+/// 紧凑语义徽章。中性态使用柔和底色与细边，其余色调使用低透明语义底托与微描边。
+pub fn badge(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
+    let t = cx.theme();
+    let dark = t.is_dark();
+    let fg = tone.color(cx);
+    let (bg, border) = match tone {
+        Tone::Neutral => (t.muted.opacity(0.75), t.border.opacity(0.45)),
+        _ => (
+            fg.opacity(if dark { 0.16 } else { 0.10 }),
+            fg.opacity(if dark { 0.24 } else { 0.16 }),
+        ),
+    };
+    h_flex()
+        .flex_shrink_0()
+        .h(px(20.))
+        .px(px(7.))
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(border)
         .bg(bg)
         .text_color(fg)
         .text_size(px(11.))
-        .line_height(px(19.))
         .font_weight(FontWeight::MEDIUM)
         .child(label.into())
 }
 
 /// 静音圆角计数徽标，用于目录与分组右侧数量。
 pub fn count_badge(count: usize, cx: &App) -> Div {
+    let t = cx.theme();
     div()
         .flex_shrink_0()
-        .h(px(17.))
-        .min_w(px(17.))
-        .px(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(18.))
+        .min_w(px(18.))
+        .px(px(5.5))
         .rounded_full()
-        .bg(cx.theme().muted)
-        .text_color(cx.theme().muted_foreground)
+        .border_1()
+        .border_color(t.border.opacity(0.5))
+        .bg(t.muted)
+        .text_color(t.muted_foreground)
         .text_size(px(10.))
-        .line_height(px(17.))
+        .font_weight(FontWeight::MEDIUM)
         .text_center()
         .child(count.to_string())
 }
@@ -619,9 +751,47 @@ pub fn rail(
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
+    let (dark, active_bg, active_border, fg, muted_fg, link, list_hover, danger) = {
+        let t = cx.theme();
+        let dark = t.is_dark();
+        let active_bg = elevated_tab_bg(cx);
+        let active_border: Hsla = if dark {
+            rgba(0xffffff1a).into()
+        } else {
+            t.border.opacity(0.82)
+        };
+        (
+            dark,
+            active_bg,
+            active_border,
+            t.foreground,
+            t.muted_foreground,
+            t.link,
+            t.list_hover,
+            t.danger,
+        )
+    };
+    let active_shadow = vec![
+        BoxShadow::new(
+            px(0.),
+            px(1.),
+            if dark {
+                rgba(0xffffff18).into()
+            } else {
+                rgba(0xffffffe0).into()
+            },
+        )
+        .inset(),
+        BoxShadow::new(
+            px(0.),
+            px(1.),
+            black().opacity(if dark { 0.30 } else { 0.06 }),
+        )
+        .blur_radius(px(4.)),
+    ];
     let switch = std::rc::Rc::new(switch);
     let mut rail = v_flex()
-        .w(px(56.))
+        .w(px(60.))
         .h_full()
         .min_h_0()
         .flex_shrink_0()
@@ -643,6 +813,7 @@ pub fn rail(
         let enabled = !selected && available;
         let switch = switch.clone();
         let show_pulse = i == 5 && approvals > 0;
+        let active_sh = active_shadow.clone();
         top_group = top_group.child(
             v_flex()
                 .id(("view", i))
@@ -651,21 +822,25 @@ pub fn rail(
                 .justify_center()
                 .w(px(46.))
                 .h(px(46.))
-                .gap(px(2.))
-                .rounded(px(8.))
+                .gap(px(3.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(transparent_black())
                 .text_size(px(11.))
-                .text_color(cx.theme().muted_foreground)
+                .text_color(muted_fg)
                 .when(selected, |e| {
-                    e.bg(cx.theme().sidebar_accent)
-                        .text_color(cx.theme().sidebar_accent_foreground)
-                        .font_weight(FontWeight::MEDIUM)
+                    e.bg(active_bg)
+                        .border_color(active_border)
+                        .shadow(active_sh)
+                        .text_color(fg)
+                        .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(enabled, |e| {
                     e.cursor_pointer()
-                        .hover(|s| s.bg(cx.theme().list_hover))
+                        .hover(move |s| s.bg(list_hover.opacity(0.85)).text_color(fg))
                         .on_click(move |_, window, cx| switch(i, window, cx))
                 })
-                .when(!selected && !enabled, |e| e.opacity(0.65))
+                .when(!selected && !enabled, |e| e.opacity(0.62))
                 .tooltip(move |window, cx| {
                     Tooltip::new(if selected || enabled {
                         if i == 0 {
@@ -684,93 +859,128 @@ pub fn rail(
                             .absolute()
                             .top(px(6.))
                             .right(px(6.))
-                            .child(pulse_dot("rail-mcp-pulse", cx.theme().danger)),
+                            .child(pulse_dot("rail-mcp-pulse", danger)),
                     )
                 })
-                .child(icon(glyph).size(px(17.)))
+                .child(
+                    icon(glyph)
+                        .size(px(17.))
+                        .text_color(if selected { link } else { muted_fg }),
+                )
                 .child(name),
         );
     }
     if current <= 5 {
-        let target_y = current as f32 * 50.0 + 13.0;
+        let target_y = current as f32 * 50.0 + 14.0;
         let y = spring_f32("rail-glide-y", target_y, 260, 0.86, 0.4, window, cx);
         top_group = top_group.child(
             div()
                 .absolute()
-                .left(px(5.))
+                .left(px(2.))
                 .top(px(y))
                 .w(px(3.))
-                .h(px(20.))
-                .rounded_r(px(2.))
-                .bg(cx.theme().primary),
+                .h(px(18.))
+                .rounded_full()
+                .bg(link),
         );
     }
     let settings_selected = current == 6;
     let settings_enabled = !settings_selected && available;
-    rail = rail.child(top_group).child(div().flex_1().min_h_0()).child(
-        v_flex()
-            .id(("view", 6usize))
-            .relative()
-            .mb_1p5()
-            .items_center()
-            .justify_center()
-            .w(px(46.))
-            .h(px(46.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .text_size(px(11.))
-            .text_color(cx.theme().muted_foreground)
-            .when(settings_selected, |e| {
-                e.bg(cx.theme().sidebar_accent)
-                    .text_color(cx.theme().sidebar_accent_foreground)
-                    .font_weight(FontWeight::MEDIUM)
-            })
-            .when(settings_enabled, |e| {
-                e.cursor_pointer()
-                    .hover(|s| s.bg(cx.theme().list_hover))
-                    .on_click(move |_, window, cx| switch(6, window, cx))
-            })
-            .when(!settings_selected && !settings_enabled, |e| e.opacity(0.65))
-            .tooltip(move |window, cx| {
-                Tooltip::new(if settings_selected || settings_enabled {
-                    "设置   ⌘,".to_owned()
-                } else {
-                    "请先完成登记或当前操作".to_owned()
+    let bottom_group = v_flex()
+        .relative()
+        .w_full()
+        .items_center()
+        .mb_1p5()
+        .when(settings_selected, |g| {
+            g.child(
+                div()
+                    .absolute()
+                    .left(px(2.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .child(div().w(px(3.)).rounded_full().bg(link).with_animation(
+                        ("rail-pill", 6usize),
+                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_cubic),
+                        |bar, p| bar.h(px(6. + 12. * p)).opacity(0.4 + 0.6 * p),
+                    )),
+            )
+        })
+        .child(
+            v_flex()
+                .id(("view", 6usize))
+                .relative()
+                .items_center()
+                .justify_center()
+                .w(px(46.))
+                .h(px(46.))
+                .gap(px(3.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(transparent_black())
+                .text_size(px(11.))
+                .text_color(muted_fg)
+                .when(settings_selected, |e| {
+                    e.bg(active_bg)
+                        .border_color(active_border)
+                        .shadow(active_shadow)
+                        .text_color(fg)
+                        .font_weight(FontWeight::SEMIBOLD)
                 })
-                .build(window, cx)
-            })
-            .when(settings_selected, |e| {
-                e.child(
-                    div()
-                        .absolute()
-                        .left(px(0.))
-                        .w(px(3.))
-                        .rounded_r(px(2.))
-                        .bg(cx.theme().primary)
-                        .with_animation(
-                            ("rail-pill", 6usize),
-                            Animation::new(Duration::from_millis(150)).with_easing(ease_out_cubic),
-                            |bar, t| bar.h(px(6. + 14. * t)).opacity(0.4 + 0.6 * t),
-                        ),
+                .when(settings_enabled, |e| {
+                    e.cursor_pointer()
+                        .hover(move |s| s.bg(list_hover.opacity(0.85)).text_color(fg))
+                        .on_click(move |_, window, cx| switch(6, window, cx))
+                })
+                .when(!settings_selected && !settings_enabled, |e| e.opacity(0.62))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(if settings_selected || settings_enabled {
+                        "设置   ⌘,".to_owned()
+                    } else {
+                        "请先完成登记或当前操作".to_owned()
+                    })
+                    .build(window, cx)
+                })
+                .child(
+                    icon("settings")
+                        .size(px(17.))
+                        .text_color(if settings_selected { link } else { muted_fg }),
                 )
-            })
-            .child(icon("settings").size(px(17.)))
-            .child("设置"),
-    );
+                .child("设置"),
+        );
+    rail = rail
+        .child(top_group)
+        .child(div().flex_1().min_h_0())
+        .child(bottom_group);
     rail
 }
 
-/// 主画布面板：圆角、清晰实色底与主题描边。
+/// 主画布面板：圆角、清晰实色底、微描边与轻量外投影。
 pub fn panel(cx: &App) -> Div {
+    let t = cx.theme();
+    let dark = t.is_dark();
     v_flex()
         .h_full()
         .min_h_0()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(10.))
+        .rounded(px(12.))
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(if dark {
+            rgba(0xffffff16).into()
+        } else {
+            t.border.opacity(0.82)
+        })
         .bg(panel_bg(cx))
+        .shadow(vec![
+            BoxShadow::new(
+                px(0.),
+                px(1.),
+                black().opacity(if dark { 0.28 } else { 0.04 }),
+            )
+            .blur_radius(px(6.)),
+        ])
 }
 
 /// 内部齐平无边框分栏容器，避免与 `h_resizable` / `v_resizable` 拖拽手柄叠加成双线。
@@ -990,37 +1200,60 @@ pub fn segmented_wrap(cx: &App) -> Div {
     h_flex()
         .flex_shrink_0()
         .items_center()
-        .p(px(2.))
+        .p(px(2.5))
         .gap(px(2.))
-        .rounded(px(7.))
+        .rounded(px(8.))
         .bg(cx.theme().muted.opacity(0.72))
         .border_1()
-        .border_color(cx.theme().border.opacity(0.55))
+        .border_color(cx.theme().border.opacity(0.5))
 }
 
-/// 紧凑分段控件单项。选中项使用主题背景托起并附带轻阴影，未选中项仅在悬停时轻高亮。
+/// 紧凑分段控件单项。选中项使用主题浮层背景托起并附带顶部内高光与轻阴影，未选中项仅在悬停时轻高亮。
 pub fn segmented_item(id: impl Into<ElementId>, active: bool, cx: &App) -> Stateful<Div> {
+    let t = cx.theme();
+    let dark = t.is_dark();
     h_flex()
         .id(id)
         .flex_shrink_0()
         .h(px(23.))
-        .px_2()
+        .px_2p5()
         .gap_1()
         .items_center()
-        .rounded(px(5.))
+        .rounded(px(6.))
         .text_xs()
         .when(active, |e| {
-            e.bg(elevated_bg(cx))
+            e.bg(t.popover)
                 .border_1()
-                .border_color(cx.theme().border.opacity(0.85))
-                .text_color(cx.theme().foreground)
+                .border_color(if dark {
+                    rgba(0xffffff1a).into()
+                } else {
+                    t.border.opacity(0.8)
+                })
+                .shadow(vec![
+                    BoxShadow::new(
+                        px(0.),
+                        px(1.),
+                        if dark {
+                            rgba(0xffffff14).into()
+                        } else {
+                            rgba(0xffffffe0).into()
+                        },
+                    )
+                    .inset(),
+                    BoxShadow::new(
+                        px(0.),
+                        px(1.),
+                        black().opacity(if dark { 0.25 } else { 0.05 }),
+                    )
+                    .blur_radius(px(3.)),
+                ])
+                .text_color(t.foreground)
                 .font_weight(FontWeight::MEDIUM)
-                .shadow_xs()
         })
         .when(!active, |e| {
             e.cursor_pointer()
-                .text_color(cx.theme().muted_foreground)
-                .hover(|s| s.bg(cx.theme().background.opacity(0.55)))
+                .text_color(t.muted_foreground)
+                .hover(|s| s.bg(t.background.opacity(0.55)))
         })
 }
 
@@ -1172,7 +1405,7 @@ pub fn feedback(message: String, error: bool, cx: &App) -> Div {
     h_flex()
         .h(px(28.))
         .flex_shrink_0()
-        .pl(px(64.))
+        .pl(px(68.))
         .pr_2()
         .gap_2()
         .items_center()
@@ -1259,14 +1492,14 @@ pub fn status_bar(
     let has_right_tools = !right_extras.is_empty();
     let has_right_actions = !right_actions.is_empty();
     h_flex()
-        .h(px(26.))
+        .h(px(28.))
         .w_full()
         .flex_shrink_0()
-        .px_2p5()
+        .px_3()
         .gap_2()
         .items_center()
         .border_t_1()
-        .border_color(t.border.opacity(0.75))
+        .border_color(t.border.opacity(0.55))
         .bg(t.status_bar)
         .text_size(px(11.))
         .text_color(t.muted_foreground)
@@ -1293,7 +1526,7 @@ pub fn status_bar(
                 .flex_1()
                 .min_w_0()
                 .justify_end()
-                .gap_1()
+                .gap_1p5()
                 .items_center()
                 .children(right_extras)
                 .when(has_right_tools && has_right_actions, |bar| {
@@ -1722,4 +1955,37 @@ pub fn tag_filter_bar(
         .when(selected_keys.len() >= 2 && match_all, |row| {
             row.child(badge("全部匹配", Tone::Primary, cx))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Hsla, island_width_px, mix_hsla, rgb, set_island_width};
+
+    #[test]
+    fn mix_hsla_clamps_and_interpolates_rgb() {
+        let black_c: Hsla = rgb(0x000000).into();
+        let white_c: Hsla = rgb(0xffffff).into();
+        let low = mix_hsla(black_c, white_c, -0.5).to_rgb();
+        assert!((low.r - 0.0).abs() < 1e-3);
+        let high = mix_hsla(black_c, white_c, 1.8).to_rgb();
+        assert!((high.r - 1.0).abs() < 1e-3);
+        let mid = mix_hsla(black_c, white_c, 0.5).to_rgb();
+        assert!((mid.r - 0.5).abs() < 0.02);
+        assert!((mid.g - 0.5).abs() < 0.02);
+        assert!((mid.b - 0.5).abs() < 0.02);
+        let alpha_mix = mix_hsla(black_c.opacity(0.0), white_c.opacity(1.0), 0.25).to_rgb();
+        assert!((alpha_mix.a - 0.25).abs() < 0.02);
+    }
+
+    #[test]
+    fn island_width_presets_map_to_refined_widths() {
+        set_island_width("compact");
+        assert_eq!(island_width_px(), 176.0);
+        set_island_width("wide");
+        assert_eq!(island_width_px(), 256.0);
+        set_island_width("standard");
+        assert_eq!(island_width_px(), 212.0);
+        set_island_width("unknown");
+        assert_eq!(island_width_px(), 212.0);
+    }
 }
