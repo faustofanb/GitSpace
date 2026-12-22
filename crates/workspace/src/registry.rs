@@ -438,6 +438,9 @@ pub struct WorkspaceUiState {
     /// Git 拉取与获取时是否同步所选远端的全部远程分支（`false` 仅当前检出分支，`true` 全部远端分支）。
     #[serde(default)]
     pub git_pull_all_branches: bool,
+    /// Git 拉取时的整合策略（默认 `PullStrategy::Rebase`，可选 `PullStrategy::Merge`）。
+    #[serde(default)]
+    pub git_pull_strategy: gitspace_domain::history::PullStrategy,
     /// 用户在 CI/CD 视图手动清除状态时对应的最近运行 ID（重启后不再重复显示上次爆红）。
     #[serde(default)]
     pub cicd_dismissed_run_id: Option<String>,
@@ -525,6 +528,7 @@ impl Default for WorkspaceUiState {
             git_col_date_w: default_git_col_date(),
             git_col_sha_w: default_git_col_sha(),
             git_pull_all_branches: false,
+            git_pull_strategy: gitspace_domain::history::PullStrategy::Rebase,
             cicd_dismissed_run_id: None,
         }
     }
@@ -2046,6 +2050,37 @@ mod tests {
         assert_eq!(s2.seq, 2);
         assert_eq!(s2.scopes, vec!["git"]);
         assert_eq!(db.load_refresh_signal(key)?, Some(s2));
+        Ok(())
+    }
+
+    #[test]
+    fn ui_state_pull_strategy_defaults_to_rebase_and_roundtrips_merge() -> io::Result<()> {
+        use gitspace_domain::history::PullStrategy;
+        assert_eq!(
+            WorkspaceUiState::default().git_pull_strategy,
+            PullStrategy::Rebase
+        );
+        // 旧版配置缺失 git_pull_strategy 字段时必须默认回落到 Rebase
+        let mut legacy_val = serde_json::to_value(WorkspaceUiState::default())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if let Some(obj) = legacy_val.as_object_mut() {
+            obj.remove("git_pull_strategy");
+        }
+        let legacy: WorkspaceUiState = serde_json::from_value(legacy_val)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        assert_eq!(legacy.git_pull_strategy, PullStrategy::Rebase);
+
+        let dir = tempfile::tempdir()?;
+        let db = LocalRegistry::at(dir.path().to_path_buf());
+        let key = WorkspaceKey::fresh();
+        fs::create_dir_all(db.folder(key))?;
+        let state = WorkspaceUiState {
+            git_pull_strategy: PullStrategy::Merge,
+            ..WorkspaceUiState::default()
+        };
+        db.save_ui_state(key, &state)?;
+        let loaded = db.load_ui_state(key)?;
+        assert_eq!(loaded.git_pull_strategy, PullStrategy::Merge);
         Ok(())
     }
 }

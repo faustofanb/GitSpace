@@ -253,74 +253,57 @@ pub fn describe_remote_failure(stage: &str, code: i32, tail: &[String]) -> Strin
         255 => "SSH 连接中断或认证被拒绝（请检查主机、端口、网络与 SSH 凭据）",
         _ => "",
     };
-    let mut high_signal: Vec<String> = Vec::new();
-    let mut fallback_lines: Vec<String> = Vec::new();
+    let mut non_usage: Vec<String> = Vec::new();
+    let mut all_lines: Vec<String> = Vec::new();
     for raw in tail {
         let clean = gitspace_domain::strip_ansi_and_control(raw)
-            .trim()
+            .trim_end()
             .to_owned();
-        if clean.is_empty() || clean == SUDO_PROMPT_MARKER {
+        let trimmed = clean.trim();
+        if trimmed.is_empty() || trimmed == SUDO_PROMPT_MARKER {
             continue;
         }
-        let lower = clean.to_ascii_lowercase();
+        let lower = trimmed.to_ascii_lowercase();
         if lower.contains("permanently added") && lower.contains("known hosts") {
             continue;
         }
-        let is_usage_line = clean.starts_with("用法:")
-            || clean.starts_with("用法：")
+        let is_usage_line = trimmed.starts_with("用法:")
+            || trimmed.starts_with("用法：")
             || lower.starts_with("usage:")
-            || clean.starts_with("./");
-        let is_error_signal = !is_usage_line
-            && (clean.contains("[ERROR]")
-                || clean.contains("[ERR]")
-                || clean.contains("ERROR:")
-                || lower.contains("error:")
-                || lower.contains("fatal:")
-                || clean.contains("FATAL")
-                || clean.contains("未知模块")
-                || clean.contains("不存在")
-                || clean.contains("失败")
-                || lower.contains("permission denied")
-                || lower.contains("no such file")
-                || lower.contains("command not found")
-                || lower.contains("syntax error"));
-        if is_error_signal && high_signal.len() < 2 {
-            high_signal.push(clean.clone());
+            || trimmed.starts_with("./");
+        if !is_usage_line {
+            non_usage.push(clean.clone());
         }
-        fallback_lines.push(clean);
+        all_lines.push(clean);
     }
-    let key_lines: Vec<String> = if !high_signal.is_empty() {
-        high_signal
+    let key_lines: Vec<String> = if !non_usage.is_empty() {
+        non_usage
     } else {
-        let keep_from = fallback_lines.len().saturating_sub(2);
-        fallback_lines.into_iter().skip(keep_from).collect()
+        all_lines
     };
-    let detail = if !key_lines.is_empty() {
-        let joined = key_lines.join(" | ");
-        let max_bytes = 280;
-        if joined.len() <= max_bytes {
-            joined
+    if key_lines.is_empty() {
+        if code_hint.is_empty() {
+            format!("{stage}失败（退出码 {code}，无附加输出）")
         } else {
-            let mut end = max_bytes;
-            while end > 0 && !joined.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!("{}…", &joined[..end])
+            format!("{stage}失败（退出码 {code}）：{code_hint}")
         }
     } else {
-        code_hint.to_owned()
-    };
-    if detail.is_empty() {
-        format!("{stage}失败（退出码 {code}，无附加输出）")
-    } else if !code_hint.is_empty() && !detail.contains(code_hint) && !key_lines.is_empty() {
-        format!("{stage}失败（退出码 {code}）：{detail}（{code_hint}）")
-    } else {
-        format!("{stage}失败（退出码 {code}）：{detail}")
+        let detail = key_lines.join("\n");
+        let hint_suffix = if !code_hint.is_empty() && !detail.contains(code_hint) {
+            format!("（{code_hint}）")
+        } else {
+            String::new()
+        };
+        if detail.contains('\n') {
+            format!("{stage}失败（退出码 {code}）{hint_suffix}：\n{detail}")
+        } else {
+            format!("{stage}失败（退出码 {code}）：{detail}{hint_suffix}")
+        }
     }
 }
 
 /// 执行单个 SSH/SCP 传输命令；需要密码或 `sudo` 交互时自动通过临时 `0700` Expect 脚本注入环境变量。
-/// 全部 stdout/stderr 输出经 `scrubber` 脱敏后再写入日志与回调。返回 `(退出码, 末尾最多 40 行脱敏输出)`。
+/// 全部 stdout/stderr 输出经 `scrubber` 脱敏后再写入日志与回调。返回 `(退出码, 末尾最多 500 行脱敏输出)`。
 #[allow(clippy::too_many_arguments)]
 fn run_remote_transport_cmd(
     bin: &Path,
@@ -438,7 +421,7 @@ fn run_remote_transport_cmd(
     }
 
     let mut drained = 0usize;
-    let mut tail: VecDeque<String> = VecDeque::with_capacity(80);
+    let mut tail: VecDeque<String> = VecDeque::with_capacity(500);
     let status = loop {
         if super::is_aborted(cancel, fail_abort.map(Arc::as_ref)) {
             super::terminate_child_process_group(&mut child);
@@ -460,7 +443,7 @@ fn run_remote_transport_cmd(
                     let _ = writeln!(f, "{safe}");
                 }
                 if !safe.trim().is_empty() {
-                    if tail.len() >= 80 {
+                    if tail.len() >= 500 {
                         tail.pop_front();
                     }
                     tail.push_back(safe.clone());
@@ -484,7 +467,7 @@ fn run_remote_transport_cmd(
                 let _ = writeln!(f, "{safe}");
             }
             if !safe.trim().is_empty() {
-                if tail.len() >= 80 {
+                if tail.len() >= 500 {
                     tail.pop_front();
                 }
                 tail.push_back(safe.clone());
@@ -1341,9 +1324,10 @@ pub fn wait_for_http_health(
                 let err_line =
                     gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&o.stderr))
                         .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .map(|l| l.trim().to_owned())
-                        .unwrap_or_default();
+                        .map(str::trim_end)
+                        .filter(|l| !l.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
                 last_status = if !code_str.is_empty() && code_str != "000" {
                     format!("HTTP {code_str}")
                 } else if !err_line.is_empty() {

@@ -135,6 +135,33 @@ pub(super) fn normalize_unix_permissions(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// 清洗归档工具的 `stderr`/`stdout` 字节输出并合并为完整多行诊断文本。
+fn format_archive_output(stderr: &[u8], stdout: &[u8]) -> String {
+    let clean = |bytes: &[u8]| -> String {
+        gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(bytes))
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_owned()
+    };
+    let err = clean(stderr);
+    let out = clean(stdout);
+    match (err.is_empty(), out.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => err,
+        (true, false) => out,
+        (false, false) => {
+            if err.contains(&out) {
+                err
+            } else {
+                format!("{err}\n{out}")
+            }
+        }
+    }
+}
+
 /// 将指定目录打包为 ZIP 归档（打包前自动规范权限）。
 pub(super) fn package_dir_as_zip(source_dir: &Path, dest_zip: &Path) -> io::Result<()> {
     if let Some(parent) = dest_zip.parent() {
@@ -144,38 +171,58 @@ pub(super) fn package_dir_as_zip(source_dir: &Path, dest_zip: &Path) -> io::Resu
         fs::remove_file(dest_zip)?;
     }
     normalize_unix_permissions(source_dir)?;
-    let status = Command::new("zip")
+    let output = Command::new("zip")
         .current_dir(source_dir)
         .args(["-qry"])
         .arg(dest_zip)
         .arg(".")
-        .status()
+        .output()
         .map_err(|e| io::Error::other(format!("无法调用 zip 打包目录 · {e}")))?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "zip 打包失败（退出码 {}）· {}",
-            status.code().unwrap_or(-1),
-            source_dir.display()
-        )));
+    if !output.status.success() {
+        let detail = format_archive_output(&output.stderr, &output.stdout);
+        let code = output.status.code().unwrap_or(-1);
+        return Err(io::Error::other(if detail.is_empty() {
+            format!("zip 打包失败（退出码 {code}）· {}", source_dir.display())
+        } else if detail.contains('\n') {
+            format!(
+                "zip 打包失败（退出码 {code}）· {}\n{detail}",
+                source_dir.display()
+            )
+        } else {
+            format!(
+                "zip 打包失败（退出码 {code}）· {}：{detail}",
+                source_dir.display()
+            )
+        }));
     }
     Ok(())
 }
 
 /// 使用系统 `unzip -tq` 校验 ZIP/JAR/WGT 归档完整性。
 pub(super) fn verify_zip_integrity(path: &Path) -> io::Result<()> {
-    let status = Command::new("unzip")
-        .args(["-tq"])
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    match status {
-        Ok(st) if st.success() => Ok(()),
-        Ok(st) => Err(io::Error::other(format!(
-            "归档完整性校验失败（unzip 退出码 {}）· {}",
-            st.code().unwrap_or(-1),
-            path.display()
-        ))),
+    let output = Command::new("unzip").args(["-tq"]).arg(path).output();
+    match output {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let detail = format_archive_output(&out.stderr, &out.stdout);
+            let code = out.status.code().unwrap_or(-1);
+            Err(io::Error::other(if detail.is_empty() {
+                format!(
+                    "归档完整性校验失败（unzip 退出码 {code}）· {}",
+                    path.display()
+                )
+            } else if detail.contains('\n') {
+                format!(
+                    "归档完整性校验失败（unzip 退出码 {code}）· {}\n{detail}",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "归档完整性校验失败（unzip 退出码 {code}）· {}：{detail}",
+                    path.display()
+                )
+            }))
+        }
         // 若本机未安装 unzip，回退至魔数校验已完成的结果。
         Err(_) => Ok(()),
     }

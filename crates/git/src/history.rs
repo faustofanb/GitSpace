@@ -71,7 +71,7 @@ pub(crate) fn capture_cancellable(
     let stderr_handle = child.stderr.take().map(|err| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = err.take(8 * 1024).read_to_end(&mut buf);
+            let _ = err.take(MAX_OUTPUT).read_to_end(&mut buf);
             buf
         })
     });
@@ -306,6 +306,13 @@ pub(crate) fn active_operation(git_dir: &Path) -> io::Result<Option<String>> {
         ("index.lock", "索引被锁定"),
     ] {
         if git_dir.join(file).try_exists()? {
+            if file == "sequencer" {
+                let has_state = git_dir.join("sequencer/todo").try_exists()?
+                    || git_dir.join("sequencer/head").try_exists()?;
+                if !has_state {
+                    continue;
+                }
+            }
             return Ok(Some(kind.into()));
         }
     }

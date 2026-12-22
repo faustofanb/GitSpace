@@ -546,14 +546,35 @@ impl WorkspacePreview {
                             .text_color(t.danger)
                             .child("最近错误"),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let mut err_box = v_flex()
+                            .id("drawer-err-scroll")
+                            .w_full()
+                            .min_w_0()
+                            .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .gap(px(2.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(t.danger.opacity(0.22))
+                            .bg(t.muted.opacity(0.32))
+                            .font_family(t.mono_font_family.clone())
                             .text_xs()
-                            .line_height(px(18.))
-                            .whitespace_normal()
-                            .text_color(t.foreground)
-                            .child(err.clone()),
-                    )
+                            .line_height(px(17.))
+                            .text_color(t.foreground);
+                        for line in err.split('\n') {
+                            err_box =
+                                err_box.child(div().w_full().min_w_0().whitespace_normal().child(
+                                    if line.is_empty() {
+                                        " ".to_owned()
+                                    } else {
+                                        line.to_owned()
+                                    },
+                                ));
+                        }
+                        err_box
+                    })
                     .child(
                         h_flex()
                             .gap_2()

@@ -238,6 +238,39 @@ impl FetchScope {
     }
 }
 
+/// 远端拉取时将上游变更整合到本地分支的策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullStrategy {
+    /// 变基拉取（默认）：可快进时直接快进，分叉时将本地提交变基至上游最新提交之上。
+    #[default]
+    Rebase,
+    /// 合并拉取：可快进时直接快进，分叉时生成合并提交。
+    Merge,
+}
+
+impl PullStrategy {
+    /// 返回面向界面的中文策略名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rebase => "变基",
+            Self::Merge => "合并",
+        }
+    }
+
+    /// 返回该拉取策略的行为与冲突保护说明。
+    pub fn effect(self) -> &'static str {
+        match self {
+            Self::Rebase => {
+                "获取上游并将本地提交变基至上游最新提交之上，可快进时直接快进以保持线性历史；遇冲突中止并保留现场"
+            }
+            Self::Merge => {
+                "获取上游并合并到当前分支，可快进时直接快进，分叉时生成合并提交；遇冲突中止并保留现场"
+            }
+        }
+    }
+}
+
 /// 按原始拓扑排序推导的显示泳道。连线以半行端点为单位。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lane {
@@ -583,7 +616,7 @@ impl GitAction {
             }
             Self::Fetch => "获取当前分支对应的单个远端跟踪引用，不写 FETCH_HEAD",
             Self::Pull => {
-                "获取上游并合入当前分支（可快进时自动快进，分叉时生成合并提交；遇冲突中止并保留现场）"
+                "获取上游并按所选策略整合到当前分支，支持变基或合并；遇冲突中止并保留现场"
             }
             Self::Push => "将本地分支推送至对应远端分支，可能公开历史",
             Self::NewBranch => "从选中提交创建本地分支，保留当前检出",
@@ -658,8 +691,12 @@ pub fn blockers(history: &History, intent: &Intent) -> Vec<String> {
     if matches!(action, Fetch | Pull | Push) && !matches!(&history.head, Head::Branch(_)) {
         block("远端操作需要明确的本地分支")
     }
-    if status.operation.is_some() || status.changes.iter().any(|c| c.side == Side::Conflict) {
-        block("存在未完成的 Git 操作或未合并索引");
+    if let Some(op) = &status.operation {
+        block(&format!(
+            "存在未完成的 Git 操作：{op}中，请先继续、跳过或中止该操作"
+        ));
+    } else if status.changes.iter().any(|c| c.side == Side::Conflict) {
+        block("存在未合并的代码冲突，请先解决冲突");
     }
     if !status.changes.is_empty()
         && matches!(

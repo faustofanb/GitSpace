@@ -1304,8 +1304,9 @@ impl WorkspacePreview {
         let scope_label = if self.ui_state.git_pull_all_branches {
             "全部远端分支"
         } else {
-            "仅当前检出分支"
+            "仅当前分支"
         };
+        let pull_strategy = self.ui_state.git_pull_strategy;
         for (a, n) in [(Fetch, 0), (Pull, behind), (Push, ahead)] {
             let text = match a {
                 Fetch => "获取",
@@ -1319,8 +1320,11 @@ impl WorkspacePreview {
                 text.to_owned()
             };
             let tip = match a {
-                Fetch => format!("获取远端跟踪引用（当前范围：{scope_label}）"),
-                Pull => format!("拉取并合入当前分支（当前范围：{scope_label}）"),
+                Fetch => format!("获取远端跟踪引用 · {scope_label}"),
+                Pull => format!(
+                    "拉取上游变更 · {}拉取 · {scope_label}",
+                    pull_strategy.label(),
+                ),
                 _ => a.effect().to_owned(),
             };
             git_group = git_group.child(
@@ -1337,6 +1341,15 @@ impl WorkspacePreview {
                     ),
             );
         }
+        let active_op_menu = p.snapshot.status.operation.clone().map(|op| {
+            let has_conflict = p
+                .snapshot
+                .status
+                .changes
+                .iter()
+                .any(|c| c.side == Side::Conflict);
+            (op, has_conflict)
+        });
         git_group = git_group.child(
             Button::new("git-actions")
                 .xsmall()
@@ -1346,6 +1359,102 @@ impl WorkspacePreview {
                 .label("操作")
                 .child(shell::icon("chevron-down").size(px(11.)))
                 .dropdown_menu(move |mut menu, _, _| {
+                    if let Some((op, has_conflict)) = &active_op_menu {
+                        let caps = gitspace_workspace::operation_capabilities(op);
+                        if caps.can_continue || caps.can_skip || caps.can_abort || caps.can_quit {
+                            menu = menu.label(format!("进行中 · {op}"));
+                            if caps.can_continue {
+                                let o_c = owner.clone();
+                                let op_c = op.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format!("继续{op}"))
+                                        .icon(shell::menu_icon("play"))
+                                        .disabled(*has_conflict)
+                                        .on_click(move |_, w, cx| {
+                                            let op_c = op_c.clone();
+                                            let _ = o_c.update(cx, |v, cx| {
+                                                if ticket == v.ticket {
+                                                    v.control_git_operation(
+                                                        op_c,
+                                                        gitspace_workspace::OperationAction::Continue,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        }),
+                                );
+                            }
+                            if caps.can_skip {
+                                let o_s = owner.clone();
+                                let op_s = op.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new("跳过提交")
+                                        .icon(shell::menu_icon("skip-forward"))
+                                        .on_click(move |_, w, cx| {
+                                            let op_s = op_s.clone();
+                                            let _ = o_s.update(cx, |v, cx| {
+                                                if ticket == v.ticket {
+                                                    v.control_git_operation(
+                                                        op_s,
+                                                        gitspace_workspace::OperationAction::Skip,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        }),
+                                );
+                            }
+                            if caps.can_abort {
+                                let o_a = owner.clone();
+                                let op_a = op.clone();
+                                let lbl = if op == "二分定位" {
+                                    "退出二分".to_owned()
+                                } else {
+                                    format!("中止{op}")
+                                };
+                                menu = menu.item(
+                                    PopupMenuItem::new(lbl)
+                                        .icon(shell::menu_icon("x"))
+                                        .on_click(move |_, w, cx| {
+                                            let op_a = op_a.clone();
+                                            let _ = o_a.update(cx, |v, cx| {
+                                                if ticket == v.ticket {
+                                                    v.control_git_operation(
+                                                        op_a,
+                                                        gitspace_workspace::OperationAction::Abort,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        }),
+                                );
+                            }
+                            if caps.can_quit {
+                                let o_q = owner.clone();
+                                let op_q = op.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new("清理状态")
+                                        .icon(shell::menu_icon("eraser"))
+                                        .on_click(move |_, w, cx| {
+                                            let op_q = op_q.clone();
+                                            let _ = o_q.update(cx, |v, cx| {
+                                                if ticket == v.ticket {
+                                                    v.control_git_operation(
+                                                        op_q,
+                                                        gitspace_workspace::OperationAction::Quit,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                }
+                                            });
+                                        }),
+                                );
+                            }
+                        }
+                    }
                     for (name, list) in [
                         (
                             "分支",

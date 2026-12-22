@@ -1162,7 +1162,13 @@ impl WorkspacePreview {
                     })
                     .tooltip(move |w, cx| Tooltip::new(err_tip.clone()).build(w, cx))
                     .child(shell::icon("circle-alert").size(px(12.)).flex_shrink_0())
-                    .child(div().flex_1().min_w_0().truncate().child(err_text))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(err_text.replace('\n', " ")),
+                    )
                     .when(has_fail_stage, |el| {
                         el.child(
                             div()

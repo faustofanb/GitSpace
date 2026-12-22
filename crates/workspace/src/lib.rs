@@ -54,7 +54,9 @@ use gitspace_domain::{
     discovery::{DiscoveryConfig, Evidence, MANIFESTS, NODE_MANAGERS, RULE_FILES},
 };
 pub use gitspace_git::CancelToken;
-pub use gitspace_git::actions::sequence_editor;
+pub use gitspace_git::actions::{
+    OperationAction, OperationCapabilities, operation_capabilities, sequence_editor,
+};
 pub use gitspace_git::cicd::{
     BranchCompareReport, CommitBrief, CommitCompareItem, CommitDeployStatus,
 };

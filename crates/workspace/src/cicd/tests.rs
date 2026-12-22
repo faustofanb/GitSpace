@@ -3138,6 +3138,42 @@ fn describe_remote_failure_prioritizes_error_line_over_usage_tail() {
 }
 
 #[test]
+#[cfg(unix)]
+fn summarize_and_remote_failure_preserve_full_multiline_output_without_truncation() {
+    use std::os::unix::process::ExitStatusExt;
+    let status = std::process::ExitStatus::from_raw(1 << 8);
+
+    let mut build_lines = vec!["[INFO] compiling module".to_owned()];
+    build_lines.push("[ERROR] Compilation failure:".to_owned());
+    for i in 1..=18 {
+        build_lines.push(format!(
+            "  at src/module/service_{i}.rs:{i}:12 -> detailed error description padding text"
+        ));
+    }
+    let build_msg = summarize_command_failure("mvn", status, &build_lines, &build_lines);
+    assert!(!build_msg.contains('…'), "should not truncate: {build_msg}");
+    assert!(build_msg.contains("Compilation failure:"));
+    assert!(build_msg.contains("service_1.rs:1:12"));
+    assert!(build_msg.contains("service_18.rs:18:12"));
+    assert!(build_msg.len() > 500);
+
+    let mut remote_lines = Vec::new();
+    for i in 1..=16 {
+        remote_lines.push(format!(
+            "[ERROR] remote step {i} failed: extended diagnostic message for full output verification"
+        ));
+    }
+    let remote_msg = describe_remote_failure("远端 CD 部署", 1, &remote_lines);
+    assert!(
+        !remote_msg.contains('…'),
+        "should not truncate: {remote_msg}"
+    );
+    assert!(remote_msg.contains("remote step 1 failed"));
+    assert!(remote_msg.contains("remote step 16 failed"));
+    assert!(remote_msg.len() > 500);
+}
+
+#[test]
 fn native_cd_stage5b_failure_marks_remaining_uploaded_targets_skipped_and_records_failed_stage()
 -> io::Result<()> {
     let temp = tempfile::tempdir()?;

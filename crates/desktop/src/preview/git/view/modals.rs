@@ -14,9 +14,11 @@ impl WorkspacePreview {
             .changes
             .iter()
             .any(|c| c.side == Side::Conflict);
+        let active_op = p.snapshot.status.operation.clone();
+        let total_changes = p.snapshot.status.changes.len();
         let is_dirty_only_pull = plan.intent.action == GitAction::Pull
             && !p.snapshot.status.changes.is_empty()
-            && p.snapshot.status.operation.is_none()
+            && active_op.is_none()
             && !has_conflict
             && plan.reasons.len() == 1
             && plan.reasons[0] == gitspace_domain::history::DIRTY_WORKTREE_REASON;
@@ -136,8 +138,10 @@ impl WorkspacePreview {
                 readable_details.push(line.clone());
             }
         }
+        let is_pull = plan.intent.action == GitAction::Pull;
         let is_fetch_or_pull = matches!(plan.intent.action, GitAction::Fetch | GitAction::Pull);
         let cur_fetch_scope = action.fetch_scope();
+        let cur_pull_strategy = action.pull_strategy();
         let show_tech = cx.new(|_| false);
         w.open_dialog(cx, move |dialog, _, cx| {
             let owner = owner.clone();
@@ -349,20 +353,76 @@ impl WorkspacePreview {
             if is_fetch_or_pull {
                 let all_on = cur_fetch_scope
                     == gitspace_domain::history::FetchScope::AllRemoteBranches;
+                let rebase_on = cur_pull_strategy
+                    == gitspace_domain::history::PullStrategy::Rebase;
                 let owner_cur = owner.clone();
                 let owner_all = owner.clone();
-                data = data.child(
+                let owner_rebase = owner.clone();
+                let owner_merge = owner.clone();
+                let mut opts_card = v_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.muted.opacity(0.18));
+                if is_pull {
+                    opts_card = opts_card.child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.foreground)
+                                    .child("拉取整合方式"),
+                            )
+                            .child(
+                                shell::segmented_wrap(cx)
+                                    .child(
+                                        shell::segmented_item("impact-pull-rebase", rebase_on, cx)
+                                            .child("变基拉取")
+                                            .when(!rebase_on, |el| {
+                                                el.on_click(move |_, w, cx| {
+                                                    w.close_dialog(cx);
+                                                    let _ = owner_rebase.update(cx, |v, cx| {
+                                                        v.ui_state.git_pull_strategy =
+                                                            gitspace_domain::history::PullStrategy::Rebase;
+                                                        v.persist_ui_state(cx);
+                                                        v.preview_action(w, cx);
+                                                    });
+                                                })
+                                            }),
+                                    )
+                                    .child(
+                                        shell::segmented_item("impact-pull-merge", !rebase_on, cx)
+                                            .child("合并拉取")
+                                            .when(rebase_on, |el| {
+                                                el.on_click(move |_, w, cx| {
+                                                    w.close_dialog(cx);
+                                                    let _ = owner_merge.update(cx, |v, cx| {
+                                                        v.ui_state.git_pull_strategy =
+                                                            gitspace_domain::history::PullStrategy::Merge;
+                                                        v.persist_ui_state(cx);
+                                                        v.preview_action(w, cx);
+                                                    });
+                                                })
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+                opts_card = opts_card.child(
                     h_flex()
                         .w_full()
-                        .px_3()
-                        .py_2()
                         .gap_2()
                         .items_center()
                         .justify_between()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(t.muted.opacity(0.18))
                         .child(
                             div()
                                 .text_xs()
@@ -374,7 +434,7 @@ impl WorkspacePreview {
                             shell::segmented_wrap(cx)
                                 .child(
                                     shell::segmented_item("impact-scope-current", !all_on, cx)
-                                        .child("仅检出分支")
+                                        .child("仅当前分支")
                                         .when(all_on, |el| {
                                             el.on_click(move |_, w, cx| {
                                                 w.close_dialog(cx);
@@ -402,6 +462,7 @@ impl WorkspacePreview {
                                 ),
                         ),
                 );
+                data = data.child(opts_card);
             }
 
             if is_dirty_wt_remove {
@@ -462,6 +523,157 @@ impl WorkspacePreview {
                 data = data.child(warn);
             }
 
+            // 2b. 进行中 Git 操作快捷恢复卡片（直接在阻断弹窗内解决卡住状态）
+            if !plan.reasons.is_empty()
+                && let Some(op) = active_op.clone()
+            {
+                let caps = gitspace_workspace::operation_capabilities(&op);
+                let hint = if has_conflict {
+                    "当前存在未解决的代码冲突：可前往「工作区变更」解决冲突后再继续，或直接中止本次操作恢复现场。"
+                        .to_owned()
+                } else if op == "索引被锁定" {
+                    "仓库存在 index.lock 锁文件，请确认没有其他 Git 进程在运行，本工具不会自动删除归属不明的锁文件。"
+                        .to_owned()
+                } else if op == "二分定位" {
+                    "排查完成后可点击「退出二分」回到原分支。".to_owned()
+                } else if total_changes == 0 {
+                    if caps.can_skip {
+                        "当前无待提交变更，常见于空提交、改动已合入或残留状态，可直接跳过、中止或清理状态。"
+                            .to_owned()
+                    } else {
+                        format!("当前无待提交变更，可直接继续完成{op}、中止或清理状态。")
+                    }
+                } else {
+                    "当前已无冲突标记，可直接继续完成、跳过或中止该操作。".to_owned()
+                };
+                let mut rec_card = v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(t.warning.opacity(0.4))
+                    .bg(t.warning.opacity(0.08))
+                    .p_3()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.warning)
+                            .child(format!("处理进行中的「{op}」")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(17.))
+                            .text_color(t.foreground.opacity(0.88))
+                            .whitespace_normal()
+                            .child(hint),
+                    );
+                if caps.can_continue || caps.can_skip || caps.can_abort || caps.can_quit {
+                    let mut row = h_flex().w_full().gap_2().flex_wrap().items_center();
+                    if caps.can_continue
+                        && !has_conflict
+                        && (total_changes > 0 || !caps.can_skip)
+                    {
+                        let o_c = owner.clone();
+                        let op_c = op.clone();
+                        row = row.child(
+                            Button::new("impact-op-continue")
+                                .small()
+                                .primary()
+                                .label(format!("继续{op}"))
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let op_c = op_c.clone();
+                                    let _ = o_c.update(cx, |v, cx| {
+                                        v.control_git_operation(
+                                            op_c,
+                                            gitspace_workspace::OperationAction::Continue,
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    if caps.can_skip && !has_conflict {
+                        let o_s = owner.clone();
+                        let op_s = op.clone();
+                        let btn = Button::new("impact-op-skip").small().label("跳过提交");
+                        let btn = if total_changes == 0 {
+                            btn.primary()
+                        } else {
+                            btn.outline()
+                        };
+                        row = row.child(btn.on_click(move |_, w, cx| {
+                            w.close_dialog(cx);
+                            let op_s = op_s.clone();
+                            let _ = o_s.update(cx, |v, cx| {
+                                v.control_git_operation(
+                                    op_s,
+                                    gitspace_workspace::OperationAction::Skip,
+                                    w,
+                                    cx,
+                                );
+                            });
+                        }));
+                    }
+                    if caps.can_abort {
+                        let o_a = owner.clone();
+                        let op_a = op.clone();
+                        let abort_label = if op == "二分定位" {
+                            "退出二分".to_owned()
+                        } else {
+                            format!("中止{op}")
+                        };
+                        row = row.child(
+                            Button::new("impact-op-abort")
+                                .small()
+                                .danger()
+                                .label(abort_label)
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let op_a = op_a.clone();
+                                    let _ = o_a.update(cx, |v, cx| {
+                                        v.control_git_operation(
+                                            op_a,
+                                            gitspace_workspace::OperationAction::Abort,
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    if caps.can_quit {
+                        let o_q = owner.clone();
+                        let op_q = op.clone();
+                        row = row.child(
+                            Button::new("impact-op-quit")
+                                .small()
+                                .ghost()
+                                .label("清理状态")
+                                .tooltip("仅移除 Git 操作状态标记，保留当前提交与工作区改动")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let op_q = op_q.clone();
+                                    let _ = o_q.update(cx, |v, cx| {
+                                        v.control_git_operation(
+                                            op_q,
+                                            gitspace_workspace::OperationAction::Quit,
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    rec_card = rec_card.child(row);
+                }
+                data = data.child(rec_card);
+            }
+
             // 3. 影响说明条
             let mut info_box = v_flex()
                 .w_full()
@@ -495,7 +707,11 @@ impl WorkspacePreview {
                                 .line_height(px(17.))
                                 .text_color(t.foreground)
                                 .whitespace_normal()
-                                .child(plan.intent.action.effect()),
+                                .child(if is_pull {
+                                    cur_pull_strategy.effect()
+                                } else {
+                                    plan.intent.action.effect()
+                                }),
                         ),
                 );
             for line in &readable_details {
@@ -728,7 +944,10 @@ impl WorkspacePreview {
                                 .on_click(|_, w, cx| w.close_dialog(cx)),
                         )
                         .when(
-                            plan.intent.action == GitAction::Pull && !plan.reasons.is_empty(),
+                            (plan.intent.action == GitAction::Pull
+                                || active_op.is_some()
+                                || has_conflict)
+                                && !plan.reasons.is_empty(),
                             |f| {
                                 let owner_go = owner.clone();
                                 f.child(
@@ -751,6 +970,9 @@ impl WorkspacePreview {
                                 btn.danger().label("丢弃变更并强制移除")
                             } else if is_drop_commit {
                                 btn.danger().label("本人确认删除提交")
+                            } else if is_pull {
+                                btn.primary()
+                                    .label(format!("本人确认{}拉取", cur_pull_strategy.label()))
                             } else {
                                 btn.primary()
                                     .label(format!("本人确认{}", plan.intent.action.label()))
@@ -766,7 +988,7 @@ impl WorkspacePreview {
         });
     }
 
-    /// 仅因本地存在未提交变更阻断拉取时，直接提供「前往未提交窗口核对」与「丢弃全部变更并拉取」选项。
+    /// 仅因本地存在未提交变更阻断拉取时，直接提供「前往工作区变更」与「丢弃并拉取」选项。
     pub(super) fn open_dirty_pull_dialog(&self, action: ActionPlan, w: &mut Window, cx: &mut Context<Self>) {
         use gitspace_application::policy::{PolicyStore, Source};
         let Some(p) = &self.git else { return };
@@ -804,6 +1026,7 @@ impl WorkspacePreview {
         })();
 
         let all_branches_state = cx.new(|_| self.ui_state.git_pull_all_branches);
+        let pull_strategy_state = cx.new(|_| self.ui_state.git_pull_strategy);
         let owner = cx.weak_entity();
         w.open_dialog(cx, move |dialog, _, cx| {
             let t = cx.theme();
@@ -811,9 +1034,15 @@ impl WorkspacePreview {
             let owner_discard = owner.clone();
             let owner_scope_cur = owner.clone();
             let owner_scope_all = owner.clone();
+            let owner_st_rebase = owner.clone();
+            let owner_st_merge = owner.clone();
             let st_cur = all_branches_state.clone();
             let st_all = all_branches_state.clone();
+            let ps_rebase = pull_strategy_state.clone();
+            let ps_merge = pull_strategy_state.clone();
             let all_on = *all_branches_state.read(cx);
+            let cur_strategy = *pull_strategy_state.read(cx);
+            let rebase_on = cur_strategy == gitspace_domain::history::PullStrategy::Rebase;
             let remote_for_pull = remote.clone();
             let tip_full_title = full_repo_title.clone();
             let block_tip = discard_block_reason.clone();
@@ -931,7 +1160,7 @@ impl WorkspacePreview {
             let mut discard_btn = Button::new("dirty-pull-discard")
                 .small()
                 .danger()
-                .label("丢弃全部变更并拉取")
+                .label(format!("丢弃并{}拉取", cur_strategy.label()))
                 .disabled(discard_block_reason.is_some());
             if let Some(reason) = block_tip {
                 discard_btn = discard_btn.tooltip(reason);
@@ -955,63 +1184,118 @@ impl WorkspacePreview {
                         .gap_3()
                         .child(summary)
                         .child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
                                 .px_3()
                                 .py_2()
                                 .gap_2()
-                                .items_center()
-                                .justify_between()
                                 .rounded_md()
                                 .border_1()
                                 .border_color(t.border)
                                 .bg(t.muted.opacity(0.18))
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.foreground)
-                                        .child("同步分支范围"),
-                                )
-                                .child(
-                                    shell::segmented_wrap(cx)
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
                                         .child(
-                                            shell::segmented_item("dirty-pull-scope-current", !all_on, cx)
-                                                .child("仅检出分支")
-                                                .on_click(move |_, w, cx| {
-                                                    st_cur.update(cx, |v, cx| {
-                                                        *v = false;
-                                                        cx.notify();
-                                                    });
-                                                    let _ = owner_scope_cur.update(cx, |v, cx| {
-                                                        v.ui_state.git_pull_all_branches = false;
-                                                        v.persist_ui_state(cx);
-                                                    });
-                                                    w.refresh();
-                                                }),
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.foreground)
+                                                .child("拉取整合方式"),
                                         )
                                         .child(
-                                            shell::segmented_item("dirty-pull-scope-all", all_on, cx)
-                                                .child("全部远端分支")
-                                                .on_click(move |_, w, cx| {
-                                                    st_all.update(cx, |v, cx| {
-                                                        *v = true;
-                                                        cx.notify();
-                                                    });
-                                                    let _ = owner_scope_all.update(cx, |v, cx| {
-                                                        v.ui_state.git_pull_all_branches = true;
-                                                        v.persist_ui_state(cx);
-                                                    });
-                                                    w.refresh();
-                                                }),
+                                            shell::segmented_wrap(cx)
+                                                .child(
+                                                    shell::segmented_item("dirty-pull-rebase", rebase_on, cx)
+                                                        .child("变基拉取")
+                                                        .on_click(move |_, w, cx| {
+                                                            ps_rebase.update(cx, |v, cx| {
+                                                                *v = gitspace_domain::history::PullStrategy::Rebase;
+                                                                cx.notify();
+                                                            });
+                                                            let _ = owner_st_rebase.update(cx, |v, cx| {
+                                                                v.ui_state.git_pull_strategy =
+                                                                    gitspace_domain::history::PullStrategy::Rebase;
+                                                                v.persist_ui_state(cx);
+                                                            });
+                                                            w.refresh();
+                                                        }),
+                                                )
+                                                .child(
+                                                    shell::segmented_item("dirty-pull-merge", !rebase_on, cx)
+                                                        .child("合并拉取")
+                                                        .on_click(move |_, w, cx| {
+                                                            ps_merge.update(cx, |v, cx| {
+                                                                *v = gitspace_domain::history::PullStrategy::Merge;
+                                                                cx.notify();
+                                                            });
+                                                            let _ = owner_st_merge.update(cx, |v, cx| {
+                                                                v.ui_state.git_pull_strategy =
+                                                                    gitspace_domain::history::PullStrategy::Merge;
+                                                                v.persist_ui_state(cx);
+                                                            });
+                                                            w.refresh();
+                                                        }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.foreground)
+                                                .child("同步分支范围"),
+                                        )
+                                        .child(
+                                            shell::segmented_wrap(cx)
+                                                .child(
+                                                    shell::segmented_item("dirty-pull-scope-current", !all_on, cx)
+                                                        .child("仅当前分支")
+                                                        .on_click(move |_, w, cx| {
+                                                            st_cur.update(cx, |v, cx| {
+                                                                *v = false;
+                                                                cx.notify();
+                                                            });
+                                                            let _ = owner_scope_cur.update(cx, |v, cx| {
+                                                                v.ui_state.git_pull_all_branches = false;
+                                                                v.persist_ui_state(cx);
+                                                            });
+                                                            w.refresh();
+                                                        }),
+                                                )
+                                                .child(
+                                                    shell::segmented_item("dirty-pull-scope-all", all_on, cx)
+                                                        .child("全部远端分支")
+                                                        .on_click(move |_, w, cx| {
+                                                            st_all.update(cx, |v, cx| {
+                                                                *v = true;
+                                                                cx.notify();
+                                                            });
+                                                            let _ = owner_scope_all.update(cx, |v, cx| {
+                                                                v.ui_state.git_pull_all_branches = true;
+                                                                v.persist_ui_state(cx);
+                                                            });
+                                                            w.refresh();
+                                                        }),
+                                                ),
                                         ),
                                 ),
                         )
                         .child(shell::dialog_notice(
                             "triangle-alert",
                             format!(
-                                "当前有 {} 项未提交变更（已暂存 {staged_n} · 未暂存 {unstaged_n} · 未跟踪 {untracked_n}）。选择「丢弃全部变更并拉取」会永久清空这些变更并严格保留 .gitignore 忽略目录与文件。",
-                                changes.len()
+                                "当前有 {} 项未提交变更：已暂存 {staged_n} · 未暂存 {unstaged_n} · 未跟踪 {untracked_n}。选择「丢弃并{}拉取」会永久清空这些变更，保留 .gitignore 忽略的目录与文件。",
+                                changes.len(),
+                                cur_strategy.label()
                             ),
                             shell::Tone::Warning,
                             cx,
@@ -1049,7 +1333,7 @@ impl WorkspacePreview {
                             Button::new("dirty-pull-goto-changes")
                                 .small()
                                 .outline()
-                                .label("前往未提交窗口核对")
+                                .label("前往工作区变更")
                                 .on_click(move |_, w, cx| {
                                     w.close_dialog(cx);
                                     let _ = owner_go.update(cx, |v, cx| {
