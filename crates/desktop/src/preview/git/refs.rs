@@ -584,8 +584,9 @@ impl WorkspacePreview {
                     cx.emit(WorkspaceEvent::Notify {
                         level: spatial::NotifyLevel::Info,
                         title: "目录受上级规则隐藏".into(),
-                        message: "请点击上级目录的眼睛图标，或在「设置 → Git」中调整工作区隐藏规则。"
-                            .into(),
+                        message:
+                            "请点击上级目录的眼睛图标，或在「设置 → Git」中调整工作区隐藏规则。"
+                                .into(),
                         action: spatial::NotifyAction::None,
                     });
                     return;
@@ -747,6 +748,13 @@ impl WorkspacePreview {
         cx: &mut Context<Self>,
     ) -> Div {
         let busy = self.busy();
+        let refs_pane_focused = p.layout.refs_focus.is_focused(window);
+        let refs_sel_bg = if refs_pane_focused {
+            cx.theme().list_active
+        } else {
+            crate::themes::list_active_unfocused(cx)
+        };
+        let refs_focus_cb = p.layout.refs_focus.clone();
         let all = p.query.anchors.is_empty() && p.query.excluded_ref_names.is_empty();
         let mut q = p.query.clone();
         q.anchors.clear();
@@ -919,7 +927,7 @@ impl WorkspacePreview {
                     }
                 })),
             );
-        let filter_pres = shell::presence("git-ref-filter-pres", !all, 160, window, cx);
+        let filter_pres = shell::presence_normal("git-ref-filter-pres", !all, window, cx);
         let filter_label = if !p.query.excluded_ref_names.is_empty() {
             format!("已隐藏 {} 个引用", p.query.excluded_ref_names.len())
         } else if !all {
@@ -954,7 +962,7 @@ impl WorkspacePreview {
                     .bg(t.primary.opacity(0.08))
                     .border_y_1()
                     .border_color(t.primary.opacity(0.22))
-                    .text_size(px(11.))
+                    .text_size(crate::themes::type_scale(cx).caption)
                     .text_color(t.primary)
                     .child(shell::icon("eye-off").size(px(11.)).flex_shrink_0())
                     .child(div().flex_1().min_w_0().truncate().child(filter_label))
@@ -1120,7 +1128,7 @@ impl WorkspacePreview {
                     .gap_1()
                     .pl(px(indent))
                     .pr_1()
-                    .text_size(px(12.));
+                    .text_size(crate::themes::type_scale(cx).compact);
                 if let Some(count) = r.count {
                     let folded = r.folded;
                     let visible = r.shown;
@@ -1316,15 +1324,17 @@ impl WorkspacePreview {
                                         } else {
                                             "eye-off"
                                         }))
-                                        .on_click(move |_, w, cx| {
-                                            let _ = o_ws.update(cx, |v, cx| {
-                                                v.toggle_workspace_hidden_ref_rule(
-                                                    k_ws.clone(),
-                                                    w,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, w, cx| {
+                                                let _ = o_ws.update(cx, |v, cx| {
+                                                    v.toggle_workspace_hidden_ref_rule(
+                                                        k_ws.clone(),
+                                                        w,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
                                     )
                                 })
                             })
@@ -1349,15 +1359,17 @@ impl WorkspacePreview {
                                     } else {
                                         "eye-off"
                                     }))
-                                    .on_click(move |_, w, cx| {
-                                        let _ = o.update(cx, |v, cx| {
-                                            v.toggle_workspace_hidden_ref_rule(
-                                                k.clone(),
-                                                w,
-                                                cx,
-                                            );
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = o.update(cx, |v, cx| {
+                                                v.toggle_workspace_hidden_ref_rule(
+                                                    k.clone(),
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
                                 )
                             })
                             .into_any_element();
@@ -1369,9 +1381,11 @@ impl WorkspacePreview {
                     let can_open = !wt.prunable;
                     let has_wt_tip = wt.tip_oid.is_some();
                     let wt_focused = r.focused;
-                    let wt_anchor = wt.ref_name.clone().zip(wt.tip_oid.clone()).map(|(name, oid)| {
-                        Anchor { name, oid }
-                    });
+                    let wt_anchor = wt
+                        .ref_name
+                        .clone()
+                        .zip(wt.tip_oid.clone())
+                        .map(|(name, oid)| Anchor { name, oid });
                     let open_click = wt_path.clone();
                     let open_btn = wt_path.clone();
                     let open_menu = wt_path.clone();
@@ -1410,12 +1424,12 @@ impl WorkspacePreview {
                         } else {
                             req_title.clone()
                         };
-                        let show_branch_sub = !req_title.trim().is_empty()
-                            && !wt.branch.contains(req_id.as_str());
+                        let show_branch_sub =
+                            !req_title.trim().is_empty() && !wt.branch.contains(req_id.as_str());
                         let title_el = div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(12.))
+                            .text_size(crate::themes::type_scale(cx).compact)
                             .text_color(cx.theme().foreground)
                             .child(main_line);
                         let title_el = if wrap_wt {
@@ -1446,10 +1460,20 @@ impl WorkspacePreview {
                                         .min_w_0()
                                         .gap_1()
                                         .items_center()
-                                        .text_size(px(10.5))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(shell::icon("git-branch").size(px(10.5)).flex_shrink_0())
-                                        .child(div().flex_1().min_w_0().truncate().child(wt.branch.clone())),
+                                        .child(
+                                            shell::icon("git-branch")
+                                                .size(px(10.5))
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(wt.branch.clone()),
+                                        ),
                                 )
                             })
                             .into_any_element()
@@ -1457,7 +1481,7 @@ impl WorkspacePreview {
                         let branch_el = div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .text_color(cx.theme().muted_foreground)
                             .child(wt.branch.clone());
                         let branch_el = if wrap_wt {
@@ -1505,10 +1529,15 @@ impl WorkspacePreview {
                             )
                             .into_any_element()
                     };
+                    let refs_focus_wt = refs_focus_cb.clone();
                     return row
-                        .when(wt_focused, |e| e.bg(cx.theme().list_active))
+                        .when(wt_focused, |e| e.bg(refs_sel_bg))
                         .when(!wt_focused, |e| e.hover(|s| s.bg(cx.theme().list_hover)))
-                        .when(!busy && (can_open || has_wt_tip), |e| e.cursor_pointer())
+                        .when(!busy && (can_open || has_wt_tip), |e| {
+                            e.cursor_pointer().on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                w.focus(&refs_focus_wt, cx);
+                            })
+                        })
                         .child(
                             shell::icon(r.icon)
                                 .size(px(15.))
@@ -1693,13 +1722,15 @@ impl WorkspacePreview {
                 } else {
                     hint
                 };
+                let refs_focus_ref = refs_focus_cb.clone();
                 let row = row
-                    .when(selected, |e| e.bg(cx.theme().list_active))
+                    .when(selected, |e| e.bg(refs_sel_bg))
                     .when(!selected && !busy, |e| {
                         e.hover(|s| s.bg(cx.theme().list_hover))
                     })
                     .when(!busy && has_target, |e| {
                         e.cursor_pointer().on_click(move |_, w, cx| {
+                            w.focus(&refs_focus_ref, cx);
                             let _ = o_sel.update(cx, |v, cx| {
                                 v.locate_tree_ref_commit(i, w, cx);
                             });

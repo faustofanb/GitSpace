@@ -16,6 +16,7 @@ pub mod pipeline;
 mod process;
 mod runner;
 pub mod toolchain;
+pub mod v2;
 
 #[cfg(test)]
 mod tests;
@@ -38,7 +39,7 @@ pub use conf::{
     EnvServerCredentials, EnvServerPreview, RemoteOpsTemplates, SecretScrubber, ServerSshConfig,
     SshAuthMode, check_conf_0600, fix_conf_0600, load_env_from_conf, normalize_conf_prefix,
     read_conf_tool_bins, read_external_conf, resolve_env_server_preview, sync_env_to_conf,
-    validate_posix_remote_path, validate_server_ssh_config,
+    upsert_conf_entries, validate_posix_remote_path, validate_server_ssh_config,
 };
 pub use config::{
     CicdEvent, CicdResources, CicdRunContext, CicdRunMode, CicdRunRecord, CicdSource,

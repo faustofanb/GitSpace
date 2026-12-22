@@ -397,6 +397,10 @@ pub(super) struct WorkspacePreview {
     pending_work_jump: Option<WorkJump>,
     pending_doc_id: Option<String>,
     pending_new_doc: Option<(documents::EditorMode, String, PathBuf, &'static str)>,
+    pending_cicd_view: Option<(
+        ops::cicd::CicdViewMode,
+        Option<ops::cicd::CicdConfigSection>,
+    )>,
     ops: Option<ops::Ops>,
     ops_panes: Entity<ResizableState>,
     mcp: Option<mcp::Panel>,
@@ -419,7 +423,6 @@ pub(super) struct WorkspacePreview {
     error: Option<String>,
     last_toasted_error: Option<String>,
     last_toasted_receipt: Option<String>,
-    view_slide_dir: i8,
     pub(super) dragging_commit_col: Option<(u8, f32, u16)>,
     pub(super) runtime: runtime::WorkspaceEventBus,
     pub(super) gen_guard: runtime::GenerationGuard,
@@ -563,6 +566,7 @@ impl WorkspacePreview {
             pending_work_jump: None,
             pending_doc_id: None,
             pending_new_doc: None,
+            pending_cicd_view: None,
             ops: None,
             ops_panes,
             mcp: None,
@@ -584,7 +588,6 @@ impl WorkspacePreview {
             error: None,
             last_toasted_error: None,
             last_toasted_receipt: None,
-            view_slide_dir: 0,
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
             gen_guard: runtime::GenerationGuard::default(),
@@ -645,6 +648,7 @@ impl WorkspacePreview {
             pending_work_jump: None,
             pending_doc_id: None,
             pending_new_doc: None,
+            pending_cicd_view: None,
             ops: None,
             ops_panes,
             mcp: None,
@@ -667,7 +671,6 @@ impl WorkspacePreview {
             error: None,
             last_toasted_error: None,
             last_toasted_receipt: None,
-            view_slide_dir: 0,
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
             gen_guard: runtime::GenerationGuard::default(),
@@ -1127,11 +1130,6 @@ impl WorkspacePreview {
     /// 更新当前一级视图并持久化至本区 `ui-state.json`。
     pub(super) fn set_active_view(&mut self, view: PrimaryView, cx: &mut Context<Self>) {
         if self.active_view != view {
-            self.view_slide_dir = if view.index() > self.active_view.index() {
-                1
-            } else {
-                -1
-            };
             self.active_view = view;
             self.persist_ui_state(cx);
         }
@@ -1728,18 +1726,10 @@ impl WorkspacePreview {
     }
 }
 
-/// 记录当前生效的页面字重增强开关（`true` 时根视图应用 `FontWeight::MEDIUM`）。
-static ACTIVE_UI_FONT_MEDIUM: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 impl WorkspacePreview {
     /// 返回当前生效的页面根字重（供 `AppShell::render` 实时读取）。
-    pub(super) fn current_ui_font_weight() -> FontWeight {
-        if ACTIVE_UI_FONT_MEDIUM.load(std::sync::atomic::Ordering::Relaxed) {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        }
+    pub(super) fn current_ui_font_weight(cx: &App) -> FontWeight {
+        crate::ui::prefs::ui_font_weight(cx)
     }
 
     /// 将内置主题预设、字体/字号、文字清晰度与字重应用至全局主题与当前窗口根 `rem`（统一实色无毛玻璃）。
@@ -1749,17 +1739,15 @@ impl WorkspacePreview {
         cx: &mut App,
     ) {
         let clean = cfg.normalized();
-        ACTIVE_UI_FONT_MEDIUM.store(
-            clean.ui_font_weight == "medium",
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        shell::set_island_width(&clean.island_width);
+        crate::ui::prefs::set_ui_font_medium(clean.ui_font_weight == "medium", cx);
+        shell::set_island_width(&clean.island_width, cx);
         shell::set_capsule_style(
             &clean.capsule_shape,
             &clean.capsule_color,
             &clean.capsule_custom_hex,
             &clean.capsule_surface,
             clean.capsule_duration_secs,
+            cx,
         );
         // `Theme::change` 与 `Theme::update` 会在内部重建 Base 投影并刷新全部窗口。
         crate::themes::apply_theme_preset(
@@ -1810,13 +1798,36 @@ impl WorkspacePreview {
 
     /// 快速切换当前主题配对的浅色 / 深色主题（`⌘⇧L`），不重建工作区。
     pub(super) fn theme(window: &mut Window, cx: &mut App) {
-        let next_id = crate::themes::paired_opposite(crate::themes::active_preset_id());
+        let next_id = crate::themes::paired_opposite(crate::themes::active_preset_id(cx));
         Self::select_theme_preset(next_id, Some(window), cx);
     }
 
     /// 是否正在执行目录扫描。
     pub(super) fn is_scanning(&self) -> bool {
         self.scan_handle.is_some()
+    }
+
+    /// 判断焦点是否位于主视图或非输入型子列表/详情面板，安全分发方向键导航而不劫持 `InputState`。
+    fn pane_navigation_focused(&self, window: &Window) -> bool {
+        if self.focus.is_focused(window) {
+            return true;
+        }
+        match self.active_view {
+            PrimaryView::Git => self.git.as_ref().is_some_and(|p| {
+                p.layout.refs_focus.is_focused(window)
+                    || p.layout.list_focus.is_focused(window)
+                    || p.layout.detail_focus.is_focused(window)
+            }),
+            PrimaryView::Work => self
+                .board
+                .as_ref()
+                .is_some_and(|b| b.list_focus.is_focused(window)),
+            PrimaryView::Documents => self
+                .desk
+                .as_ref()
+                .is_some_and(|d| d.list_focus.is_focused(window)),
+            _ => false,
+        }
     }
 
     /// 指定读取通道是否正在加载。
@@ -1906,7 +1917,15 @@ impl WorkspacePreview {
                 if let Some(o) = &mut self.ops
                     && o.mode == ops::Mode::Pipelines
                 {
-                    o.cicd.war_room = !o.cicd.war_room;
+                    match o.cicd.view_mode {
+                        ops::cicd::CicdViewMode::Studio => {
+                            o.cicd.inspector_collapsed = !o.cicd.inspector_collapsed;
+                        }
+                        ops::cicd::CicdViewMode::WarRoom => {
+                            o.cicd.view_mode = ops::cicd::CicdViewMode::Studio;
+                        }
+                        ops::cicd::CicdViewMode::Config => {}
+                    }
                     cx.notify();
                 }
             }
@@ -2217,7 +2236,7 @@ impl WorkspacePreview {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(t.mono_font_family.clone())
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .text_color(t.link)
                                         .child(format!("↑{a} ↓{b}")),
                                 )
@@ -2235,7 +2254,7 @@ impl WorkspacePreview {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(t.muted_foreground)
                         .child(format!("{commits_len} 提交")),
                 )
@@ -2748,7 +2767,7 @@ impl Render for WorkspacePreview {
                 .items_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .text_size(px(11.))
+                .text_size(crate::themes::type_scale(cx).caption)
                 .when(term_open, |el| {
                     el.bg(t.primary.opacity(0.12))
                         .text_color(t.primary)
@@ -2790,6 +2809,110 @@ impl Render for WorkspacePreview {
             .size_full()
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
+                // 1. DAG 画布节点拖拽移动
+                if let Some(drag) = view.ops.as_ref().and_then(|o| o.cicd.dragging_node.clone()) {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            let moved = drag.moved;
+                            o.cicd.dragging_node = None;
+                            if moved {
+                                view.persist_cicd_config_v2("已更新节点画布位置", cx);
+                            } else {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let zoom = o.cicd.studio_zoom.clamp(0.65, 1.5);
+                        let dx = (ev.position.x.as_f32() - drag.start_mouse.0) / zoom;
+                        let dy = (ev.position.y.as_f32() - drag.start_mouse.1) / zoom;
+                        let moved = dx.abs() > 2.0 || dy.abs() > 2.0 || drag.moved;
+                        if let Some(d) = &mut o.cicd.dragging_node {
+                            d.moved = moved;
+                        }
+                        if let Some(pipe) = o.cicd.active_pipeline_mut()
+                            && let Some(job) = pipe.jobs.iter_mut().find(|j| j.id == drag.job_id)
+                        {
+                            job.ui_pos = Some(gitspace_domain::cicd::CanvasPos {
+                                x: (drag.start_pos.0 + dx).max(12.0),
+                                y: (drag.start_pos.1 + dy).max(12.0),
+                            });
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+                // 2. DAG 画布空白区平移
+                if let Some((start_mouse, start_pan)) =
+                    view.ops.as_ref().and_then(|o| o.cicd.panning_canvas)
+                {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            o.cicd.panning_canvas = None;
+                            cx.notify();
+                            return;
+                        }
+                        o.cicd.studio_pan = (
+                            start_pan.0 + (ev.position.x.as_f32() - start_mouse.0),
+                            start_pan.1 + (ev.position.y.as_f32() - start_mouse.1),
+                        );
+                        cx.notify();
+                    }
+                    return;
+                }
+                // 3. DAG 输出端口拉线建立依赖（实时命中检测与防环判断）
+                if let Some(wire) = view.ops.as_ref().and_then(|o| o.cicd.wiring_edge.clone()) {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            o.cicd.wiring_edge = None;
+                            cx.notify();
+                            return;
+                        }
+                        let origin = o.cicd.canvas_origin.get();
+                        let zoom = o.cicd.studio_zoom.clamp(0.65, 1.5);
+                        let pan = o.cicd.studio_pan;
+                        let cx_pos = (ev.position.x.as_f32() - origin.0 - pan.0) / zoom;
+                        let cy_pos = (ev.position.y.as_f32() - origin.1 - pan.1) / zoom;
+                        let (hit, would_cycle) = o
+                            .cicd
+                            .active_pipeline()
+                            .map(|pipe| {
+                                let mut found: Option<String> = None;
+                                for (jidx, j) in pipe.jobs.iter().enumerate() {
+                                    if j.id == wire.from_job_id {
+                                        continue;
+                                    }
+                                    let p = j.ui_pos.unwrap_or(gitspace_domain::cicd::CanvasPos {
+                                        x: 48.0 + (jidx % 3) as f32 * 290.0,
+                                        y: 44.0 + (jidx / 3) as f32 * 124.0,
+                                    });
+                                    if cx_pos >= p.x - 16.0
+                                        && cx_pos <= p.x + 244.0
+                                        && cy_pos >= p.y - 8.0
+                                        && cy_pos <= p.y + 104.0
+                                    {
+                                        found = Some(j.id.clone());
+                                        break;
+                                    }
+                                }
+                                let cyc = found.as_deref().is_some_and(|tid| {
+                                    gitspace_domain::cicd::would_create_cycle(
+                                        &pipe.jobs,
+                                        &wire.from_job_id,
+                                        tid,
+                                    )
+                                });
+                                (found, cyc)
+                            })
+                            .unwrap_or((None, false));
+                        if let Some(w) = &mut o.cicd.wiring_edge {
+                            w.cursor_canvas = (cx_pos, cy_pos);
+                            w.hover_target_id = hit;
+                            w.would_cycle = would_cycle;
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Some((start_y, start_h)) =
                     view.ops.as_ref().and_then(|o| o.cicd.dragging_log_split)
                 {
@@ -2800,7 +2923,7 @@ impl Render for WorkspacePreview {
                             return;
                         }
                         let next_h =
-                            (start_h + (ev.position.y.as_f32() - start_y)).clamp(64.0, 520.0);
+                            (start_h + (ev.position.y.as_f32() - start_y)).clamp(110.0, 560.0);
                         o.cicd.summary_height = Some(next_h);
                         cx.notify();
                     }
@@ -2828,16 +2951,43 @@ impl Render for WorkspacePreview {
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
                     let mut changed = false;
-                    if let Some(o) = &mut view.ops
-                        && o.cicd.dragging_log_split.take().is_some()
-                    {
-                        changed = true;
+                    let mut persist_msg: Option<&'static str> = None;
+                    if let Some(o) = &mut view.ops {
+                        if let Some(drag) = o.cicd.dragging_node.take() {
+                            changed = true;
+                            if drag.moved {
+                                persist_msg = Some("已保存 DAG 节点位置");
+                            }
+                        }
+                        if o.cicd.panning_canvas.take().is_some() {
+                            changed = true;
+                        }
+                        if let Some(wire) = o.cicd.wiring_edge.take() {
+                            changed = true;
+                            if let Some(tid) = wire.hover_target_id
+                                && !wire.would_cycle
+                                && let Some(pipe) = o.cicd.active_pipeline_mut()
+                                && let Some(tgt) = pipe.jobs.iter_mut().find(|j| j.id == tid)
+                                && !tgt.needs.iter().any(|d| d.job_id == wire.from_job_id)
+                            {
+                                tgt.needs.push(gitspace_domain::cicd::JobDependency {
+                                    job_id: wire.from_job_id,
+                                    trigger: gitspace_domain::cicd::DependencyTrigger::OnSuccess,
+                                });
+                                persist_msg = Some("已建立 DAG 依赖连线");
+                            }
+                        }
+                        if o.cicd.dragging_log_split.take().is_some() {
+                            changed = true;
+                        }
                     }
                     if view.dragging_commit_col.take().is_some() {
                         view.persist_ui_state(cx);
                         changed = true;
                     }
-                    if changed {
+                    if let Some(msg) = persist_msg {
+                        view.persist_cicd_config_v2(msg, cx);
+                    } else if changed {
                         cx.notify();
                     }
                 }),
@@ -2846,21 +2996,62 @@ impl Render for WorkspacePreview {
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
                     let mut changed = false;
-                    if let Some(o) = &mut view.ops
-                        && o.cicd.dragging_log_split.take().is_some()
-                    {
-                        changed = true;
+                    let mut persist_msg: Option<&'static str> = None;
+                    if let Some(o) = &mut view.ops {
+                        if let Some(drag) = o.cicd.dragging_node.take() {
+                            changed = true;
+                            if drag.moved {
+                                persist_msg = Some("已保存 DAG 节点位置");
+                            }
+                        }
+                        if o.cicd.panning_canvas.take().is_some() {
+                            changed = true;
+                        }
+                        if o.cicd.wiring_edge.take().is_some() {
+                            changed = true;
+                        }
+                        if o.cicd.dragging_log_split.take().is_some() {
+                            changed = true;
+                        }
                     }
                     if view.dragging_commit_col.take().is_some() {
                         view.persist_ui_state(cx);
                         changed = true;
                     }
-                    if changed {
+                    if let Some(msg) = persist_msg {
+                        view.persist_cicd_config_v2(msg, cx);
+                    } else if changed {
                         cx.notify();
                     }
                 }),
             )
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if !window.has_active_dialog(cx)
+                    && view.active_view == PrimaryView::Ops
+                    && let Some(o) = &mut view.ops
+                    && o.mode == ops::Mode::Pipelines
+                    && o.cicd.view_mode == ops::cicd::CicdViewMode::Studio
+                {
+                    if event.keystroke.key == "escape"
+                        && (o.cicd.wiring_edge.take().is_some()
+                            || o.cicd.selected_edge.take().is_some())
+                    {
+                        cx.notify();
+                        return;
+                    }
+                    if matches!(event.keystroke.key.as_str(), "backspace" | "delete")
+                        && o.cicd.selected_job_id.is_none()
+                        && let Some((from_id, to_id)) = o.cicd.selected_edge.take()
+                    {
+                        if let Some(pipe) = o.cicd.active_pipeline_mut()
+                            && let Some(tgt) = pipe.jobs.iter_mut().find(|j| j.id == to_id)
+                        {
+                            tgt.needs.retain(|d| d.job_id != from_id);
+                        }
+                        view.persist_cicd_config_v2("已删除 DAG 依赖连线", cx);
+                        return;
+                    }
+                }
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
                     if view.active_view == PrimaryView::Git
                         && (view.close_diff_find(window, cx)
@@ -2871,7 +3062,7 @@ impl Render for WorkspacePreview {
                         return;
                     }
                     view.cancel(window, cx);
-                } else if view.focus.is_focused(window)
+                } else if view.pane_navigation_focused(window)
                     && view.selection.is_none()
                     && view.policy.is_none()
                 {
@@ -2912,11 +3103,7 @@ impl Render for WorkspacePreview {
                         window,
                         cx,
                     ))
-                    .child(shell::enter_vertical(
-                        ("view-stage", rail_index),
-                        self.view_slide_dir,
-                        h_flex().flex_1().min_w_0().min_h_0().h_full().child(body),
-                    )),
+                    .child(h_flex().flex_1().min_w_0().min_h_0().h_full().child(body)),
             )
             .child(shell::status_bar(
                 left_context,

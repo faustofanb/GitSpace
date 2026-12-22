@@ -211,7 +211,7 @@ impl WorkspacePreview {
                                 .rounded(px(5.))
                                 .bg(t.link.opacity(0.12))
                                 .text_color(t.link)
-                                .text_size(px(11.))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .line_height(px(19.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(branch_label.clone()),
@@ -356,9 +356,7 @@ impl WorkspacePreview {
                 let rebase_on = cur_pull_strategy
                     == gitspace_domain::history::PullStrategy::Rebase;
                 let owner_cur = owner.clone();
-                let owner_all = owner.clone();
                 let owner_rebase = owner.clone();
-                let owner_merge = owner.clone();
                 let mut opts_card = v_flex()
                     .w_full()
                     .px_3()
@@ -382,39 +380,27 @@ impl WorkspacePreview {
                                     .text_color(t.foreground)
                                     .child("拉取整合方式"),
                             )
-                            .child(
-                                shell::segmented_wrap(cx)
-                                    .child(
-                                        shell::segmented_item("impact-pull-rebase", rebase_on, cx)
-                                            .child("变基拉取")
-                                            .when(!rebase_on, |el| {
-                                                el.on_click(move |_, w, cx| {
-                                                    w.close_dialog(cx);
-                                                    let _ = owner_rebase.update(cx, |v, cx| {
-                                                        v.ui_state.git_pull_strategy =
-                                                            gitspace_domain::history::PullStrategy::Rebase;
-                                                        v.persist_ui_state(cx);
-                                                        v.preview_action(w, cx);
-                                                    });
-                                                })
-                                            }),
-                                    )
-                                    .child(
-                                        shell::segmented_item("impact-pull-merge", !rebase_on, cx)
-                                            .child("合并拉取")
-                                            .when(rebase_on, |el| {
-                                                el.on_click(move |_, w, cx| {
-                                                    w.close_dialog(cx);
-                                                    let _ = owner_merge.update(cx, |v, cx| {
-                                                        v.ui_state.git_pull_strategy =
-                                                            gitspace_domain::history::PullStrategy::Merge;
-                                                        v.persist_ui_state(cx);
-                                                        v.preview_action(w, cx);
-                                                    });
-                                                })
-                                            }),
-                                    ),
-                            ),
+                            .child({
+                                let o_sw = owner_rebase.clone();
+                                shell::segmented_bar(
+                                    "impact-pull-strategy-seg",
+                                    &["变基拉取", "合并拉取"],
+                                    usize::from(!rebase_on),
+                                    move |ix, w, cx| {
+                                        let strategy = if ix == 0 {
+                                            gitspace_domain::history::PullStrategy::Rebase
+                                        } else {
+                                            gitspace_domain::history::PullStrategy::Merge
+                                        };
+                                        w.close_dialog(cx);
+                                        let _ = o_sw.update(cx, |v, cx| {
+                                            v.ui_state.git_pull_strategy = strategy;
+                                            v.persist_ui_state(cx);
+                                            v.preview_action(w, cx);
+                                        });
+                                    },
+                                )
+                            }),
                     );
                 }
                 opts_card = opts_card.child(
@@ -430,37 +416,23 @@ impl WorkspacePreview {
                                 .text_color(t.foreground)
                                 .child("同步分支范围"),
                         )
-                        .child(
-                            shell::segmented_wrap(cx)
-                                .child(
-                                    shell::segmented_item("impact-scope-current", !all_on, cx)
-                                        .child("仅当前分支")
-                                        .when(all_on, |el| {
-                                            el.on_click(move |_, w, cx| {
-                                                w.close_dialog(cx);
-                                                let _ = owner_cur.update(cx, |v, cx| {
-                                                    v.ui_state.git_pull_all_branches = false;
-                                                    v.persist_ui_state(cx);
-                                                    v.preview_action(w, cx);
-                                                });
-                                            })
-                                        }),
-                                )
-                                .child(
-                                    shell::segmented_item("impact-scope-all", all_on, cx)
-                                        .child("全部远端分支")
-                                        .when(!all_on, |el| {
-                                            el.on_click(move |_, w, cx| {
-                                                w.close_dialog(cx);
-                                                let _ = owner_all.update(cx, |v, cx| {
-                                                    v.ui_state.git_pull_all_branches = true;
-                                                    v.persist_ui_state(cx);
-                                                    v.preview_action(w, cx);
-                                                });
-                                            })
-                                        }),
-                                ),
-                        ),
+                        .child({
+                            let o_sc = owner_cur.clone();
+                            shell::segmented_bar(
+                                "impact-pull-scope-seg",
+                                &["仅当前分支", "全部远端分支"],
+                                usize::from(all_on),
+                                move |ix, w, cx| {
+                                    let all = ix == 1;
+                                    w.close_dialog(cx);
+                                    let _ = o_sc.update(cx, |v, cx| {
+                                        v.ui_state.git_pull_all_branches = all;
+                                        v.persist_ui_state(cx);
+                                        v.preview_action(w, cx);
+                                    });
+                                },
+                            )
+                        }),
                 );
                 data = data.child(opts_card);
             }
@@ -1033,13 +1005,9 @@ impl WorkspacePreview {
             let owner_go = owner.clone();
             let owner_discard = owner.clone();
             let owner_scope_cur = owner.clone();
-            let owner_scope_all = owner.clone();
             let owner_st_rebase = owner.clone();
-            let owner_st_merge = owner.clone();
             let st_cur = all_branches_state.clone();
-            let st_all = all_branches_state.clone();
             let ps_rebase = pull_strategy_state.clone();
-            let ps_merge = pull_strategy_state.clone();
             let all_on = *all_branches_state.read(cx);
             let cur_strategy = *pull_strategy_state.read(cx);
             let rebase_on = cur_strategy == gitspace_domain::history::PullStrategy::Rebase;
@@ -1206,41 +1174,31 @@ impl WorkspacePreview {
                                                 .text_color(t.foreground)
                                                 .child("拉取整合方式"),
                                         )
-                                        .child(
-                                            shell::segmented_wrap(cx)
-                                                .child(
-                                                    shell::segmented_item("dirty-pull-rebase", rebase_on, cx)
-                                                        .child("变基拉取")
-                                                        .on_click(move |_, w, cx| {
-                                                            ps_rebase.update(cx, |v, cx| {
-                                                                *v = gitspace_domain::history::PullStrategy::Rebase;
-                                                                cx.notify();
-                                                            });
-                                                            let _ = owner_st_rebase.update(cx, |v, cx| {
-                                                                v.ui_state.git_pull_strategy =
-                                                                    gitspace_domain::history::PullStrategy::Rebase;
-                                                                v.persist_ui_state(cx);
-                                                            });
-                                                            w.refresh();
-                                                        }),
-                                                )
-                                                .child(
-                                                    shell::segmented_item("dirty-pull-merge", !rebase_on, cx)
-                                                        .child("合并拉取")
-                                                        .on_click(move |_, w, cx| {
-                                                            ps_merge.update(cx, |v, cx| {
-                                                                *v = gitspace_domain::history::PullStrategy::Merge;
-                                                                cx.notify();
-                                                            });
-                                                            let _ = owner_st_merge.update(cx, |v, cx| {
-                                                                v.ui_state.git_pull_strategy =
-                                                                    gitspace_domain::history::PullStrategy::Merge;
-                                                                v.persist_ui_state(cx);
-                                                            });
-                                                            w.refresh();
-                                                        }),
-                                                ),
-                                        ),
+                                        .child({
+                                            let ps_cb = ps_rebase.clone();
+                                            let o_cb = owner_st_rebase.clone();
+                                            shell::segmented_bar(
+                                                "dirty-pull-strategy-seg",
+                                                &["变基拉取", "合并拉取"],
+                                                usize::from(!rebase_on),
+                                                move |ix, w, cx| {
+                                                    let strategy = if ix == 0 {
+                                                        gitspace_domain::history::PullStrategy::Rebase
+                                                    } else {
+                                                        gitspace_domain::history::PullStrategy::Merge
+                                                    };
+                                                    ps_cb.update(cx, |v, cx| {
+                                                        *v = strategy;
+                                                        cx.notify();
+                                                    });
+                                                    let _ = o_cb.update(cx, |v, cx| {
+                                                        v.ui_state.git_pull_strategy = strategy;
+                                                        v.persist_ui_state(cx);
+                                                    });
+                                                    w.refresh();
+                                                },
+                                            )
+                                        }),
                                 )
                                 .child(
                                     h_flex()
@@ -1255,39 +1213,27 @@ impl WorkspacePreview {
                                                 .text_color(t.foreground)
                                                 .child("同步分支范围"),
                                         )
-                                        .child(
-                                            shell::segmented_wrap(cx)
-                                                .child(
-                                                    shell::segmented_item("dirty-pull-scope-current", !all_on, cx)
-                                                        .child("仅当前分支")
-                                                        .on_click(move |_, w, cx| {
-                                                            st_cur.update(cx, |v, cx| {
-                                                                *v = false;
-                                                                cx.notify();
-                                                            });
-                                                            let _ = owner_scope_cur.update(cx, |v, cx| {
-                                                                v.ui_state.git_pull_all_branches = false;
-                                                                v.persist_ui_state(cx);
-                                                            });
-                                                            w.refresh();
-                                                        }),
-                                                )
-                                                .child(
-                                                    shell::segmented_item("dirty-pull-scope-all", all_on, cx)
-                                                        .child("全部远端分支")
-                                                        .on_click(move |_, w, cx| {
-                                                            st_all.update(cx, |v, cx| {
-                                                                *v = true;
-                                                                cx.notify();
-                                                            });
-                                                            let _ = owner_scope_all.update(cx, |v, cx| {
-                                                                v.ui_state.git_pull_all_branches = true;
-                                                                v.persist_ui_state(cx);
-                                                            });
-                                                            w.refresh();
-                                                        }),
-                                                ),
-                                        ),
+                                        .child({
+                                            let st_cb = st_cur.clone();
+                                            let o_cb = owner_scope_cur.clone();
+                                            shell::segmented_bar(
+                                                "dirty-pull-scope-seg",
+                                                &["仅当前分支", "全部远端分支"],
+                                                usize::from(all_on),
+                                                move |ix, w, cx| {
+                                                    let all = ix == 1;
+                                                    st_cb.update(cx, |v, cx| {
+                                                        *v = all;
+                                                        cx.notify();
+                                                    });
+                                                    let _ = o_cb.update(cx, |v, cx| {
+                                                        v.ui_state.git_pull_all_branches = all;
+                                                        v.persist_ui_state(cx);
+                                                    });
+                                                    w.refresh();
+                                                },
+                                            )
+                                        }),
                                 ),
                         )
                         .child(shell::dialog_notice(

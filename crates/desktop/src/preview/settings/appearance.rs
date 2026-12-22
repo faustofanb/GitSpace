@@ -73,7 +73,7 @@ impl WorkspacePreview {
         let code_font_input = self.settings.as_ref().map(|s| s.inputs.code_font.clone());
         let capsule_hex_input = self.settings.as_ref().map(|s| s.inputs.capsule_hex.clone());
 
-        let active_preset_id = crate::themes::active_preset_id();
+        let active_preset_id = crate::themes::active_preset_id(cx);
         let build_theme_group = |mode: ThemeMode, title: String, cx: &Context<Self>| -> Div {
             let mut grid = h_flex().w_full().flex_wrap().gap_2();
             for preset in crate::themes::all_presets()
@@ -109,15 +109,17 @@ impl WorkspacePreview {
                             next.theme_preset = preset_id.clone();
                             v.save_and_apply_appearance(next, false, w, cx);
                         }))
-                        .child(
+                        .child({
+                            let (p_border, p_sidebar, p_bg, p_muted, p_accent) =
+                                crate::themes::preset_preview_colors(preset);
                             h_flex()
                                 .w_full()
                                 .h(px(28.))
                                 .rounded(px(5.))
                                 .overflow_hidden()
                                 .border_1()
-                                .border_color(rgb(preset.border))
-                                .child(div().w(px(14.)).h_full().bg(rgb(preset.sidebar)))
+                                .border_color(p_border)
+                                .child(div().w(px(14.)).h_full().bg(p_sidebar))
                                 .child(
                                     h_flex()
                                         .flex_1()
@@ -125,22 +127,11 @@ impl WorkspacePreview {
                                         .px_1p5()
                                         .gap_1()
                                         .items_center()
-                                        .bg(rgb(preset.bg))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .h(px(6.))
-                                                .rounded_full()
-                                                .bg(rgb(preset.muted)),
-                                        )
-                                        .child(
-                                            div()
-                                                .size(px(10.))
-                                                .rounded_full()
-                                                .bg(rgb(preset.accent)),
-                                        ),
-                                ),
-                        )
+                                        .bg(p_bg)
+                                        .child(div().flex_1().h(px(6.)).rounded_full().bg(p_muted))
+                                        .child(div().size(px(10.)).rounded_full().bg(p_accent)),
+                                )
+                        })
                         .child(
                             h_flex()
                                 .w_full()
@@ -169,7 +160,7 @@ impl WorkspacePreview {
                             div()
                                 .w_full()
                                 .truncate()
-                                .text_size(px(10.5))
+                                .text_size(crate::themes::type_scale(cx).caption)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(preset.subtitle),
                         ),
@@ -180,7 +171,7 @@ impl WorkspacePreview {
                 .gap_1p5()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(cx.theme().muted_foreground)
                         .child(title),
@@ -194,9 +185,9 @@ impl WorkspacePreview {
             .count();
         let dark_themes = total_themes.saturating_sub(light_themes);
         let theme_card = card(
-            "外观与主题",
+            "外观与诗词金石主题",
             Some(&format!(
-                "纯实色清晰界面（已移除毛玻璃透明效果），支持 {total_themes} 套常见浅色与深色主题，全部工作区同步生效。"
+                "九分金石水墨作骨，一分诗词丹青点睛：内置 {total_themes} 套实色高对比预设（「红装素裹 · 晴空」「红装素裹 · 霁红」「幽燕破晓」），全部工作区同步生效。"
             )),
             None,
             cx,
@@ -224,33 +215,20 @@ impl WorkspacePreview {
             "默认首页",
             "打开或恢复工作区时优先进入的一级视图。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for (k, label) in [
-                    ("overview", "总览"),
-                    ("work", "需求"),
-                    ("git", "Git"),
-                    ("ops", "运维"),
-                    ("documents", "文档"),
-                    ("mcp", "MCP"),
-                ] {
-                    let key = k.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("dv-{k}")),
-                            cur_view == k,
-                            cx,
-                        )
-                        .child(label)
-                        .on_click(cx.listener(
-                            move |v, _, _, cx| {
-                                v.ui_state.default_view = key.clone();
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            },
-                        )),
-                    );
-                }
-                seg
+                let keys = ["overview", "work", "git", "ops", "documents", "mcp"];
+                let labels = ["总览", "需求", "Git", "运维", "文档", "MCP"];
+                let sel = keys.iter().position(|k| *k == cur_view).unwrap_or(0);
+                let view = cx.weak_entity();
+                shell::segmented_bar("default-view-seg", &labels, sel, move |ix, _, cx| {
+                    if let Some(k) = keys.get(ix) {
+                        let key = (*k).to_owned();
+                        let _ = view.update(cx, |v, cx| {
+                            v.ui_state.default_view = key;
+                            v.persist_ui_state(cx);
+                            cx.notify();
+                        });
+                    }
+                })
             },
             true,
             cx,
@@ -266,25 +244,20 @@ impl WorkspacePreview {
             "胶囊形状",
             "在经典圆润药丸胶囊与利落圆角方形胶囊之间切换。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for (val, lbl) in [("pill", "圆形胶囊"), ("square", "方形胶囊")] {
-                    let c = app_cfg.clone();
-                    let v_str = val.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("cap-shape-{val}")),
-                            app_cfg.capsule_shape == val,
-                            cx,
-                        )
-                        .child(lbl)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let mut next = c.clone();
-                            next.capsule_shape = v_str.clone();
+                let vals = ["pill", "square"];
+                let labels = ["圆形胶囊", "方形胶囊"];
+                let sel = usize::from(app_cfg.capsule_shape == "square");
+                let c = app_cfg.clone();
+                let view = cx.weak_entity();
+                shell::segmented_bar("cap-shape-seg", &labels, sel, move |ix, w, cx| {
+                    if let Some(val) = vals.get(ix) {
+                        let mut next = c.clone();
+                        next.capsule_shape = (*val).to_owned();
+                        let _ = view.update(cx, |v, cx| {
                             v.save_and_apply_appearance(next, false, w, cx);
-                        })),
-                    );
-                }
-                seg
+                        });
+                    }
+                })
             },
             false,
             cx,
@@ -293,47 +266,33 @@ impl WorkspacePreview {
             "表面材质",
             "调整胶囊底色与描边的对比强度。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for (val, lbl) in [
-                    ("subtle", "简洁玉质"),
-                    ("tinted", "柔和渐变"),
-                    ("solid", "深邃釉面"),
-                ] {
-                    let c = app_cfg.clone();
-                    let v_str = val.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("cap-surface-{val}")),
-                            app_cfg.capsule_surface == val,
-                            cx,
-                        )
-                        .child(lbl)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let mut next = c.clone();
-                            next.capsule_surface = v_str.clone();
+                let vals = ["subtle", "tinted", "solid"];
+                let labels = ["简洁玉质", "柔和渐变", "深邃釉面"];
+                let sel = vals
+                    .iter()
+                    .position(|v| *v == app_cfg.capsule_surface)
+                    .unwrap_or(0);
+                let c = app_cfg.clone();
+                let view = cx.weak_entity();
+                shell::segmented_bar("cap-surface-seg", &labels, sel, move |ix, w, cx| {
+                    if let Some(val) = vals.get(ix) {
+                        let mut next = c.clone();
+                        next.capsule_surface = (*val).to_owned();
+                        let _ = view.update(cx, |v, cx| {
                             v.save_and_apply_appearance(next, false, w, cx);
-                        })),
-                    );
-                }
-                seg
+                        });
+                    }
+                })
             },
             false,
             cx,
         ))
         .child(card_row(
             "胶囊主题色",
-            "选择预设配色或填写自定义 #RRGGBB 十六进制色值。",
+            "选择诗词语义配色或填写自定义 #RRGGBB 十六进制色值。",
             {
                 let mut row = h_flex().gap_1p5().flex_wrap().items_center();
-                for (key, lbl, swatch_rgb) in [
-                    ("auto", "自动", None),
-                    ("obsidian", "曜石", Some(0x18181b)),
-                    ("ocean", "海洋", Some(0x0284c7)),
-                    ("violet", "紫罗兰", Some(0x7c3aed)),
-                    ("emerald", "翠绿", Some(0x059669)),
-                    ("amber", "琥珀", Some(0xd97706)),
-                    ("rose", "玫瑰", Some(0xe11d48)),
-                ] {
+                for (key, lbl, swatch_color) in crate::themes::capsule_swatch_entries(cx) {
                     let active = app_cfg.capsule_color == key;
                     let c = app_cfg.clone();
                     let k_str = key.to_owned();
@@ -358,8 +317,8 @@ impl WorkspacePreview {
                             })
                             .text_xs()
                             .cursor_pointer()
-                            .when_some(swatch_rgb, |el, hex| {
-                                el.child(div().size(px(10.)).rounded_full().bg(rgb(hex)))
+                            .when_some(swatch_color, |el, color| {
+                                el.child(div().size(px(10.)).rounded_full().bg(color))
                             })
                             .child(lbl)
                             .on_click(cx.listener(move |v, _, w, cx| {
@@ -409,31 +368,25 @@ impl WorkspacePreview {
         ))
         .child(card_row(
             "默认宽度",
-            "调节顶栏右上角胶囊空闲态宽度，播报消息时自动弹簧展宽。",
+            "调节顶栏右上角胶囊空闲态宽度，播报消息时临界阻尼展宽。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for (val, lbl) in [
-                    ("compact", "紧凑"),
-                    ("standard", "标准"),
-                    ("wide", "宽幅"),
-                ] {
-                    let c = app_cfg.clone();
-                    let v_str = val.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("island-w-{val}")),
-                            app_cfg.island_width == val,
-                            cx,
-                        )
-                        .child(lbl)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let mut next = c.clone();
-                            next.island_width = v_str.clone();
+                let vals = ["compact", "standard", "wide"];
+                let labels = ["紧凑", "标准", "宽幅"];
+                let sel = vals
+                    .iter()
+                    .position(|v| *v == app_cfg.island_width)
+                    .unwrap_or(1);
+                let c = app_cfg.clone();
+                let view = cx.weak_entity();
+                shell::segmented_bar("island-w-seg", &labels, sel, move |ix, w, cx| {
+                    if let Some(val) = vals.get(ix) {
+                        let mut next = c.clone();
+                        next.island_width = (*val).to_owned();
+                        let _ = view.update(cx, |v, cx| {
                             v.save_and_apply_appearance(next, false, w, cx);
-                        })),
-                    );
-                }
-                seg
+                        });
+                    }
+                })
             },
             false,
             cx,
@@ -442,24 +395,22 @@ impl WorkspacePreview {
             "播报自动收起时长",
             "高亮提示在胶囊内停留的秒数，设为「常驻」需手动展开或关闭。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for (secs, lbl) in [(3u8, "3 秒"), (5, "5 秒"), (8, "8 秒"), (0, "常驻")] {
-                    let c = app_cfg.clone();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("cap-dur-{secs}")),
-                            app_cfg.capsule_duration_secs == secs,
-                            cx,
-                        )
-                        .child(lbl)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let mut next = c.clone();
-                            next.capsule_duration_secs = secs;
+                let vals = [3u8, 5, 8, 0];
+                let labels = ["3 秒", "5 秒", "8 秒", "常驻"];
+                let sel = vals
+                    .iter()
+                    .position(|s| *s == app_cfg.capsule_duration_secs);
+                let c = app_cfg.clone();
+                let view = cx.weak_entity();
+                shell::segmented_bar_opt("cap-dur-seg", &labels, sel, move |ix, w, cx| {
+                    if let Some(secs) = vals.get(ix) {
+                        let mut next = c.clone();
+                        next.capsule_duration_secs = *secs;
+                        let _ = view.update(cx, |v, cx| {
                             v.save_and_apply_appearance(next, false, w, cx);
-                        })),
-                    );
-                }
-                seg
+                        });
+                    }
+                })
             },
             false,
             cx,
@@ -527,23 +478,21 @@ impl WorkspacePreview {
             "补丁缓存上限",
             "单个工作区只读差异内存缓存额度，超出自动 LRU 淘汰。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for mb in [8usize, 12, 24, 48] {
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("cb-{mb}")),
-                            cur_mb == mb,
-                            cx,
-                        )
-                        .child(format!("{mb} MB"))
-                        .on_click(cx.listener(move |v, _, _, cx| {
+                let cur_idx = [8usize, 12, 24, 48].iter().position(|&m| m == cur_mb);
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "cb-seg",
+                    &["8 MB", "12 MB", "24 MB", "48 MB"],
+                    cur_idx,
+                    move |ix, _, cx| {
+                        let mb = [8usize, 12, 24, 48][ix];
+                        let _ = owner.update(cx, |v, cx| {
                             v.ui_state.cache_budget_mb = mb;
                             v.persist_ui_state(cx);
                             cx.notify();
-                        })),
-                    );
-                }
-                seg
+                        });
+                    },
+                )
             },
             false,
             cx,
@@ -552,23 +501,20 @@ impl WorkspacePreview {
             "后台读取并发",
             "限制同时执行的只读 Git 与文件读取任务槽位。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for c in [2usize, 3, 4] {
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("cc-{c}")),
-                            cur_c == c,
-                            cx,
-                        )
-                        .child(format!("{c} 路"))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.ui_state.read_concurrency = c;
-                            v.persist_ui_state(cx);
-                            cx.notify();
-                        })),
-                    );
-                }
-                seg
+                let cur_idx = [2usize, 3, 4].iter().position(|&c| c == cur_c);
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "cc-seg",
+                    &["2 路", "3 路", "4 路"],
+                    cur_idx,
+                    move |ix, _, cx| {
+                    let c = [2usize, 3, 4][ix];
+                    let _ = owner.update(cx, |v, cx| {
+                        v.ui_state.read_concurrency = c;
+                        v.persist_ui_state(cx);
+                        cx.notify();
+                    });
+                })
             },
             true,
             cx,
@@ -740,29 +686,22 @@ impl WorkspacePreview {
             "文字清晰度",
             "加深正文、次要说明与分割线对比度，改善浅灰字发虚或看不清的问题。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for (val, lbl) in [
-                    ("standard", "标准"),
-                    ("crisp", "清晰锐利"),
-                    ("high", "高对比"),
-                ] {
-                    let c = app_cfg.clone();
-                    let v_str = val.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("clarity-{val}")),
-                            cur_clarity == val,
-                            cx,
-                        )
-                        .child(lbl)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let mut next = c.clone();
-                            next.text_clarity = v_str.clone();
+                let vals = ["standard", "crisp", "high"];
+                let cur_idx = vals.iter().position(|&v| v == cur_clarity).unwrap_or(1);
+                let c = app_cfg.clone();
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "clarity-seg",
+                    &["标准", "清晰锐利", "高对比"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let mut next = c.clone();
+                        next.text_clarity = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
                             v.save_and_apply_appearance(next, false, w, cx);
-                        })),
-                    );
-                }
-                seg
+                        });
+                    },
+                )
             },
             false,
             cx,
@@ -771,25 +710,22 @@ impl WorkspacePreview {
             "页面字重",
             "中等加粗可提升 1080P/2K 非视网膜外接显示器上的笔画锐利度。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for (val, lbl) in [("normal", "标准"), ("medium", "中等加粗")] {
-                    let c = app_cfg.clone();
-                    let v_str = val.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("ui-wt-{val}")),
-                            cur_weight == val,
-                            cx,
-                        )
-                        .child(lbl)
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let mut next = c.clone();
-                            next.ui_font_weight = v_str.clone();
+                let vals = ["normal", "medium"];
+                let cur_idx = vals.iter().position(|&v| v == cur_weight).unwrap_or(0);
+                let c = app_cfg.clone();
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "ui-wt-seg",
+                    &["标准", "中等加粗"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let mut next = c.clone();
+                        next.ui_font_weight = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
                             v.save_and_apply_appearance(next, false, w, cx);
-                        })),
-                    );
-                }
-                seg
+                        });
+                    },
+                )
             },
             false,
             cx,
@@ -926,24 +862,22 @@ impl WorkspacePreview {
                         ),
                 )
                 .child({
-                    let mut seg = shell::segmented_wrap(cx);
-                    for sz in [12u16, 13, 14, 15, 16] {
-                        let c = app_cfg.clone();
-                        seg = seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("ui-sz-{sz}")),
-                                ui_sz == sz,
-                                cx,
-                            )
-                            .child(format!("{sz}"))
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                let mut next = c.clone();
-                                next.ui_font_size = sz;
+                    let sizes = [12u16, 13, 14, 15, 16];
+                    let cur_idx = sizes.iter().position(|&s| s == ui_sz);
+                    let c = app_cfg.clone();
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar_opt(
+                        "ui-sz-seg",
+                        &["12", "13", "14", "15", "16"],
+                        cur_idx,
+                        move |ix, w, cx| {
+                            let mut next = c.clone();
+                            next.ui_font_size = sizes[ix];
+                            let _ = owner.update(cx, |v, cx| {
                                 v.save_and_apply_appearance(next, false, w, cx);
-                            })),
-                        );
-                    }
-                    seg
+                            });
+                        },
+                    )
                 }),
             false,
             cx,
@@ -1087,24 +1021,22 @@ impl WorkspacePreview {
                         ),
                 )
                 .child({
-                    let mut seg = shell::segmented_wrap(cx);
-                    for sz in [11u16, 12, 13, 14, 15, 16] {
-                        let c = app_cfg.clone();
-                        seg = seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("code-sz-{sz}")),
-                                code_sz == sz,
-                                cx,
-                            )
-                            .child(format!("{sz}"))
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                let mut next = c.clone();
-                                next.code_font_size = sz;
+                    let sizes = [11u16, 12, 13, 14, 15, 16];
+                    let cur_idx = sizes.iter().position(|&s| s == code_sz);
+                    let c = app_cfg.clone();
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar_opt(
+                        "code-sz-seg",
+                        &["11", "12", "13", "14", "15", "16"],
+                        cur_idx,
+                        move |ix, w, cx| {
+                            let mut next = c.clone();
+                            next.code_font_size = sizes[ix];
+                            let _ = owner.update(cx, |v, cx| {
                                 v.save_and_apply_appearance(next, false, w, cx);
-                            })),
-                        );
-                    }
-                    seg
+                            });
+                        },
+                    )
                 }),
             false,
             cx,
@@ -1122,7 +1054,7 @@ impl WorkspacePreview {
                             div()
                                 .font_family(cx.theme().font_family.clone())
                                 .text_size(cx.theme().font_size)
-                                .font_weight(WorkspacePreview::current_ui_font_weight())
+                                .font_weight(WorkspacePreview::current_ui_font_weight(cx))
                                 .text_color(cx.theme().foreground)
                                 .child("界面正文预览：变更文件清晰区分新增与修改，文字边缘锐利易读。"),
                         )
@@ -1130,7 +1062,7 @@ impl WorkspacePreview {
                             div()
                                 .font_family(cx.theme().font_family.clone())
                                 .text_xs()
-                                .font_weight(WorkspacePreview::current_ui_font_weight())
+                                .font_weight(WorkspacePreview::current_ui_font_weight(cx))
                                 .text_color(cx.theme().muted_foreground)
                                 .child("次要说明预览：当前文字清晰度与对比度会同步作用于分支名、路径、状态栏与卡片元信息。"),
                         ),

@@ -1,5 +1,5 @@
 //! 零依赖轻量词法高亮器。按扩展名识别语言，严格基于 UTF-8 字节边界，超长行自动跳过以保障滚动流畅。
-use gpui_kit::{HighlightStyle, Hsla, rgb};
+use gpui_kit::{HighlightStyle, Hsla};
 use std::{ops::Range, path::Path};
 
 /// 单行超过此字节数时跳过词法分析，避免压缩文件阻塞渲染线程。
@@ -63,26 +63,16 @@ struct Palette {
 }
 
 impl Palette {
-    /// 依据当前主题明暗选择高对比度且柔和的前景色。
+    /// 依据当前主题明暗选择降饱和诗词金石词法高亮色。
     fn for_theme(dark: bool) -> Self {
-        if dark {
-            Self {
-                keyword: rgb(0xc678dd).into(),
-                string: rgb(0x98c379).into(),
-                comment: rgb(0x7f848e).into(),
-                number: rgb(0xd19a66).into(),
-                kind: rgb(0xe5c07b).into(),
-                attr: rgb(0x61afef).into(),
-            }
-        } else {
-            Self {
-                keyword: rgb(0xa626a4).into(),
-                string: rgb(0x50a14f).into(),
-                comment: rgb(0x8c929c).into(),
-                number: rgb(0x986801).into(),
-                kind: rgb(0xc18401).into(),
-                attr: rgb(0x4078f2).into(),
-            }
+        let p = crate::themes::syntax_palette(dark);
+        Self {
+            keyword: p.keyword,
+            string: p.string,
+            comment: p.comment,
+            number: p.number,
+            kind: p.kind,
+            attr: p.attr,
         }
     }
 }
@@ -486,7 +476,9 @@ pub(in crate::preview) fn highlight_line(
             break;
         }
         // 字符串与字符字面量。
-        if b == b'"' || b == b'\'' || (b == b'`' && matches!(lang, Lang::JsTs | Lang::Go | Lang::Sql))
+        if b == b'"'
+            || b == b'\''
+            || (b == b'`' && matches!(lang, Lang::JsTs | Lang::Go | Lang::Sql))
         {
             let quote = b;
             let start = i;
@@ -502,7 +494,9 @@ pub(in crate::preview) fn highlight_line(
                 }
                 i += 1;
             }
-            if lang == Lang::Json && quote == b'"' && bytes[i..].trim_ascii_start().starts_with(b":")
+            if lang == Lang::Json
+                && quote == b'"'
+                && bytes[i..].trim_ascii_start().starts_with(b":")
             {
                 out.push((start..i, fg(pal.attr)));
             } else {

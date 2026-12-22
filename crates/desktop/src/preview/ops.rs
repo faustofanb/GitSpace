@@ -109,8 +109,10 @@ pub(super) enum Reply {
         active_repo: usize,
         preferred_mode: Option<Mode>,
         cicd_cfg: Box<gitspace_workspace::CicdWorkspaceConfig>,
+        cicd_cfg_v2: Box<gitspace_domain::cicd::CicdWorkspaceConfigV2>,
         cicd_choices: std::collections::BTreeMap<String, cicd::RepoSourceChoices>,
         cicd_runs: Vec<gitspace_workspace::CicdRunRecord>,
+        cicd_runs_v2: Vec<gitspace_domain::cicd::RunRecordV2>,
         cicd_scripts: Vec<gitspace_workspace::ParsedBashScript>,
         switch_view: bool,
     },
@@ -147,7 +149,7 @@ impl Ops {
             preferred_repo.as_deref(),
             preferred_checkout.as_deref(),
         )?;
-        let (cicd_cfg, cicd_choices, cicd_runs, cicd_scripts) =
+        let (cicd_cfg, cicd_cfg_v2, cicd_choices, cicd_runs, cicd_runs_v2, cicd_scripts) =
             cicd::CicdState::scan(&db, &catalog, key)?;
         let mut groups = vec![];
         let mut draft_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -295,8 +297,10 @@ impl Ops {
             active_repo,
             preferred_mode,
             cicd_cfg: Box::new(cicd_cfg),
+            cicd_cfg_v2: Box::new(cicd_cfg_v2),
             cicd_choices,
             cicd_runs,
+            cicd_runs_v2,
             cicd_scripts,
             switch_view,
         }
@@ -478,8 +482,10 @@ impl WorkspacePreview {
                 active_repo,
                 preferred_mode,
                 cicd_cfg,
+                cicd_cfg_v2,
                 cicd_choices,
                 cicd_runs,
+                cicd_runs_v2,
                 cicd_scripts,
                 switch_view,
             } => {
@@ -565,19 +571,36 @@ impl WorkspacePreview {
                         None,
                     )
                 };
-                let cicd = if let Some(mut st) = cicd_state.take() {
-                    st.merge_refresh(*cicd_cfg, cicd_choices, cicd_runs, cicd_scripts);
+                let mut cicd = if let Some(mut st) = cicd_state.take() {
+                    st.merge_refresh(
+                        *cicd_cfg,
+                        *cicd_cfg_v2,
+                        cicd_choices,
+                        cicd_runs,
+                        cicd_runs_v2,
+                        cicd_scripts,
+                    );
                     st
                 } else {
                     cicd::CicdState::new(
                         *cicd_cfg,
+                        *cicd_cfg_v2,
                         cicd_choices,
                         cicd_runs,
+                        cicd_runs_v2,
                         cicd_scripts,
                         self.ui_state.cicd_dismissed_run_id.as_deref(),
                         cx,
                     )
                 };
+                if let Some((view_mode, section)) = self.pending_cicd_view.take() {
+                    cicd.tab = cicd::CicdTab::Local;
+                    cicd.view_mode = view_mode;
+                    if let Some(sec) = section {
+                        cicd.config_section = sec;
+                        cicd.config_env_idx = cicd.active_env;
+                    }
+                }
                 let mut repos = repos;
                 for repo in &mut repos {
                     if let Some(order) = self.ui_state.repo_command_order.get(&repo.rel) {
@@ -1050,7 +1073,7 @@ impl WorkspacePreview {
                             .border_1()
                             .border_color(t.border.opacity(0.75))
                             .font_family(t.mono_font_family.clone())
-                            .text_size(px(11.))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.foreground)
                             .child(doc.key.id.clone()),
@@ -1162,7 +1185,7 @@ impl WorkspacePreview {
                     shell::Tone::Neutral
                 };
                 card = card.child(
-                    shell::selectable_row(item.clone(), active, cx)
+                    shell::selectable_row_focused(item.clone(), active, self.focus.is_focused(w), cx)
                         .min_h(px(36.))
                         .h_auto()
                         .rounded_none()
@@ -1259,7 +1282,7 @@ impl WorkspacePreview {
                         .border_1()
                         .border_color(t.border.opacity(0.75))
                         .font_family(t.mono_font_family.clone())
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.foreground)
                         .child(lg.id.clone()),
@@ -1345,9 +1368,10 @@ impl WorkspacePreview {
                 let co_git = rt.checkout.clone();
                 let ops_rel = rt.repo_rel.clone();
                 let ops_cwd = rt.cwd.clone();
-                let mut row = shell::selectable_row(
+                let mut row = shell::selectable_row_focused(
                     SharedString::from(format!("lg-row-{li}-{ri}")),
                     row_selected,
+                    self.focus.is_focused(w),
                     cx,
                 )
                 .min_h(px(38.))
@@ -1400,7 +1424,7 @@ impl WorkspacePreview {
                                 div()
                                     .truncate()
                                     .font_family(t.mono_font_family.clone())
-                                    .text_size(px(11.))
+                                    .text_size(crate::themes::type_scale(cx).caption)
                                     .text_color(t.muted_foreground)
                                     .child(rt.branch.clone()),
                             ),
@@ -1751,7 +1775,7 @@ impl WorkspacePreview {
                                             div()
                                                 .truncate()
                                                 .font_family(cx.theme().mono_font_family.clone())
-                                                .text_size(px(11.))
+                                                .text_size(crate::themes::type_scale(cx).caption)
                                                 .text_color(cx.theme().muted_foreground)
                                                 .child(cmd.args.join(" ")),
                                         ),

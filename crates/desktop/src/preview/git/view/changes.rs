@@ -5,7 +5,12 @@ use gpui_kit::component::checkbox::Checkbox;
 
 impl WorkspacePreview {
     /// 成熟双栏式「工作区变更」左栏：树/平铺切换、路径过滤、已暂存与未暂存分组、批量暂存/取消暂存、丢弃修改，底部停靠提交栏或需求工作流联动卡。
-    pub(super) fn changes_panel(&self, p: &GitPage, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn changes_panel(
+        &self,
+        p: &GitPage,
+        list_focused: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let busy = self.busy();
         let tree_mode = p.file_tree_mode;
         let query = p.changes.filter.read(cx).value().trim().to_lowercase();
@@ -195,14 +200,14 @@ impl WorkspacePreview {
             let batch_del = sel_untracked_del.clone();
             let (badge_color, name_color, strike) = git_change_style(f.code, cx);
             let owner = cx.weak_entity();
-            shell::selectable_row(("chg-file", i), selected, cx)
+            shell::selectable_row_focused(("chg-file", i), selected, list_focused, cx)
                 .flex_shrink_0()
                 .min_w_0()
                 .h(px(28.))
                 .pl(px(indent))
                 .pr_1p5()
                 .gap_1p5()
-                .text_size(px(12.))
+                .text_size(crate::themes::type_scale(cx).compact)
                 .child(shell::file_type_icon(&f.path, is_deleted, cx))
                 .child(
                     div()
@@ -220,7 +225,7 @@ impl WorkspacePreview {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.))
+                            .text_size(crate::themes::type_scale(cx).caption)
                             .text_color(cx.theme().muted_foreground)
                             .truncate()
                             .child(parent),
@@ -262,7 +267,7 @@ impl WorkspacePreview {
                         .text_center()
                         .line_height(px(16.))
                         .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(10.))
+                        .text_size(crate::themes::type_scale(cx).micro)
                         .font_weight(FontWeight::BOLD)
                         .child(f.code.to_string()),
                 )
@@ -625,7 +630,7 @@ impl WorkspacePreview {
                                 .pl(px(indent))
                                 .pr_1p5()
                                 .gap_1()
-                                .text_size(px(12.))
+                                .text_size(crate::themes::type_scale(cx).compact)
                                 .text_color(cx.theme().muted_foreground)
                                 .child(
                                     shell::icon(if folded {
@@ -1070,7 +1075,7 @@ impl WorkspacePreview {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .line_height(px(15.))
                                         .whitespace_normal()
                                         .text_color(cx.theme().foreground.opacity(0.85))
@@ -1653,7 +1658,7 @@ impl WorkspacePreview {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(11.))
+                    .text_size(crate::themes::type_scale(cx).caption)
                     .text_color(cx.theme().muted_foreground)
                     .child("快捷命令"),
             );

@@ -1199,7 +1199,7 @@ impl WorkspacePreview {
                 .when(ws_count > 0, |e| {
                     e.child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(crate::themes::type_scale(cx).micro)
                             .text_color(cx.theme().muted_foreground)
                             .child(ws_count.to_string()),
                     )
@@ -1226,7 +1226,7 @@ impl WorkspacePreview {
                     .when(cnt > 0, |e| {
                         e.child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(crate::themes::type_scale(cx).micro)
                                 .text_color(cx.theme().primary)
                                 .child(cnt.to_string()),
                         )
@@ -1256,7 +1256,7 @@ impl WorkspacePreview {
             .child(div().flex_1())
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(crate::themes::type_scale(cx).caption)
                     .text_color(cx.theme().muted_foreground)
                     .child(if page.scope_repo.is_some() {
                         "单仓差量覆写 · 权限只能收窄"
@@ -1289,7 +1289,7 @@ impl WorkspacePreview {
                     .px_2p5()
                     .pt_2p5()
                     .pb_1()
-                    .text_size(px(10.))
+                    .text_size(crate::themes::type_scale(cx).micro)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(cx.theme().muted_foreground)
                     .child(group_title),
@@ -1310,7 +1310,7 @@ impl WorkspacePreview {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(12.))
+                                .text_size(crate::themes::type_scale(cx).compact)
                                 .when(active, |e| e.font_weight(FontWeight::MEDIUM))
                                 .child(label),
                         )
@@ -1615,7 +1615,7 @@ impl WorkspacePreview {
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(crate::themes::type_scale(cx).micro)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(cx.theme().muted_foreground)
                         .child(label),
@@ -1626,7 +1626,7 @@ impl WorkspacePreview {
                         .py_1()
                         .rounded(px(5.))
                         .bg(cx.theme().muted.opacity(0.45))
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .when(mono, |d| d.font_family(cx.theme().mono_font_family.clone()))
                         .whitespace_normal()
                         .child(val),
@@ -1785,7 +1785,7 @@ impl WorkspacePreview {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(crate::themes::type_scale(cx).micro)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!("挂载:{placement} · {perms} 项权限")),
                                 ),
@@ -1963,7 +1963,7 @@ impl WorkspacePreview {
                         .rounded(px(5.))
                         .bg(cx.theme().muted.opacity(0.45))
                         .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(if is_overridden {
                             cx.theme().foreground
                         } else {

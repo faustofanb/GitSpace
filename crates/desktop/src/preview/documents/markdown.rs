@@ -13,7 +13,7 @@ use gitspace_domain::documents::{
     parse_markdown_doc,
 };
 use gpui_kit::{
-    component::{ActiveTheme, clipboard::Clipboard, h_flex, tooltip::Tooltip, v_flex},
+    component::{ActiveTheme, h_flex, tooltip::Tooltip, v_flex},
     prelude::FluentBuilder,
     *,
 };
@@ -543,7 +543,7 @@ fn render_code_block(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(crate::themes::type_scale(cx).micro)
                         .text_color(cx.theme().muted_foreground)
                         .child(if lang.is_empty() {
                             "text".to_owned()
@@ -551,7 +551,7 @@ fn render_code_block(
                             lang.to_owned()
                         }),
                 )
-                .child(Clipboard::new(copy_id).value(raw_code).tooltip("复制代码")),
+                .child(crate::shell::CopyButton::new(copy_id).value(raw_code).tooltip("复制代码")),
         )
         .child(lines_el)
         .into_any_element()

@@ -3,7 +3,7 @@
 use super::*;
 use gitspace_application::documents::{apply_quick_fix, update_document_properties};
 use gitspace_domain::documents::{Document, FrontmatterPatch, QuickFixKind, preview_quick_fix};
-use gpui_kit::component::{clipboard::Clipboard, input::Input, tooltip::Tooltip};
+use gpui_kit::component::{input::Input, tooltip::Tooltip};
 
 /// 右侧文档检查器当前激活页签。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -331,7 +331,7 @@ impl WorkspacePreview {
                             .child(wiki.clone()),
                     )
                     .child(
-                        Clipboard::new("copy-doc-wikilink")
+                        shell::CopyButton::new("copy-doc-wikilink")
                             .value(SharedString::from(wiki))
                             .tooltip("复制 Obsidian 双链"),
                     ),

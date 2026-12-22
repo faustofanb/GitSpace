@@ -1,5 +1,6 @@
 //! GitSpace 领域对象。发现仅产生预览，不持有 I/O、界面或 Git 命令。
 
+pub mod cicd;
 pub mod delivery;
 pub mod discovery;
 pub mod documents;
