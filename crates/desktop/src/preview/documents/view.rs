@@ -162,6 +162,9 @@ impl WorkspacePreview {
         if !desk.doc_filter.matches(&target) {
             desk.doc_filter = DocFilter::All;
         }
+        if !desk.matches_tags(&target) {
+            desk.tag_filters.clear();
+        }
         if !desk.visible.iter().any(|s| s == id) {
             desk.search.update(cx, |s, cx| s.set_value("", window, cx));
             desk.display(
@@ -419,7 +422,64 @@ impl WorkspacePreview {
                         .prefix(shell::icon("search")),
                 ),
             )
-            .child(filter_bar);
+            .child(filter_bar)
+            .when(!desk.available_tags.is_empty(), |panel| {
+                let owner_read = cx.weak_entity();
+                let owner_toggle = cx.weak_entity();
+                let owner_clear = cx.weak_entity();
+                let owner_mode = cx.weak_entity();
+                panel.child(shell::tag_filter_bar(
+                    "doc-tag-filter",
+                    disabled,
+                    &desk.available_tags,
+                    &desk.tag_filters,
+                    desk.tag_match_all,
+                    move |cx| {
+                        owner_read
+                            .upgrade()
+                            .and_then(|ent| {
+                                ent.read(cx).desk.as_ref().map(|d| {
+                                    (
+                                        d.available_tags.clone(),
+                                        d.tag_filters.clone(),
+                                        d.tag_match_all,
+                                    )
+                                })
+                            })
+                            .unwrap_or_default()
+                    },
+                    move |key, _, cx| {
+                        let _ = owner_toggle.update(cx, |v, cx| {
+                            if let Some(d) = &mut v.desk {
+                                if !d.tag_filters.remove(&key) {
+                                    d.tag_filters.insert(key);
+                                }
+                                d.filter(cx);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = owner_clear.update(cx, |v, cx| {
+                            if let Some(d) = &mut v.desk {
+                                d.tag_filters.clear();
+                                d.filter(cx);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = owner_mode.update(cx, |v, cx| {
+                            if let Some(d) = &mut v.desk {
+                                d.tag_match_all = !d.tag_match_all;
+                                d.filter(cx);
+                                cx.notify();
+                            }
+                        });
+                    },
+                    cx,
+                ))
+            });
         if desk.editor.is_some() || desk.opened.drafts.present() {
             list = list.child(self.draft_bar(cx));
         }
@@ -612,7 +672,15 @@ impl WorkspacePreview {
                                         .unwrap_or(&page.path)
                                         .display()
                                         .to_string();
-                                    let tip = format!("{} · {rel_display}", page.document.title);
+                                    let tags_line = if page.document.tags.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("\n标签：{}", page.document.tags.join("、"))
+                                    };
+                                    let tip = format!(
+                                        "{} · {rel_display}{tags_line}",
+                                        page.document.title
+                                    );
                                     let is_script = !page.document.format.is_markdown();
                                     Some(
                                         shell::row(("document", index), selected, focused, cx)
@@ -634,6 +702,22 @@ impl WorkspacePreview {
                                                     .text_xs()
                                                     .child(page.document.title.clone()),
                                             )
+                                            .children(page.document.tags.iter().take(2).map(
+                                                |tag| {
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .max_w(px(58.))
+                                                        .truncate()
+                                                        .px_1()
+                                                        .h(px(16.))
+                                                        .line_height(px(16.))
+                                                        .rounded(px(4.))
+                                                        .bg(cx.theme().primary.opacity(0.11))
+                                                        .text_size(px(10.))
+                                                        .text_color(cx.theme().primary)
+                                                        .child(tag.clone())
+                                                },
+                                            ))
                                             .tooltip(move |window, cx| {
                                                 Tooltip::new(tip.clone()).build(window, cx)
                                             })
@@ -913,6 +997,29 @@ impl WorkspacePreview {
                                 )
                             },
                         )
+                        .when(editor.kind != Kind::Project, |form| {
+                            form.child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(52.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("业务标签"),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&editor.tags)
+                                                .small()
+                                                .cleanable(true)
+                                                .disabled(busy),
+                                        ),
+                                    ),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .flex_1()
@@ -1032,12 +1139,10 @@ impl WorkspacePreview {
                         ),
                 );
         }
-        let req_artifacts = desk
-            .owner_req_dir(page)
-            .map(|(req_id, req_dir)| {
-                let abs_dir = desk.opened.vault.root().join(&req_dir);
-                gitspace_workspace::inspect_requirement_dir_artifacts(&req_id, &abs_dir)
-            });
+        let req_artifacts = desk.owner_req_dir(page).map(|(req_id, req_dir)| {
+            let abs_dir = desk.opened.vault.root().join(&req_dir);
+            gitspace_workspace::inspect_requirement_dir_artifacts(&req_id, &abs_dir)
+        });
         let session_strip = desk.owner_req_dir(page).map(|(req_id, req_dir)| {
             let docs = desk.opened.shelf.library.requirement_docs(&req_id);
             let req_id_md = req_id.clone();
@@ -1223,39 +1328,43 @@ impl WorkspacePreview {
                     cx,
                 ))
         };
-        let assets_strip: Option<AnyElement> = req_artifacts
-            .filter(|a| !a.assets.is_empty())
-            .map(|art| {
+        let assets_strip: Option<AnyElement> =
+            req_artifacts.filter(|a| !a.assets.is_empty()).map(|art| {
                 let t = cx.theme();
                 let base_dir = art.req_dir.join("assets");
                 let count = art.assets.len();
-                let thumbs = art.assets.into_iter().take(12).enumerate().map(|(idx, fname)| {
-                    let full_path = base_dir.join(&fname);
-                    v_flex()
-                        .id(("req-asset-thumb", idx))
-                        .w(px(148.))
-                        .gap_1()
-                        .p_1p5()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(t.muted.opacity(0.2))
-                        .child(
-                            img(full_path)
-                                .w(px(136.))
-                                .h(px(86.))
-                                .rounded(px(5.))
-                                .object_fit(ObjectFit::Cover),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_size(px(10.5))
-                                .text_color(t.muted_foreground)
-                                .child(fname),
-                        )
-                });
+                let thumbs = art
+                    .assets
+                    .into_iter()
+                    .take(12)
+                    .enumerate()
+                    .map(|(idx, fname)| {
+                        let full_path = base_dir.join(&fname);
+                        v_flex()
+                            .id(("req-asset-thumb", idx))
+                            .w(px(148.))
+                            .gap_1()
+                            .p_1p5()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.muted.opacity(0.2))
+                            .child(
+                                img(full_path)
+                                    .w(px(136.))
+                                    .h(px(86.))
+                                    .rounded(px(5.))
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(t.muted_foreground)
+                                    .child(fname),
+                            )
+                    });
                 v_flex()
                     .w_full()
                     .max_w(px(900.))
@@ -1279,9 +1388,73 @@ impl WorkspacePreview {
                     .child(h_flex().w_full().gap_2().flex_wrap().children(thumbs))
                     .into_any_element()
             });
+        let tag_strip: Option<AnyElement> = (!is_script).then(|| {
+            let is_sealed_managed = page.document.project.as_ref().is_some_and(|proj| {
+                page.document.state.as_deref() == Some("done") || proj.closure.is_some()
+            });
+            let can_edit_tags = !is_project && !is_sealed_managed && desk.frozen.is_none();
+            let page_edit = page.clone();
+            let vault_edit = desk.opened.vault.clone();
+            let existing_tags = desk.available_tags.clone();
+            let mut row = h_flex()
+                .w_full()
+                .flex_wrap()
+                .px_4()
+                .py_1p5()
+                .gap_1p5()
+                .items_center()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(cx.theme().border.opacity(0.55))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("业务标签："),
+                );
+            if page.document.tags.is_empty() {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("未标记"),
+                );
+            } else {
+                for tag in &page.document.tags {
+                    row = row.child(shell::badge(tag.clone(), shell::Tone::Primary, cx));
+                }
+            }
+            if can_edit_tags {
+                row = row.child(
+                    Button::new("edit-doc-tags-btn")
+                        .xsmall()
+                        .ghost()
+                        .disabled(self.busy())
+                        .icon(shell::icon("tag").size(px(12.)))
+                        .label(if page.document.tags.is_empty() {
+                            "添加标签"
+                        } else {
+                            "编辑标签"
+                        })
+                        .tooltip("将业务标签写入本 Markdown 文档的 YAML Frontmatter (tags)")
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.open_tag_editor_dialog(
+                                page_edit.clone(),
+                                vault_edit.clone(),
+                                existing_tags.clone(),
+                                false,
+                                w,
+                                cx,
+                            );
+                        })),
+                );
+            }
+            row.into_any_element()
+        });
         panel
             .child(bar)
             .when_some(session_strip, |p, s| p.child(s))
+            .when_some(tag_strip, |p, s| p.child(s))
             .when_some(
                 page.document.project.as_ref().filter(|p| {
                     p.workflow == gitspace_domain::documents::Workflow::Development
@@ -1845,7 +2018,9 @@ impl WorkspacePreview {
                                                                         .and_then(|s| s.to_str())
                                                                         .unwrap_or("新文档")
                                                                 ));
-                                                                v.refresh_documents(true, false, w, cx);
+                                                                v.refresh_documents(
+                                                                    true, false, w, cx,
+                                                                );
                                                             }
                                                             Err(e) => {
                                                                 v.error = Some(format!(

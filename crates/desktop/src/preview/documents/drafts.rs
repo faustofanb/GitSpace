@@ -226,6 +226,10 @@ impl WorkspacePreview {
                     let is_script = before
                         .as_ref()
                         .is_some_and(|p| !p.document.format.is_markdown());
+                    let tags_default = before
+                        .as_ref()
+                        .map(|p| p.document.tags.join(", "))
+                        .unwrap_or_default();
                     d.editor = Some(Editor {
                         mode: if is_script {
                             EditorMode::Script
@@ -252,6 +256,11 @@ impl WorkspacePreview {
                             InputState::new(w, cx).placeholder(
                                 "可选简短需求概述（如：工作树中文简述；留空按标题推导）",
                             )
+                        }),
+                        tags: cx.new(|cx| {
+                            InputState::new(w, cx)
+                                .placeholder("逗号分隔，写入文档 Frontmatter tags（如：MES, 报工）")
+                                .default_value(tags_default)
                         }),
                         body: cx.new(|cx| {
                             TextareaState::new(w, cx)

@@ -375,7 +375,7 @@ impl WorkspacePreview {
         });
     }
 
-    /// 弹出业务标签编辑对话框（支持逗号分隔输入、点击既有标签快捷切换与清空）。
+    /// 弹出业务标签编辑对话框（支持逗号分隔输入、点击既有标签快捷切换与清空，直接写回 Markdown Frontmatter）。
     pub(super) fn edit_requirement_tags_dialog(
         &self,
         req_id: String,
@@ -386,17 +386,27 @@ impl WorkspacePreview {
         let Some(page) = b.pages().find(|p| p.document.key.id == req_id).cloned() else {
             return;
         };
-        if page.document.state.as_deref() == Some("done")
-            || page
-                .document
-                .project
-                .as_ref()
-                .is_some_and(|project| project.closure.is_some())
-        {
+        let is_sealed_managed = page.document.project.as_ref().is_some_and(|project| {
+            page.document.state.as_deref() == Some("done") || project.closure.is_some()
+        });
+        if is_sealed_managed {
             return;
         }
         let vault = b.data.vault.clone();
         let existing = b.available_tags().to_vec();
+        self.open_tag_editor_dialog(page, vault, existing, true, w, cx);
+    }
+
+    /// 通用 Markdown 文档业务标签编辑弹窗（需求与文档视图共用，保存时直接写入 YAML Frontmatter `tags`）。
+    pub(in crate::preview) fn open_tag_editor_dialog(
+        &self,
+        page: Arc<Page>,
+        vault: LocalVault,
+        existing: Vec<(String, usize)>,
+        from_work: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let initial = page.document.tags.join(", ");
         let input = cx.new(|cx| {
             InputState::new(w, cx)
@@ -407,6 +417,7 @@ impl WorkspacePreview {
         let ticket = self.ticket;
         let title_id = page.document.key.id.clone();
         let title_text = page.document.title.clone();
+        let path_text = page.path.display().to_string();
         w.open_alert_dialog(cx, move |d, _, cx| {
             let input_save = input.clone();
             let input_chips = input.clone();
@@ -417,15 +428,37 @@ impl WorkspacePreview {
                 .w_full()
                 .gap_3()
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("{title_id} · {title_text}")),
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(format!("{title_id} · {title_text}")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .whitespace_normal()
+                                .child(
+                                    "保存后将直接写入该 Markdown 文档的 YAML Frontmatter（tags 字段），并同步用于侧栏多选筛选与关联推荐。",
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(path_text.clone()),
+                        ),
                 )
                 .child(Input::new(&input).small().cleanable(true));
             if !existing.is_empty() {
                 let mut chips = h_flex().flex_wrap().gap_1p5();
-                for (idx, (tag, count)) in existing.iter().take(16).enumerate() {
+                for (idx, (tag, count)) in existing.iter().enumerate() {
                     let t_toggle = tag.clone();
                     let inp = input_chips.clone();
                     let active = input_chips
@@ -468,15 +501,21 @@ impl WorkspacePreview {
                                 .text_color(cx.theme().muted_foreground)
                                 .child("点击既有业务标签快速切换："),
                         )
-                        .child(chips),
+                        .child(
+                            div()
+                                .id("dlg-tag-chips-scroll")
+                                .max_h(px(140.))
+                                .overflow_y_scroll()
+                                .child(chips),
+                        ),
                 );
             }
-            d.width(px(500.)).title("编辑业务标签").child(body).footer(
+            d.width(px(520.)).title("编辑文档业务标签").child(body).footer(
                 DialogFooter::new().child(back()).child(
                     Button::new("save-req-tags")
                         .small()
                         .primary()
-                        .label("保存标签")
+                        .label("写入文档并保存")
                         .on_click(move |_, w, cx| {
                             let raw = input_save.read(cx).value().to_string();
                             let tags = gitspace_domain::documents::normalize_tags(
@@ -489,17 +528,30 @@ impl WorkspacePreview {
                                 }
                                 let vault = v_save.clone();
                                 let page = p_save.clone();
-                                v.run("保存需求业务标签", None, w, cx, move |_| {
-                                    gitspace_application::documents::set_requirement_tags(
-                                        &vault, page, &tags,
+                                let doc_id = page.document.key.id.clone();
+                                let tags_for_run = tags.clone();
+                                v.run("保存文档业务标签", None, w, cx, move |_| {
+                                    gitspace_application::documents::set_document_tags(
+                                        &vault,
+                                        page,
+                                        &tags_for_run,
                                     )
                                     .map_err(|e| match e {
                                         SaveError::Refused(e) => e,
                                         SaveError::Conflict(_) => {
-                                            io::Error::other("需求原文已变化，请重读")
+                                            io::Error::other("文档原文已变化，请重读")
                                         }
                                     })?;
-                                    load(vault, false)
+                                    if from_work {
+                                        load(vault, false)
+                                    } else {
+                                        let shelf = vault.refresh(None, false).map(Arc::new)?;
+                                        Ok(crate::preview::documents::Response::Updated(
+                                            Ok(shelf),
+                                            Some(doc_id),
+                                        )
+                                        .outcome())
+                                    }
                                 });
                             });
                         }),

@@ -32,9 +32,10 @@ pub use cicd::{
     normalize_conf_prefix, parse_bash_deploy_script, parse_repos_lock_file,
     preflight_remote_server, read_bash_script_content, read_conf_tool_bins, read_external_conf,
     read_log_tail_lines, reconcile_cicd_targets, resolve_env_server_preview,
-    resolve_executable_in_path, resolve_shell_env_var, save_bash_script_content, seed_cicd_targets,
-    shell_quote, suggest_config_from_bash_script, sync_env_to_conf, upload_artifacts_parallel,
-    validate_posix_remote_path, validate_server_ssh_config, wait_for_http_health,
+    resolve_executable_in_path, resolve_remote_dest_path, resolve_shell_env_var,
+    save_bash_script_content, seed_cicd_targets, shell_quote, suggest_config_from_bash_script,
+    sync_env_to_conf, upload_artifacts_parallel, validate_posix_remote_path,
+    validate_server_ssh_config, wait_for_http_health,
 };
 pub use external::{
     ExternalApp, ExternalAppKind, ExternalAppsConfig, ResolvedOpeners, detect_installed_apps,

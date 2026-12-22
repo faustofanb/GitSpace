@@ -610,7 +610,8 @@ pub(super) struct Board {
     panes: Entity<ResizableState>,
     _sizing: Subscription,
     filter: Filter,
-    tag_filter: Option<String>,
+    tag_filters: BTreeSet<String>,
+    tag_match_all: bool,
     available_tags: Vec<(String, usize)>,
     entries: Vec<Entry>,
     tree_mode: bool,
@@ -648,6 +649,46 @@ impl Board {
     /// 只读访问当前需求库中已出现的业务标签及频次统计（频次降序）。
     pub(super) fn available_tags(&self) -> &[(String, usize)] {
         &self.available_tags
+    }
+
+    /// 返回 `(需求总数, 进行中/验收中数, 草稿数)` 供顶栏/底栏摘要使用。
+    pub(super) fn summary_counts(&self) -> (usize, usize, usize) {
+        let mut active = 0usize;
+        let mut reqs = 0usize;
+        for p in self.data.shelf.library.pages.values() {
+            if p.document.kind != Kind::Requirement {
+                continue;
+            }
+            reqs += 1;
+            if matches!(p.document.state.as_deref(), Some("active" | "review")) {
+                active += 1;
+            }
+        }
+        let drafts = self.data.book.drafts.len();
+        (reqs + drafts, active, drafts)
+    }
+
+    /// 返回当前生效的多选标签筛选个数。
+    pub(super) fn tag_filter_count(&self) -> usize {
+        self.tag_filters.len()
+    }
+
+    /// 清空全部标签筛选条件并刷新列表。
+    pub(super) fn clear_tag_filters(&mut self, cx: &App) {
+        self.tag_filters.clear();
+        self.update(cx);
+    }
+
+    /// 返回当前选中需求项的 `(编号, 状态标签)` 轻量摘要。
+    pub(super) fn selected_summary(&self) -> Option<(String, &'static str)> {
+        let cur = self.active_focus()?;
+        let entry = self.entries.iter().find(|e| e.focus == cur)?;
+        Some((entry.id.clone(), entry.state))
+    }
+
+    /// 返回当前文档库根路径。
+    pub(super) fn vault_root_path(&self) -> &Path {
+        self.data.vault.root()
     }
 
     /// 当前列表高亮焦点（统一映射文档/草稿与工作树聚合需求）。
@@ -788,25 +829,27 @@ impl Board {
         let mut available: Vec<(String, usize)> = tag_counts.into_values().collect();
         available.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         self.available_tags = available;
-        if let Some(ref tf) = self.tag_filter {
-            let tf_low = tf.to_lowercase();
-            if !self
-                .available_tags
-                .iter()
-                .any(|(t, _)| t.to_lowercase() == tf_low)
-            {
-                self.tag_filter = None;
-            }
-        }
-        let tag_key = self.tag_filter.as_deref().map(str::to_lowercase);
+        let valid_keys: BTreeSet<String> = self
+            .available_tags
+            .iter()
+            .map(|(t, _)| t.to_lowercase())
+            .collect();
+        self.tag_filters.retain(|k| valid_keys.contains(k));
         rows.retain(|e| {
             (key.is_empty()
                 || e.title.to_lowercase().contains(&key)
                 || e.id.to_lowercase().contains(&key)
                 || e.tags.iter().any(|t| t.to_lowercase().contains(&key)))
-                && tag_key
-                    .as_deref()
-                    .is_none_or(|tk| e.tags.iter().any(|t| t.to_lowercase() == tk))
+                && (self.tag_filters.is_empty()
+                    || if self.tag_match_all {
+                        self.tag_filters
+                            .iter()
+                            .all(|want| e.tags.iter().any(|t| t.to_lowercase() == *want))
+                    } else {
+                        e.tags
+                            .iter()
+                            .any(|t| self.tag_filters.contains(&t.to_lowercase()))
+                    })
                 && match self.filter {
                     Filter::All => true,
                     Filter::Pending => !matches!(e.state, "完成" | "草稿"),
@@ -1133,7 +1176,8 @@ impl WorkspacePreview {
                         panes,
                         _sizing: sizing,
                         filter: Filter::All,
-                        tag_filter: None,
+                        tag_filters: BTreeSet::new(),
+                        tag_match_all: false,
                         available_tags: vec![],
                         entries: vec![],
                         tree_mode: true,
@@ -1162,7 +1206,7 @@ impl WorkspacePreview {
                     b.data.book = book;
                     if changed {
                         b.filter = Filter::All;
-                        b.tag_filter = None;
+                        b.tag_filters.clear();
                         b.search
                             .update(cx, |input, cx| input.set_value("", window, cx));
                     }

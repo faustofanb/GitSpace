@@ -26,7 +26,8 @@ pub use bash_parser::{
 pub use cd::{
     CdToolOverrides, RemoteOpKind, RemoteStagingGuard, UploadItem, deploy_remote_target,
     deploy_remote_target_with_tail, describe_remote_failure, execute_remote_op,
-    preflight_remote_server, shell_quote, upload_artifacts_parallel, wait_for_http_health,
+    preflight_remote_server, resolve_remote_dest_path, shell_quote, upload_artifacts_parallel,
+    wait_for_http_health,
 };
 pub use conf::{
     EnvServerCredentials, EnvServerPreview, RemoteOpsTemplates, SecretScrubber, ServerSshConfig,
@@ -685,6 +686,9 @@ pub struct TargetRunRecord {
     /// 远端 CD 脚本或命令退出码。
     #[serde(default)]
     pub cd_exit_code: Option<i32>,
+    /// 若最终失败，记录触发失败时所处的具体流水线阶段（兼容旧记录缺省为 `None`）。
+    #[serde(default)]
+    pub failed_stage: Option<TargetStage>,
 }
 
 /// 一次本地 CI/CD 运行的持久化记录。
@@ -980,13 +984,15 @@ pub fn seed_cicd_targets(
     {
         resources.node_heap_mb = h.clamp(512, 16384);
     }
-    CicdWorkspaceConfig {
+    let mut cfg = CicdWorkspaceConfig {
         schema_version: 1,
         environments: envs,
         targets,
         resources,
         ..CicdWorkspaceConfig::default()
-    }
+    };
+    let _ = bash_parser::backfill_cd_rules_from_deploy_dir(workspace_root, &mut cfg);
+    cfg
 }
 
 /// 将已保存的 CI/CD 目标清单与最新已登记仓库对齐（保留用户配置，补充新增仓库）。
@@ -1013,6 +1019,7 @@ pub fn reconcile_cicd_targets(
         }
     }
     existing.targets = merged;
+    let _ = bash_parser::backfill_cd_rules_from_deploy_dir(workspace_root, &mut existing);
     existing
 }
 
@@ -2060,6 +2067,40 @@ pub fn execute_cicd_run_with_context(
     };
 
     let finish = |passed: bool, cancelled: bool| -> CicdRunRecord {
+        // 终态硬不变量：任何已完成记录不得残留进行中/未决阶段的目标。
+        let mut converged: Vec<TargetRunRecord> = Vec::new();
+        if let Ok(mut list) = records.lock() {
+            for rec in list.iter_mut() {
+                if matches!(
+                    rec.stage,
+                    TargetStage::Pending
+                        | TargetStage::Preflight
+                        | TargetStage::Building
+                        | TargetStage::Verifying
+                        | TargetStage::Uploading
+                        | TargetStage::Deploying
+                ) {
+                    rec.stage = if cancelled {
+                        TargetStage::Cancelled
+                    } else if passed {
+                        TargetStage::Passed
+                    } else {
+                        TargetStage::Skipped
+                    };
+                    if rec.error.is_none() && !passed {
+                        rec.error = Some(if cancelled {
+                            "用户中止，已结束该目标".into()
+                        } else {
+                            "因前序目标失败已跳过（运行已结束）".into()
+                        });
+                    }
+                    converged.push(rec.clone());
+                }
+            }
+        }
+        for rec in converged {
+            on_event(CicdEvent::Target(Box::new(rec)));
+        }
         if !passed && !cancelled {
             emit_failure_summary();
         }
@@ -2125,6 +2166,7 @@ pub fn execute_cicd_run_with_context(
                         .and_then(|l| l.get(idx).cloned())
                         .unwrap_or_default();
                     rec.stage = TargetStage::Failed;
+                    rec.failed_stage = Some(TargetStage::Preflight);
                     rec.error = Some(msg.clone());
                     emit_target(idx, &rec);
                 }
@@ -2148,6 +2190,7 @@ pub fn execute_cicd_run_with_context(
                 .and_then(|l| l.get(idx).cloned())
                 .unwrap_or_default();
             rec.stage = TargetStage::Failed;
+            rec.failed_stage = Some(TargetStage::Preflight);
             rec.error = Some(msg.clone());
             emit_target(idx, &rec);
         }
@@ -2179,6 +2222,7 @@ pub fn execute_cicd_run_with_context(
                             .and_then(|l| l.get(idx).cloned())
                             .unwrap_or_default();
                         rec.stage = TargetStage::Failed;
+                        rec.failed_stage = Some(TargetStage::Preflight);
                         rec.error = Some(msg.clone());
                         emit_target(idx, &rec);
                     }
@@ -2207,12 +2251,71 @@ pub fn execute_cicd_run_with_context(
                             .and_then(|l| l.get(idx).cloned())
                             .unwrap_or_default();
                         rec.stage = TargetStage::Failed;
+                        rec.failed_stage = Some(TargetStage::Preflight);
                         rec.error = Some(msg.clone());
                         emit_target(idx, &rec);
                     }
                     return finish(false, false);
                 }
+                for (ridx, req) in requests.iter().enumerate() {
+                    if !req.config.deploy_cmd_override.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = cd::validate_cd_target_plan(server, &env.id, &req.config) {
+                        let msg = format!("CD 合约预检失败 · {e}");
+                        emit_log(format!("[预检失败][{}] {msg}", req.config.repo_rel));
+                        for idx in 0..requests.len() {
+                            let mut rec = records
+                                .lock()
+                                .ok()
+                                .and_then(|l| l.get(idx).cloned())
+                                .unwrap_or_default();
+                            if idx == ridx {
+                                rec.stage = TargetStage::Failed;
+                                rec.failed_stage = Some(TargetStage::Preflight);
+                                rec.error = Some(msg.clone());
+                            } else {
+                                rec.stage = TargetStage::Skipped;
+                                rec.error = Some(format!(
+                                    "因目标「{}」CD 合约预检未通过已跳过",
+                                    req.config.label
+                                ));
+                            }
+                            emit_target(idx, &rec);
+                        }
+                        return finish(false, false);
+                    }
+                }
             } else if matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly) {
+                for (ridx, req) in requests.iter().enumerate() {
+                    if !req.config.deploy_cmd_override.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = cd::validate_cd_target_plan(server, &env.id, &req.config) {
+                        let msg = format!("CD 合约预检失败 · {e}");
+                        emit_log(format!("[预检失败][{}] {msg}", req.config.repo_rel));
+                        for idx in 0..requests.len() {
+                            let mut rec = records
+                                .lock()
+                                .ok()
+                                .and_then(|l| l.get(idx).cloned())
+                                .unwrap_or_default();
+                            if idx == ridx {
+                                rec.stage = TargetStage::Failed;
+                                rec.failed_stage = Some(TargetStage::Preflight);
+                                rec.error = Some(msg.clone());
+                            } else {
+                                rec.stage = TargetStage::Skipped;
+                                rec.error = Some(format!(
+                                    "因目标「{}」CD 合约预检未通过已跳过",
+                                    req.config.label
+                                ));
+                            }
+                            emit_target(idx, &rec);
+                        }
+                        return finish(false, false);
+                    }
+                }
                 emit_log(format!(
                     "[远端预检] 正在校验 {}@{}:{}…",
                     server.user.trim(),
@@ -2239,6 +2342,7 @@ pub fn execute_cicd_run_with_context(
                         rec.stage = if is_int {
                             TargetStage::Cancelled
                         } else {
+                            rec.failed_stage = Some(TargetStage::Preflight);
                             TargetStage::Failed
                         };
                         rec.error = Some(msg.clone());
@@ -2811,6 +2915,7 @@ pub fn execute_cicd_run_with_context(
                                 }
                             } else {
                                 rec.stage = TargetStage::Failed;
+                                rec.failed_stage = Some(TargetStage::Preflight);
                                 rec.error = Some(msg.clone());
                                 mark_target_failed(&req.config.label);
                             }
@@ -2957,6 +3062,7 @@ pub fn execute_cicd_run_with_context(
                             } else {
                                 mark_target_failed(&req.config.label);
                                 rec.stage = TargetStage::Failed;
+                                rec.failed_stage = Some(TargetStage::Building);
                                 rec.error = Some(e.to_string());
                             }
                             rec.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -3014,6 +3120,7 @@ pub fn execute_cicd_run_with_context(
                             } else {
                                 mark_target_failed(&req.config.label);
                                 rec.stage = TargetStage::Failed;
+                                rec.failed_stage = Some(TargetStage::Building);
                                 rec.error = Some(e.to_string());
                             }
                             rec.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -3072,6 +3179,7 @@ pub fn execute_cicd_run_with_context(
                                 } else {
                                     mark_target_failed(&req.config.label);
                                     rec.stage = TargetStage::Failed;
+                                    rec.failed_stage = Some(TargetStage::Building);
                                     rec.error = Some(e.to_string());
                                 }
                                 rec.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -3182,6 +3290,7 @@ pub fn execute_cicd_run_with_context(
                                     ));
                                 } else {
                                     rec.stage = TargetStage::Failed;
+                                    rec.failed_stage = Some(TargetStage::Verifying);
                                     rec.error = Some(e.to_string());
                                     rec.elapsed_ms = started.elapsed().as_millis() as u64;
                                     emit_target(idx, &rec);
@@ -3215,6 +3324,7 @@ pub fn execute_cicd_run_with_context(
                                     ));
                                 } else {
                                     rec.stage = TargetStage::Failed;
+                                    rec.failed_stage = Some(TargetStage::Verifying);
                                     rec.error = Some(format!("附属产物校验失败 · {e}"));
                                     rec.elapsed_ms = started.elapsed().as_millis() as u64;
                                     emit_target(idx, &rec);
@@ -3450,6 +3560,7 @@ pub fn execute_cicd_run_with_context(
                             } else if msg.contains("跳过") {
                                 TargetStage::Skipped
                             } else {
+                                rec.failed_stage = Some(TargetStage::Uploading);
                                 TargetStage::Failed
                             };
                             rec.error = Some(msg.clone());
@@ -3492,6 +3603,8 @@ pub fn execute_cicd_run_with_context(
         }
 
         // Stage 5b: 串行远端部署与健康检查
+        let mut deployed_labels: Vec<String> = Vec::new();
+        let mut aborted_reason: Option<(bool, String)> = None;
         for p in &prepared {
             let idx = p.idx;
             let req = &requests[idx];
@@ -3505,7 +3618,8 @@ pub fn execute_cicd_run_with_context(
                 rec.stage = TargetStage::Cancelled;
                 rec.error = Some("用户中止".into());
                 emit_target(idx, &rec);
-                continue;
+                aborted_reason = Some((true, "用户中止，已取消后续目标部署".into()));
+                break;
             }
             if !req.config.deploy_cmd_override.is_empty() {
                 // 单仓自定义本地发布脚本覆写
@@ -3553,6 +3667,7 @@ pub fn execute_cicd_run_with_context(
                         rec.stage = TargetStage::Passed;
                         rec.cd_exit_code = Some(0);
                         rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                        deployed_labels.push(rec.label.clone());
                         if let Some(ref w) = writer {
                             w.write_meta(&DeployMetaLine {
                                 env: env.id.clone(),
@@ -3574,9 +3689,18 @@ pub fn execute_cicd_run_with_context(
                         if e.kind() == io::ErrorKind::Interrupted {
                             cancelled = true;
                             rec.stage = TargetStage::Cancelled;
+                            aborted_reason = Some((true, "用户中止，已取消后续目标部署".into()));
                         } else {
                             deploy_all_ok = false;
                             rec.stage = TargetStage::Failed;
+                            rec.failed_stage = Some(TargetStage::Deploying);
+                            aborted_reason = Some((
+                                false,
+                                format!(
+                                    "因前置目标「{}」发布失败已阻断后续部署，已清理远端暂存",
+                                    req.config.label
+                                ),
+                            ));
                         }
                         rec.error = Some(e.to_string());
                         rec.elapsed_ms += started.elapsed().as_millis() as u64;
@@ -3650,9 +3774,18 @@ pub fn execute_cicd_run_with_context(
                         if he.kind() == io::ErrorKind::Interrupted {
                             cancelled = true;
                             rec.stage = TargetStage::Cancelled;
+                            aborted_reason = Some((true, "用户中止，已取消后续目标部署".into()));
                         } else {
                             deploy_all_ok = false;
                             rec.stage = TargetStage::Failed;
+                            rec.failed_stage = Some(TargetStage::Deploying);
+                            aborted_reason = Some((
+                                false,
+                                format!(
+                                    "因前置目标「{}」健康检查失败已阻断后续部署，已清理远端暂存",
+                                    req.config.label
+                                ),
+                            ));
                         }
                         rec.error = Some(he.to_string());
                         rec.elapsed_ms += started.elapsed().as_millis() as u64;
@@ -3661,6 +3794,7 @@ pub fn execute_cicd_run_with_context(
                     }
                     rec.stage = TargetStage::Passed;
                     rec.elapsed_ms += started.elapsed().as_millis() as u64;
+                    deployed_labels.push(rec.label.clone());
                     if let Some(ref w) = writer {
                         w.write_meta(&DeployMetaLine {
                             env: env.id.clone(),
@@ -3682,11 +3816,19 @@ pub fn execute_cicd_run_with_context(
                     deploy_all_ok = false;
                     rec.cd_exit_code = Some(code);
                     rec.stage = TargetStage::Failed;
+                    rec.failed_stage = Some(TargetStage::Deploying);
                     let diag = describe_remote_failure("远端 CD 部署", code, &tail);
                     rec.error = Some(diag.clone());
                     rec.elapsed_ms += started.elapsed().as_millis() as u64;
                     emit_target(idx, &rec);
                     emit_log(format!("[{}] {diag}，已停止后续目标", req.config.repo_rel));
+                    aborted_reason = Some((
+                        false,
+                        format!(
+                            "因前置目标「{}」发布失败已阻断后续部署，已清理远端暂存",
+                            req.config.label
+                        ),
+                    ));
                     break;
                 }
                 Err(e) => {
@@ -3694,9 +3836,18 @@ pub fn execute_cicd_run_with_context(
                     if is_int {
                         cancelled = true;
                         rec.stage = TargetStage::Cancelled;
+                        aborted_reason = Some((true, "用户中止，已取消后续目标部署".into()));
                     } else {
                         deploy_all_ok = false;
                         rec.stage = TargetStage::Failed;
+                        rec.failed_stage = Some(TargetStage::Deploying);
+                        aborted_reason = Some((
+                            false,
+                            format!(
+                                "因前置目标「{}」发布失败已阻断后续部署，已清理远端暂存",
+                                req.config.label
+                            ),
+                        ));
                     }
                     rec.error = Some(e.to_string());
                     rec.elapsed_ms += started.elapsed().as_millis() as u64;
@@ -3705,8 +3856,47 @@ pub fn execute_cicd_run_with_context(
                 }
             }
         }
+        if let Some((is_cancel_abort, reason)) = aborted_reason {
+            for p in &prepared {
+                let mut rec = records
+                    .lock()
+                    .ok()
+                    .and_then(|l| l.get(p.idx).cloned())
+                    .unwrap_or_default();
+                if matches!(
+                    rec.stage,
+                    TargetStage::Uploading
+                        | TargetStage::Verifying
+                        | TargetStage::Pending
+                        | TargetStage::Preflight
+                        | TargetStage::Building
+                        | TargetStage::Deploying
+                ) {
+                    rec.stage = if is_cancel_abort {
+                        TargetStage::Cancelled
+                    } else {
+                        TargetStage::Skipped
+                    };
+                    rec.error = Some(reason.clone());
+                    emit_target(p.idx, &rec);
+                }
+            }
+        }
         if deploy_all_ok && !cancelled {
             staging_guard.mark_succeeded();
+        } else {
+            staging_guard.cleanup_now();
+            if deployed_labels.is_empty() {
+                emit_log(
+                    "[CD 原子性] 首个待发布目标未通过，已阻断后续目标部署并清理全部远端暂存制品（服务器未发生后续变更）。"
+                        .into(),
+                );
+            } else {
+                emit_log(format!(
+                    "[CD 原子性提醒] 以下目标已完成远端部署：[{}]，因后续目标失败已阻断其余目标并清理剩余暂存制品；如需整体回退，请在「运维」抽屉执行对应模块 rollback。",
+                    deployed_labels.join("、")
+                ));
+            }
         }
     } else if let Some(ref server) = env.server
         && is_dry
@@ -3719,29 +3909,36 @@ pub fn execute_cicd_run_with_context(
                 .ok()
                 .and_then(|l| l.get(idx).cloned())
                 .unwrap_or_default();
+            let plan = cd::validate_cd_target_plan(server, &env.id, &req.config);
+            let detail = match plan {
+                Ok(pl) => {
+                    let mut segs = Vec::new();
+                    if let Some(dest) = pl.resolved_dest {
+                        segs.push(format!("落盘路径 {dest}"));
+                    }
+                    if let Some(cmd) = pl.command_preview {
+                        segs.push(format!("远端命令 {cmd}"));
+                    }
+                    if segs.is_empty() {
+                        format!("上传目录 {}", server.remote_upload_dir.trim())
+                    } else {
+                        segs.join(" · ")
+                    }
+                }
+                Err(e) => format!("预检异常 · {e}"),
+            };
             emit_log(format!(
-                "[{}] 预演通过 · 目标服务器 {}@{}:{} 上传目录 {} 脚本 {}",
+                "[{}] 预演通过 · 目标服务器 {}@{}:{} · {detail}",
                 req.config.repo_rel,
                 server.user.trim(),
                 server.host.trim(),
                 server.port,
-                server.remote_upload_dir.trim(),
-                req.config
-                    .remote_script_override
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        if server.remote_script.trim().is_empty() {
-                            "(未配置)"
-                        } else {
-                            server.remote_script.trim()
-                        }
-                    })
             ));
             rec.stage = TargetStage::Passed;
             emit_target(idx, &rec);
         }
     } else {
+        let mut legacy_aborted: Option<(bool, String)> = None;
         for p in &prepared {
             let idx = p.idx;
             let req = &requests[idx];
@@ -3755,7 +3952,8 @@ pub fn execute_cicd_run_with_context(
                 rec.stage = TargetStage::Cancelled;
                 rec.error = Some("用户中止".into());
                 emit_target(idx, &rec);
-                continue;
+                legacy_aborted = Some((true, "用户中止，已取消后续目标发布".into()));
+                break;
             }
             let cmd_template: Option<Vec<String>> = if !req.config.deploy_cmd_override.is_empty() {
                 Some(req.config.deploy_cmd_override.clone())
@@ -3863,9 +4061,15 @@ pub fn execute_cicd_run_with_context(
                     if is_int {
                         cancelled = true;
                         rec.stage = TargetStage::Cancelled;
+                        legacy_aborted = Some((true, "用户中止，已取消后续目标发布".into()));
                     } else {
                         deploy_all_ok = false;
                         rec.stage = TargetStage::Failed;
+                        rec.failed_stage = Some(TargetStage::Deploying);
+                        legacy_aborted = Some((
+                            false,
+                            format!("因前置目标「{}」发布失败已阻断后续发布", req.config.label),
+                        ));
                     }
                     rec.error = Some(e.to_string());
                     rec.elapsed_ms += started.elapsed().as_millis() as u64;
@@ -3875,6 +4079,32 @@ pub fn execute_cicd_run_with_context(
                         req.config.repo_rel
                     ));
                     break;
+                }
+            }
+        }
+        if let Some((is_cancel_abort, reason)) = legacy_aborted {
+            for p in &prepared {
+                let mut rec = records
+                    .lock()
+                    .ok()
+                    .and_then(|l| l.get(p.idx).cloned())
+                    .unwrap_or_default();
+                if matches!(
+                    rec.stage,
+                    TargetStage::Uploading
+                        | TargetStage::Verifying
+                        | TargetStage::Pending
+                        | TargetStage::Preflight
+                        | TargetStage::Building
+                        | TargetStage::Deploying
+                ) {
+                    rec.stage = if is_cancel_abort {
+                        TargetStage::Cancelled
+                    } else {
+                        TargetStage::Skipped
+                    };
+                    rec.error = Some(reason.clone());
+                    emit_target(p.idx, &rec);
                 }
             }
         }

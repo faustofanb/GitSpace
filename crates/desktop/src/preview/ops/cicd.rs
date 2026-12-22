@@ -18,6 +18,7 @@ use gpui_kit::component::{
     hover_card::HoverCard,
     input::{Input, InputState},
     progress::ProgressCircle,
+    scroll::{Scrollbar, ScrollbarMode},
     shimmer::ShimmerText,
     switch::Switch,
 };
@@ -84,6 +85,14 @@ pub(in crate::preview) struct CicdState {
     pub(super) log_tab: LogViewTab,
     /// 当前分目标日志标签读取的日志尾部行。
     pub(super) tab_log_lines: Vec<String>,
+    /// 执行日志容器滚动句柄。
+    pub(super) log_scroll: ScrollHandle,
+    /// 执行日志是否自动跟随最新行。
+    pub(super) log_follow: bool,
+    /// 刚触发程序化跳底或切页时置位，避免下一帧误判为用户手动拉离底部。
+    pub(super) log_just_jumped: bool,
+    /// 远端运维输出框滚动句柄。
+    pub(super) remote_ops_scroll: ScrollHandle,
     /// 用户手动拖拽调整后的摘要/态势区高度（px）；`None` 时按编排/战情模式自动取默认高度。
     pub(in crate::preview) summary_height: Option<f32>,
     /// 当前正在拖拽日志分栏分割线时的起始 `(mouse_y, start_summary_h)`。
@@ -235,6 +244,10 @@ impl CicdState {
             env_previews,
             log_tab: LogViewTab::Summary,
             tab_log_lines: Vec::new(),
+            log_scroll: ScrollHandle::new(),
+            log_follow: true,
+            log_just_jumped: false,
+            remote_ops_scroll: ScrollHandle::new(),
             summary_height: None,
             dragging_log_split: None,
             log_maximized: false,
@@ -531,8 +544,11 @@ impl WorkspacePreview {
         ops.cicd.bash_scripts =
             discover_bash_deploy_scripts(&ws_root, &ops.cicd.config.external_bash_scripts);
         let msg = format!(
-            "已提取部署配置：更新环境 {} 个、目标 {} 个、锁定清单 {} 条（未写入任何密码）",
-            summary.environments_updated, summary.targets_updated, summary.lock_entries_found
+            "已提取部署配置：更新环境 {} 个、目标 {} 个（CD 规则 {} 个）、锁定清单 {} 条（未写入任何密码）",
+            summary.environments_updated,
+            summary.targets_updated,
+            summary.cd_targets_updated,
+            summary.lock_entries_found
         );
         self.persist_cicd_config(&msg, cx);
     }
@@ -922,6 +938,9 @@ impl WorkspacePreview {
         ops.cicd.live_logs.clear();
         ops.cicd.log_tab = LogViewTab::Summary;
         ops.cicd.tab_log_lines.clear();
+        ops.cicd.log_follow = true;
+        ops.cicd.log_just_jumped = true;
+        ops.cicd.log_scroll.scroll_to_bottom();
         ops.cicd.live_targets = requests
             .iter()
             .map(|r| TargetRunRecord {
@@ -954,10 +973,13 @@ impl WorkspacePreview {
         let owner = cx.weak_entity();
         cx.spawn_in(w, async move |_, cx| {
             let mut finished: Option<CicdRunRecord> = None;
+            let mut poll_tick = 0u32;
+            let mut last_tab_meta: Option<(LogViewTab, String, u64)> = None;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
                     .await;
+                poll_tick = poll_tick.wrapping_add(1);
                 let mut logs_batch = Vec::new();
                 let mut targets_batch = Vec::new();
                 while let Ok(ev) = rx.try_recv() {
@@ -971,14 +993,29 @@ impl WorkspacePreview {
                 {
                     finished = Some(rec);
                 }
-                let has_update =
-                    !logs_batch.is_empty() || !targets_batch.is_empty() || finished.is_some();
+                let check_tab_log = poll_tick.is_multiple_of(3) || finished.is_some();
+                let has_update = !logs_batch.is_empty()
+                    || !targets_batch.is_empty()
+                    || finished.is_some()
+                    || check_tab_log;
                 if has_update {
                     let fin = finished.clone();
                     let alive = cx
                         .update(|_window, cx| {
                             owner.update(cx, |v, cx| {
                                 if let Some(ops) = &mut v.ops {
+                                    let had_new_logs = !logs_batch.is_empty();
+                                    let mut ui_changed =
+                                        had_new_logs || !targets_batch.is_empty() || fin.is_some();
+                                    if had_new_logs && ops.cicd.log_follow {
+                                        if ops.cicd.log_just_jumped {
+                                            ops.cicd.log_just_jumped = false;
+                                        } else if !shell::is_scroll_near_bottom(
+                                            &ops.cicd.log_scroll,
+                                        ) {
+                                            ops.cicd.log_follow = false;
+                                        }
+                                    }
                                     for l in logs_batch {
                                         if ops.cicd.live_logs.len() >= 1000 {
                                             let drop_n = ops.cicd.live_logs.len() - 999;
@@ -994,6 +1031,52 @@ impl WorkspacePreview {
                                         } else {
                                             ops.cicd.live_targets.push(t);
                                         }
+                                    }
+                                    let mut tab_log_updated = false;
+                                    if check_tab_log
+                                        && fin.is_none()
+                                        && ops.cicd.log_tab != LogViewTab::Summary
+                                        && let Some(path) = log_tab_path_for(
+                                            &ops.cicd.live_targets,
+                                            &ops.cicd.log_tab,
+                                        )
+                                    {
+                                        let file_len =
+                                            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                        let changed =
+                                            last_tab_meta.as_ref().is_none_or(|(lt, lp, ll)| {
+                                                lt != &ops.cicd.log_tab
+                                                    || lp != &path
+                                                    || *ll != file_len
+                                            });
+                                        if changed {
+                                            if ops.cicd.log_follow {
+                                                if ops.cicd.log_just_jumped {
+                                                    ops.cicd.log_just_jumped = false;
+                                                } else if !shell::is_scroll_near_bottom(
+                                                    &ops.cicd.log_scroll,
+                                                ) {
+                                                    ops.cicd.log_follow = false;
+                                                }
+                                            }
+                                            if let Ok(lines) =
+                                                read_log_tail_lines(Path::new(&path), 1500)
+                                            {
+                                                ops.cicd.tab_log_lines = lines;
+                                                tab_log_updated = true;
+                                                ui_changed = true;
+                                            }
+                                            last_tab_meta =
+                                                Some((ops.cicd.log_tab.clone(), path, file_len));
+                                        }
+                                    } else if ops.cicd.log_tab == LogViewTab::Summary {
+                                        last_tab_meta = None;
+                                    }
+                                    if ((had_new_logs && ops.cicd.log_tab == LogViewTab::Summary)
+                                        || tab_log_updated)
+                                        && ops.cicd.log_follow
+                                    {
+                                        ops.cicd.log_scroll.scroll_to_bottom();
                                     }
                                     let save_pair = if let Some(rec) = fin {
                                         ops.cicd.running = false;
@@ -1053,6 +1136,9 @@ impl WorkspacePreview {
                                                         .unwrap_or_else(|e| {
                                                             vec![format!("读取失败日志失败 · {e}")]
                                                         });
+                                                ops.cicd.log_follow = true;
+                                                ops.cicd.log_just_jumped = true;
+                                                ops.cicd.log_scroll.scroll_to_bottom();
                                             }
                                             let reason = failed
                                                 .error
@@ -1085,11 +1171,16 @@ impl WorkspacePreview {
                                                 action: spatial::NotifyAction::OpenCicd,
                                             });
                                         }
+                                        if ops.cicd.log_follow {
+                                            ops.cicd.log_scroll.scroll_to_bottom();
+                                        }
                                         Some((ops.key, rec))
                                     } else {
                                         None
                                     };
-                                    cx.notify();
+                                    if ui_changed {
+                                        cx.notify();
+                                    }
                                     save_pair
                                 } else {
                                     None
@@ -1271,7 +1362,7 @@ impl WorkspacePreview {
         let rdest_in = cx.new(|cx| {
             InputState::new(w, cx)
                 .default_value(target.remote_dest_path.clone().unwrap_or_default())
-                .placeholder("可选服务器最终原子落盘路径，如 /opt/app/svc.jar")
+                .placeholder("支持 {remote_app_dir} / {target} / {env} / {artifact_name}")
         });
         let rscript_in = cx.new(|cx| {
             InputState::new(w, cx)
@@ -3312,6 +3403,9 @@ impl WorkspacePreview {
                                         o.cicd.log_tab = LogViewTab::Summary;
                                         o.cicd.tab_log_lines.clear();
                                     }
+                                    o.cicd.log_follow = true;
+                                    o.cicd.log_just_jumped = true;
+                                    o.cicd.log_scroll.scroll_to_bottom();
                                     cx.notify();
                                 }
                             });
@@ -3969,14 +4063,16 @@ impl WorkspacePreview {
             )
         });
         let copy_out = state.remote_ops_output.join("\n");
-        let o_clr_out = owner;
+        let o_clr_out = owner.clone();
         let mut out_box = v_flex()
             .id("rops-output-scroll")
             .w_full()
             .min_h(px(220.))
             .max_h(px(420.))
             .overflow_y_scroll()
+            .track_scroll(&state.remote_ops_scroll)
             .p_2p5()
+            .pr(px(16.))
             .gap(px(2.))
             .font_family(t.mono_font_family.clone())
             .text_xs()
@@ -3993,6 +4089,15 @@ impl WorkspacePreview {
                 out_box = out_box.child(div().whitespace_normal().child(line.clone()));
             }
         }
+        let o_scroll_out = owner;
+        let out_panel = div().relative().w_full().child(out_box).child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(&state.remote_ops_scroll)
+                    .id("rops-output-vbar")
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            ),
+        );
         body = body.child(
             v_flex()
                 .w_full()
@@ -4018,6 +4123,22 @@ impl WorkspacePreview {
                         .when(state.remote_ops_busy, |r| r.child(Spinner::new().xsmall()))
                         .when_some(exit_badge, |r, b| r.child(b))
                         .child(div().flex_1())
+                        .child(
+                            Button::new("rops-scroll-bottom")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("arrow-down").size(px(11.)))
+                                .label("最新")
+                                .tooltip("跳转到输出底部")
+                                .on_click(move |_, _, cx| {
+                                    let _ = o_scroll_out.update(cx, |v, cx| {
+                                        if let Some(ops) = &mut v.ops {
+                                            ops.cicd.remote_ops_scroll.scroll_to_bottom();
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        )
                         .child(
                             Button::new("rops-copy-out")
                                 .xsmall()
@@ -4046,7 +4167,7 @@ impl WorkspacePreview {
                                 }),
                         ),
                 )
-                .child(out_box),
+                .child(out_panel),
         );
 
         (
@@ -4665,6 +4786,8 @@ impl WorkspacePreview {
         }
 
         let war_room = state.war_room;
+        let run_cancelled = state.active_run.as_ref().is_some_and(|r| r.cancelled);
+        let eff_stage_of = |s: TargetStage| effective_target_stage(s, state.running, run_cancelled);
         let total_targets = state.config.targets.len();
         for (idx, t) in state.config.targets.iter().enumerate() {
             let checked = state.selected.contains(&t.id);
@@ -4837,9 +4960,10 @@ impl WorkspacePreview {
                         .child(t.label.clone()),
                 )
                 .when_some(live, |h, rec| {
+                    let st = eff_stage_of(rec.stage);
                     h.child(div().flex_shrink_0().child(shell::badge(
-                        rec.stage.label(),
-                        stage_tone(rec.stage),
+                        st.label(),
+                        stage_tone(st),
                         cx,
                     )))
                 })
@@ -4919,18 +5043,20 @@ impl WorkspacePreview {
                         ),
                 );
 
-            let is_running_row = live.is_some_and(|r| {
-                matches!(
-                    r.stage,
-                    TargetStage::Preflight
-                        | TargetStage::Building
-                        | TargetStage::Verifying
-                        | TargetStage::Uploading
-                        | TargetStage::Deploying
-                )
-            });
-            let is_passed_row = live.is_some_and(|r| r.stage == TargetStage::Passed);
-            let is_skipped_row = live.is_some_and(|r| r.stage == TargetStage::Skipped);
+            let is_running_row = state.running
+                && live.is_some_and(|r| {
+                    matches!(
+                        eff_stage_of(r.stage),
+                        TargetStage::Preflight
+                            | TargetStage::Building
+                            | TargetStage::Verifying
+                            | TargetStage::Uploading
+                            | TargetStage::Deploying
+                    )
+                });
+            let is_passed_row = live.is_some_and(|r| eff_stage_of(r.stage) == TargetStage::Passed);
+            let is_skipped_row =
+                live.is_some_and(|r| eff_stage_of(r.stage) == TargetStage::Skipped);
             let strip_color = if is_failed {
                 cx.theme().danger
             } else if is_running_row {
@@ -5053,7 +5179,10 @@ impl WorkspacePreview {
                         .gap_1p5()
                         .items_center()
                         .when(is_running_row, |h| {
-                            h.child(shell::pulse_dot(("cicd-war-row-dot", idx), cx.theme().primary))
+                            h.child(shell::pulse_dot(
+                                ("cicd-war-row-dot", idx),
+                                cx.theme().primary,
+                            ))
                         })
                         .when(!is_running_row, |h| {
                             h.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(
@@ -5078,7 +5207,8 @@ impl WorkspacePreview {
                                 .child(t.label.clone()),
                         )
                         .when_some(live, |h, rec| {
-                            h.child(shell::badge(rec.stage.label(), stage_tone(rec.stage), cx))
+                            let st = eff_stage_of(rec.stage);
+                            h.child(shell::badge(st.label(), stage_tone(st), cx))
                         })
                         .when_some(live.and_then(|r| r.artifact_bytes), |h, sz| {
                             h.child(
@@ -5149,6 +5279,9 @@ impl WorkspacePreview {
                                         read_log_tail_lines(Path::new(path), 1500).unwrap_or_else(
                                             |e| vec![format!("读取日志失败 · {e}")],
                                         );
+                                    o.cicd.log_follow = true;
+                                    o.cicd.log_just_jumped = true;
+                                    o.cicd.log_scroll.scroll_to_bottom();
                                     cx.notify();
                                 }
                             }))
@@ -5187,6 +5320,9 @@ impl WorkspacePreview {
                                 o.cicd.log_tab = LogViewTab::Summary;
                                 o.cicd.tab_log_lines.clear();
                             }
+                            o.cicd.log_follow = true;
+                            o.cicd.log_just_jumped = true;
+                            o.cicd.log_scroll.scroll_to_bottom();
                             cx.notify();
                         }
                     }))
@@ -5225,10 +5361,10 @@ impl WorkspacePreview {
                 TargetStage::Failed => 9,
             }
         };
-        let max_rank = state
+        let eff_max_rank = state
             .live_targets
             .iter()
-            .map(|t| stage_rank(t.stage))
+            .map(|t| stage_rank(eff_stage_of(t.stage)))
             .filter(|&r| r != 9)
             .max()
             .unwrap_or(0);
@@ -5236,11 +5372,27 @@ impl WorkspacePreview {
             .live_targets
             .iter()
             .any(|t| t.stage == TargetStage::Failed);
+        let fail_rank = state
+            .live_targets
+            .iter()
+            .filter(|t| t.stage == TargetStage::Failed)
+            .map(failed_stage_rank)
+            .max()
+            .unwrap_or(1);
+        let completed_frontier = if any_failed { fail_rank } else { eff_max_rank };
         let all_passed = !state.live_targets.is_empty()
+            && !state.running
+            && !any_failed
+            && state.live_targets.iter().all(|t| {
+                matches!(
+                    eff_stage_of(t.stage),
+                    TargetStage::Passed | TargetStage::Skipped
+                )
+            })
             && state
                 .live_targets
                 .iter()
-                .all(|t| matches!(t.stage, TargetStage::Passed | TargetStage::Skipped));
+                .any(|t| eff_stage_of(t.stage) == TargetStage::Passed);
         let steps: &[(usize, TargetStage, &'static str)] = &[
             (1, TargetStage::Preflight, "1 预检"),
             (2, TargetStage::Building, "2 构建"),
@@ -5259,9 +5411,11 @@ impl WorkspacePreview {
             .border_color(cx.theme().border);
         let t_prog = cx.theme();
         for (si, (rank, stage_enum, label)) in steps.iter().enumerate() {
-            let is_active = state.live_targets.iter().any(|t| t.stage == *stage_enum);
-            let is_fail_here = any_failed && !is_active && (*rank as u8 == max_rank.max(1));
-            let is_done = all_passed || (!is_active && !is_fail_here && (*rank as u8) < max_rank);
+            let is_active =
+                state.running && state.live_targets.iter().any(|t| t.stage == *stage_enum);
+            let is_fail_here = any_failed && !is_active && (*rank as u8 == fail_rank);
+            let is_done =
+                all_passed || (!is_active && !is_fail_here && (*rank as u8) < completed_frontier);
             if si > 0 {
                 progress_bar = progress_bar.child(
                     div()
@@ -5307,7 +5461,7 @@ impl WorkspacePreview {
                 .when(is_fail_here, |p| {
                     p.bg(t_prog.danger.opacity(0.13))
                         .text_color(t_prog.danger)
-                        .child(shell::pulse_dot(("cicd-stage-fail", *rank), t_prog.danger))
+                        .child(shell::icon("circle-alert").size(px(11.)))
                         .child(*label)
                 })
                 .when(!is_active && !is_done && !is_fail_here, |p| {
@@ -5403,6 +5557,51 @@ impl WorkspacePreview {
                 ),
             )
             .child(div().flex_1())
+            .child(
+                Button::new("cicd-log-follow")
+                    .xsmall()
+                    .when(state.log_follow, |b| b.outline())
+                    .when(!state.log_follow, |b| b.ghost())
+                    .label(if state.log_follow {
+                        "跟随中"
+                    } else {
+                        "自动滚底"
+                    })
+                    .tooltip("切换日志自动跟随最新行（向上滚动会自动暂停）")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(o) = &mut v.ops {
+                            o.cicd.log_follow = !o.cicd.log_follow;
+                            if o.cicd.log_follow {
+                                o.cicd.log_just_jumped = true;
+                                o.cicd.log_scroll.scroll_to_bottom();
+                            }
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("cicd-log-bottom")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("arrow-down").size(px(12.)))
+                    .label("最新")
+                    .tooltip("跳转到最新一行并恢复自动跟随")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(o) = &mut v.ops {
+                            if o.cicd.log_tab != LogViewTab::Summary
+                                && let Some(path) =
+                                    log_tab_path_for(&o.cicd.live_targets, &o.cicd.log_tab)
+                                && let Ok(lines) = read_log_tail_lines(Path::new(&path), 1500)
+                            {
+                                o.cicd.tab_log_lines = lines;
+                            }
+                            o.cicd.log_follow = true;
+                            o.cicd.log_just_jumped = true;
+                            o.cicd.log_scroll.scroll_to_bottom();
+                            cx.notify();
+                        }
+                    })),
+            )
             .when(has_summary_split, |bar| {
                 bar.child(
                     Button::new("cicd-log-taller")
@@ -5501,36 +5700,40 @@ impl WorkspacePreview {
                 let passed_cnt = state
                     .live_targets
                     .iter()
-                    .filter(|r| r.stage == TargetStage::Passed)
+                    .filter(|r| eff_stage_of(r.stage) == TargetStage::Passed)
                     .count();
-                let running_cnt = state
-                    .live_targets
-                    .iter()
-                    .filter(|r| {
-                        matches!(
-                            r.stage,
-                            TargetStage::Preflight
-                                | TargetStage::Building
-                                | TargetStage::Verifying
-                                | TargetStage::Uploading
-                                | TargetStage::Deploying
-                        )
-                    })
-                    .count();
+                let running_cnt = if state.running {
+                    state
+                        .live_targets
+                        .iter()
+                        .filter(|r| {
+                            matches!(
+                                eff_stage_of(r.stage),
+                                TargetStage::Preflight
+                                    | TargetStage::Building
+                                    | TargetStage::Verifying
+                                    | TargetStage::Uploading
+                                    | TargetStage::Deploying
+                            )
+                        })
+                        .count()
+                } else {
+                    0
+                };
                 let failed_cnt = state
                     .live_targets
                     .iter()
-                    .filter(|r| r.stage == TargetStage::Failed)
+                    .filter(|r| eff_stage_of(r.stage) == TargetStage::Failed)
                     .count();
                 let skipped_cnt = state
                     .live_targets
                     .iter()
-                    .filter(|r| r.stage == TargetStage::Skipped)
+                    .filter(|r| eff_stage_of(r.stage) == TargetStage::Skipped)
                     .count();
                 let cancelled_cnt = state
                     .live_targets
                     .iter()
-                    .filter(|r| r.stage == TargetStage::Cancelled)
+                    .filter(|r| eff_stage_of(r.stage) == TargetStage::Cancelled)
                     .count();
                 let first_fail_jump = state
                     .live_targets
@@ -5570,6 +5773,9 @@ impl WorkspacePreview {
                                         read_log_tail_lines(Path::new(&path), 1500).unwrap_or_else(
                                             |e| vec![format!("读取日志失败 · {e}")],
                                         );
+                                    o.cicd.log_follow = true;
+                                    o.cicd.log_just_jumped = true;
+                                    o.cicd.log_scroll.scroll_to_bottom();
                                     cx.notify();
                                 }
                             }))
@@ -5602,16 +5808,18 @@ impl WorkspacePreview {
                     } else {
                         &rec.commit_oid
                     };
-                    let is_fail = rec.stage == TargetStage::Failed;
-                    let is_skip = rec.stage == TargetStage::Skipped;
-                    let is_active = matches!(
-                        rec.stage,
-                        TargetStage::Preflight
-                            | TargetStage::Building
-                            | TargetStage::Verifying
-                            | TargetStage::Uploading
-                            | TargetStage::Deploying
-                    );
+                    let eff_stage = eff_stage_of(rec.stage);
+                    let is_fail = eff_stage == TargetStage::Failed;
+                    let is_skip = eff_stage == TargetStage::Skipped;
+                    let is_active = state.running
+                        && matches!(
+                            eff_stage,
+                            TargetStage::Preflight
+                                | TargetStage::Building
+                                | TargetStage::Verifying
+                                | TargetStage::Uploading
+                                | TargetStage::Deploying
+                        );
                     let jump_opt = preferred_log_tab_for(rec);
                     let card_active = matches!(
                         &state.log_tab,
@@ -5655,6 +5863,9 @@ impl WorkspacePreview {
                                                 .unwrap_or_else(|e| {
                                                     vec![format!("读取日志失败 · {e}")]
                                                 });
+                                        o.cicd.log_follow = true;
+                                        o.cicd.log_just_jumped = true;
+                                        o.cicd.log_scroll.scroll_to_bottom();
                                         cx.notify();
                                     }
                                 }))
@@ -5671,7 +5882,7 @@ impl WorkspacePreview {
                                         cx.theme().primary,
                                     ))
                                 })
-                                .child(shell::badge(rec.stage.label(), stage_tone(rec.stage), cx))
+                                .child(shell::badge(eff_stage.label(), stage_tone(eff_stage), cx))
                                 .child(
                                     div()
                                         .flex_1()
@@ -5766,8 +5977,9 @@ impl WorkspacePreview {
                     } else {
                         &rec.commit_oid
                     };
-                    let is_fail = rec.stage == TargetStage::Failed;
-                    let is_skip = rec.stage == TargetStage::Skipped;
+                    let eff_stage = eff_stage_of(rec.stage);
+                    let is_fail = eff_stage == TargetStage::Failed;
+                    let is_skip = eff_stage == TargetStage::Skipped;
                     let fail_tab = is_fail.then(|| failed_log_tab_for(rec)).flatten();
                     let header = h_flex()
                         .w_full()
@@ -5776,8 +5988,8 @@ impl WorkspacePreview {
                         .items_center()
                         .text_xs()
                         .child(div().flex_shrink_0().child(shell::badge(
-                            rec.stage.label(),
-                            stage_tone(rec.stage),
+                            eff_stage.label(),
+                            stage_tone(eff_stage),
                             cx,
                         )))
                         .child(
@@ -5874,6 +6086,9 @@ impl WorkspacePreview {
                         if let Some(o) = &mut v.ops {
                             o.cicd.log_tab = LogViewTab::Summary;
                             o.cicd.tab_log_lines.clear();
+                            o.cicd.log_follow = true;
+                            o.cicd.log_just_jumped = true;
+                            o.cicd.log_scroll.scroll_to_bottom();
                             cx.notify();
                         }
                     })),
@@ -5904,6 +6119,9 @@ impl WorkspacePreview {
                                 o.cicd.log_tab = tab_key.clone();
                                 o.cicd.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
                                     .unwrap_or_else(|e| vec![format!("读取构建日志失败 · {e}")]);
+                                o.cicd.log_follow = true;
+                                o.cicd.log_just_jumped = true;
+                                o.cicd.log_scroll.scroll_to_bottom();
                                 cx.notify();
                             }
                         })),
@@ -5931,6 +6149,9 @@ impl WorkspacePreview {
                                 o.cicd.log_tab = tab_key.clone();
                                 o.cicd.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
                                     .unwrap_or_else(|e| vec![format!("读取上传日志失败 · {e}")]);
+                                o.cicd.log_follow = true;
+                                o.cicd.log_just_jumped = true;
+                                o.cicd.log_scroll.scroll_to_bottom();
                                 cx.notify();
                             }
                         })),
@@ -5958,6 +6179,9 @@ impl WorkspacePreview {
                                 o.cicd.log_tab = tab_key.clone();
                                 o.cicd.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
                                     .unwrap_or_else(|e| vec![format!("读取 CD 日志失败 · {e}")]);
+                                o.cicd.log_follow = true;
+                                o.cicd.log_just_jumped = true;
+                                o.cicd.log_scroll.scroll_to_bottom();
                                 cx.notify();
                             }
                         })),
@@ -5967,19 +6191,31 @@ impl WorkspacePreview {
 
         let mut log_el = v_flex()
             .id("cicd-log-scroll")
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .overflow_y_scroll()
+            .track_scroll(&state.log_scroll)
+            .on_scroll(cx.listener(|v, ev: &ScrollEvent, _, cx| {
+                if let Some(o) = &mut v.ops {
+                    let dy = ev.delta.pixel_delta(px(18.)).y;
+                    if dy > px(0.) && o.cicd.log_follow {
+                        o.cicd.log_follow = false;
+                        cx.notify();
+                    } else if dy < px(0.)
+                        && !o.cicd.log_follow
+                        && shell::is_scroll_near_bottom(&o.cicd.log_scroll)
+                    {
+                        o.cicd.log_follow = true;
+                        cx.notify();
+                    }
+                }
+            }))
             .p_3()
+            .pr(px(16.))
             .gap(px(2.))
             .font_family(cx.theme().mono_font_family.clone())
             .text_xs()
             .line_height(px(18.))
-            .bg(if shell::is_content_frosted() {
-                cx.theme().muted.opacity(0.12)
-            } else {
-                cx.theme().muted.opacity(0.2)
-            });
+            .bg(cx.theme().muted.opacity(0.2));
         if shown_logs.is_empty() {
             log_el = log_el.child(
                 div()
@@ -6023,7 +6259,15 @@ impl WorkspacePreview {
             .child(log_tabs)
             .child(shell::enter_fade(
                 ("cicd-log-stage", log_tab_hash),
-                v_flex().flex_1().min_h_0().w_full().child(log_el),
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(shell::log_scroll_box(
+                        "cicd-log-vbar",
+                        &state.log_scroll,
+                        log_el,
+                    )),
             ));
         let dragging_vsplit = state.dragging_log_split.is_some();
         let right_pane = if let Some(sum_el) = summary_panel
@@ -6330,6 +6574,90 @@ impl WorkspacePreview {
 /// 辅助读取 `Cell<bool>`，保持弹窗闭包简明。
 fn req_s_val(cell: &std::rc::Rc<std::cell::Cell<bool>>) -> bool {
     cell.get()
+}
+
+/// 对已完成运行中的历史遗留进行中阶段做只读归一化展示（避免结束后仍显示「上传中」）。
+fn effective_target_stage(
+    stage: TargetStage,
+    run_running: bool,
+    run_cancelled: bool,
+) -> TargetStage {
+    if run_running {
+        return stage;
+    }
+    if matches!(
+        stage,
+        TargetStage::Pending
+            | TargetStage::Preflight
+            | TargetStage::Building
+            | TargetStage::Verifying
+            | TargetStage::Uploading
+            | TargetStage::Deploying
+    ) {
+        if run_cancelled {
+            TargetStage::Cancelled
+        } else {
+            TargetStage::Skipped
+        }
+    } else {
+        stage
+    }
+}
+
+/// 推导失败目标所在的流水线阶段序号（1..=5，优先使用后端持久化 `failed_stage` 并兼容历史记录）。
+fn failed_stage_rank(rec: &TargetRunRecord) -> u8 {
+    if let Some(s) = rec.failed_stage {
+        return match s {
+            TargetStage::Preflight => 1,
+            TargetStage::Building => 2,
+            TargetStage::Verifying => 3,
+            TargetStage::Uploading => 4,
+            TargetStage::Deploying => 5,
+            _ => 1,
+        };
+    }
+    if rec.cd_log_path.is_some() || rec.cd_exit_code.is_some() {
+        return 5;
+    }
+    if rec.upload_log_path.is_some() || rec.remote_staged_path.is_some() {
+        return 4;
+    }
+    if rec.artifact_bytes.is_some() {
+        return 3;
+    }
+    if rec.error.as_deref().is_some_and(|e| {
+        e.contains("预检")
+            || e.contains("未提交")
+            || e.contains("SSH")
+            || e.contains("凭据")
+            || e.contains("锁定")
+            || e.contains("配置")
+    }) {
+        return 1;
+    }
+    if rec.build_log_path.is_some() {
+        return 2;
+    }
+    1
+}
+
+/// 根据日志标签定位对应的分目标日志文件路径。
+fn log_tab_path_for(targets: &[TargetRunRecord], tab: &LogViewTab) -> Option<String> {
+    match tab {
+        LogViewTab::Summary => None,
+        LogViewTab::TargetBuild(id) => targets
+            .iter()
+            .find(|t| &t.id == id)
+            .and_then(|t| t.build_log_path.clone()),
+        LogViewTab::TargetUpload(id) => targets
+            .iter()
+            .find(|t| &t.id == id)
+            .and_then(|t| t.upload_log_path.clone()),
+        LogViewTab::TargetCd(id) => targets
+            .iter()
+            .find(|t| &t.id == id)
+            .and_then(|t| t.cd_log_path.clone()),
+    }
 }
 
 /// 按目标失败阶段选择对应的日志标签与日志文件路径。
