@@ -656,6 +656,12 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 false,
             ),
             p_str(
+                "job_id",
+                "可选 v2 DAG 节点 ID（与 step_id 配合读取节点/步骤日志）",
+                false,
+            ),
+            p_str("step_id", "可选 v2 步骤 ID（读取单步日志）", false),
+            p_str(
                 "kind",
                 "日志类型：summary / build / upload / cd（默认 summary）",
                 false,

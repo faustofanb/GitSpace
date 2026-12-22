@@ -1232,6 +1232,121 @@ pub fn delete_local_branch(repo_dir: &Path, branch: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// 安全删除临时发布分支：仅当 `repo_dir` 当前 HEAD 正好检出该临时分支时才先游离 HEAD，避免误改主仓分支。
+pub fn delete_temp_release_branch_safe(repo_dir: &Path, branch: &str) -> io::Result<()> {
+    if !branch_name(branch) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("分支名称无效 · {branch}"),
+        ));
+    }
+    if let Ok((cur_branch, _, _)) = crate::head_status(repo_dir)
+        && cur_branch == branch
+    {
+        detach_head(repo_dir)?;
+    }
+    delete_local_branch(repo_dir, branch)
+}
+
+/// 校验单文件相对路径（拒绝空路径、绝对路径与 `..` 路径穿越）。
+fn validate_rel_file(rel_file: &str) -> io::Result<&str> {
+    let trimmed = rel_file.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "待提交文件路径不能为空",
+        ));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("待提交文件路径必须是无 `..` 的仓内相对路径 · {trimmed}"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// 将指定单文件原子暂存、提交并可取消地推送至 `remote` 的 `branch`（错误自动脱敏）。
+pub fn commit_and_push_single_file(
+    cwd: &Path,
+    rel_file: &str,
+    message: &str,
+    remote: &str,
+    branch: &str,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
+    let clean_file = validate_rel_file(rel_file)?;
+    if !is_valid_remote_name(remote) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("远端名称无效 · {remote}"),
+        ));
+    }
+    if !branch_name(branch) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("目标分支名称无效 · {branch}"),
+        ));
+    }
+    let msg = message.trim();
+    if msg.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "提交信息不能为空",
+        ));
+    }
+
+    let mut add_cmd = cicd_git(cwd, &["add", "--", clean_file]);
+    let add_out = run_cmd_with_cancel(&mut add_cmd, cancel)?;
+    if !add_out.status.success() {
+        return Err(git_err(
+            &format!("暂存版本文件 {clean_file} 失败"),
+            &add_out,
+        ));
+    }
+
+    let mut commit_cmd = cicd_git(cwd, &["commit", "-m", msg, "--", clean_file]);
+    let commit_out = run_cmd_with_cancel(&mut commit_cmd, cancel)?;
+    if !commit_out.status.success() {
+        return Err(git_err(
+            &format!("提交版本文件 {clean_file} 失败"),
+            &commit_out,
+        ));
+    }
+
+    let refspec = format!("HEAD:{branch}");
+    let mut push_cmd = cicd_net_git(cwd, &["push", remote, &refspec]);
+    let push_out = run_cmd_with_cancel(&mut push_cmd, cancel)?;
+    if !push_out.status.success() {
+        return Err(git_err(
+            &format!("推送版本升位至 {remote}/{branch} 失败"),
+            &push_out,
+        ));
+    }
+
+    let mut st_cmd = cicd_git(cwd, &["status", "--porcelain", "--", clean_file]);
+    let st_out = run_cmd_with_cancel(&mut st_cmd, cancel)?;
+    if !st_out.status.success() {
+        return Err(git_err("核验版本文件提交状态失败", &st_out));
+    }
+    if !String::from_utf8_lossy(&st_out.stdout).trim().is_empty() {
+        return Err(io::Error::other(format!(
+            "版本文件 {clean_file} 提交后仍存在未提交改动"
+        )));
+    }
+    Ok(())
+}
+
 /// 列出仓库中所有已跟踪及未忽略的未跟踪文件（NUL 分隔），供内容指纹构建缓存使用。
 pub fn list_tracked_and_untracked_files(repo_dir: &Path) -> io::Result<Vec<String>> {
     let out = cicd_git(
@@ -1410,6 +1525,83 @@ mod tests {
                 .map(|e| e.to_string())
                 .unwrap_or_default();
             assert!(div_err.contains("已分叉"));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
+    }
+
+    #[test]
+    fn delete_temp_branch_safe_and_commit_push_single_file() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "gitspace-cicd-helpers-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |dir: &Path, args: &[&str]| -> io::Result<String> {
+                let out = Command::new("git")
+                    .current_dir(dir)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(String::from_utf8_lossy(&out.stderr)));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            let bare = root.join("origin.git");
+            std::fs::create_dir_all(&bare)?;
+            run_git(&bare, &["init", "--bare", "-b", "main"])?;
+            run_git(&root, &["clone", &bare.display().to_string(), "work"])?;
+            let work = root.join("work");
+            run_git(&work, &["config", "user.name", "t"])?;
+            run_git(&work, &["config", "user.email", "t@example.invalid"])?;
+            std::fs::write(work.join("version.json"), "{\"v\":\"1.0.0\"}\n")?;
+            run_git(&work, &["add", "version.json"])?;
+            run_git(&work, &["commit", "-m", "init"])?;
+            run_git(&work, &["push", "-u", "origin", "main"])?;
+
+            // 1. 当前位于 main 时删除其他临时分支，绝不得 detach 主仓 HEAD
+            run_git(&work, &["branch", "release/tmp"])?;
+            delete_temp_release_branch_safe(&work, "release/tmp")?;
+            let (cur, _, _) = crate::head_status(&work)?;
+            assert_eq!(cur, "main");
+            assert!(run_git(&work, &["show-ref", "--verify", "refs/heads/release/tmp"]).is_err());
+
+            // 2. 当前正好检出临时分支时，先 detach 再删除
+            run_git(&work, &["checkout", "-b", "release/tmp2"])?;
+            delete_temp_release_branch_safe(&work, "release/tmp2")?;
+            assert!(run_git(&work, &["show-ref", "--verify", "refs/heads/release/tmp2"]).is_err());
+            run_git(&work, &["checkout", "main"])?;
+
+            // 3. 单文件提交推送并拦截非法远端/路径穿越
+            std::fs::write(work.join("version.json"), "{\"v\":\"1.0.1\"}\n")?;
+            assert!(
+                commit_and_push_single_file(&work, "../evil.json", "bump", "origin", "main", None,)
+                    .is_err()
+            );
+            assert!(
+                commit_and_push_single_file(&work, "version.json", "bump", "-evil", "main", None,)
+                    .is_err()
+            );
+            commit_and_push_single_file(
+                &work,
+                "version.json",
+                "chore: bump to 1.0.1",
+                "origin",
+                "main",
+                None,
+            )?;
+            let remote_show = run_git(&bare, &["show", "main:version.json"])?;
+            assert!(remote_show.contains("1.0.1"));
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&root);

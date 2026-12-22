@@ -379,6 +379,10 @@ pub(super) struct WorkspacePreview {
     pending_work_jump: Option<WorkJump>,
     pending_doc_id: Option<String>,
     pending_new_doc: Option<(documents::EditorMode, String, PathBuf, &'static str)>,
+    pending_cicd_view: Option<(
+        ops::cicd::CicdViewMode,
+        Option<ops::cicd::CicdConfigSection>,
+    )>,
     ops: Option<ops::Ops>,
     ops_panes: Entity<ResizableState>,
     mcp: Option<mcp::Panel>,
@@ -544,6 +548,7 @@ impl WorkspacePreview {
             pending_work_jump: None,
             pending_doc_id: None,
             pending_new_doc: None,
+            pending_cicd_view: None,
             ops: None,
             ops_panes,
             mcp: None,
@@ -625,6 +630,7 @@ impl WorkspacePreview {
             pending_work_jump: None,
             pending_doc_id: None,
             pending_new_doc: None,
+            pending_cicd_view: None,
             ops: None,
             ops_panes,
             mcp: None,
@@ -1881,7 +1887,15 @@ impl WorkspacePreview {
                 if let Some(o) = &mut self.ops
                     && o.mode == ops::Mode::Pipelines
                 {
-                    o.cicd.war_room = !o.cicd.war_room;
+                    match o.cicd.view_mode {
+                        ops::cicd::CicdViewMode::Studio => {
+                            o.cicd.inspector_collapsed = !o.cicd.inspector_collapsed;
+                        }
+                        ops::cicd::CicdViewMode::WarRoom => {
+                            o.cicd.view_mode = ops::cicd::CicdViewMode::Studio;
+                        }
+                        ops::cicd::CicdViewMode::Config => {}
+                    }
                     cx.notify();
                 }
             }
@@ -2765,6 +2779,110 @@ impl Render for WorkspacePreview {
             .size_full()
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
+                // 1. DAG 画布节点拖拽移动
+                if let Some(drag) = view.ops.as_ref().and_then(|o| o.cicd.dragging_node.clone()) {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            let moved = drag.moved;
+                            o.cicd.dragging_node = None;
+                            if moved {
+                                view.persist_cicd_config_v2("已更新节点画布位置", cx);
+                            } else {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let zoom = o.cicd.studio_zoom.clamp(0.65, 1.5);
+                        let dx = (ev.position.x.as_f32() - drag.start_mouse.0) / zoom;
+                        let dy = (ev.position.y.as_f32() - drag.start_mouse.1) / zoom;
+                        let moved = dx.abs() > 2.0 || dy.abs() > 2.0 || drag.moved;
+                        if let Some(d) = &mut o.cicd.dragging_node {
+                            d.moved = moved;
+                        }
+                        if let Some(pipe) = o.cicd.active_pipeline_mut()
+                            && let Some(job) = pipe.jobs.iter_mut().find(|j| j.id == drag.job_id)
+                        {
+                            job.ui_pos = Some(gitspace_domain::cicd::CanvasPos {
+                                x: (drag.start_pos.0 + dx).max(12.0),
+                                y: (drag.start_pos.1 + dy).max(12.0),
+                            });
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+                // 2. DAG 画布空白区平移
+                if let Some((start_mouse, start_pan)) =
+                    view.ops.as_ref().and_then(|o| o.cicd.panning_canvas)
+                {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            o.cicd.panning_canvas = None;
+                            cx.notify();
+                            return;
+                        }
+                        o.cicd.studio_pan = (
+                            start_pan.0 + (ev.position.x.as_f32() - start_mouse.0),
+                            start_pan.1 + (ev.position.y.as_f32() - start_mouse.1),
+                        );
+                        cx.notify();
+                    }
+                    return;
+                }
+                // 3. DAG 输出端口拉线建立依赖（实时命中检测与防环判断）
+                if let Some(wire) = view.ops.as_ref().and_then(|o| o.cicd.wiring_edge.clone()) {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            o.cicd.wiring_edge = None;
+                            cx.notify();
+                            return;
+                        }
+                        let origin = o.cicd.canvas_origin.get();
+                        let zoom = o.cicd.studio_zoom.clamp(0.65, 1.5);
+                        let pan = o.cicd.studio_pan;
+                        let cx_pos = (ev.position.x.as_f32() - origin.0 - pan.0) / zoom;
+                        let cy_pos = (ev.position.y.as_f32() - origin.1 - pan.1) / zoom;
+                        let (hit, would_cycle) = o
+                            .cicd
+                            .active_pipeline()
+                            .map(|pipe| {
+                                let mut found: Option<String> = None;
+                                for (jidx, j) in pipe.jobs.iter().enumerate() {
+                                    if j.id == wire.from_job_id {
+                                        continue;
+                                    }
+                                    let p = j.ui_pos.unwrap_or(gitspace_domain::cicd::CanvasPos {
+                                        x: 48.0 + (jidx % 3) as f32 * 290.0,
+                                        y: 44.0 + (jidx / 3) as f32 * 124.0,
+                                    });
+                                    if cx_pos >= p.x - 16.0
+                                        && cx_pos <= p.x + 244.0
+                                        && cy_pos >= p.y - 8.0
+                                        && cy_pos <= p.y + 104.0
+                                    {
+                                        found = Some(j.id.clone());
+                                        break;
+                                    }
+                                }
+                                let cyc = found.as_deref().is_some_and(|tid| {
+                                    gitspace_domain::cicd::would_create_cycle(
+                                        &pipe.jobs,
+                                        &wire.from_job_id,
+                                        tid,
+                                    )
+                                });
+                                (found, cyc)
+                            })
+                            .unwrap_or((None, false));
+                        if let Some(w) = &mut o.cicd.wiring_edge {
+                            w.cursor_canvas = (cx_pos, cy_pos);
+                            w.hover_target_id = hit;
+                            w.would_cycle = would_cycle;
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Some((start_y, start_h)) =
                     view.ops.as_ref().and_then(|o| o.cicd.dragging_log_split)
                 {
@@ -2775,7 +2893,7 @@ impl Render for WorkspacePreview {
                             return;
                         }
                         let next_h =
-                            (start_h + (ev.position.y.as_f32() - start_y)).clamp(64.0, 520.0);
+                            (start_h + (ev.position.y.as_f32() - start_y)).clamp(110.0, 560.0);
                         o.cicd.summary_height = Some(next_h);
                         cx.notify();
                     }
@@ -2803,16 +2921,43 @@ impl Render for WorkspacePreview {
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
                     let mut changed = false;
-                    if let Some(o) = &mut view.ops
-                        && o.cicd.dragging_log_split.take().is_some()
-                    {
-                        changed = true;
+                    let mut persist_msg: Option<&'static str> = None;
+                    if let Some(o) = &mut view.ops {
+                        if let Some(drag) = o.cicd.dragging_node.take() {
+                            changed = true;
+                            if drag.moved {
+                                persist_msg = Some("已保存 DAG 节点位置");
+                            }
+                        }
+                        if o.cicd.panning_canvas.take().is_some() {
+                            changed = true;
+                        }
+                        if let Some(wire) = o.cicd.wiring_edge.take() {
+                            changed = true;
+                            if let Some(tid) = wire.hover_target_id
+                                && !wire.would_cycle
+                                && let Some(pipe) = o.cicd.active_pipeline_mut()
+                                && let Some(tgt) = pipe.jobs.iter_mut().find(|j| j.id == tid)
+                                && !tgt.needs.iter().any(|d| d.job_id == wire.from_job_id)
+                            {
+                                tgt.needs.push(gitspace_domain::cicd::JobDependency {
+                                    job_id: wire.from_job_id,
+                                    trigger: gitspace_domain::cicd::DependencyTrigger::OnSuccess,
+                                });
+                                persist_msg = Some("已建立 DAG 依赖连线");
+                            }
+                        }
+                        if o.cicd.dragging_log_split.take().is_some() {
+                            changed = true;
+                        }
                     }
                     if view.dragging_commit_col.take().is_some() {
                         view.persist_ui_state(cx);
                         changed = true;
                     }
-                    if changed {
+                    if let Some(msg) = persist_msg {
+                        view.persist_cicd_config_v2(msg, cx);
+                    } else if changed {
                         cx.notify();
                     }
                 }),
@@ -2821,21 +2966,62 @@ impl Render for WorkspacePreview {
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
                     let mut changed = false;
-                    if let Some(o) = &mut view.ops
-                        && o.cicd.dragging_log_split.take().is_some()
-                    {
-                        changed = true;
+                    let mut persist_msg: Option<&'static str> = None;
+                    if let Some(o) = &mut view.ops {
+                        if let Some(drag) = o.cicd.dragging_node.take() {
+                            changed = true;
+                            if drag.moved {
+                                persist_msg = Some("已保存 DAG 节点位置");
+                            }
+                        }
+                        if o.cicd.panning_canvas.take().is_some() {
+                            changed = true;
+                        }
+                        if o.cicd.wiring_edge.take().is_some() {
+                            changed = true;
+                        }
+                        if o.cicd.dragging_log_split.take().is_some() {
+                            changed = true;
+                        }
                     }
                     if view.dragging_commit_col.take().is_some() {
                         view.persist_ui_state(cx);
                         changed = true;
                     }
-                    if changed {
+                    if let Some(msg) = persist_msg {
+                        view.persist_cicd_config_v2(msg, cx);
+                    } else if changed {
                         cx.notify();
                     }
                 }),
             )
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if !window.has_active_dialog(cx)
+                    && view.active_view == PrimaryView::Ops
+                    && let Some(o) = &mut view.ops
+                    && o.mode == ops::Mode::Pipelines
+                    && o.cicd.view_mode == ops::cicd::CicdViewMode::Studio
+                {
+                    if event.keystroke.key == "escape"
+                        && (o.cicd.wiring_edge.take().is_some()
+                            || o.cicd.selected_edge.take().is_some())
+                    {
+                        cx.notify();
+                        return;
+                    }
+                    if matches!(event.keystroke.key.as_str(), "backspace" | "delete")
+                        && o.cicd.selected_job_id.is_none()
+                        && let Some((from_id, to_id)) = o.cicd.selected_edge.take()
+                    {
+                        if let Some(pipe) = o.cicd.active_pipeline_mut()
+                            && let Some(tgt) = pipe.jobs.iter_mut().find(|j| j.id == to_id)
+                        {
+                            tgt.needs.retain(|d| d.job_id != from_id);
+                        }
+                        view.persist_cicd_config_v2("已删除 DAG 依赖连线", cx);
+                        return;
+                    }
+                }
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
                     if view.active_view == PrimaryView::Git
                         && (view.close_diff_find(window, cx)
