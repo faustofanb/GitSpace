@@ -133,6 +133,19 @@ impl LocalVault {
         }
     }
 
+    /// 统计当前需求当前轮次尚未核销的审阅批注数（只读容错，读取失败按 0 处理以免拖垮摘要）。
+    pub fn count_open_notes(&self, page: &Page) -> usize {
+        let round = page.document.round.unwrap_or(1);
+        self.review_notes(page)
+            .map(|notes| {
+                notes
+                    .iter()
+                    .filter(|n| n.round == round && n.state != NoteState::Resolved)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     /// 先写入计划摘要，再比较原文并交换。最终回读后撤销旧摘要，拒绝以后重放旧文件。
     pub(super) fn save_review(&self, page: &Page, old: &[Note], new: &[Note]) -> io::Result<()> {
         let (file, proof) = self.note_paths(page)?;

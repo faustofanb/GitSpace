@@ -590,8 +590,8 @@ impl Desk {
     }
 
     /// 返回当前已加载文档库中适合总览展示的最多 8 条需求/文档摘要（含业务标签）。
-    pub(super) fn recent_pages(&self) -> Vec<(String, String, String, Vec<String>)> {
-        let mut reqs: Vec<(String, String, String, Vec<String>)> = self
+    pub(super) fn recent_pages(&self) -> Vec<(String, String, String, Vec<String>, bool)> {
+        let mut reqs: Vec<(String, String, String, Vec<String>, bool)> = self
             .opened
             .shelf
             .library
@@ -599,12 +599,13 @@ impl Desk {
             .values()
             .filter(|pg| pg.document.kind == Kind::Requirement)
             .map(|pg| {
-                let st = pg.document.state.clone().unwrap_or_else(|| "req".into());
+                let st = pg.document.state.clone().unwrap_or_else(|| "new".into());
                 (
                     pg.document.key.id.clone(),
                     pg.document.title.clone(),
                     st,
                     pg.document.tags.clone(),
+                    true,
                 )
             })
             .collect();
@@ -629,6 +630,7 @@ impl Desk {
                     pg.document.title.clone(),
                     st.into(),
                     pg.document.tags.clone(),
+                    false,
                 ));
             }
         }

@@ -1370,6 +1370,31 @@ impl AppShell {
                     entity.update(cx, |v, cx| v.navigate_view(view.index(), window, cx));
                 }
             }
+            spatial::CommandAction::OpenRequirement(req_id) => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| {
+                        v.jump_to_work(
+                            WorkJump {
+                                req_id: Some(req_id),
+                                repo: None,
+                                kind: WorkJumpKind::View,
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            }
+            spatial::CommandAction::NewRequirement => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.trigger_new_requirement(window, cx));
+                }
+            }
+            spatial::CommandAction::OpenWorkTriage => {
+                if let Some(entity) = self.active_entity().cloned() {
+                    entity.update(cx, |v, cx| v.open_work_triage(window, cx));
+                }
+            }
             spatial::CommandAction::OpenCicd(env_idx) => {
                 if let Some(entity) = self.active_entity().cloned() {
                     entity.update(cx, |v, cx| v.open_cicd_env(env_idx, window, cx));

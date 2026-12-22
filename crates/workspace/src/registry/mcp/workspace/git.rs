@@ -13,13 +13,23 @@ use super::{
         parse_args, pick_repo, req_str,
     },
 };
-use crate::{LocalWorkspace, registry::mcp::audit::record_workspace_event};
-use gitspace_application::Registry;
+use crate::{LocalWorkspace, VaultStatus, registry::mcp::audit::record_workspace_event};
+use gitspace_application::{
+    Registry, WorkspaceRef,
+    documents::{Library, Page},
+    policy::Fingerprint,
+    trees::{ResultState, TreePort, task_for},
+    work::WorkStore,
+};
 use gitspace_domain::{
-    Head,
+    CheckoutIdentity, Head,
+    discovery::Evidence,
+    documents::{DocKey, Kind, Project, Workflow},
     history::Side,
     policy::branch_name,
-    trees::{expand_template, resolve_slug, safe_relative, slug_policy, today_yyyymmdd},
+    trees::{
+        Layout, Task, expand_template, resolve_slug, safe_relative, slug_policy, today_yyyymmdd,
+    },
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,7 +40,135 @@ use std::{
 };
 use uuid::Uuid;
 
+enum ManagedTargetLookup {
+    ManagedDev(
+        std::sync::Arc<Page>,
+        Box<Project>,
+        Box<gitspace_domain::documents::Assignment>,
+    ),
+    Blocked(String),
+    Unmanaged,
+}
+
 impl WorkspaceMcpHandler<'_> {
+    /// 统一校验工作区边界与已登记检出（供 `repo_status` 与 `git_diff_summary` 共用）。
+    fn resolve_registered_checkout(
+        &self,
+        entry: &WorkspaceRef,
+        profile: &gitspace_application::Registration,
+        repo_arg: Option<&str>,
+        wt_arg: Option<&str>,
+    ) -> Result<(String, PathBuf), String> {
+        let ws_root = entry
+            .root
+            .path
+            .canonicalize()
+            .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
+        let wt_clean = wt_arg.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(wt) = wt_clean {
+            let candidate = if Path::new(wt).is_absolute() {
+                PathBuf::from(wt)
+            } else {
+                ws_root.join(wt)
+            };
+            let cand_canon = candidate
+                .canonicalize()
+                .map_err(|e| format!("工作树目录不可访问 · {e}"))?;
+            if !cand_canon.starts_with(&ws_root) {
+                return Err("目标路径不在当前工作区内，拒绝读取".into());
+            }
+            let scoped = self.db.scoped(entry.clone());
+            let catalog = scoped
+                .load()
+                .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+            let port = LocalWorkspace::new(scoped, catalog);
+            let want_repo = repo_arg.map(str::trim).filter(|s| !s.is_empty());
+            let mut matched = None;
+            for co in &profile.repositories {
+                let rel = co.relative_path.display().to_string();
+                if let Some(want) = want_repo
+                    && rel != want
+                {
+                    continue;
+                }
+                if let Ok(opts) = port.repo_checkout_options(co)
+                    && opts
+                        .iter()
+                        .any(|o| o.path.canonicalize().ok().as_ref() == Some(&cand_canon))
+                {
+                    matched = Some((rel, cand_canon));
+                    break;
+                }
+            }
+            matched.ok_or_else(|| "指定目录不是本区已登记仓库的有效检出".to_owned())
+        } else {
+            let primary = pick_repo(&profile.repositories, repo_arg)?;
+            let rel = primary.relative_path.display().to_string();
+            Ok((rel, ws_root.join(&primary.relative_path)))
+        }
+    }
+
+    /// 查找当前需求是否为已立项研发需求；若已立项但不可建树则返回 `Blocked` 阻止回退为观测树。
+    fn lookup_managed_dev_target(
+        &self,
+        entry: &WorkspaceRef,
+        req_id: &str,
+        repo_rel: &str,
+    ) -> ManagedTargetLookup {
+        let scoped = self.db.scoped(entry.clone());
+        let Ok(VaultStatus::Ready(vault)) = scoped.inspect_vault(entry) else {
+            return ManagedTargetLookup::Unmanaged;
+        };
+        let Ok(sources) = vault.collect(None, None) else {
+            return ManagedTargetLookup::Unmanaged;
+        };
+        let library = Library::assemble(entry.key, &sources);
+        let Some(page) = library
+            .find(&DocKey {
+                workspace: entry.key,
+                id: req_id.to_owned(),
+            })
+            .filter(|p| p.document.kind == Kind::Requirement)
+        else {
+            return ManagedTargetLookup::Unmanaged;
+        };
+        let Some(proj) = page.document.project.clone() else {
+            return ManagedTargetLookup::Unmanaged;
+        };
+        if page.document.state.as_deref() == Some("done") {
+            return ManagedTargetLookup::Blocked(
+                "受管需求已完成，禁止直接新建工作树；请先在桌面端重开轮次".into(),
+            );
+        }
+        if proj.workflow != Workflow::Development || proj.closure.is_some() {
+            return ManagedTargetLookup::Blocked(
+                "只读调查或已结案需求禁止创建开发工作树".into(),
+            );
+        }
+        match vault.approved(page) {
+            Ok(true) => {}
+            Ok(false) => {
+                return ManagedTargetLookup::Blocked(
+                    "需求立项收据核验不通过，已阻止创建工作树".into(),
+                );
+            }
+            Err(e) => {
+                return ManagedTargetLookup::Blocked(format!("核验需求立项收据失败 · {e}"));
+            }
+        }
+        let Some(item) = proj
+            .repositories
+            .iter()
+            .find(|r| r.repo == repo_rel)
+            .cloned()
+        else {
+            return ManagedTargetLookup::Blocked(format!(
+                "仓库 {repo_rel} 不在该需求已确认的分工范围内"
+            ));
+        };
+        ManagedTargetLookup::ManagedDev(page.clone(), Box::new(proj), Box::new(item))
+    }
+
     pub(super) fn tool_worktree_list(&self, args: &Value) -> Result<Value, String> {
         let params: WorktreeListArgs = parse_args(args)?;
         let (entry, _) = self.resolve_workspace(params.workspace.as_deref())?;
@@ -43,6 +181,7 @@ impl WorkspaceMcpHandler<'_> {
             .load()
             .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
         let port = LocalWorkspace::new(scoped, catalog);
+        let ws_canon = entry.root.path.canonicalize().ok();
         let mut items = Vec::new();
         for co in &profile.repositories {
             let rel = co.relative_path.display().to_string();
@@ -54,11 +193,26 @@ impl WorkspaceMcpHandler<'_> {
             let Ok(options) = port.repo_checkout_options(co) else {
                 continue;
             };
+            let journal = TreePort::journal(&port, co).unwrap_or_default();
             for opt in options {
                 let req_id = if opt.is_primary {
                     None
                 } else {
-                    extract_req_id(&opt.branch, &opt.path)
+                    let opt_canon = opt.path.canonicalize().ok();
+                    journal
+                        .bindings
+                        .iter()
+                        .find(|b| {
+                            ws_canon.as_ref().is_some_and(|wr| {
+                                let bp = wr.join(&b.checkout.relative_path);
+                                bp == opt.path
+                                    || opt_canon
+                                        .as_ref()
+                                        .is_some_and(|c| bp.canonicalize().ok().as_ref() == Some(c))
+                            }) || b.location.path == opt.path
+                        })
+                        .and_then(|b| b.owner.as_ref().map(|t| t.key.id.clone()))
+                        .or_else(|| extract_req_id(&opt.branch, &opt.path))
                 };
                 items.push(json!({
                     "repo": rel,
@@ -91,6 +245,26 @@ impl WorkspaceMcpHandler<'_> {
                 .canonicalize()
                 .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
             let primary_root = ws_root.join(&primary.relative_path);
+
+            // 若需求已立项且核准为研发交付，统一走受管 Layout + Journal；被拦截的受管状态禁止回退为观测树。
+            match self.lookup_managed_dev_target(&entry, req_id, &repo_rel) {
+                ManagedTargetLookup::ManagedDev(page, proj, item) => {
+                    return self.create_managed_worktree_from_mcp(
+                        &entry,
+                        primary,
+                        &repo_rel,
+                        &ws_root,
+                        &primary_root,
+                        page,
+                        &proj,
+                        &item,
+                        opt_str(args, "base_branch"),
+                        opt_str(args, "slug"),
+                    );
+                }
+                ManagedTargetLookup::Blocked(reason) => return Err(reason),
+                ManagedTargetLookup::Unmanaged => {}
+            }
 
             let (policy, effective) = self.load_effective_policy(&entry, &repo_rel)?;
             let (style, max_chars) = slug_policy(&effective)?;
@@ -179,6 +353,8 @@ impl WorkspaceMcpHandler<'_> {
                         "slug": slug,
                         "branch": branch,
                         "path": opt.path.display().to_string(),
+                        "binding_kind": "linked_observed",
+                        "cleanup_hint": "该工作树为轻量观测树，未纳入受管 Journal；完成或无需修改时请预览安全清理（保留分支），立项后可在桌面端预览认领。",
                         "reused": true,
                     }));
                 }
@@ -212,7 +388,15 @@ impl WorkspaceMcpHandler<'_> {
                     Head::Branch(name) => Some(name.clone()),
                     Head::Detached(_) => None,
                 })
-                .unwrap_or_else(|| "main".into());
+                .or_else(|| {
+                    effective_scalar(&effective, "base.branch")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or_else(|| {
+                    "主检出处于游离 HEAD 且未配置默认基线分支，请显式传入 base_branch 参数".to_owned()
+                })?;
             let base_oid = gitspace_git::trees::resolve(&primary_root, &base_branch)
                 .map_err(|e| format!("解析基准分支 {base_branch} 失败 · {e}"))?;
 
@@ -241,6 +425,8 @@ impl WorkspaceMcpHandler<'_> {
                 "base_branch": base_branch,
                 "base_oid": base_oid.as_str(),
                 "path": target_path.display().to_string(),
+                "binding_kind": "linked_observed",
+                "cleanup_hint": "该工作树为轻量观测树，未纳入受管 Journal；完成或无需修改时请预览安全清理（保留分支），立项后可在桌面端预览认领。",
                 "reused": false,
             }))
         })();
@@ -255,51 +441,216 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn create_managed_worktree_from_mcp(
+        &self,
+        entry: &WorkspaceRef,
+        primary: &CheckoutIdentity,
+        repo_rel: &str,
+        ws_root: &Path,
+        primary_root: &Path,
+        page: std::sync::Arc<Page>,
+        proj: &Project,
+        item: &gitspace_domain::documents::Assignment,
+        base_branch_arg: Option<&str>,
+        slug_arg: Option<&str>,
+    ) -> Result<Value, String> {
+        let scoped = self.db.scoped(entry.clone());
+        let catalog = scoped
+            .load()
+            .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
+        let port = LocalWorkspace::new(scoped, catalog.clone());
+        let (task, proposed) = if catalog.active == Some(entry.key) {
+            let (task, policy_plan) =
+                task_for(&port, &page, repo_rel).map_err(|e| format!("核验受管任务失败 · {e}"))?;
+            (task, policy_plan.repositories()[0].proposed.clone())
+        } else {
+            let actual_fp =
+                Fingerprint::of(primary).map_err(|e| format!("计算仓库身份失败 · {e}"))?;
+            if actual_fp.0 != item.checkout {
+                return Err("仓库检出身份与立项记录不符，拒绝创建工作树".into());
+            }
+            let round = page
+                .document
+                .round
+                .ok_or_else(|| "受管需求缺少轮次字段".to_owned())?;
+            let (policy, _) = self.load_effective_policy(entry, repo_rel)?;
+            let proposed =
+                policy.resolve(repo_rel, &Evidence::default(), Some(&item.overrides), &[])?;
+            (
+                Task {
+                    key: page.document.key.clone(),
+                    opened: proj.opened_by,
+                    round,
+                    primary: primary.clone(),
+                },
+                proposed,
+            )
+        };
+        if proposed.conflicted() {
+            return Err("策略配置存在冲突，请先在桌面端核对配置".into());
+        }
+        let chosen_slug = slug_arg
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(page.document.slug.as_deref());
+        let layout = Layout::resolve_with_slug(
+            &task,
+            chosen_slug,
+            Some(page.document.title.as_str()),
+            &proposed,
+        )?;
+        let rel_str = layout.path.display().to_string();
+        if !safe_relative(&rel_str) {
+            return Err(format!("计算出的受管工作树路径不安全：{rel_str}"));
+        }
+        if !branch_name(&layout.branch) {
+            return Err(format!("计算出的受管分支名无效：{}", layout.branch));
+        }
+
+        // 与 `apply_tree` 保持一致加锁顺序：registry 锁 → repo 锁。
+        let _reg_lock = self
+            .db
+            .lock_registry()
+            .map_err(|e| format!("获取工作区锁失败 · {e}"))?;
+        let _repo_lock = port
+            .repo_lock(primary)
+            .map_err(|e| format!("获取仓库锁失败 · {e}"))?;
+        let journal =
+            TreePort::journal(&port, primary).map_err(|e| format!("读取受管绑定失败 · {e}"))?;
+        let task_fp = Fingerprint::of(&task).map_err(|e| format!("计算任务摘要失败 · {e}"))?;
+        if journal
+            .steps
+            .iter()
+            .any(|s| s.task == task_fp && s.state == ResultState::Started)
+        {
+            return Err("上次建树步骤中断未核实，请先在桌面端核对现场".into());
+        }
+        if let Some(existing_b) = journal
+            .task(&task)
+            .map_err(|e| format!("检查任务绑定失败 · {e}"))?
+        {
+            let verified_path = port
+                .bound_root(primary, &existing_b.checkout)
+                .map_err(|e| {
+                    format!(
+                        "受管绑定记录存在但工作树目录已失效或不存在，请在桌面端核对或重开轮次 · {e}"
+                    )
+                })?;
+            return Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "repo": repo_rel,
+                "req_id": page.document.key.id,
+                "slug": chosen_slug,
+                "branch": existing_b.branch,
+                "path": verified_path.display().to_string(),
+                "binding_kind": "managed",
+                "is_claimed": existing_b.claimed,
+                "receipt": existing_b.receipt.to_string(),
+                "reused": true,
+            }));
+        }
+
+        TreePort::vacant(&port, &task, &layout.path)
+            .map_err(|e| format!("受管目标路径不可用 · {e}"))?;
+        let target_path = ws_root.join(&layout.path);
+        if target_path.symlink_metadata().is_ok() {
+            return Err(format!(
+                "目标路径已存在且未登记为工作树：{}",
+                target_path.display()
+            ));
+        }
+        let snap =
+            gitspace_git::inspect(primary_root).map_err(|e| format!("读取主检出状态失败 · {e}"))?;
+        let base_branch = base_branch_arg
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| match &snap.head {
+                Head::Branch(name) => Some(name.clone()),
+                Head::Detached(_) => None,
+            })
+            .or_else(|| {
+                effective_scalar(&proposed, "base.branch")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| {
+                "主检出处于游离 HEAD 且未配置默认基线分支，请显式传入 base_branch 参数".to_owned()
+            })?;
+        let base_oid = gitspace_git::trees::resolve(primary_root, &base_branch)
+            .map_err(|e| format!("解析基准分支 {base_branch} 失败 · {e}"))?;
+
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建工作树父目录失败 · {e}"))?;
+            let parent_canon = parent
+                .canonicalize()
+                .map_err(|e| format!("核验工作树父目录失败 · {e}"))?;
+            if !parent_canon.starts_with(ws_root) {
+                return Err("工作树父目录越出工作区边界，拒绝创建".into());
+            }
+        }
+        let operation = Uuid::new_v4();
+        let plan_digest = Fingerprint::of(&(
+            "mcp_worktree_create",
+            &task,
+            &layout.path,
+            &layout.branch,
+            &base_oid,
+        ))
+        .map_err(|e| format!("计算计划摘要失败 · {e}"))?;
+        // 写前落盘意图记录，确保中断时可核对现场，绝不无记录产生副作用。
+        port.begin_mcp_managed_step(primary, &task, operation, &plan_digest)
+            .map_err(|e| format!("写入建树意图记录失败 · {e}"))?;
+        if let Err(e) =
+            gitspace_git::trees::mount(primary_root, &target_path, &layout.branch, &base_oid, true)
+        {
+            if matches!(
+                target_path.symlink_metadata(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            ) {
+                let _ = port.abort_mcp_managed_step(primary, operation);
+            }
+            return Err(format!("创建受管工作树失败 · {e}"));
+        }
+
+        let binding = port
+            .finish_mcp_managed_binding(
+                primary,
+                task,
+                &layout.path,
+                &layout.branch,
+                &base_oid,
+                operation,
+                plan_digest,
+            )
+            .map_err(|e| format!("登记受管工作树凭据失败 · {e}"))?;
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "repo": repo_rel,
+            "req_id": page.document.key.id,
+            "slug": chosen_slug,
+            "branch": binding.branch,
+            "base_branch": base_branch,
+            "base_oid": base_oid.as_str(),
+            "path": target_path.display().to_string(),
+            "binding_kind": "managed",
+            "is_claimed": binding.claimed,
+            "receipt": operation.to_string(),
+            "reused": false,
+        }))
+    }
+
     pub(super) fn tool_repo_status(&self, args: &Value) -> Result<Value, String> {
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let profile = self.read_profile(&entry)?;
-        let ws_root = entry
-            .root
-            .path
-            .canonicalize()
-            .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
-        let wt_arg = opt_str(args, "worktree_path")
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let (repo_rel, target_dir) = if let Some(wt) = wt_arg {
-            let candidate = if Path::new(wt).is_absolute() {
-                PathBuf::from(wt)
-            } else {
-                ws_root.join(wt)
-            };
-            let cand_canon = candidate
-                .canonicalize()
-                .map_err(|e| format!("工作树目录不可访问 · {e}"))?;
-            if !cand_canon.starts_with(&ws_root) {
-                return Err("目标路径不在当前工作区内，拒绝读取".into());
-            }
-            let scoped = self.db.scoped(entry.clone());
-            let catalog = scoped
-                .load()
-                .map_err(|e| format!("读取工作区目录失败 · {e}"))?;
-            let port = LocalWorkspace::new(scoped, catalog);
-            let mut matched = None;
-            for co in &profile.repositories {
-                if let Ok(opts) = port.repo_checkout_options(co)
-                    && opts
-                        .iter()
-                        .any(|o| o.path.canonicalize().ok().as_ref() == Some(&cand_canon))
-                {
-                    matched = Some((co.relative_path.display().to_string(), cand_canon));
-                    break;
-                }
-            }
-            matched.ok_or_else(|| "指定目录不是本区已登记仓库的有效检出".to_owned())?
-        } else {
-            let primary = pick_repo(&profile.repositories, opt_str(args, "repo"))?;
-            let rel = primary.relative_path.display().to_string();
-            (rel, ws_root.join(&primary.relative_path))
-        };
+        let (repo_rel, target_dir) = self.resolve_registered_checkout(
+            &entry,
+            &profile,
+            opt_str(args, "repo"),
+            opt_str(args, "worktree_path"),
+        )?;
 
         let snap =
             gitspace_git::inspect(&target_dir).map_err(|e| format!("读取仓库状态失败 · {e}"))?;
@@ -346,7 +697,6 @@ impl WorkspaceMcpHandler<'_> {
             "truncated": status.changes.len() > MAX_STATUS_CHANGES,
         }))
     }
-
 
     pub(super) fn tool_git_sync_status(&self, args: &Value) -> Result<Value, String> {
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
@@ -421,7 +771,15 @@ impl WorkspaceMcpHandler<'_> {
     }
 
     pub(super) fn tool_git_diff_summary(&self, args: &Value) -> Result<Value, String> {
-        let repo_arg = req_str(args, "repo")?;
+        let repo_arg = opt_str(args, "repo")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let wt_arg = opt_str(args, "worktree_path")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if repo_arg.is_none() && wt_arg.is_none() {
+            return Err("缺少必填参数：repo（或传入 worktree_path）".into());
+        }
         let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
         let limit = args
             .get("limit")
@@ -430,14 +788,8 @@ impl WorkspaceMcpHandler<'_> {
             .clamp(1, 200) as usize;
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let profile = self.read_profile(&entry)?;
-        let ws_root = entry
-            .root
-            .path
-            .canonicalize()
-            .map_err(|e| format!("解析工作区根目录失败 · {e}"))?;
-        let repo = pick_repo(&profile.repositories, Some(repo_arg))?;
-        let rel = repo.relative_path.display().to_string();
-        let target_dir = ws_root.join(&repo.relative_path);
+        let (rel, target_dir) =
+            self.resolve_registered_checkout(&entry, &profile, repo_arg, wt_arg)?;
         let mut cmd = std::process::Command::new("git");
         cmd.arg("-C").arg(&target_dir).args(["diff", "--numstat"]);
         if staged {
@@ -475,6 +827,7 @@ impl WorkspaceMcpHandler<'_> {
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "repo": rel,
+            "path": target_dir.display().to_string(),
             "staged": staged,
             "total_files": total_files,
             "truncated": total_files > files.len(),
@@ -533,5 +886,4 @@ impl WorkspaceMcpHandler<'_> {
             "total": items.len(),
         }))
     }
-
 }

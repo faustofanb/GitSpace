@@ -682,13 +682,6 @@ impl WorkspacePreview {
                                     ops.cicd.active_run = Some(rec.clone());
                                     ops.cicd.runs.insert(0, rec.clone());
                                     ops.cicd.runs.truncate(30);
-                                    v.runtime.publish(
-                                        crate::preview::runtime::DomainEvent::CicdStageUpdated {
-                                            env_name: rec.env_name.clone(),
-                                            running: false,
-                                            passed: Some(rec.passed),
-                                        },
-                                    );
                                     let mut auto_open_failed = None;
                                     if rec.passed {
                                         let msg = format!(
@@ -794,11 +787,22 @@ impl WorkspacePreview {
                     .and_then(Result::ok)
                     .flatten();
                 if let Some((key, rec)) = alive {
-                    let _ = cx.update(|_, cx| {
-                        let _ = owner.update(cx, |v, _| {
+                    let env_name = rec.env_name.clone();
+                    let passed = rec.passed;
+                    let _ = cx.update(|w, cx| {
+                        let _ = owner.update(cx, |v, cx| {
                             if let Ok(db) = v.workspace_db() {
                                 let _ = db.append_cicd_run(key, rec);
                             }
+                            v.dispatch_domain_event(
+                                crate::preview::runtime::DomainEvent::CicdStageUpdated {
+                                    env_name,
+                                    running: false,
+                                    passed: Some(passed),
+                                },
+                                w,
+                                cx,
+                            );
                         });
                     });
                 }

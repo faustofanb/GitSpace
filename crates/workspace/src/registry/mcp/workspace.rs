@@ -281,7 +281,6 @@ impl WorkspaceMcpHandler<'_> {
             "document_counts": doc_counts,
         }))
     }
-
 }
 
 impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
@@ -321,7 +320,8 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
         };
         if let Ok(ref val) = result {
             let scopes: Option<&[&str]> = match name {
-                "worktree_create" | "ops_command_run" => Some(&["git", "ops"]),
+                "worktree_create" => Some(&["work", "git", "ops"]),
+                "ops_command_run" => Some(&["git", "ops"]),
                 "ops_command_upsert" | "ops_command_set_state" => Some(&["ops", "git"]),
                 "requirement_create"
                 | "requirement_set_state"
@@ -340,12 +340,9 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
                 let repo_hint = helpers::opt_str(args, "repo")
                     .or_else(|| val["repo"].as_str())
                     .or_else(|| val["path"].as_str());
-                let _ = self.db.emit_refresh_signal(
-                    WorkspaceKey(uuid),
-                    scopes,
-                    repo_hint,
-                    Some(name),
-                );
+                let _ =
+                    self.db
+                        .emit_refresh_signal(WorkspaceKey(uuid), scopes, repo_hint, Some(name));
             }
         }
         result
@@ -398,8 +395,6 @@ impl WorkspaceMcpHandler<'_> {
             "notified": true,
         }))
     }
-
-
 }
 
 /// 启动工作区级 MCP JSON-RPC 服务循环（按行读写输入输出并隔离授权范围）。

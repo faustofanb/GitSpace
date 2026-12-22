@@ -20,15 +20,14 @@ pub(super) fn bento_row_counts(count: usize, max_cols: usize) -> Vec<usize> {
 
 /// 将文档/需求原始状态映射为清晰的中文标签与语义色调，未知值保留原文。
 pub(super) fn doc_state_meta(raw: &str) -> (&str, shell::Tone) {
-    match raw {
-        "done" => ("已完成", shell::Tone::Success),
-        "review" => ("验收中", shell::Tone::Warning),
-        "active" | "in_progress" => ("进行中", shell::Tone::Primary),
-        "new" => ("新建", shell::Tone::Neutral),
-        "知识" => ("知识", shell::Tone::Primary),
-        "项目" => ("项目", shell::Tone::Neutral),
-        other => (other, shell::Tone::Neutral),
-    }
+    let label = gitspace_domain::documents::requirement_state_label(raw);
+    let tone = match raw {
+        "done" => shell::Tone::Success,
+        "review" => shell::Tone::Warning,
+        "active" | "in_progress" | "知识" => shell::Tone::Primary,
+        _ => shell::Tone::Neutral,
+    };
+    (label, tone)
 }
 
 /// 解析概览页仓库卡片的分支标签，跳过空串与纯空白后再回退。
@@ -226,6 +225,56 @@ impl WorkspacePreview {
                 });
             }
         }
+        out.push(CommandEntry {
+            group: "需求工作台",
+            label: "新建需求".into(),
+            subtitle: "创建隔离需求文档或发起立项".into(),
+            icon: "plus",
+            shortcut: "n",
+            keywords: "new requirement create 新建需求".into(),
+            action: CommandAction::NewRequirement,
+        });
+        out.push(CommandEntry {
+            group: "需求工作台",
+            label: "打开待分诊队列".into(),
+            subtitle: "查看待审 AI 草案、未立项需求与未建档活跃工作树".into(),
+            icon: "inbox",
+            shortcut: "",
+            keywords: "triage requirements queue 待分诊 需求".into(),
+            action: CommandAction::OpenWorkTriage,
+        });
+        if let Some(board) = &self.board {
+            for page in board
+                .pages()
+                .filter(|p| p.document.kind == gitspace_domain::documents::Kind::Requirement)
+                .take(40)
+            {
+                let id = page.document.key.id.clone();
+                let st_label = gitspace_domain::documents::requirement_state_label(
+                    page.document.state.as_deref().unwrap_or("new"),
+                );
+                out.push(CommandEntry {
+                    group: "需求工作台",
+                    label: format!("{id} · {}", page.document.title),
+                    subtitle: format!(
+                        "{st_label}  ·  {}",
+                        if page.document.tags.is_empty() {
+                            "无标签".into()
+                        } else {
+                            page.document.tags.join("、")
+                        }
+                    ),
+                    icon: "list-todo",
+                    shortcut: "",
+                    keywords: format!(
+                        "req requirement 需求 {id} {} {}",
+                        page.document.title,
+                        page.document.tags.join(" ")
+                    ),
+                    action: CommandAction::OpenRequirement(id),
+                });
+            }
+        }
     }
 
     /// 切换全局命令中心直达 CI/CD 指定环境。
@@ -245,7 +294,11 @@ impl WorkspacePreview {
     }
 
     /// 弹出右侧「空间活动中心」原生抽屉（通过壳层事件避免 `Sheet` 裁切）。
-    pub(in crate::preview) fn open_activity_sheet(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn open_activity_sheet(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.emit(WorkspaceEvent::OpenRightDrawer(DrawerKind::Activity));
     }
 
@@ -990,7 +1043,7 @@ impl WorkspacePreview {
                 })
             })
             .unwrap_or_else(|| self.runtime.projection().docs.req_count);
-        let recent_docs: Vec<(String, String, String, Vec<String>)> = self
+        let recent_docs: Vec<(String, String, String, Vec<String>, bool)> = self
             .desk
             .as_ref()
             .map(super::documents::Desk::recent_pages)
@@ -1003,12 +1056,13 @@ impl WorkspacePreview {
                             pg.document.kind == gitspace_domain::documents::Kind::Requirement
                         })
                         .map(|pg| {
-                            let st = pg.document.state.clone().unwrap_or_else(|| "doc".into());
+                            let st = pg.document.state.clone().unwrap_or_else(|| "new".into());
                             (
                                 pg.document.key.id.clone(),
                                 pg.document.title.clone(),
                                 st,
                                 pg.document.tags.clone(),
+                                true,
                             )
                         })
                         .collect();
@@ -1063,8 +1117,10 @@ impl WorkspacePreview {
                     ),
             );
         } else {
-            for (didx, (did, title, state, tags)) in recent_docs.iter().enumerate() {
+            for (didx, (did, title, state, tags, is_requirement)) in recent_docs.iter().enumerate()
+            {
                 let doc_id = did.clone();
+                let is_req = *is_requirement;
                 let tip_text = format!("{did} · {title}");
                 let (state_label, state_tone) = doc_state_meta(state.as_str());
                 let state_color = match state_tone {
@@ -1091,8 +1147,20 @@ impl WorkspacePreview {
                         .hover(|s| s.bg(t.list_hover))
                         .tooltip(move |w, cx| Tooltip::new(tip_text.clone()).build(w, cx))
                         .on_click(cx.listener(move |v, _, w, cx| {
-                            v.pending_doc_id = Some(doc_id.clone());
-                            v.navigate_view(PrimaryView::Documents.index(), w, cx);
+                            if is_req {
+                                v.jump_to_work(
+                                    WorkJump {
+                                        req_id: Some(doc_id.clone()),
+                                        repo: None,
+                                        kind: WorkJumpKind::View,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            } else {
+                                v.pending_doc_id = Some(doc_id.clone());
+                                v.navigate_view(PrimaryView::Documents.index(), w, cx);
+                            }
                         }))
                         .child(
                             h_flex()
@@ -1183,6 +1251,22 @@ impl WorkspacePreview {
                         r.child(shell::status_pill(
                             format!("进行中 {active_req_count}"),
                             shell::Tone::Primary,
+                            true,
+                            cx,
+                        ))
+                    })
+                    .when(self.runtime.projection().work.triage_count > 0, |r| {
+                        r.child(shell::status_pill(
+                            format!("待分诊 {}", self.runtime.projection().work.triage_count),
+                            shell::Tone::Warning,
+                            true,
+                            cx,
+                        ))
+                    })
+                    .when(self.runtime.projection().work.idle_worktrees > 0, |r| {
+                        r.child(shell::status_pill(
+                            format!("闲置树 {}", self.runtime.projection().work.idle_worktrees),
+                            shell::Tone::Neutral,
                             true,
                             cx,
                         ))
@@ -2456,4 +2540,3 @@ impl WorkspacePreview {
             .into_any_element()
     }
 }
-

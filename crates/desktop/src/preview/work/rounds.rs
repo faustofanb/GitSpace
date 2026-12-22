@@ -5,6 +5,255 @@ use gitspace_domain::documents::{Frozen, Relation};
 use gpui_kit::component::input::Input;
 
 impl WorkspacePreview {
+    /// Tab 5（轮次与关联）：垂直轮次时间轴（可展开结构化细节）、重开入口与同区关联/标签推荐。
+    pub(super) fn rounds_tab_body(&self, b: &Board, cx: &Context<Self>) -> Stateful<Div> {
+        let busy = self.busy();
+        let mut body = v_flex()
+            .id("work-rounds-tab")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_3();
+
+        let Some(page) = b.page() else {
+            return body.child(shell::empty(
+                "clock",
+                "尚未选择已建档需求",
+                "选择已建档需求以查看轮次时间轴与关联关系。",
+                cx,
+            ));
+        };
+        let doc = &page.document;
+
+        // 垂直轮次时间轴
+        let mut timeline = v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(shell::elevated_bg(cx))
+            .overflow_hidden()
+            .child(shell::section_header(
+                "轮次时间轴",
+                doc.project.as_ref().map(|p| p.history.len() + 1),
+                cx,
+            ));
+
+        let mut tl_inner = v_flex().p_3().gap_2();
+        let cur_round = doc.round.unwrap_or(1);
+        let cur_header = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .child(shell::badge(
+                format!("R{cur_round} 当前"),
+                shell::Tone::Primary,
+                cx,
+            ))
+            .child(shell::badge(
+                requirement_state_label(doc.state.as_deref().unwrap_or("new")).to_owned(),
+                if doc.state.as_deref() == Some("done") {
+                    shell::Tone::Success
+                } else {
+                    shell::Tone::Neutral
+                },
+                cx,
+            ))
+            .child(div().flex_1());
+        let cur_header = if doc.state.as_deref() == Some("done")
+            && doc.project.as_ref().is_some_and(|p| p.delivery.is_some())
+            && let Some(first) = doc.project.as_ref().and_then(|p| p.repositories.first())
+        {
+            let repo = first.repo.clone();
+            cur_header.child(
+                Button::new("rounds-reopen-btn")
+                    .xsmall()
+                    .primary()
+                    .disabled(busy)
+                    .label("预览重开新一轮")
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.plan_tree(repo.clone(), false, None, w, cx)
+                    })),
+            )
+        } else {
+            cur_header
+        };
+        tl_inner = tl_inner.child(cur_header);
+
+        if let Some(proj) = &doc.project {
+            for (idx, frozen) in proj.history.iter().rev().enumerate() {
+                let r_no = frozen.round;
+                let expanded = b.expanded_rounds.contains(&r_no);
+                let rec_open = frozen.clone();
+                let mut item = v_flex()
+                    .w_full()
+                    .p_2p5()
+                    .gap_1p5()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(shell::badge(format!("R{r_no}"), shell::Tone::Neutral, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .child(format!("{} 个冻结起点仓", frozen.origins.len())),
+                            )
+                            .child(
+                                Button::new(("round-expand", idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if expanded {
+                                        "收起明细"
+                                    } else {
+                                        "展开明细"
+                                    })
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if let Some(b) = &mut v.board {
+                                            if !b.expanded_rounds.remove(&r_no) {
+                                                b.expanded_rounds.insert(r_no);
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(("round-archived", idx))
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(busy)
+                                    .label("查看冻结原文")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_prior(rec_open.clone(), w, cx)
+                                    })),
+                            ),
+                    );
+                if expanded {
+                    for (repo, orig) in &frozen.origins {
+                        item = item.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .pl_2()
+                                .border_l_2()
+                                .border_color(cx.theme().primary.opacity(0.4))
+                                .child(shell::badge(repo.clone(), shell::Tone::Neutral, cx))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .child(format!(
+                                            "{} → {} ({})",
+                                            orig.base.short(),
+                                            orig.tip.short(),
+                                            orig.branch
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "可达测试 {}/{}",
+                                            orig.carried.len(),
+                                            orig.tests.len()
+                                        )),
+                                ),
+                        );
+                    }
+                }
+                tl_inner = tl_inner.child(item);
+            }
+        }
+        timeline = timeline.child(tl_inner);
+        body = body.child(timeline);
+
+        // 显式需求关系与标签推荐
+        let mut rel_card = v_flex()
+            .w_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(shell::elevated_bg(cx))
+            .overflow_hidden()
+            .child(shell::section_header("需求关系与同标签关联", None, cx))
+            .child(v_flex().p_3().gap_2().child(self.relations(b, page, cx)));
+        if !page.document.tags.is_empty() {
+            let my_tags: BTreeSet<String> = page
+                .document
+                .tags
+                .iter()
+                .map(|t| t.to_lowercase())
+                .collect();
+            let mut hits: Vec<(usize, String, String, Vec<String>, u64)> = Vec::new();
+            for other in b.library().pages.values() {
+                if other.document.kind != Kind::Requirement
+                    || other.document.key.id == page.document.key.id
+                {
+                    continue;
+                }
+                let shared: Vec<String> = other
+                    .document
+                    .tags
+                    .iter()
+                    .filter(|t| my_tags.contains(&t.to_lowercase()))
+                    .cloned()
+                    .collect();
+                if !shared.is_empty() {
+                    hits.push((
+                        shared.len(),
+                        other.document.key.id.clone(),
+                        other.document.title.clone(),
+                        shared,
+                        other.document.round.unwrap_or_default(),
+                    ));
+                }
+            }
+            hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            if !hits.is_empty() {
+                let mut tag_box = v_flex().px_3().pb_3().gap_1().child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("同标签推荐 ({})", hits.len())),
+                );
+                for (idx, (_, oid, otitle, shared, round)) in hits.into_iter().take(6).enumerate() {
+                    let focus = Focus::Page(oid.clone(), round);
+                    tag_box = tag_box.child(
+                        shell::row(("tag-rel-req", idx), false, false, cx)
+                            .gap_1p5()
+                            .child(shell::badge(shared.join("·"), shell::Tone::Primary, cx))
+                            .child(shell::text(
+                                ("tag-rel-title", idx),
+                                format!("{oid} · {otitle}"),
+                            ))
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                if let Some(b) = &mut v.board {
+                                    b.query.queue = WorkQueueFilter::All;
+                                    b.query.clear_extra_filters();
+                                    b.query.search.clear();
+                                    b.search.update(cx, |s, cx| s.set_value("", w, cx));
+                                    b.update(cx);
+                                }
+                                v.pick_work(ItemFocus::Saved(focus.clone()), w, cx);
+                            })),
+                    );
+                }
+                rel_card = rel_card.child(tag_box);
+            }
+        }
+        body.child(rel_card)
+    }
+
     /// 每次尝试重开都核对所有必选仓，准备中的新树不代表旧轮已经变更。
     pub(super) fn plan_round(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(page) = self.board.as_ref().and_then(Board::page).cloned() else {
@@ -257,8 +506,11 @@ impl WorkspacePreview {
                     ))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         if let Some(b) = &mut v.board {
-                            b.filter = Filter::All;
+                            b.query.queue = WorkQueueFilter::All;
+                            b.query.clear_extra_filters();
+                            b.query.search.clear();
                             b.search.update(cx, |s, cx| s.set_value("", w, cx));
+                            b.update(cx);
                         }
                         v.pick_work(ItemFocus::Saved(key.clone()), w, cx)
                     })),

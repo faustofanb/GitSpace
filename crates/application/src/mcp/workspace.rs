@@ -138,7 +138,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_list",
-        description: "列出工作区需求，支持按状态、业务标签与关键词筛选，并汇总工作区已有标签词频。",
+        description: "列出工作区需求，支持按状态、业务标签、关联仓库、年份、活跃工作树、待分诊及关键词筛选，并汇总工作区已有标签词频。",
         write: false,
         params: &[
             p_str(
@@ -148,6 +148,16 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             ),
             p_str("state", "筛选状态：new / active / review / done", false),
             p_str("tag", "按单个业务标签筛选（忽略大小写）", false),
+            p_str("repo", "按分工仓库或活跃工作树所在仓库相对路径筛选", false),
+            p_str("year", "按需求目录年份筛选（如 2026）", false),
+            p_bool(
+                "has_worktree",
+                "仅筛选存在关联工作树的需求（true）或无工作树需求（false）",
+            ),
+            p_bool(
+                "only_triage",
+                "仅筛选已建档需求中处于待分诊态势的需求（含待审草案或未立项文档需求）",
+            ),
             p_str("query", "按编号、标题或业务标签模糊筛选", false),
         ],
     },
@@ -231,16 +241,21 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: true,
         params: &[
             p_str("req_id", "已有未立项需求编号（如 REQ-20261221-003）", true),
-            p_str_array(
+            p_opt_str_array(
                 "repos",
-                "跨仓分工数组，每项为 '仓库相对路径: 分工说明'（或仅仓库相对路径，如 'backend: 新增接口'、'web: 对接页面'）",
-                true,
+                "跨仓分工数组，每项为 '仓库相对路径: 分工说明'（或仅仓库相对路径；只读调查可省略或传空数组）",
             ),
             p_str(
                 "workflow",
                 "工作流：development（默认）或 investigation",
                 false,
             ),
+            p_body(
+                "rationale",
+                "可选计划依据说明（供人工核对草案时展示）",
+                false,
+            ),
+            p_opt_str_array("uncertainties", "可选待人工核实的不确定项列表"),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -606,10 +621,19 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "git_diff_summary",
-        description: "只读汇总指定仓库工作区或暂存区的文件级增删行统计（numstat）。",
+        description: "只读汇总指定仓库或隔离工作树的工作区/暂存区文件级增删行统计（numstat）。",
         write: false,
         params: &[
-            p_str("repo", "仓库相对路径键", true),
+            p_str(
+                "repo",
+                "仓库相对路径键（已传 worktree_path 时可省略）",
+                false,
+            ),
+            p_str(
+                "worktree_path",
+                "可选已挂载工作树绝对或相对路径（必须属于本区已登记仓库有效检出）",
+                false,
+            ),
             p_bool("staged", "是否查询暂存区差异（默认 false 查询工作区）"),
             p_int_range("limit", "最多返回文件条数（1..=200，默认 100）", 1, 200),
             p_str(

@@ -1782,13 +1782,14 @@ impl WorkspacePreview {
 
     /// 原文查看器和冲突查看器都提供逐版完整复制。
     /// 打开「附加原始需求与图片」弹窗，安全归档至 `<req_dir>/原始需求.md` 与 `assets/`。
-    fn open_attach_original_dialog(
+    pub(in crate::preview) fn open_attach_original_dialog(
         &self,
         vault: LocalVault,
         req_id: String,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ticket = self.ticket;
         let text_in = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .rows(5)
@@ -1889,28 +1890,48 @@ impl WorkspacePreview {
                                             cx.background_executor()
                                                 .timer(std::time::Duration::from_millis(80))
                                                 .await;
-                                            if let Ok(res) = rx.try_recv() {
-                                                let _ = win.update(cx, |_, w, cx| {
-                                                    let _ = o_bg.update(cx, |v, cx| {
-                                                        match res {
-                                                            Ok((_, saved)) => {
-                                                                v.error = None;
-                                                                v.receipt = Some(format!(
-                                                                    "已追加原始需求（附 {} 张图片）",
-                                                                    saved.len()
-                                                                ));
-                                                                v.refresh_documents(true, false, w, cx);
+                                            match rx.try_recv() {
+                                                Ok(res) => {
+                                                    let _ = win.update(cx, |_, w, cx| {
+                                                        let _ = o_bg.update(cx, |v, cx| {
+                                                            if v.ticket != ticket {
+                                                                return;
                                                             }
-                                                            Err(e) => {
-                                                                v.error = Some(format!(
-                                                                    "追加原始需求失败 · {e}"
-                                                                ));
+                                                            match res {
+                                                                Ok((_, saved)) => {
+                                                                    v.error = None;
+                                                                    v.receipt = Some(format!(
+                                                                        "已追加原始需求（附 {} 张图片）",
+                                                                        saved.len()
+                                                                    ));
+                                                                    v.refresh_documents(true, false, w, cx);
+                                                                    if v.board.is_some() {
+                                                                        v.read_work(false, w, cx);
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    v.error = Some(format!(
+                                                                        "追加原始需求失败 · {e}"
+                                                                    ));
+                                                                }
                                                             }
-                                                        }
-                                                        cx.notify();
+                                                            cx.notify();
+                                                        });
                                                     });
-                                                });
-                                                break;
+                                                    break;
+                                                }
+                                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                                    let _ = win.update(cx, |_, _, cx| {
+                                                        let _ = o_bg.update(cx, |v, cx| {
+                                                            if v.ticket == ticket {
+                                                                v.error = Some("追加原始需求后台任务异常中断".into());
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    });
+                                                    break;
+                                                }
+                                                Err(std::sync::mpsc::TryRecvError::Empty) => {}
                                             }
                                         }
                                     })

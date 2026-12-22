@@ -1,7 +1,11 @@
 //! 需求页内按分工仓预览下一步。只有再点明确动作才提交当前操作号。
 
 use super::*;
-use gitspace_application::trees::{ResultState, Step, TreePlan, confirm_tree, preview_tree};
+use gitspace_application::trees::{
+    ClaimPlan, ObservedCleanupPlan, ResultState, Step, TreePlan, confirm_claim_worktree,
+    confirm_observed_cleanup, confirm_tree, preview_claim_worktree, preview_observed_cleanup,
+    preview_tree,
+};
 
 /// 当前仓的预览或局部阻因。另一仓仍可独立打开。
 pub(in crate::preview) struct Panel {
@@ -126,7 +130,14 @@ impl WorkspacePreview {
         let path = plan
             .data()
             .root
-            .join(&plan.data().layout.path)
+            .join(
+                plan.data()
+                    .tree
+                    .as_ref()
+                    .map_or(plan.data().layout.path.as_path(), |b| {
+                        b.checkout.relative_path.as_path()
+                    }),
+            )
             .display()
             .to_string();
         let show_tech = cx.new(|_| false);
@@ -344,21 +355,21 @@ impl WorkspacePreview {
                             .on_click(cx.listener(|v, _, w, cx| v.ask_tree(w, cx))),
                     );
                 }
-                let tree_dir = data.root.join(&data.layout.path);
+                let tree_rel = data.tree.as_ref().map_or(data.layout.path.as_path(), |b| {
+                    b.checkout.relative_path.as_path()
+                });
+                let tree_dir = data.root.join(tree_rel);
                 let tree_repo = p.repo.clone();
-                let tree_branch = data.layout.branch.clone();
-                let tree_exists = tree_dir.is_dir();
+                let tree_branch = data
+                    .tree
+                    .as_ref()
+                    .map_or_else(|| data.layout.branch.clone(), |b| b.branch.clone());
+                let tree_exists = data.tree.is_some();
                 if tree_exists {
-                    let (ed_dir, ed_repo, ed_br) = (
-                        tree_dir.clone(),
-                        tree_repo.clone(),
-                        tree_branch.clone(),
-                    );
-                    let (tm_dir, tm_repo, tm_br) = (
-                        tree_dir.clone(),
-                        tree_repo.clone(),
-                        tree_branch.clone(),
-                    );
+                    let (ed_dir, ed_repo, ed_br) =
+                        (tree_dir.clone(), tree_repo.clone(), tree_branch.clone());
+                    let (tm_dir, tm_repo, tm_br) =
+                        (tree_dir.clone(), tree_repo.clone(), tree_branch.clone());
                     top = top
                         .child(
                             Button::new("wt-open-editor")
@@ -399,11 +410,15 @@ impl WorkspacePreview {
                     .child(div().px_3().py_1().child(effect(plan)))
                     .child(shell::field(
                         1,
-                        "任务树",
+                        if data.tree.as_ref().is_some_and(|b| b.claimed) {
+                            "任务树（已认领外部工作树）"
+                        } else {
+                            "任务树"
+                        },
                         tree_dir.display().to_string(),
                         cx,
                     ))
-                    .child(shell::field(2, "任务分支", data.layout.branch.clone(), cx));
+                    .child(shell::field(2, "任务分支", tree_branch.clone(), cx));
                 if let Some(base) = &data.base {
                     if base.optional && data.origin.is_none() {
                         let mut opts = h_flex().px_3().gap_2();
@@ -524,5 +539,361 @@ impl WorkspacePreview {
                 .child(repos.h(px(118.)))
                 .child(info)
         }
+    }
+
+    /// 预览将既有观测工作树显式认领入当前受管研发需求（两阶段确认，不自动认领）。
+    pub(super) fn preview_claim_observed_tree(
+        &mut self,
+        repo: String,
+        abs_path: PathBuf,
+        branch: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(page), Ok(db), Some(prof)) = (
+            self.board.as_ref().and_then(Board::page).cloned(),
+            self.registry.clone(),
+            self.session.profile.clone(),
+        ) else {
+            return;
+        };
+        let ws_root = prof.workspace.root.path.clone();
+        let catalog = self.session.catalog.clone();
+        let ticket = self.ticket;
+        let task = cx.background_spawn(async move {
+            let rel = abs_path
+                .strip_prefix(&ws_root)
+                .map(Path::to_path_buf)
+                .or_else(|_| {
+                    ws_root.canonicalize().and_then(|c| {
+                        abs_path.canonicalize().and_then(|a| {
+                            a.strip_prefix(&c)
+                                .map(Path::to_path_buf)
+                                .map_err(io::Error::other)
+                        })
+                    })
+                })
+                .map_err(|_| io::Error::other("待认领工作树不在当前工作区内"))?;
+            let port = LocalWorkspace::new(db, catalog);
+            preview_claim_worktree(&port, page, &repo, &rel, &branch)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok(plan) => v.confirm_claim_observed_dialog(plan, w, cx),
+                        Err(e) => {
+                            v.error = Some(format!("认领预检未通过 · {e}"));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 显式弹出「认领观测工作树」确认框，用户点击后才写入受管 `Journal`。
+    fn confirm_claim_observed_dialog(
+        &self,
+        plan: ClaimPlan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        let rel = plan.relative_path().display().to_string();
+        let branch = plan.branch().to_owned();
+        let base = plan.base().short().to_owned();
+        let req_id = plan.task().key.id.clone();
+        let show_tech = cx.new(|_| false);
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o = owner.clone();
+            let p = plan.clone();
+            let req_id_ok = req_id.clone();
+            dialog
+                .width(px(600.))
+                .title(format!("认领观测工作树 · {req_id}"))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(shell::dialog_kv_card(
+                            &[
+                                ("工作树路径", rel.clone()),
+                                ("实际分支", branch.clone()),
+                                ("当前提交", base.clone()),
+                            ],
+                            true,
+                            cx,
+                        ))
+                        .child(shell::dialog_notice(
+                            "info",
+                            "确认后将写入 verified 的 create 收据及 claimed: true 受管绑定，后续受管审阅/交付将沿用该路径与分支，不移动文件或切换分支。",
+                            shell::Tone::Neutral,
+                            cx,
+                        ))
+                        .child(shell::dialog_fingerprint_toggle(
+                            "claim-tech-toggle",
+                            "技术核对指纹",
+                            show_tech.clone(),
+                            vec![(1, "认领摘要", plan.digest().0.clone())],
+                            vec![],
+                            cx,
+                        )),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("claim-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("claim-confirm")
+                                .small()
+                                .primary()
+                                .label("确认认领纳入受管")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = o.update(cx, |v, cx| {
+                                        if v.ticket != ticket {
+                                            return;
+                                        }
+                                        let Ok(db) = v.registry.clone() else { return };
+                                        let catalog = v.session.catalog.clone();
+                                        let plan_run = p.clone();
+                                        let rid = req_id_ok.clone();
+                                        let bg = cx.background_spawn(async move {
+                                            let port = LocalWorkspace::new(db, catalog);
+                                            confirm_claim_worktree(&port, &plan_run)
+                                        });
+                                        cx.spawn_in(w, async move |owner2, cx| {
+                                            let res = bg.await;
+                                            let _ = cx.update(|w, cx| {
+                                                let _ = owner2.update(cx, |v, cx| {
+                                                    if v.ticket != ticket {
+                                                        return;
+                                                    }
+                                                    match res {
+                                                        Ok(_) => {
+                                                            v.error = None;
+                                                            v.receipt = Some(format!(
+                                                                "已将观测工作树认领纳入需求 {rid}"
+                                                            ));
+                                                            v.read_work(false, w, cx);
+                                                        }
+                                                        Err(e) => {
+                                                            v.error =
+                                                                Some(format!("认领失败 · {e}"));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            });
+                                        })
+                                        .detach();
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 预览安全清理未纳管的观测/闲置工作树（仅删目录并保留分支，绝不 `--force`）。
+    pub(super) fn preview_cleanup_observed_tree(
+        &mut self,
+        repo: String,
+        abs_path: PathBuf,
+        branch: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Ok(db), Some(prof)) = (self.registry.clone(), self.session.profile.clone()) else {
+            return;
+        };
+        let Some(primary) = prof
+            .repositories
+            .iter()
+            .find(|r| r.relative_path.display().to_string() == repo)
+            .cloned()
+        else {
+            self.error = Some(format!("未找到已登记仓库：{repo}"));
+            cx.notify();
+            return;
+        };
+        let ws_root = prof.workspace.root.path.clone();
+        let catalog = self.session.catalog.clone();
+        let ticket = self.ticket;
+        let task = cx.background_spawn(async move {
+            let rel = abs_path
+                .strip_prefix(&ws_root)
+                .map(Path::to_path_buf)
+                .or_else(|_| {
+                    ws_root.canonicalize().and_then(|c| {
+                        abs_path.canonicalize().and_then(|a| {
+                            a.strip_prefix(&c)
+                                .map(Path::to_path_buf)
+                                .map_err(io::Error::other)
+                        })
+                    })
+                })
+                .map_err(|_| io::Error::other("目标工作树不在当前工作区内"))?;
+            let port = LocalWorkspace::new(db, catalog);
+            preview_observed_cleanup(&port, primary, &rel, &branch)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok(plan) => v.confirm_cleanup_observed_dialog(plan, w, cx),
+                        Err(e) => {
+                            v.error = Some(format!("清理预检失败 · {e}"));
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 弹出安全清理确认框：若存在脏改动/未跟踪/忽略材料/受管绑定，则明确展示阻因并禁用确认按钮。
+    fn confirm_cleanup_observed_dialog(
+        &self,
+        plan: ObservedCleanupPlan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        let st = plan.state().clone();
+        let allowed = plan.allowed();
+        let blocked = plan.blocked_reason().map(str::to_owned);
+        let rel = st.relative_path.display().to_string();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o = owner.clone();
+            let p = plan.clone();
+            let mut body = v_flex().w_full().gap_2p5().child(shell::dialog_kv_card(
+                &[
+                    ("工作树路径", rel.clone()),
+                    ("保留分支", st.branch.clone()),
+                    ("当前提交", st.head.short().to_owned()),
+                    (
+                        "工作区状态",
+                        format!(
+                            "脏改动 {} · 未跟踪 {} · 忽略材料 {}",
+                            st.dirty_count,
+                            st.untracked_count,
+                            if st.has_ignored { "有" } else { "无" }
+                        ),
+                    ),
+                ],
+                true,
+                cx,
+            ));
+            if let Some(reason) = &blocked {
+                body = body.child(shell::dialog_notice(
+                    "shield-alert",
+                    format!("已阻止移除：{reason}。"),
+                    shell::Tone::Danger,
+                    cx,
+                ));
+            } else {
+                body = body.child(shell::dialog_notice(
+                    "info",
+                    "将执行安全 git worktree remove（绝不 --force），仅移除目录并完整保留本地分支与提交历史。",
+                    shell::Tone::Warning,
+                    cx,
+                ));
+            }
+            dialog
+                .width(px(580.))
+                .title(if allowed {
+                    "确认安全清理工作树（保留分支）"
+                } else {
+                    "工作树暂不可安全清理"
+                })
+                .child(body)
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("obs-clean-cancel")
+                                .small()
+                                .label("关闭")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .when(allowed, |f| {
+                            f.child(
+                                Button::new("obs-clean-confirm")
+                                    .small()
+                                    .danger()
+                                    .label("移除目录并保留分支")
+                                    .on_click(move |_, w, cx| {
+                                        w.close_dialog(cx);
+                                        let _ = o.update(cx, |v, cx| {
+                                            if v.ticket != ticket {
+                                                return;
+                                            }
+                                            let Ok(db) = v.registry.clone() else { return };
+                                            let catalog = v.session.catalog.clone();
+                                            let plan_run = p.clone();
+                                            let repo_rel = plan_run
+                                                .primary()
+                                                .relative_path
+                                                .display()
+                                                .to_string();
+                                            let bg = cx.background_spawn(async move {
+                                                let port = LocalWorkspace::new(db, catalog);
+                                                confirm_observed_cleanup(&port, &plan_run)
+                                            });
+                                            cx.spawn_in(w, async move |owner2, cx| {
+                                                let res = bg.await;
+                                                let _ = cx.update(|w, cx| {
+                                                    let _ = owner2.update(cx, |v, cx| {
+                                                        if v.ticket != ticket {
+                                                            return;
+                                                        }
+                                                        match res {
+                                                            Ok(()) => {
+                                                                v.error = None;
+                                                                v.receipt = Some(
+                                                                    "已安全移除工作树目录并保留本地分支".into(),
+                                                                );
+                                                                v.dispatch_domain_event(
+                                                                    crate::preview::runtime::DomainEvent::GitHeadChanged {
+                                                                        repo_rel,
+                                                                    },
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                                v.read_work(false, w, cx);
+                                                            }
+                                                            Err(e) => {
+                                                                v.error = Some(format!(
+                                                                    "安全清理失败 · {e}"
+                                                                ));
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                });
+                                            })
+                                            .detach();
+                                        });
+                                    }),
+                            )
+                        }),
+                )
+        });
     }
 }
