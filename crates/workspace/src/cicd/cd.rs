@@ -255,7 +255,9 @@ pub fn describe_remote_failure(stage: &str, code: i32, tail: &[String]) -> Strin
     };
     let mut key_lines: Vec<String> = Vec::new();
     for raw in tail.iter().rev() {
-        let clean = gitspace_domain::strip_ansi_and_control(raw).trim().to_owned();
+        let clean = gitspace_domain::strip_ansi_and_control(raw)
+            .trim()
+            .to_owned();
         if clean.is_empty() || clean == SUDO_PROMPT_MARKER {
             continue;
         }
@@ -307,8 +309,12 @@ fn run_remote_transport_cmd(
     use_nice: bool,
     need_sudo_expect: bool,
     cancel: &Arc<AtomicBool>,
+    fail_abort: Option<&Arc<AtomicBool>>,
     on_line: &dyn Fn(String),
 ) -> io::Result<(i32, Vec<String>)> {
+    if crate::cicd::is_aborted(cancel, fail_abort.map(Arc::as_ref)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+    }
     let need_ssh_expect = server.auth_mode == SshAuthMode::Password;
     let use_expect = need_ssh_expect
         || (need_sudo_expect
@@ -376,6 +382,7 @@ fn run_remote_transport_cmd(
         OpenOptions::new().create(true).append(true).open(p).ok()
     });
 
+    super::configure_child_process_group(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| io::Error::other(format!("无法启动远端传输命令「{}」· {e}", bin.display())))?;
@@ -409,17 +416,22 @@ fn run_remote_transport_cmd(
     let mut drained = 0usize;
     let mut tail: VecDeque<String> = VecDeque::with_capacity(40);
     let status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+        if super::is_aborted(cancel, fail_abort.map(Arc::as_ref)) {
+            super::terminate_child_process_group(&mut child);
             for h in handles {
                 let _ = h.join();
             }
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
+            let msg = if cancel.load(Ordering::Acquire) {
+                "已中止"
+            } else {
+                "因其他目标上传失败已自动中止"
+            };
+            return Err(io::Error::new(io::ErrorKind::Interrupted, msg));
         }
         if let Ok(guard) = buf.lock() {
             while drained < guard.len() {
-                let safe = gitspace_domain::strip_ansi_and_control(&scrubber.scrub(&guard[drained]));
+                let safe =
+                    gitspace_domain::strip_ansi_and_control(&scrubber.scrub(&guard[drained]));
                 if let Some(ref mut f) = log_file {
                     let _ = writeln!(f, "{safe}");
                 }
@@ -436,7 +448,7 @@ fn run_remote_transport_cmd(
         if let Some(st) = child.try_wait()? {
             break st;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     };
     for h in handles {
         let _ = h.join();
@@ -552,6 +564,7 @@ pub fn preflight_remote_server(
         false,
         server.use_sudo,
         cancel,
+        None,
         on_line,
     )?;
     if code != 0 {
@@ -638,6 +651,7 @@ impl RemoteStagingGuard {
             false,
             false,
             &never_cancel,
+            None,
             &|_| {},
         );
     }
@@ -669,7 +683,7 @@ pub struct UploadItem {
     pub upload_log_path: Option<PathBuf>,
 }
 
-/// 使用有界线程池并发执行 `scp` 上传；任一上传失败即快速中止待上传项。
+/// 使用有界线程池并发执行 `scp` 上传；默认启用原子快速失败，任一上传失败即中止其他在途与待上传项。
 /// 返回 `(全部成功, 是否取消, 下标 -> 已上传远端暂存路径映射)`。
 #[allow(clippy::too_many_arguments)]
 pub fn upload_artifacts_parallel(
@@ -686,12 +700,48 @@ pub fn upload_artifacts_parallel(
     on_done: &(dyn Fn(usize, Result<String, String>, u64) + Send + Sync),
     on_log: &(dyn Fn(String) + Send + Sync),
 ) -> (bool, bool, BTreeMap<usize, String>) {
+    upload_artifacts_parallel_with_policy(
+        items,
+        upload_jobs,
+        background_nice,
+        true,
+        server,
+        creds,
+        tools,
+        scrubber,
+        staging_guard,
+        cancel,
+        on_start,
+        on_done,
+        on_log,
+    )
+}
+
+/// 使用有界线程池并发执行 `scp` 上传，支持配置 `fail_fast`（原子失败即自动中止其余上传）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_artifacts_parallel_with_policy(
+    items: &[UploadItem],
+    upload_jobs: usize,
+    background_nice: bool,
+    fail_fast: bool,
+    server: &ServerSshConfig,
+    creds: &EnvServerCredentials,
+    tools: &CdToolOverrides,
+    scrubber: &SecretScrubber,
+    staging_guard: &RemoteStagingGuard,
+    cancel: &Arc<AtomicBool>,
+    on_start: &(dyn Fn(usize, &str) + Send + Sync),
+    on_done: &(dyn Fn(usize, Result<String, String>, u64) + Send + Sync),
+    on_log: &(dyn Fn(String) + Send + Sync),
+) -> (bool, bool, BTreeMap<usize, String>) {
     if items.is_empty() {
         return (true, false, BTreeMap::new());
     }
     let queue = Mutex::new((0..items.len()).collect::<VecDeque<usize>>());
     let any_failed = AtomicBool::new(false);
     let any_cancelled = AtomicBool::new(false);
+    let fail_abort = Arc::new(AtomicBool::new(false));
+    let fail_abort_ref = fail_fast.then_some(&fail_abort);
     let uploaded: Mutex<BTreeMap<usize, String>> = Mutex::new(BTreeMap::new());
     let workers = upload_jobs.clamp(1, 6).min(items.len()).max(1);
 
@@ -709,12 +759,12 @@ pub fn upload_artifacts_parallel(
                         return;
                     };
                     let item = &items[pos];
-                    if cancel.load(Ordering::Relaxed) {
-                        any_cancelled.store(true, Ordering::Relaxed);
+                    if cancel.load(Ordering::Acquire) {
+                        any_cancelled.store(true, Ordering::SeqCst);
                         on_done(item.idx, Err("用户中止".into()), 0);
                         continue;
                     }
-                    if any_failed.load(Ordering::Relaxed) {
+                    if fail_fast && fail_abort.load(Ordering::Acquire) {
                         on_done(item.idx, Err("因其他目标上传失败已跳过".into()), 0);
                         continue;
                     }
@@ -746,6 +796,7 @@ pub fn upload_artifacts_parallel(
                         background_nice,
                         false,
                         cancel,
+                        fail_abort_ref,
                         &|line| on_log(format!("[{}][上传] {line}", item.repo_rel)),
                     );
                     let elapsed = started.elapsed().as_millis() as u64;
@@ -757,7 +808,10 @@ pub fn upload_artifacts_parallel(
                             on_done(item.idx, Ok(item.remote_staged_path.clone()), elapsed);
                         }
                         Ok((code, tail)) => {
-                            any_failed.store(true, Ordering::Relaxed);
+                            any_failed.store(true, Ordering::SeqCst);
+                            if fail_fast {
+                                fail_abort.store(true, Ordering::SeqCst);
+                            }
                             on_done(
                                 item.idx,
                                 Err(describe_remote_failure("上传产物", code, &tail)),
@@ -766,9 +820,14 @@ pub fn upload_artifacts_parallel(
                         }
                         Err(e) => {
                             if e.kind() == io::ErrorKind::Interrupted {
-                                any_cancelled.store(true, Ordering::Relaxed);
+                                if cancel.load(Ordering::Acquire) {
+                                    any_cancelled.store(true, Ordering::SeqCst);
+                                }
                             } else {
-                                any_failed.store(true, Ordering::Relaxed);
+                                any_failed.store(true, Ordering::SeqCst);
+                                if fail_fast {
+                                    fail_abort.store(true, Ordering::SeqCst);
+                                }
                             }
                             on_done(item.idx, Err(e.to_string()), elapsed);
                         }
@@ -778,8 +837,8 @@ pub fn upload_artifacts_parallel(
         }
     });
 
-    let all_ok = !any_failed.load(Ordering::Relaxed);
-    let cancelled = any_cancelled.load(Ordering::Relaxed);
+    let all_ok = !any_failed.load(Ordering::Acquire);
+    let cancelled = any_cancelled.load(Ordering::Acquire);
     let map = uploaded.into_inner().unwrap_or_default();
     (all_ok, cancelled, map)
 }
@@ -964,6 +1023,7 @@ pub fn deploy_remote_target_with_tail(
         false,
         server.use_sudo,
         cancel,
+        None,
         on_line,
     )
 }
@@ -1015,11 +1075,12 @@ pub fn wait_for_http_health(
                     on_line(format!("健康检查通过 · HTTP {code}（第 {attempt} 次探测）"));
                     return Ok(());
                 }
-                let err_line = gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&o.stderr))
-                    .lines()
-                    .find(|l| !l.trim().is_empty())
-                    .map(|l| l.trim().to_owned())
-                    .unwrap_or_default();
+                let err_line =
+                    gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&o.stderr))
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().to_owned())
+                        .unwrap_or_default();
                 last_status = if !code_str.is_empty() && code_str != "000" {
                     format!("HTTP {code_str}")
                 } else if !err_line.is_empty() {
@@ -1254,6 +1315,7 @@ pub fn execute_remote_op(
         false,
         server.use_sudo,
         cancel,
+        None,
         &move |l| {
             let cleaned = gitspace_domain::strip_ansi_and_control(&l);
             if let Ok(mut g) = lines_cb.lock() {

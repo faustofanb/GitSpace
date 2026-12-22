@@ -250,6 +250,7 @@ mod tests {
             id: "R1".into(),
             title: "样例".into(),
             slug: None,
+            tags: Vec::new(),
             kind: Kind::Requirement,
             body: "# 样例\n".into(),
         };

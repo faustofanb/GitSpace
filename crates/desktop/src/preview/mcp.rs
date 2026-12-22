@@ -510,7 +510,7 @@ impl WorkspacePreview {
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
-                .bg(cx.theme().background)
+                .bg(shell::elevated_bg(cx))
                 .overflow_hidden()
                 .child(shell::section_header("已开放连接", Some(local.len()), cx));
             for (row_idx, (i, s)) in local.into_iter().enumerate() {
@@ -588,7 +588,7 @@ impl WorkspacePreview {
                                 .rounded_md()
                                 .border_1()
                                 .border_color(cx.theme().border)
-                                .bg(cx.theme().background)
+                                .bg(shell::elevated_bg(cx))
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_xs()
                                 .whitespace_normal()
@@ -724,7 +724,7 @@ impl WorkspacePreview {
                 .rounded_md()
                 .border_1()
                 .border_color(cx.theme().border)
-                .bg(cx.theme().background)
+                .bg(shell::elevated_bg(cx))
                 .overflow_hidden()
                 .child(shell::section_header("可选分工", Some(p.list.len()), cx));
             for (i, t) in p.list.iter().enumerate() {

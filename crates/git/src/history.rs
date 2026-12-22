@@ -396,6 +396,25 @@ pub fn current_ref_oids(
     Ok(map)
 }
 
+/// 将 `%B` 提交消息拆分为首行非空主题与后续多行正文（保留内部空行与缩进）。
+fn split_commit_message(raw: &str) -> (String, String) {
+    let mut lines = raw.split('\n');
+    let mut subject = String::new();
+    for line in &mut lines {
+        let trimmed = line.trim_end_matches('\r').trim();
+        if !trimmed.is_empty() {
+            subject = trimmed.to_owned();
+            break;
+        }
+    }
+    let body_lines: Vec<&str> = lines
+        .map(|l| l.trim_end_matches('\r'))
+        .skip_while(|l| l.trim().is_empty())
+        .collect();
+    let body = body_lines.join("\n").trim_end().to_owned();
+    (subject, body)
+}
+
 /// 主题和作者允许显示旧编码的替代字符，命令寻址仅使用完整 OID。
 fn commits(data: &[u8]) -> io::Result<Vec<Commit>> {
     let rows = records(data)?;
@@ -406,12 +425,7 @@ fn commits(data: &[u8]) -> io::Result<Vec<Commit>> {
     rows.iter()
         .map(|f| {
             let raw_msg = String::from_utf8_lossy(f[4]);
-            let subject = raw_msg
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim()
-                .to_owned();
+            let (subject, body) = split_commit_message(&raw_msg);
             Ok(Commit {
                 oid: oid(f[0])?,
                 parents: f[1]
@@ -422,6 +436,7 @@ fn commits(data: &[u8]) -> io::Result<Vec<Commit>> {
                 author: String::from_utf8_lossy(f[2]).into_owned(),
                 time: text(f[3])?.into(),
                 subject,
+                body,
             })
         })
         .collect()

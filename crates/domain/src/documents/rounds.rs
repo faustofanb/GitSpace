@@ -157,6 +157,7 @@ mod tests {
             kind: Kind::Requirement,
             title: "重开".into(),
             slug: None,
+            tags: Vec::new(),
             body: "# 重开\n\n保留介绍\n".into(),
         }
         .render(workspace, &layout, 2026)?;
@@ -268,6 +269,7 @@ mod tests {
             kind: Kind::Requirement,
             title: "关联".into(),
             slug: None,
+            tags: Vec::new(),
             body: "# 关联\n".into(),
         }
         .render(workspace, &layout, 2026)?;

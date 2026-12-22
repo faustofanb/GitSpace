@@ -140,6 +140,24 @@ pub struct AppearanceConfig {
     /// 顶部灵动状态胶囊宽度档位（`compact` | `standard` | `wide`，默认 `standard`）。
     #[serde(default = "default_island_width")]
     pub island_width: String,
+    /// 毛玻璃开启时中部内容区透明材质档位（`translucent` | `balanced` | `solid`，默认 `balanced`）。
+    #[serde(default = "default_frosted_content_style")]
+    pub frosted_content_style: String,
+    /// 右上角通知胶囊形状（`pill` | `square`，默认 `pill`）。
+    #[serde(default = "default_capsule_shape")]
+    pub capsule_shape: String,
+    /// 右上角通知胶囊配色（`auto` | `obsidian` | `ocean` | `violet` | `emerald` | `amber` | `rose` | `custom`，默认 `auto`）。
+    #[serde(default = "default_capsule_color")]
+    pub capsule_color: String,
+    /// 右上角通知胶囊自定义 6 位十六进制颜色（如 `#6366f1`）。
+    #[serde(default)]
+    pub capsule_custom_hex: String,
+    /// 右上角通知胶囊表面材质（`glass` | `tinted` | `solid`，默认 `glass`）。
+    #[serde(default = "default_capsule_surface")]
+    pub capsule_surface: String,
+    /// 通知在右上角胶囊高亮播报自动收起时长（秒，`0` 表示常驻，有效范围 `3..=15`，默认 `5`）。
+    #[serde(default = "default_capsule_duration_secs")]
+    pub capsule_duration_secs: u8,
 }
 
 fn default_appearance_schema() -> u32 {
@@ -170,6 +188,40 @@ fn default_island_width() -> String {
     "standard".to_owned()
 }
 
+fn default_frosted_content_style() -> String {
+    "balanced".to_owned()
+}
+
+fn default_capsule_shape() -> String {
+    "pill".to_owned()
+}
+
+fn default_capsule_color() -> String {
+    "auto".to_owned()
+}
+
+fn default_capsule_surface() -> String {
+    "glass".to_owned()
+}
+
+fn default_capsule_duration_secs() -> u8 {
+    5
+}
+
+/// 校验并规范化可选 `#RRGGBB` 颜色字符串。
+fn normalize_hex_color(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("#{}", digits.to_ascii_lowercase())
+    } else {
+        String::new()
+    }
+}
+
 impl Default for AppearanceConfig {
     /// 返回默认外观字体配置（系统 UI 字体 13px，Menlo 代码字体 12px，清晰锐利对比度，标准字重，macOS 默认开启毛玻璃外框）。
     fn default() -> Self {
@@ -183,6 +235,12 @@ impl Default for AppearanceConfig {
             ui_font_weight: default_ui_font_weight(),
             window_vibrancy: default_window_vibrancy(),
             island_width: default_island_width(),
+            frosted_content_style: default_frosted_content_style(),
+            capsule_shape: default_capsule_shape(),
+            capsule_color: default_capsule_color(),
+            capsule_custom_hex: String::new(),
+            capsule_surface: default_capsule_surface(),
+            capsule_duration_secs: default_capsule_duration_secs(),
         }
     }
 }
@@ -207,6 +265,40 @@ impl AppearanceConfig {
             _ => "standard",
         }
         .to_owned();
+        let frosted_content_style = match self.frosted_content_style.trim() {
+            "translucent" => "translucent",
+            "solid" => "solid",
+            _ => "balanced",
+        }
+        .to_owned();
+        let capsule_shape = match self.capsule_shape.trim() {
+            "square" => "square",
+            _ => "pill",
+        }
+        .to_owned();
+        let capsule_color = match self.capsule_color.trim() {
+            "obsidian" => "obsidian",
+            "ocean" => "ocean",
+            "violet" => "violet",
+            "emerald" => "emerald",
+            "amber" => "amber",
+            "rose" => "rose",
+            "custom" => "custom",
+            _ => "auto",
+        }
+        .to_owned();
+        let capsule_custom_hex = normalize_hex_color(&self.capsule_custom_hex);
+        let capsule_surface = match self.capsule_surface.trim() {
+            "tinted" => "tinted",
+            "solid" => "solid",
+            _ => "glass",
+        }
+        .to_owned();
+        let capsule_duration_secs = if self.capsule_duration_secs == 0 {
+            0
+        } else {
+            self.capsule_duration_secs.clamp(3, 15)
+        };
         Self {
             schema_version: 1,
             ui_font_family: self.ui_font_family.trim().to_owned(),
@@ -217,6 +309,12 @@ impl AppearanceConfig {
             ui_font_weight,
             window_vibrancy: self.window_vibrancy,
             island_width,
+            frosted_content_style,
+            capsule_shape,
+            capsule_color,
+            capsule_custom_hex,
+            capsule_surface,
+            capsule_duration_secs,
         }
     }
 }
@@ -263,6 +361,12 @@ pub struct WorkspaceUiState {
     /// 各仓库左侧分支隐藏黑名单持久化（仓库相对路径 → 被隐藏的引用全名列表，与白名单互斥）。
     #[serde(default)]
     pub git_ref_hidden_refs: std::collections::BTreeMap<String, Vec<String>>,
+    /// 各规范仓库左侧隐藏的引用目录前缀（如 `refs/heads/feature/`），由该仓全部工作树继承并自动隐藏新分支。
+    #[serde(default)]
+    pub git_ref_hidden_prefixes: std::collections::BTreeMap<String, Vec<String>>,
+    /// 工作区级全局隐藏引用规则（精确引用全名或以 `/` 结尾的目录前缀），由工作区全部仓库与工作树继承。
+    #[serde(default)]
+    pub git_workspace_hidden_ref_rules: Vec<String>,
     /// Git 左侧工作树名称是否允许自动换行显示。
     #[serde(default = "default_true")]
     pub git_worktree_wrap: bool,
@@ -317,6 +421,9 @@ pub struct WorkspaceUiState {
     /// Git 提交历史提交号列宽（px）。
     #[serde(default = "default_git_col_sha")]
     pub git_col_sha_w: u16,
+    /// 用户在 CI/CD 视图手动清除状态时对应的最近运行 ID（重启后不再重复显示上次爆红）。
+    #[serde(default)]
+    pub cicd_dismissed_run_id: Option<String>,
 }
 
 fn default_git_col_author() -> u16 {
@@ -380,6 +487,8 @@ impl Default for WorkspaceUiState {
             git_ref_sort: String::new(),
             git_ref_anchors: std::collections::BTreeMap::new(),
             git_ref_hidden_refs: std::collections::BTreeMap::new(),
+            git_ref_hidden_prefixes: std::collections::BTreeMap::new(),
+            git_workspace_hidden_ref_rules: vec![],
             git_worktree_wrap: true,
             git_reuse_tab: true,
             git_show_author: true,
@@ -398,6 +507,7 @@ impl Default for WorkspaceUiState {
             git_col_author_w: default_git_col_author(),
             git_col_date_w: default_git_col_date(),
             git_col_sha_w: default_git_col_sha(),
+            cicd_dismissed_run_id: None,
         }
     }
 }
@@ -1530,6 +1640,12 @@ mod tests {
                 "web".into(),
                 vec!["refs/heads/archive".into()],
             )]),
+            git_ref_hidden_prefixes: std::collections::BTreeMap::from([(
+                "web".into(),
+                vec!["refs/heads/old/".into()],
+            )]),
+            git_workspace_hidden_ref_rules: vec!["refs/heads/tmp/".into()],
+            cicd_dismissed_run_id: Some("run-20261222-001".into()),
             repo_command_order: std::collections::BTreeMap::from([(
                 "backend".into(),
                 vec!["job.test".into(), "job.compile".into()],
@@ -1734,6 +1850,12 @@ mod tests {
             ui_font_weight: "medium".into(),
             window_vibrancy: false,
             island_width: "wide".into(),
+            frosted_content_style: "translucent".into(),
+            capsule_shape: "square".into(),
+            capsule_color: "violet".into(),
+            capsule_custom_hex: " #6366F1 ".into(),
+            capsule_surface: "solid".into(),
+            capsule_duration_secs: 99,
         };
         db.save_appearance(&raw)?;
         let loaded = db.load_appearance()?;
@@ -1745,18 +1867,36 @@ mod tests {
         assert_eq!(loaded.ui_font_weight, "medium");
         assert!(!loaded.window_vibrancy);
         assert_eq!(loaded.island_width, "wide");
+        assert_eq!(loaded.frosted_content_style, "translucent");
+        assert_eq!(loaded.capsule_shape, "square");
+        assert_eq!(loaded.capsule_color, "violet");
+        assert_eq!(loaded.capsule_custom_hex, "#6366f1");
+        assert_eq!(loaded.capsule_surface, "solid");
+        assert_eq!(loaded.capsule_duration_secs, 15);
 
-        // 非法清晰度/字重/胶囊宽度回退到默认值。
+        // 非法清晰度/字重/胶囊宽度/材质/配色回退到默认值。
         let invalid = AppearanceConfig {
             text_clarity: "ultra-sharp".into(),
             ui_font_weight: "heavy".into(),
             island_width: "giant".into(),
+            frosted_content_style: "mirror".into(),
+            capsule_shape: "triangle".into(),
+            capsule_color: "neon".into(),
+            capsule_custom_hex: "not-a-hex".into(),
+            capsule_surface: "paper".into(),
+            capsule_duration_secs: 1,
             ..raw
         }
         .normalized();
         assert_eq!(invalid.text_clarity, "crisp");
         assert_eq!(invalid.ui_font_weight, "normal");
         assert_eq!(invalid.island_width, "standard");
+        assert_eq!(invalid.frosted_content_style, "balanced");
+        assert_eq!(invalid.capsule_shape, "pill");
+        assert_eq!(invalid.capsule_color, "auto");
+        assert_eq!(invalid.capsule_custom_hex, "");
+        assert_eq!(invalid.capsule_surface, "glass");
+        assert_eq!(invalid.capsule_duration_secs, 3);
 
         // 旧版 JSON（缺少新增字段）向后兼容反序列化。
         let legacy_json = r#"{"schema_version":1,"ui_font_family":"PingFang SC","ui_font_size":14,"code_font_family":"Menlo","code_font_size":13}"#;
@@ -1766,6 +1906,11 @@ mod tests {
         assert_eq!(legacy.ui_font_weight, "normal");
         assert_eq!(legacy.window_vibrancy, cfg!(target_os = "macos"));
         assert_eq!(legacy.island_width, "standard");
+        assert_eq!(legacy.frosted_content_style, "balanced");
+        assert_eq!(legacy.capsule_shape, "pill");
+        assert_eq!(legacy.capsule_color, "auto");
+        assert_eq!(legacy.capsule_surface, "glass");
+        assert_eq!(legacy.capsule_duration_secs, 5);
         Ok(())
     }
 }

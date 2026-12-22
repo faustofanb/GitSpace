@@ -10,6 +10,7 @@ fn draft() -> Draft {
         kind: Kind::Requirement,
         title: "初始标题".into(),
         slug: None,
+        tags: Vec::new(),
         body: "# 初始标题\n\n正文段落\n".into(),
     }
 }
@@ -165,6 +166,7 @@ fn project_documents_are_parsed_readonly_and_classified() -> Result<(), String> 
         kind: Kind::Project,
         title: "禁止新建".into(),
         slug: None,
+        tags: Vec::new(),
         body: "# 禁止新建\n".into(),
     };
     assert!(proj_draft.render(key, &layout, 2026).is_err());
@@ -241,6 +243,7 @@ fn explicit_draft_slug_renders_and_round_trips() -> Result<(), String> {
         kind: Kind::Requirement,
         title: "为工作树与分支增加可配置的简短中文需求概述强校验机制".into(),
         slug: Some("  工作树中文简述配置  ".into()),
+        tags: Vec::new(),
         body: "# 标题\n\n内容\n".into(),
     };
     let (path, text) = d.render_at(key, &layout, 2026, None)?;
@@ -357,5 +360,108 @@ fn script_docs_numeric_prefix_and_relative_links() -> Result<(), String> {
             .iter()
             .any(|r| r.target.contains("example.com"))
     );
+    Ok(())
+}
+
+#[test]
+fn requirement_business_tags_render_parse_upsert_and_clear() -> Result<(), String> {
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let d = Draft {
+        id: "REQ-20261222-099".into(),
+        kind: Kind::Requirement,
+        title: "业务标签测试".into(),
+        slug: Some("业务标签".into()),
+        tags: vec![" 质检，#MES;mes ".into(), "报工".into(), String::new()],
+        body: "# 业务标签测试\n\n保持正文逐字节不变。\n".into(),
+    };
+    let (path, raw) = d.render_at(key, &layout, 2026, None)?;
+    assert!(raw.contains("tags: [\"质检\", \"MES\", \"报工\"]"));
+    let parsed = Document::parse(key, &layout, &path, &raw)?;
+    assert_eq!(parsed.tags, vec!["质检", "MES", "报工"]);
+
+    // 兼容多行 YAML 列表解析与覆盖替换。
+    let multi = "---\nschema_version: 1\nid: \"REQ-20261222-098\"\nworkspace: \"".to_owned()
+        + &key.0.to_string()
+        + "\"\ntitle: \"多行标签\"\nslug: \"多行\"\nstate: new\nround: 1\nacceptance: pending\ntags:\n  - 采购\n  - 入库\n---\n# 多行标签\n\n正文。\n";
+    let p_multi = Document::parse(
+        key,
+        &layout,
+        Path::new("需求/2026/REQ-20261222-098__多行/需求.md"),
+        &multi,
+    )?;
+    assert_eq!(p_multi.tags, vec!["采购", "入库"]);
+
+    let updated = Document::upsert_tags(&multi, &layout, &["库存".into(), "盘点".into()])?;
+    let p_upd = Document::parse(
+        key,
+        &layout,
+        Path::new("需求/2026/REQ-20261222-098__多行/需求.md"),
+        &updated,
+    )?;
+    assert_eq!(p_upd.tags, vec!["库存", "盘点"]);
+    assert_eq!(p_upd.state.as_deref(), Some("new"));
+    assert_eq!(&updated[p_upd.body_start..], "# 多行标签\n\n正文。\n");
+
+    let cleared = Document::upsert_tags(&updated, &layout, &[])?;
+    let p_clr = Document::parse(
+        key,
+        &layout,
+        Path::new("需求/2026/REQ-20261222-098__多行/需求.md"),
+        &cleared,
+    )?;
+    assert!(p_clr.tags.is_empty());
+    assert_eq!(&cleared[p_clr.body_start..], "# 多行标签\n\n正文。\n");
+    Ok(())
+}
+
+#[test]
+fn tags_edge_cases_singular_crlf_unclosed_and_normalize() -> Result<(), String> {
+    let key = WorkspaceKey(Uuid::new_v4());
+    let layout = Layout::default();
+    let path = Path::new("需求/2026/REQ-20261222-097__边界/需求.md");
+
+    // 控制字符先过滤再剥 `#`，超长截断后去除尾部空白。
+    let normalized = normalize_tags([
+        "\u{0000}#质检".into(),
+        format!("{}   tail", "a".repeat(30)),
+    ]);
+    assert_eq!(normalized[0], "质检");
+    assert_eq!(normalized[1], "a".repeat(30));
+
+    // 单数 `tag:` 兼容读取并能在更新/清空时一并清理，不会在清空后复活。
+    let singular = format!(
+        "---\nschema_version: 1\nid: \"REQ-20261222-097\"\nworkspace: \"{}\"\ntitle: \"单数\"\nslug: \"边界\"\nstate: new\nround: 1\nacceptance: pending\ntag: legacy\n---\n# 单数\n\n正文。\n",
+        key.0
+    );
+    let parsed = Document::parse(key, &layout, path, &singular)?;
+    assert_eq!(parsed.tags, vec!["legacy"]);
+    let cleared = Document::upsert_tags(&singular, &layout, &[])?;
+    assert!(Document::parse(key, &layout, path, &cleared)?.tags.is_empty());
+    let migrated = Document::upsert_tags(&singular, &layout, &["新标签".into()])?;
+    let p_mig = Document::parse(key, &layout, path, &migrated)?;
+    assert_eq!(p_mig.tags, vec!["新标签"]);
+    let cleared_mig = Document::upsert_tags(&migrated, &layout, &[])?;
+    assert!(Document::parse(key, &layout, path, &cleared_mig)?.tags.is_empty());
+
+    // CRLF Frontmatter 保持换行符且正文不变化。
+    let crlf = format!(
+        "---\r\nschema_version: 1\r\nid: \"REQ-20261222-097\"\r\nworkspace: \"{}\"\r\ntitle: \"CRLF\"\r\nslug: \"边界\"\r\nstate: new\r\nround: 1\r\nacceptance: pending\r\n---\r\n# CRLF\r\n\r\n正文。\r\n",
+        key.0
+    );
+    let crlf_upd = Document::upsert_tags(&crlf, &layout, &["看板".into()])?;
+    assert!(crlf_upd.contains("tags: [\"看板\"]\r\n"));
+    let p_crlf = Document::parse(key, &layout, path, &crlf_upd)?;
+    assert_eq!(p_crlf.tags, vec!["看板"]);
+    assert_eq!(&crlf_upd[p_crlf.body_start..], "# CRLF\r\n\r\n正文。\r\n");
+
+    // 未闭合 Frontmatter 拒绝写入，不 prepend 第二块 YAML 头。
+    let unclosed = "---\nschema_version: 1\ntitle: \"坏头\"\n# 正文\n";
+    assert!(Document::upsert_tags(unclosed, &layout, &["看板".into()]).is_err());
+
+    // Layout::validate 包含 tags，禁止把其他字段映射到 `tags` 引发冲突。
+    let mut bad_layout = Layout::default();
+    bad_layout.fields.insert("state".into(), "tags".into());
+    assert!(bad_layout.validate().is_err());
     Ok(())
 }

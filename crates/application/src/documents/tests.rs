@@ -12,6 +12,7 @@ fn page(key: WorkspaceKey, id: &str, tail: &str) -> Result<Arc<Page>, String> {
         kind: Kind::Knowledge,
         title: format!("标题{id}"),
         slug: None,
+        tags: Vec::new(),
         body: format!("# 标题\n\n{tail}\n"),
     };
     let (path, text) = draft.render(key, &layout, 2026)?;
@@ -182,6 +183,7 @@ fn updates_lightweight_requirement_state_and_guards_managed() -> Result<(), Stri
         kind: Kind::Requirement,
         title: "轻量需求示例".into(),
         slug: None,
+        tags: Vec::new(),
         body: "# 轻量需求示例\n\n## 目标\n\n测试状态流转。\n".into(),
     };
     let (path, raw) = draft.render(key, &layout, 2026)?;

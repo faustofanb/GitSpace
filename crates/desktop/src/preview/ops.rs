@@ -572,7 +572,14 @@ impl WorkspacePreview {
                     st.merge_refresh(*cicd_cfg, cicd_choices, cicd_runs, cicd_scripts);
                     st
                 } else {
-                    cicd::CicdState::new(*cicd_cfg, cicd_choices, cicd_runs, cicd_scripts, cx)
+                    cicd::CicdState::new(
+                        *cicd_cfg,
+                        cicd_choices,
+                        cicd_runs,
+                        cicd_scripts,
+                        self.ui_state.cicd_dismissed_run_id.as_deref(),
+                        cx,
+                    )
                 };
                 let mut repos = repos;
                 for repo in &mut repos {
@@ -955,12 +962,7 @@ impl WorkspacePreview {
 
 impl WorkspacePreview {
     /// 同一列表切换单需求与工作区范围，执行按钮始终标明具体需求。
-    pub(super) fn ops_body(
-        &self,
-        ops: &Ops,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn ops_body(&self, ops: &Ops, w: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy();
         let t = cx.theme();
         let mut list = v_flex()
@@ -985,7 +987,10 @@ impl WorkspacePreview {
             .border_color(t.border.opacity(0.65))
             .child(
                 shell::segmented_item("all-ops", all_active, cx)
-                    .child(format!("本区 ({})", ops.groups.len() + ops.light_groups.len()))
+                    .child(format!(
+                        "本区 ({})",
+                        ops.groups.len() + ops.light_groups.len()
+                    ))
                     .when(!busy, |el| {
                         el.on_click(cx.listener(|v, _, _, cx| {
                             if let Some(p) = &mut v.ops {
@@ -1030,7 +1035,7 @@ impl WorkspacePreview {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(t.border.opacity(0.85))
-                .bg(t.background)
+                .bg(shell::elevated_bg(cx))
                 .overflow_hidden();
             card = card.child(
                 h_flex()
@@ -1047,7 +1052,7 @@ impl WorkspacePreview {
                             .px_1p5()
                             .py(px(1.))
                             .rounded(px(4.))
-                            .bg(t.background)
+                            .bg(shell::elevated_bg(cx))
                             .border_1()
                             .border_color(t.border.opacity(0.75))
                             .font_family(t.mono_font_family.clone())
@@ -1256,7 +1261,7 @@ impl WorkspacePreview {
                         .px_1p5()
                         .py(px(1.))
                         .rounded(px(4.))
-                        .bg(t.background)
+                        .bg(shell::elevated_bg(cx))
                         .border_1()
                         .border_color(t.border.opacity(0.75))
                         .font_family(t.mono_font_family.clone())
@@ -1328,7 +1333,7 @@ impl WorkspacePreview {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(t.border.opacity(0.85))
-                .bg(t.background)
+                .bg(shell::elevated_bg(cx))
                 .overflow_hidden()
                 .child(hdr);
 
@@ -1381,35 +1386,31 @@ impl WorkspacePreview {
                         .child(rt.repo_rel.clone()),
                 )
                 .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .max_w_full()
-                                .min_w_0()
-                                .gap_1()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(t.muted.opacity(0.55))
-                                .items_center()
-                                .child(
-                                    shell::icon("git-branch")
-                                        .size(px(11.))
-                                        .flex_shrink_0()
-                                        .text_color(t.muted_foreground),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_family(t.mono_font_family.clone())
-                                        .text_size(px(11.))
-                                        .text_color(t.muted_foreground)
-                                        .child(rt.branch.clone()),
-                                ),
-                        ),
+                    h_flex().flex_1().min_w_0().items_center().child(
+                        h_flex()
+                            .max_w_full()
+                            .min_w_0()
+                            .gap_1()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(t.muted.opacity(0.55))
+                            .items_center()
+                            .child(
+                                shell::icon("git-branch")
+                                    .size(px(11.))
+                                    .flex_shrink_0()
+                                    .text_color(t.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(t.mono_font_family.clone())
+                                    .text_size(px(11.))
+                                    .text_color(t.muted_foreground)
+                                    .child(rt.branch.clone()),
+                            ),
+                    ),
                 )
                 .when(live_on_wt, |r| {
                     r.child(shell::pulse_dot(
@@ -1566,7 +1567,11 @@ impl WorkspacePreview {
                             .bg(t.muted.opacity(0.45))
                             .text_color(t.foreground)
                             .hover(|s| s.border_color(t.primary.opacity(0.45)).bg(t.list_hover))
-                            .child(shell::icon("shield").size(px(13.)).text_color(t.muted_foreground))
+                            .child(
+                                shell::icon("shield")
+                                    .size(px(13.))
+                                    .text_color(t.muted_foreground),
+                            )
                             .child("开启验收保护")
                     })
                     .when(!busy, |el| {

@@ -2,6 +2,7 @@
 use super::*;
 use gitspace_application::rounds::{self, Reopen};
 use gitspace_domain::documents::{Frozen, Relation};
+use gpui_kit::component::input::Input;
 
 impl WorkspacePreview {
     /// 每次尝试重开都核对所有必选仓，准备中的新树不代表旧轮已经变更。
@@ -295,17 +296,10 @@ impl WorkspacePreview {
                     .when(shown > 0, |r| {
                         r.border_t_1().border_color(cx.theme().border.opacity(0.45))
                     })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .child(format!(
-                                "{} · {}",
-                                other.document.key.id, other.document.title
-                            )),
-                    );
+                    .child(div().flex_1().min_w_0().truncate().text_xs().child(format!(
+                        "{} · {}",
+                        other.document.key.id, other.document.title
+                    )));
                 shown += 1;
                 for (j, (label, kind)) in [
                     ("关联", Relation::Related),
@@ -378,6 +372,139 @@ impl WorkspacePreview {
                         )),
                 )
                 .footer(DialogFooter::new().child(back()))
+        });
+    }
+
+    /// 弹出业务标签编辑对话框（支持逗号分隔输入、点击既有标签快捷切换与清空）。
+    pub(super) fn edit_requirement_tags_dialog(
+        &self,
+        req_id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(b) = &self.board else { return };
+        let Some(page) = b.pages().find(|p| p.document.key.id == req_id).cloned() else {
+            return;
+        };
+        if page.document.state.as_deref() == Some("done")
+            || page
+                .document
+                .project
+                .as_ref()
+                .is_some_and(|project| project.closure.is_some())
+        {
+            return;
+        }
+        let vault = b.data.vault.clone();
+        let existing = b.available_tags().to_vec();
+        let initial = page.document.tags.join(", ");
+        let input = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("逗号分隔，如：报工, 质检, PDA（留空清空标签）")
+                .default_value(initial)
+        });
+        let owner = cx.weak_entity();
+        let ticket = self.ticket;
+        let title_id = page.document.key.id.clone();
+        let title_text = page.document.title.clone();
+        w.open_alert_dialog(cx, move |d, _, cx| {
+            let input_save = input.clone();
+            let input_chips = input.clone();
+            let o_save = owner.clone();
+            let v_save = vault.clone();
+            let p_save = page.clone();
+            let mut body = v_flex()
+                .w_full()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{title_id} · {title_text}")),
+                )
+                .child(Input::new(&input).small().cleanable(true));
+            if !existing.is_empty() {
+                let mut chips = h_flex().flex_wrap().gap_1p5();
+                for (idx, (tag, count)) in existing.iter().take(16).enumerate() {
+                    let t_toggle = tag.clone();
+                    let inp = input_chips.clone();
+                    let active = input_chips
+                        .read(cx)
+                        .value()
+                        .split([',', '，', ';', '；'])
+                        .any(|part| part.trim().eq_ignore_ascii_case(&t_toggle));
+                    chips = chips.child(
+                        shell::pill(
+                            SharedString::from(format!("dlg-tag-{idx}")),
+                            format!("{tag} ({count})"),
+                            active,
+                        )
+                        .on_click(move |_, w, cx| {
+                            inp.update(cx, |state, cx| {
+                                let mut list = gitspace_domain::documents::normalize_tags(
+                                    state
+                                        .value()
+                                        .split([',', '，', ';', '；'])
+                                        .map(str::to_owned),
+                                );
+                                if let Some(pos) =
+                                    list.iter().position(|x| x.eq_ignore_ascii_case(&t_toggle))
+                                {
+                                    list.remove(pos);
+                                } else {
+                                    list.push(t_toggle.clone());
+                                }
+                                state.set_value(list.join(", "), w, cx);
+                            });
+                        }),
+                    );
+                }
+                body = body.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("点击既有业务标签快速切换："),
+                        )
+                        .child(chips),
+                );
+            }
+            d.width(px(500.)).title("编辑业务标签").child(body).footer(
+                DialogFooter::new().child(back()).child(
+                    Button::new("save-req-tags")
+                        .small()
+                        .primary()
+                        .label("保存标签")
+                        .on_click(move |_, w, cx| {
+                            let raw = input_save.read(cx).value().to_string();
+                            let tags = gitspace_domain::documents::normalize_tags(
+                                raw.split([',', '，', ';', '；']).map(str::to_owned),
+                            );
+                            w.close_dialog(cx);
+                            let _ = o_save.update(cx, |v, cx| {
+                                if v.ticket != ticket || v.busy() {
+                                    return;
+                                }
+                                let vault = v_save.clone();
+                                let page = p_save.clone();
+                                v.run("保存需求业务标签", None, w, cx, move |_| {
+                                    gitspace_application::documents::set_requirement_tags(
+                                        &vault, page, &tags,
+                                    )
+                                    .map_err(|e| match e {
+                                        SaveError::Refused(e) => e,
+                                        SaveError::Conflict(_) => {
+                                            io::Error::other("需求原文已变化，请重读")
+                                        }
+                                    })?;
+                                    load(vault, false)
+                                });
+                            });
+                        }),
+                ),
+            )
         });
     }
 }

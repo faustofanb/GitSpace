@@ -45,6 +45,7 @@ fn snapshot() -> Result<History, String> {
             oid: id,
             parents: vec![],
             subject: String::new(),
+            body: String::new(),
             author: String::new(),
             time: String::new(),
         }],

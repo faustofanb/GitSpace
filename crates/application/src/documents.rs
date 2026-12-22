@@ -589,6 +589,46 @@ pub fn set_requirement_state(
     Ok(after)
 }
 
+/// 更新需求文档的业务标签列表（归一化、去重；空数组清除标签），保留受管工作流字段与正文。
+/// 已结案/已完成（`done` 或存在 `closure`）的受管项目需求不允许直接修改，避免破坏收据签名。
+pub fn set_requirement_tags(
+    store: &impl DocumentStore,
+    before: Arc<Page>,
+    tags: &[String],
+) -> Result<Arc<Page>, SaveError> {
+    if store.workspace() != before.document.key.workspace {
+        return Err(invalid("工作区已切换，拒绝跨区写入").into());
+    }
+    if before.document.kind != Kind::Requirement {
+        return Err(invalid("仅需求文档支持维护业务标签").into());
+    }
+    if let Some(project) = &before.document.project
+        && (before.document.state.as_deref() == Some("done") || project.closure.is_some())
+    {
+        return Err(invalid("已完成或已结案的受管需求不可直接修改元数据").into());
+    }
+    let next_tags = gitspace_domain::documents::normalize_tags(tags.iter().cloned());
+    if before.document.tags == next_tags {
+        return Ok(before);
+    }
+    let layout = store.layout();
+    let text = Document::upsert_tags(&before.raw, layout, &next_tags).map_err(invalid)?;
+    Document::check_edit(&before.raw, &text, layout).map_err(invalid)?;
+    let after = Arc::new(
+        Page::parse(store.workspace(), layout, before.path.clone(), text.into())
+            .map_err(invalid)?,
+    );
+    if after.document.key != before.document.key {
+        return Err(invalid("文档身份已变更").into());
+    }
+    store.publish_document(WritePlan {
+        decision: None,
+        before: Some(before),
+        after: after.clone(),
+    })?;
+    Ok(after)
+}
+
 /// 轻度 URL 百分号解码（仅接受有效 UTF-8 字节序列）。
 fn decode_percent_utf8(input: &str) -> String {
     let bytes = input.as_bytes();

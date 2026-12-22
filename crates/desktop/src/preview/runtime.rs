@@ -197,6 +197,13 @@ impl WorkspaceEventBus {
         );
         self.projection.revision = self.projection.revision.saturating_add(1);
     }
+
+    /// 清除投影中保留的上次 CI/CD 结果态（不影响运行历史文件）。
+    pub(super) fn clear_cicd_status(&mut self) {
+        self.projection.cicd_running = false;
+        self.projection.cicd_last_passed = None;
+        self.projection.revision = self.projection.revision.saturating_add(1);
+    }
 }
 
 #[cfg(test)]

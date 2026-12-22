@@ -3,10 +3,6 @@
 use super::*;
 use gitspace_application::restore;
 use gitspace_workspace::WindowTabs;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicU64, Ordering},
-};
 use gpui_kit::component::{
     TitleBar,
     command::{Command, CommandItem, CommandState},
@@ -14,6 +10,10 @@ use gpui_kit::component::{
     menu::{ContextMenuExt, PopupMenuItem},
     spinner::Spinner,
     tooltip::Tooltip,
+};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -87,8 +87,9 @@ pub(crate) struct AppShell {
     tabs_lock: Arc<Mutex<()>>,
     command_center: Option<spatial::CommandCenter>,
     command_center_open: bool,
-    right_drawer: Option<spatial::DrawerKind>,
-    right_drawer_open: bool,
+    pub(super) right_drawer: Option<spatial::DrawerKind>,
+    pub(super) right_drawer_open: bool,
+    pub(super) notifications: spatial::NotificationHub,
     prev_tab_idx: Option<usize>,
     ws_slide_dir: i8,
     ticket: u64,
@@ -124,6 +125,7 @@ impl AppShell {
             command_center_open: false,
             right_drawer: None,
             right_drawer_open: false,
+            notifications: spatial::NotificationHub::default(),
             prev_tab_idx: None,
             ws_slide_dir: 0,
             ticket: 0,
@@ -179,13 +181,16 @@ impl AppShell {
                             this.catalog = catalog;
                             let mut existing: Vec<WorkspaceTab> = std::mem::take(&mut this.tabs);
                             for key in &saved_tabs.tabs {
-                                let Some(entry) =
-                                    this.catalog.workspaces.iter().find(|w| w.key == *key).cloned()
+                                let Some(entry) = this
+                                    .catalog
+                                    .workspaces
+                                    .iter()
+                                    .find(|w| w.key == *key)
+                                    .cloned()
                                 else {
                                     continue;
                                 };
-                                if let Some(pos) =
-                                    existing.iter().position(|t| t.entry.key == *key)
+                                if let Some(pos) = existing.iter().position(|t| t.entry.key == *key)
                                 {
                                     let mut tab = existing.remove(pos);
                                     if tab.entry != entry {
@@ -205,7 +210,8 @@ impl AppShell {
                                     });
                                 }
                             }
-                            if let Some(active_key) = saved_tabs.active
+                            if let Some(active_key) = saved_tabs
+                                .active
                                 .or_else(|| this.tabs.first().map(|t| t.entry.key))
                             {
                                 this.activate_workspace(active_key, window, cx);
@@ -322,20 +328,91 @@ impl AppShell {
                     } else {
                         this.right_drawer = Some(*kind);
                         this.right_drawer_open = true;
+                        this.notifications.popover_open = false;
                     }
+                    cx.notify();
+                }
+                WorkspaceEvent::Notify {
+                    level,
+                    title,
+                    message,
+                    action,
+                } => {
+                    let src_ws = emitter.read(cx).workspace_key();
+                    this.push_notification(
+                        *level,
+                        title.clone(),
+                        message.clone(),
+                        action.clone(),
+                        src_ws,
+                        window,
+                        cx,
+                    );
+                }
+                WorkspaceEvent::OpenNotificationCenter { expand_latest } => {
+                    this.right_drawer_open = false;
+                    this.notifications.popover_open = true;
+                    this.notifications.active_tab = spatial::NotificationTab::Messages;
+                    if *expand_latest && let Some(first) = this.notifications.items.front_mut() {
+                        first.read = true;
+                        this.notifications.expanded_item_id = Some(first.id);
+                    }
+                    this.notifications.active_banner_id = None;
                     cx.notify();
                 }
             },
         )
     }
 
-    /// 后台持久化单个工作区的非敏感 UI 布局状态。
-    fn save_workspace_ui_state(
-        &self,
+    /// 若指定工作区页签存在则切换至该页签并返回其会话实体（供跨工作区通知跳转）。
+    pub(super) fn activate_workspace_tab(
+        &mut self,
         key: WorkspaceKey,
-        state: WorkspaceUiState,
-        cx: &App,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<WorkspacePreview>> {
+        let pos = self.tabs.iter().position(|t| t.entry.key == key)?;
+        self.select_tab_index(pos, window, cx);
+        self.tabs.get(pos).and_then(|t| match &t.state {
+            TabState::Active(entity) => Some(entity.clone()),
+            _ => None,
+        })
+    }
+
+    /// 统一向右上角信息胶囊推入一条应用级通知并启动自动收起计时（零弹窗）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_notification(
+        &mut self,
+        level: spatial::NotifyLevel,
+        title: String,
+        message: String,
+        action: spatial::NotifyAction,
+        workspace: Option<WorkspaceKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
+        let autohide_secs = shell::capsule_style().duration_secs;
+        let (_id, generation, secs) =
+            self.notifications
+                .push(level, title, message, action, autohide_secs, workspace);
+        if secs > 0 {
+            cx.spawn_in(window, async move |owner, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(u64::from(secs)))
+                    .await;
+                let _ = owner.update(cx, |this, cx| {
+                    if this.notifications.clear_banner_if_gen(generation) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// 后台持久化单个工作区的非敏感 UI 布局状态。
+    fn save_workspace_ui_state(&self, key: WorkspaceKey, state: WorkspaceUiState, cx: &App) {
         let Ok(db) = &self.registry else { return };
         let db = db.clone();
         cx.background_spawn(async move {
@@ -593,8 +670,30 @@ impl AppShell {
                                 this.open_directory(root, window, cx);
                             }
                         }
-                        Ok(Err(e)) => this.error = Some(format!("无法选择目录 · {e}")),
-                        Err(_) => this.error = Some("目录选择器已关闭".into()),
+                        Ok(Err(e)) => {
+                            let msg = format!("无法选择目录 · {e}");
+                            this.error = Some(msg.clone());
+                            this.push_notification(
+                                spatial::NotifyLevel::Error,
+                                "无法选择目录".into(),
+                                msg,
+                                spatial::NotifyAction::None,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                        Err(_) => {
+                            this.push_notification(
+                                spatial::NotifyLevel::Warning,
+                                "目录选择器已关闭".into(),
+                                "未选择新的工作区目录。".into(),
+                                spatial::NotifyAction::None,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
                     }
                     cx.notify();
                 })
@@ -627,9 +726,8 @@ impl AppShell {
                 entity.update(cx, |v, cx| v.set_tab_active(false, window, cx));
             }
         }
-        let entity = cx.new(|cx| {
-            WorkspacePreview::for_onboarding(db, catalog, limiter, root, window, cx)
-        });
+        let entity =
+            cx.new(|cx| WorkspacePreview::for_onboarding(db, catalog, limiter, root, window, cx));
         let sub = self.subscribe_entity(&entity, window, cx);
         self.onboarding = Some((entity, sub, label));
         self.active = Some(ActiveTab::Onboarding);
@@ -690,20 +788,15 @@ impl AppShell {
             } else {
                 format!("「{name}」仍有运维任务在运行，请等待或中止后再关闭标签。")
             };
-            window.open_alert_dialog(cx, move |dialog, _, _| {
-                dialog
-                    .title("暂不能关闭工作区标签")
-                    .description(reason.clone())
-                    .footer(
-                        DialogFooter::new().child(
-                            Button::new("tab-block-ok")
-                                .small()
-                                .primary()
-                                .label("知道了")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        ),
-                    )
-            });
+            self.push_notification(
+                spatial::NotifyLevel::Warning,
+                "暂不能关闭工作区标签".into(),
+                reason,
+                spatial::NotifyAction::None,
+                None,
+                window,
+                cx,
+            );
             return;
         }
         let mut lines = vec![];
@@ -720,7 +813,10 @@ impl AppShell {
             ));
         }
         if guards.pending_approvals > 0 {
-            lines.push(format!("有 {} 条待人工审批的返工请求", guards.pending_approvals));
+            lines.push(format!(
+                "有 {} 条待人工审批的返工请求",
+                guards.pending_approvals
+            ));
         }
         if guards.owned_services > 0 {
             lines.push(format!(
@@ -788,12 +884,7 @@ impl AppShell {
     }
 
     /// 实际移除标签实体并切换到相邻标签，保留登记文件与客户数据。
-    fn finish_close_tab(
-        &mut self,
-        key: WorkspaceKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_close_tab(&mut self, key: WorkspaceKey, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self.tabs.iter().position(|t| t.entry.key == key) else {
             return;
         };
@@ -844,10 +935,7 @@ impl AppShell {
         let Some(pos) = self.tabs.iter().position(|t| t.entry.key == anchor) else {
             return;
         };
-        let targets: Vec<WorkspaceKey> = self.tabs[pos + 1..]
-            .iter()
-            .map(|t| t.entry.key)
-            .collect();
+        let targets: Vec<WorkspaceKey> = self.tabs[pos + 1..].iter().map(|t| t.entry.key).collect();
         self.close_batch_tabs(targets, anchor, window, cx);
     }
 
@@ -879,9 +967,16 @@ impl AppShell {
             }
         }
         if blocked > 0 {
-            self.error = Some(format!(
-                "已保留 {blocked} 个含未保存编辑、任务或协作连接的工作区标签"
-            ));
+            let msg = format!("已保留 {blocked} 个含未保存编辑、任务或协作连接的工作区标签");
+            self.push_notification(
+                spatial::NotifyLevel::Warning,
+                "部分标签已保留".into(),
+                msg,
+                spatial::NotifyAction::None,
+                None,
+                window,
+                cx,
+            );
         }
         self.activate_workspace(focus_key, window, cx);
     }
@@ -914,11 +1009,19 @@ impl AppShell {
             if let TabState::Active(entity) = &tab.state {
                 let guards = entity.read(cx).close_guards();
                 if guards.has_hard_block() {
-                    self.error = Some(format!(
+                    let msg = format!(
                         "「{}」正在执行操作或任务，请稍候再关闭窗口",
                         short_name(&tab.entry.root.path)
-                    ));
-                    cx.notify();
+                    );
+                    self.push_notification(
+                        spatial::NotifyLevel::Warning,
+                        "暂不能关闭窗口".into(),
+                        msg,
+                        spatial::NotifyAction::None,
+                        None,
+                        window,
+                        cx,
+                    );
                     return false;
                 }
             }
@@ -1032,7 +1135,11 @@ impl AppShell {
     }
 
     /// 汇总全局与当前工作区可用命令条目（支持 `⌘T` 工作区优先排序）。
-    fn collect_command_entries(&self, workspace_first: bool, cx: &App) -> Vec<spatial::CommandEntry> {
+    fn collect_command_entries(
+        &self,
+        workspace_first: bool,
+        cx: &App,
+    ) -> Vec<spatial::CommandEntry> {
         let mut ws_items = Vec::new();
         for ws in &self.catalog.workspaces {
             let opened = self.tabs.iter().any(|t| t.entry.key == ws.key);
@@ -1388,10 +1495,7 @@ impl AppShell {
                         Launch::Reload => this.reload_catalog(window, cx),
                     });
                 });
-            dialog
-                .w(px(560.))
-                .title("切换或打开工作区")
-                .child(palette)
+            dialog.w(px(560.)).title("切换或打开工作区").child(palette)
         });
         window.on_next_frame(move |window, cx| {
             if window.has_active_dialog(cx) {
@@ -1440,14 +1544,8 @@ impl AppShell {
                     false,
                     "正在核验目录…".into(),
                 ),
-                TabState::Unavailable { reason, .. } => {
-                    (TabBadge::default(), true, reason.clone())
-                }
-                TabState::Dormant => (
-                    TabBadge::default(),
-                    false,
-                    "延迟恢复 · 点击加载".into(),
-                ),
+                TabState::Unavailable { reason, .. } => (TabBadge::default(), true, reason.clone()),
+                TabState::Dormant => (TabBadge::default(), false, "延迟恢复 · 点击加载".into()),
             };
             let tip = if status_hint.is_empty() {
                 full_path.clone()
@@ -1482,7 +1580,7 @@ impl AppShell {
                 .text_size(px(12.))
                 .cursor_pointer()
                 .when(is_active, |e| {
-                    e.bg(cx.theme().background)
+                    e.bg(shell::elevated_bg(cx))
                         .border_color(cx.theme().border)
                         .text_color(cx.theme().foreground)
                         .font_weight(FontWeight::MEDIUM)
@@ -1497,8 +1595,9 @@ impl AppShell {
                                 .bg(cx.theme().primary)
                                 .with_animation(
                                     ("ws-tab-top", i),
-                                    Animation::new(Duration::from_millis(140))
-                                        .with_easing(gpui_kit::component::animation::ease_out_cubic),
+                                    Animation::new(Duration::from_millis(140)).with_easing(
+                                        gpui_kit::component::animation::ease_out_cubic,
+                                    ),
                                     |el, t| el.opacity(t),
                                 ),
                         )
@@ -1773,7 +1872,7 @@ impl AppShell {
                     .text_size(px(12.))
                     .cursor_pointer()
                     .when(is_active, |e| {
-                        e.bg(cx.theme().background)
+                        e.bg(shell::elevated_bg(cx))
                             .border_color(cx.theme().border)
                             .text_color(cx.theme().foreground)
                             .font_weight(FontWeight::MEDIUM)
@@ -1788,8 +1887,9 @@ impl AppShell {
                                     .bg(cx.theme().primary)
                                     .with_animation(
                                         "ws-tab-onboarding-top",
-                                        Animation::new(Duration::from_millis(140))
-                                            .with_easing(gpui_kit::component::animation::ease_out_cubic),
+                                        Animation::new(Duration::from_millis(140)).with_easing(
+                                            gpui_kit::component::animation::ease_out_cubic,
+                                        ),
                                         |el, t| el.opacity(t),
                                     ),
                             )
@@ -1854,13 +1954,39 @@ impl AppShell {
         let owner_search = owner.clone();
 
         let owner_island = owner.clone();
-        let island_el = spatial::render_dynamic_island(&island_snap, window, cx, move |w, cx| {
-            let _ = owner_island.update(cx, |this, cx| {
-                if let Some(entity) = this.active_entity().cloned() {
-                    entity.update(cx, |v, cx| v.open_activity_sheet(w, cx));
-                }
-            });
-        });
+        let active_banner = self.notifications.active_banner().cloned();
+        let unread_count = self.notifications.unread_count();
+        let popover_open = self.notifications.popover_open;
+        let island_el = spatial::render_dynamic_island(
+            &island_snap,
+            active_banner.as_ref(),
+            unread_count,
+            popover_open,
+            window,
+            cx,
+            move |_, cx| {
+                let _ = owner_island.update(cx, |this, cx| {
+                    this.notifications.popover_open = !this.notifications.popover_open;
+                    if this.notifications.popover_open {
+                        this.right_drawer_open = false;
+                        this.command_center_open = false;
+                        if let Some(banner_id) = this.notifications.active_banner_id.take() {
+                            if let Some(item) = this
+                                .notifications
+                                .items
+                                .iter_mut()
+                                .find(|i| i.id == banner_id)
+                            {
+                                item.read = true;
+                            }
+                            this.notifications.expanded_item_id = Some(banner_id);
+                            this.notifications.active_tab = spatial::NotificationTab::Messages;
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        );
         TitleBar::new()
             .h(px(38.))
             .border_b_0()
@@ -1893,13 +2019,17 @@ impl AppShell {
                             .gap_1p5()
                             .items_center()
                             .justify_end()
-                            .when(active_entity.is_some(), |r| r.child(island_el))
+                            .child(island_el)
                             .when(can_cancel, |bar| {
                                 bar.child(
                                     Button::new("header-cancel")
                                         .xsmall()
                                         .ghost()
-                                        .label(if is_scanning { "取消扫描" } else { "取消预览" })
+                                        .label(if is_scanning {
+                                            "取消扫描"
+                                        } else {
+                                            "取消预览"
+                                        })
                                         .on_click(move |_, window, cx| {
                                             let _ = owner_cancel.update(cx, |this, cx| {
                                                 if let Some(entity) = this.active_entity().cloned()
@@ -1934,7 +2064,7 @@ impl AppShell {
                                         }),
                                 )
                             })
-                            .when(active_entity.is_some(), |r| r.child(shell::divider_v(cx)))
+                            .child(shell::divider_v(cx))
                             .child(
                                 shell::tool(
                                     "header-launcher",
@@ -1960,15 +2090,18 @@ impl AppShell {
                                         },
                                     )
                                     .xsmall()
-                                    .on_click(move |_, window, cx| {
-                                        let _ = owner_dock.update(cx, |this, cx| {
-                                            if let Some(entity) = this.active_entity().cloned() {
-                                                entity.update(cx, |v, cx| {
-                                                    v.toggle_panel(window, cx)
-                                                });
-                                            }
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = owner_dock.update(cx, |this, cx| {
+                                                if let Some(entity) = this.active_entity().cloned()
+                                                {
+                                                    entity.update(cx, |v, cx| {
+                                                        v.toggle_panel(window, cx)
+                                                    });
+                                                }
+                                            });
+                                        },
+                                    ),
                                 )
                             })
                             .child(
@@ -2004,14 +2137,12 @@ impl AppShell {
                             .flex_1()
                             .mx_2()
                             .my_1()
-                            .child(
-                                shell::toolbar(cx)
-                                    .child(Spinner::new().xsmall())
-                                    .child(shell::title(format!(
-                                        "正在恢复「{}」…",
-                                        short_name(&tab.entry.root.path)
-                                    ))),
-                            )
+                            .child(shell::toolbar(cx).child(Spinner::new().xsmall()).child(
+                                shell::title(format!(
+                                    "正在恢复「{}」…",
+                                    short_name(&tab.entry.root.path)
+                                )),
+                            ))
                             .child(shell::skeleton_workbench(cx))
                             .into_any_element(),
                         TabState::Unavailable { reason, offline } => {
@@ -2079,7 +2210,12 @@ impl AppShell {
                                                         .border_1()
                                                         .border_color(cx.theme().border)
                                                         .bg(cx.theme().background)
-                                                        .child(shell::field(0, "原登记路径", path, cx)),
+                                                        .child(shell::field(
+                                                            0,
+                                                            "原登记路径",
+                                                            path,
+                                                            cx,
+                                                        )),
                                                 )
                                                 .child(
                                                     h_flex()
@@ -2092,9 +2228,14 @@ impl AppShell {
                                                                 .icon(shell::icon("refresh-cw"))
                                                                 .label("重新核对")
                                                                 .on_click(move |_, w, cx| {
-                                                                    let _ = owner_retry.update(cx, |this, cx| {
-                                                                        this.ensure_tab_loaded(key, w, cx);
-                                                                    });
+                                                                    let _ = owner_retry.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.ensure_tab_loaded(
+                                                                                key, w, cx,
+                                                                            );
+                                                                        },
+                                                                    );
                                                                 }),
                                                         )
                                                         .child(
@@ -2103,9 +2244,14 @@ impl AppShell {
                                                                 .outline()
                                                                 .label("关闭此标签")
                                                                 .on_click(move |_, w, cx| {
-                                                                    let _ = owner_close.update(cx, |this, cx| {
-                                                                        this.request_close_tab(key, w, cx);
-                                                                    });
+                                                                    let _ = owner_close.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.request_close_tab(
+                                                                                key, w, cx,
+                                                                            );
+                                                                        },
+                                                                    );
                                                                 }),
                                                         ),
                                                 ),
@@ -2232,8 +2378,13 @@ impl AppShell {
 impl Render for AppShell {
     /// 统一承载顶栏、工作区标签快捷键上下文与当前激活工作区视图。
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let cmd_presence =
-            shell::presence("cmd-center-presence", self.command_center_open, 160, window, cx);
+        let cmd_presence = shell::presence(
+            "cmd-center-presence",
+            self.command_center_open,
+            160,
+            window,
+            cx,
+        );
         let cmd_overlay = if cmd_presence.should_render() {
             self.command_center.as_ref().map(|center| {
                 let entries = self.collect_command_entries(center.workspace_first, cx);
@@ -2248,7 +2399,9 @@ impl Render for AppShell {
         } else {
             None
         };
-        if !cmd_presence.should_render() && !self.command_center_open && self.command_center.is_some()
+        if !cmd_presence.should_render()
+            && !self.command_center_open
+            && self.command_center.is_some()
         {
             self.command_center = None;
         }
@@ -2260,15 +2413,15 @@ impl Render for AppShell {
                     spatial::DrawerKind::Activity => entity
                         .read(cx)
                         .build_activity_drawer_body(entity.downgrade(), cx),
-                    spatial::DrawerKind::CicdHistory => {
-                        entity.read(cx).build_cicd_history_drawer_body(entity.downgrade(), cx)
-                    }
-                    spatial::DrawerKind::CicdServer => {
-                        entity.read(cx).build_cicd_server_drawer_body(entity.downgrade(), cx)
-                    }
-                    spatial::DrawerKind::RemoteOps => {
-                        entity.read(cx).build_remote_ops_drawer_body(entity.downgrade(), cx)
-                    }
+                    spatial::DrawerKind::CicdHistory => entity
+                        .read(cx)
+                        .build_cicd_history_drawer_body(entity.downgrade(), cx),
+                    spatial::DrawerKind::CicdServer => entity
+                        .read(cx)
+                        .build_cicd_server_drawer_body(entity.downgrade(), cx),
+                    spatial::DrawerKind::RemoteOps => entity
+                        .read(cx)
+                        .build_remote_ops_drawer_body(entity.downgrade(), cx),
                 };
                 let close_owner = cx.weak_entity();
                 Some(shell::right_drawer(
@@ -2293,6 +2446,49 @@ impl Render for AppShell {
             }
             None
         };
+        let notify_pres = shell::presence(
+            "notify-popover-pres",
+            self.notifications.popover_open,
+            180,
+            window,
+            cx,
+        );
+        let notify_overlay = if notify_pres.should_render() {
+            let active_ent = self.active_entity().cloned();
+            let (snap, bg_items, latest_run) = if let Some(entity) = &active_ent {
+                let v = entity.read(cx);
+                let s = v.island_snapshot(cx);
+                let items = v
+                    .bg_runs
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.id,
+                            r.checkout_label.clone(),
+                            r.title.clone(),
+                            r.is_running(),
+                            r.is_shell,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let run = v.ops.as_ref().and_then(|o| o.cicd.runs.first().cloned());
+                (s, items, run)
+            } else {
+                (spatial::IslandSnapshot::default(), vec![], None)
+            };
+            Some(spatial::render_notification_popover(
+                &self.notifications,
+                &snap,
+                &bg_items,
+                latest_run.as_ref(),
+                notify_pres.progress,
+                active_ent.map(|e| e.downgrade()),
+                cx.weak_entity(),
+                cx,
+            ))
+        } else {
+            None
+        };
         v_flex()
             .relative()
             .size_full()
@@ -2304,7 +2500,11 @@ impl Render for AppShell {
             .text_size(cx.theme().font_size)
             .font_weight(WorkspacePreview::current_ui_font_weight())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.right_drawer_open {
+                if ev.keystroke.key == "escape" && this.notifications.popover_open {
+                    this.notifications.popover_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if ev.keystroke.key == "escape" && this.right_drawer_open {
                     this.right_drawer_open = false;
                     cx.stop_propagation();
                     cx.notify();
@@ -2325,11 +2525,13 @@ impl Render for AppShell {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewWorkspaceTab, w, cx| this.open_launcher(w, cx)))
-            .on_action(cx.listener(|this, _: &CloseWorkspaceTab, w, cx| match this.active {
-                Some(ActiveTab::Workspace(key)) => this.request_close_tab(key, w, cx),
-                Some(ActiveTab::Onboarding) => this.close_onboarding(w, cx),
-                None => {}
-            }))
+            .on_action(
+                cx.listener(|this, _: &CloseWorkspaceTab, w, cx| match this.active {
+                    Some(ActiveTab::Workspace(key)) => this.request_close_tab(key, w, cx),
+                    Some(ActiveTab::Onboarding) => this.close_onboarding(w, cx),
+                    None => {}
+                }),
+            )
             .on_action(cx.listener(|this, _: &NextWorkspaceTab, w, cx| this.step_tab(1, w, cx)))
             .on_action(cx.listener(|this, _: &PrevWorkspaceTab, w, cx| this.step_tab(-1, w, cx)))
             .on_action(cx.listener(|this, _: &SelectTab1, w, cx| this.select_tab_index(0, w, cx)))
@@ -2390,6 +2592,7 @@ impl Render for AppShell {
                 )
             })
             .when_some(drawer_el, |root, dr| root.child(dr))
+            .when_some(notify_overlay, |root, no| root.child(no))
             .when_some(cmd_overlay, |root, ov| root.child(ov))
     }
 }

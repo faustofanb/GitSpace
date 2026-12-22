@@ -84,6 +84,8 @@ fn test_ctx(root: &Path) -> CicdRunContext {
         cd_tools: CdToolOverrides::default(),
         toolchain: CicdToolchainConfig::default(),
         pull_before_primary_build: false,
+        fail_fast: true,
+        dirty_branch_policy: DirtyBranchPolicy::default(),
     }
 }
 
@@ -695,7 +697,8 @@ fn build_cache_hits_on_unchanged_inputs_and_invalidates_on_edit() -> io::Result<
         explicit_artifact: None,
     };
 
-    let ctx = test_ctx(temp.path());
+    let mut ctx = test_ctx(temp.path());
+    ctx.dirty_branch_policy = DirtyBranchPolicy::KeepAndBuild;
     let r1 = execute_cicd_run_with_context(
         ctx.clone(),
         test_env(None),
@@ -1055,6 +1058,7 @@ fn native_cd_parallel_upload_barrier_and_sequential_remote_deploy() -> io::Resul
     let temp = tempfile::tempdir()?;
     let (_, repo) = setup_bare_and_clone(temp.path())?;
     commit_file(&repo, "init.txt", "ok\n", "init")?;
+    commit_file(&repo, ".gitignore", "*.bin\n", "ignore artifacts")?;
 
     let events_log = temp.path().join("events.log");
     let fake_scp = temp.path().join("fake-scp");
@@ -1164,6 +1168,7 @@ fn native_cd_upload_failure_blocks_all_remote_deploys_and_cleans_staging() -> io
     let temp = tempfile::tempdir()?;
     let (_, repo) = setup_bare_and_clone(temp.path())?;
     commit_file(&repo, "init.txt", "ok\n", "init")?;
+    commit_file(&repo, ".gitignore", "*.bin\n", "ignore artifacts")?;
 
     let events_log = temp.path().join("events.log");
     let fake_scp = temp.path().join("fake-scp");
@@ -1237,6 +1242,7 @@ fn native_cd_password_mode_uses_expect_env_and_scrubs_secrets() -> io::Result<()
     let temp = tempfile::tempdir()?;
     let (_, repo) = setup_bare_and_clone(temp.path())?;
     commit_file(&repo, "init.txt", "ok\n", "init")?;
+    commit_file(&repo, ".gitignore", "*.bin\n", "ignore artifacts")?;
 
     let ssh_secret = "test-ssh-secret-99";
     let sudo_secret = "test-sudo-secret-77";
@@ -1417,6 +1423,7 @@ fn native_cd_preflight_failure_blocks_build_before_compiling() -> io::Result<()>
     let temp = tempfile::tempdir()?;
     let (_, repo) = setup_bare_and_clone(temp.path())?;
     commit_file(&repo, "init.txt", "ok\n", "init")?;
+    commit_file(&repo, ".gitignore", "*.bin\n", "ignore artifacts")?;
 
     let build_marker = temp.path().join("build-ran.flag");
     let fake_ssh = temp.path().join("fake-ssh");
@@ -2261,6 +2268,7 @@ fn cicd_missing_executable_reports_clear_error_without_nice_127() -> io::Result<
     let mut ctx = test_ctx(temp.path());
     ctx.toolchain.inherit_login_shell_env = false;
     ctx.toolchain.use_mise = false;
+    ctx.dirty_branch_policy = DirtyBranchPolicy::KeepAndBuild;
     let rec = execute_cicd_run_with_context(
         ctx,
         test_env(None),
@@ -2429,6 +2437,7 @@ fn cicd_relative_script_path_resolves_against_cwd_and_checks_exec_bit() -> io::R
     let mut ctx = test_ctx(temp.path());
     ctx.toolchain.inherit_login_shell_env = false;
     ctx.toolchain.use_mise = false;
+    ctx.dirty_branch_policy = DirtyBranchPolicy::KeepAndBuild;
 
     let ok_rec = execute_cicd_run_with_context(
         ctx.clone(),
@@ -2521,11 +2530,373 @@ fn module_command_validates_tokens_and_strips_ansi_output() -> io::Result<()> {
     let joined = lines.join("\n");
     assert!(!joined.contains('\x1b'), "ANSI escape leaked: {joined:?}");
     assert!(joined.contains("OK"), "missing expected stdout: {joined:?}");
-    assert!(joined.contains("frontend"), "missing module arg: {joined:?}");
+    assert!(
+        joined.contains("frontend"),
+        "missing module arg: {joined:?}"
+    );
     assert!(
         joined.contains("list-backups"),
         "missing action arg: {joined:?}"
     );
     assert!(joined.contains("web-app"), "missing target arg: {joined:?}");
+    Ok(())
+}
+
+#[test]
+fn resolve_js_preflight_detects_missing_deps_and_pnpm_monorepo_build_deps() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"demo-monorepo","scripts":{"build:deps":"turbo run build --filter=\"!@demo/web\""}}"#,
+    )?;
+    fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n")?;
+    fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
+
+    let build_cmd = vec![
+        "/usr/local/bin/pnpm".into(),
+        "-F".into(),
+        "@demo/web".into(),
+        "run".into(),
+        "build".into(),
+    ];
+    // 缺少 node_modules 时应先安装再预构建 build:deps（并透传 --concurrency，保留显式路径）
+    let steps = resolve_js_preflight_commands(root, &build_cmd, &[], 3);
+    assert_eq!(steps.len(), 2);
+    assert_eq!(
+        steps[0].1,
+        vec![
+            "/usr/local/bin/pnpm",
+            "install",
+            "--frozen-lockfile",
+            "--prefer-offline"
+        ]
+    );
+    assert_eq!(
+        steps[1].1,
+        vec!["/usr/local/bin/pnpm", "run", "build:deps", "--concurrency=3"]
+    );
+
+    // 已有完整 node_modules 后仅保留 build:deps
+    fs::create_dir_all(root.join("node_modules"))?;
+    fs::write(root.join("node_modules/.modules.yaml"), "packages: {}\n")?;
+    let steps2 = resolve_js_preflight_commands(root, &build_cmd, &[], 2);
+    assert_eq!(steps2.len(), 1);
+    assert_eq!(
+        steps2[0].1,
+        vec!["/usr/local/bin/pnpm", "run", "build:deps", "--concurrency=2"]
+    );
+
+    // 显式携带 ... 依赖过滤或顶层 pnpm run build 不重复生成 build:deps
+    let with_deps_filter = vec![
+        "pnpm".into(),
+        "--filter".into(),
+        "@demo/web...".into(),
+        "run".into(),
+        "build".into(),
+    ];
+    assert!(resolve_js_preflight_commands(root, &with_deps_filter, &[], 2).is_empty());
+    let root_build = vec!["pnpm".into(), "run".into(), "build".into()];
+    assert!(resolve_js_preflight_commands(root, &root_build, &[], 2).is_empty());
+
+    // 显式 pre_build_cmd 优先于自动探测
+    let explicit = vec!["pnpm".into(), "run".into(), "custom:pre".into()];
+    let steps3 = resolve_js_preflight_commands(root, &build_cmd, &explicit, 2);
+    assert_eq!(steps3.len(), 1);
+    assert_eq!(steps3[0].1, explicit);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn cicd_dirty_branch_policy_supports_fail_discard_and_keep() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, ".gitignore", "ignored.cache\n*.out\n", "ignore")?;
+    commit_file(&repo, "app.txt", "clean\n", "init")?;
+
+    let build_sh = temp.path().join("build.sh");
+    write_exec_script(&build_sh, "#!/bin/sh\ncp app.txt app.out\n")?;
+    let make_req = |override_policy: Option<DirtyBranchPolicy>| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: "svc".into(),
+            label: "svc".into(),
+            repo_rel: "svc".into(),
+            enabled: true,
+            build_cmd: vec![build_sh.display().to_string()],
+            artifact_path: "app.out".into(),
+            verify_archive: false,
+            dirty_branch_policy: override_policy,
+            ..base_target_config("svc", "svc".into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    fs::write(repo.join("app.txt"), "dirty\n")?;
+    fs::write(repo.join("untracked.tmp"), "remove-me\n")?;
+    fs::write(repo.join("ignored.cache"), "keep-me\n")?;
+
+    // 1. Fail 策略直接阻断
+    let mut ctx = test_ctx(temp.path());
+    ctx.dirty_branch_policy = DirtyBranchPolicy::Fail;
+    let fail_rec = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req(None)],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!fail_rec.passed);
+    assert!(
+        fail_rec.targets[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("未提交变更"))
+    );
+    assert_eq!(fs::read_to_string(repo.join("app.txt"))?, "dirty\n");
+
+    // 2. KeepAndBuild 保留磁盘改动直接打包
+    let keep_rec = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req(Some(DirtyBranchPolicy::KeepAndBuild))],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(keep_rec.passed);
+    assert_eq!(fs::read_to_string(repo.join("app.out"))?, "dirty\n");
+
+    // 3. DiscardAndContinue 丢弃跟踪改动与未跟踪文件、保留 .gitignore 缓存
+    ctx.dirty_branch_policy = DirtyBranchPolicy::DiscardAndContinue;
+    let disc_rec = execute_cicd_run_with_context(
+        ctx,
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources::default(),
+        vec![make_req(None)],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(disc_rec.passed);
+    assert_eq!(fs::read_to_string(repo.join("app.txt"))?, "clean\n");
+    assert_eq!(fs::read_to_string(repo.join("app.out"))?, "clean\n");
+    assert!(!repo.join("untracked.tmp").exists());
+    assert!(repo.join("ignored.cache").exists());
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn atomic_fail_fast_aborts_running_sibling_and_respects_toggle() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_, repo) = setup_bare_and_clone(temp.path())?;
+    commit_file(&repo, "hello.txt", "hi\n", "init")?;
+
+    let slow_sh = temp.path().join("slow.sh");
+    write_exec_script(&slow_sh, "#!/bin/sh\nsleep 20\necho done\n")?;
+    let fail_sh = temp.path().join("fail.sh");
+    write_exec_script(&fail_sh, "#!/bin/sh\nsleep 0.15\necho boom\nexit 1\n")?;
+    let ok_sh = temp.path().join("ok.sh");
+    write_exec_script(&ok_sh, "#!/bin/sh\nsleep 0.25\necho ok\n")?;
+
+    let make_req = |id: &str, script: &Path| CicdTargetRequest {
+        config: CicdTargetConfig {
+            id: id.into(),
+            label: id.into(),
+            repo_rel: id.into(),
+            enabled: true,
+            build_cmd: vec![script.display().to_string()],
+            artifact_path: String::new(),
+            ..base_target_config(id, id.into())
+        },
+        repo_root: repo.clone(),
+        source: CicdSource::CurrentCheckout {
+            path: repo.clone(),
+            label: "主检出".into(),
+        },
+        include_extra: false,
+        explicit_artifact: None,
+    };
+
+    // 1. 原子模式（fail_fast = true）：慢兄弟应在短时间内被自动中止，整体 cancelled=false、passed=false
+    let started = std::time::Instant::now();
+    let mut ctx = test_ctx(temp.path());
+    ctx.fail_fast = true;
+    let rec = execute_cicd_run_with_context(
+        ctx.clone(),
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources {
+            build_jobs: 2,
+            ..CicdResources::default()
+        },
+        vec![make_req("slow", &slow_sh), make_req("fail", &fail_sh)],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "原子构建未能及时中止在途兄弟任务: {:?}",
+        started.elapsed()
+    );
+    assert!(!rec.passed);
+    assert!(!rec.cancelled, "原子中止不应误标为用户手动取消");
+    let slow_res = rec.targets.iter().find(|t| t.id == "slow");
+    let fail_res = rec.targets.iter().find(|t| t.id == "fail");
+    assert_eq!(fail_res.map(|t| t.stage), Some(TargetStage::Failed));
+    assert_eq!(slow_res.map(|t| t.stage), Some(TargetStage::Cancelled));
+    assert!(
+        slow_res
+            .and_then(|t| t.error.as_deref())
+            .is_some_and(|e| e.contains("原子构建"))
+    );
+
+    // 2. 非原子模式（fail_fast = false）：其他目标仍会完整执行
+    ctx.fail_fast = false;
+    let rec2 = execute_cicd_run_with_context(
+        ctx,
+        test_env(None),
+        CicdRunMode::BuildOnly,
+        CicdResources {
+            build_jobs: 2,
+            ..CicdResources::default()
+        },
+        vec![make_req("fail", &fail_sh), make_req("ok", &ok_sh)],
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!rec2.passed);
+    assert_eq!(
+        rec2.targets
+            .iter()
+            .find(|t| t.id == "fail")
+            .map(|t| t.stage),
+        Some(TargetStage::Failed)
+    );
+    assert_eq!(
+        rec2.targets.iter().find(|t| t.id == "ok").map(|t| t.stage),
+        Some(TargetStage::Passed)
+    );
+    Ok(())
+}
+
+#[test]
+fn summarize_command_failure_adds_monorepo_hint_for_missing_stylesheet() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        let lines = vec!["Error: Can't find stylesheet to import.".to_owned()];
+        let msg = summarize_command_failure("pnpm", status, &[], &lines);
+        assert!(msg.contains("Monorepo 工作区内部依赖"));
+    }
+}
+
+#[test]
+fn resolve_js_preflight_handles_incomplete_nm_abs_bin_filters_and_compound_scripts() -> io::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n")?;
+    fs::write(root.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")?;
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"demo-monorepo","scripts":{"build:deps":"turbo run build --filter=@demo/*"}}"#,
+    )?;
+    // 仅存在空 node_modules（缺少 .modules.yaml）仍应触发依赖安装。
+    fs::create_dir_all(root.join("node_modules"))?;
+    let abs_pnpm = "/custom/bin/pnpm".to_owned();
+    let steps = resolve_js_preflight_commands(
+        root,
+        &[
+            abs_pnpm.clone(),
+            "-F".into(),
+            "@demo/web".into(),
+            "run".into(),
+            "build".into(),
+        ],
+        &[],
+        3,
+    );
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].1[0], abs_pnpm);
+    assert_eq!(steps[0].1[1], "install");
+    assert_eq!(
+        steps[1].1,
+        vec![
+            abs_pnpm.clone(),
+            "run".to_owned(),
+            "build:deps".to_owned(),
+            "--concurrency=3".to_owned(),
+        ]
+    );
+
+    // 补齐 .modules.yaml 后不再重复安装。
+    fs::write(root.join("node_modules/.modules.yaml"), "packages: {}\n")?;
+    let steps_after = resolve_js_preflight_commands(
+        root,
+        &[
+            abs_pnpm.clone(),
+            "--filter=@demo/web...".into(),
+            "--filter".into(),
+            "!@demo/e2e".into(),
+            "build".into(),
+        ],
+        &[],
+        2,
+    );
+    assert!(steps_after.is_empty(), "带 ... 过滤不应触发重复 build:deps");
+
+    // 目标本身就是 build:deps 时不能递归追加前置 build:deps。
+    let self_steps = resolve_js_preflight_commands(
+        root,
+        &[abs_pnpm.clone(), "-F=@demo/web".into(), "run".into(), "build:deps".into()],
+        &[],
+        2,
+    );
+    assert!(self_steps.is_empty());
+
+    // 复合脚本含 && 时不得在末尾误追加 --concurrency。
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"demo-monorepo","scripts":{"build:deps":"turbo run build && echo done"}}"#,
+    )?;
+    let cmp_steps = resolve_js_preflight_commands(
+        root,
+        &[abs_pnpm.clone(), "-F".into(), "@demo/web".into(), "run".into(), "build".into()],
+        &[],
+        4,
+    );
+    assert_eq!(cmp_steps.len(), 1);
+    assert_eq!(
+        cmp_steps[0].1,
+        vec![abs_pnpm, "run".to_owned(), "build:deps".to_owned()]
+    );
+
+    // Yarn PnP 跳过 node_modules 安装。
+    let pnp = tempfile::tempdir()?;
+    fs::write(pnp.path().join("package.json"), r#"{"name":"pnp"}"#)?;
+    fs::write(pnp.path().join("yarn.lock"), "")?;
+    fs::write(pnp.path().join(".pnp.cjs"), "")?;
+    assert!(resolve_js_preflight_commands(pnp.path(), &["yarn".into(), "build".into()], &[], 1).is_empty());
+
+    // Yarn Berry (.yarnrc.yml) 使用 --immutable。
+    let berry = tempfile::tempdir()?;
+    fs::write(berry.path().join("package.json"), r#"{"name":"berry"}"#)?;
+    fs::write(berry.path().join("yarn.lock"), "")?;
+    fs::write(berry.path().join(".yarnrc.yml"), "nodeLinker: node-modules\n")?;
+    let berry_steps =
+        resolve_js_preflight_commands(berry.path(), &["yarn".into(), "build".into()], &[], 1);
+    assert_eq!(berry_steps[0].1, vec!["yarn", "install", "--immutable"]);
     Ok(())
 }

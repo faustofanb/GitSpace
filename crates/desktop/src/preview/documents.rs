@@ -554,9 +554,9 @@ impl Desk {
         (self.opened.shelf.library.pages.len(), req_total, req_active)
     }
 
-    /// 返回当前已加载文档库中适合总览展示的最多 5 条需求/文档摘要。
-    pub(super) fn recent_pages(&self) -> Vec<(String, String, String)> {
-        let mut reqs: Vec<(String, String, String)> = self
+    /// 返回当前已加载文档库中适合总览展示的最多 8 条需求/文档摘要（含业务标签）。
+    pub(super) fn recent_pages(&self) -> Vec<(String, String, String, Vec<String>)> {
+        let mut reqs: Vec<(String, String, String, Vec<String>)> = self
             .opened
             .shelf
             .library
@@ -565,11 +565,16 @@ impl Desk {
             .filter(|pg| pg.document.kind == Kind::Requirement)
             .map(|pg| {
                 let st = pg.document.state.clone().unwrap_or_else(|| "req".into());
-                (pg.document.key.id.clone(), pg.document.title.clone(), st)
+                (
+                    pg.document.key.id.clone(),
+                    pg.document.title.clone(),
+                    st,
+                    pg.document.tags.clone(),
+                )
             })
             .collect();
         reqs.sort_by(|a, b| b.0.cmp(&a.0));
-        if reqs.len() < 5 {
+        if reqs.len() < 8 {
             for pg in self
                 .opened
                 .shelf
@@ -577,7 +582,7 @@ impl Desk {
                 .pages
                 .values()
                 .filter(|pg| pg.document.kind != Kind::Requirement)
-                .take(5 - reqs.len())
+                .take(8 - reqs.len())
             {
                 let st = match pg.document.kind {
                     Kind::Knowledge => "知识",
@@ -588,10 +593,11 @@ impl Desk {
                     pg.document.key.id.clone(),
                     pg.document.title.clone(),
                     st.into(),
+                    pg.document.tags.clone(),
                 ));
             }
         }
-        reqs.truncate(5);
+        reqs.truncate(8);
         reqs
     }
 
@@ -1725,6 +1731,7 @@ impl WorkspacePreview {
             id: editor.id.read(cx).value().trim().into(),
             title: editor.title.read(cx).value().to_string(),
             slug: (!slug_raw.is_empty()).then_some(slug_raw.clone()),
+            tags: Vec::new(),
             body: editor.body.read(cx).value().to_string(),
             kind: editor.kind,
         };

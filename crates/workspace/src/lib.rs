@@ -18,14 +18,15 @@ pub use cicd::{
     BashScriptTemplate, CdToolOverrides, CicdEvent, CicdResources, CicdRunContext, CicdRunMode,
     CicdRunRecord, CicdSource, CicdTargetConfig, CicdTargetRequest, CicdToolchainConfig,
     CicdWorkspaceConfig, ConfigExtractSummary, DeployEnv, DeployedVersionInfo, DetectedTool,
-    EnvServerCredentials, EnvServerPreview, ParsedBashScript, ReleaseCheckoutStrategy,
-    RemoteOpKind, RemoteOpsTemplates, RemoteStagingGuard, RepoLockEntry, SecretScrubber,
-    ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage, ToolchainStatus, UploadItem,
-    build_effective_toolchain_env, build_effective_toolchain_env_for_dir, check_conf_0600,
-    compare_target_with_deployed, create_bash_script_from_template, deploy_remote_target,
-    deploy_remote_target_with_tail, describe_remote_failure, detect_toolchains,
-    discover_bash_deploy_scripts, execute_cicd_run, execute_cicd_run_with_context,
-    execute_external_bash_script, execute_external_bash_script_with_toolchain, execute_remote_op,
+    DirtyBranchPolicy, EnvServerCredentials, EnvServerPreview, ParsedBashScript,
+    ReleaseCheckoutStrategy, RemoteOpKind, RemoteOpsTemplates, RemoteStagingGuard, RepoLockEntry,
+    SecretScrubber, ServerSshConfig, SshAuthMode, TargetRunRecord, TargetStage, ToolchainStatus,
+    UploadItem, build_effective_toolchain_env, build_effective_toolchain_env_for_dir,
+    check_conf_0600, compare_target_with_deployed, create_bash_script_from_template,
+    deploy_remote_target, deploy_remote_target_with_tail, describe_remote_failure,
+    detect_toolchains, discover_bash_deploy_scripts, execute_cicd_run,
+    execute_cicd_run_with_context, execute_external_bash_script,
+    execute_external_bash_script_with_toolchain, execute_remote_op,
     extract_cicd_config_from_deploy_dir, fix_conf_0600, format_bytes,
     infer_latest_deployed_version, install_tool_with_mise, load_env_from_conf,
     normalize_conf_prefix, parse_bash_deploy_script, parse_repos_lock_file,
@@ -54,7 +55,7 @@ pub use gitspace_git::cicd::{
     BranchCompareReport, CommitBrief, CommitCompareItem, CommitDeployStatus,
 };
 pub use gitspace_git::history::RepoFilePreview;
-pub use history::CheckoutOption;
+pub use history::{CheckoutOption, ref_matches_exclusion};
 pub use presets::{GeneratedPreset, PresetProfile, generate_workspace_preset};
 pub use registry::actions::{ActionPlan, ActionRecord, QuickIndexOp, QuickIndexResult};
 pub use registry::documents::{
@@ -68,7 +69,6 @@ pub use registry::{
     AppearanceConfig, DocSettingsDraft, GitLineAnnotation, LocalRegistry, WindowTabs,
     WorkspaceUiState,
 };
-pub use watcher::{DirtySignals, WorkspaceAnchorWatcher};
 pub use repo_ops::{
     CommandOrigin, CommandOrigins, LiveLogBuffer, LiveStdinHandle, RepoCommand, RepoCommandOutput,
     apply_command_origins, apply_repo_command_order, assemble_repo_commands,
@@ -81,6 +81,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+pub use watcher::{DirtySignals, WorkspaceAnchorWatcher};
 
 /// 每次请求独立，保留当时的切换索引和协作式取消句柄。
 #[derive(Clone)]

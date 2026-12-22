@@ -196,3 +196,20 @@ fn file_history_and_working_index_blame_work_on_temp_repo() -> io::Result<()> {
     let _ = std::fs::remove_dir_all(&root);
     res
 }
+
+#[test]
+fn split_commit_message_preserves_multiline_body() {
+    let (subj, body) =
+        split_commit_message("feat: 标题行\n\n第一段说明\n  缩进行\n\n第二段说明\n\n");
+    assert_eq!(subj, "feat: 标题行");
+    assert_eq!(body, "第一段说明\n  缩进行\n\n第二段说明");
+
+    let (subj2, body2) =
+        split_commit_message("  \r\nfix: CRLF 标题\r\n\r\n正文第一行\r\n正文第二行\r\n");
+    assert_eq!(subj2, "fix: CRLF 标题");
+    assert_eq!(body2, "正文第一行\n正文第二行");
+
+    let (subj3, body3) = split_commit_message("chore: 单行提交\n");
+    assert_eq!(subj3, "chore: 单行提交");
+    assert!(body3.is_empty());
+}

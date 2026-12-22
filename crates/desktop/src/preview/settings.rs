@@ -142,6 +142,7 @@ struct FormInputs {
     ai_commit_prompt: Entity<TextareaState>,
     ui_font: Entity<InputState>,
     code_font: Entity<InputState>,
+    capsule_hex: Entity<InputState>,
 }
 
 impl FormInputs {
@@ -205,7 +206,9 @@ impl FormInputs {
                     .default_value(gitspace_workspace::default_commit_prompt())
             }),
             ui_font: cx.new(|cx| InputState::new(w, cx).placeholder("留空使用系统默认字体")),
-            code_font: cx.new(|cx| InputState::new(w, cx).placeholder("留空使用默认等宽字体 Menlo")),
+            code_font: cx
+                .new(|cx| InputState::new(w, cx).placeholder("留空使用默认等宽字体 Menlo")),
+            capsule_hex: cx.new(|cx| InputState::new(w, cx).placeholder("#6366f1")),
         }
     }
 
@@ -603,7 +606,7 @@ fn card(
         .rounded(px(9.))
         .border_1()
         .border_color(cx.theme().border)
-        .bg(cx.theme().background)
+        .bg(shell::elevated_bg(cx))
         .child(head)
 }
 
@@ -726,12 +729,16 @@ impl WorkspacePreview {
                 .unwrap_or_default();
             let ui_init = appearance.ui_font_family.clone();
             let code_init = appearance.code_font_family.clone();
+            let hex_init = appearance.capsule_custom_hex.clone();
             inputs
                 .ui_font
                 .update(cx, |s, cx| s.set_value(ui_init, w, cx));
             inputs
                 .code_font
                 .update(cx, |s, cx| s.set_value(code_init, w, cx));
+            inputs
+                .capsule_hex
+                .update(cx, |s, cx| s.set_value(hex_init, w, cx));
             let mut installed_fonts = cx.text_system().all_font_names();
             installed_fonts.sort_unstable();
             installed_fonts.dedup();
@@ -1237,7 +1244,7 @@ impl WorkspacePreview {
             .min_h_0()
             .h_full()
             .overflow_hidden()
-            .bg(cx.theme().sidebar)
+            .bg(shell::sidebar_inner_bg(cx))
             .child(shell::toolbar(cx).child(shell::title("设置")))
             .child(nav_list);
 
@@ -1824,24 +1831,38 @@ impl WorkspacePreview {
             cx.notify();
             return;
         }
+        let font_changed = self.settings.as_ref().is_none_or(|page| {
+            page.appearance.ui_font_family != clean.ui_font_family
+                || page.appearance.code_font_family != clean.code_font_family
+                || page.appearance.ui_font_size != clean.ui_font_size
+                || page.appearance.code_font_size != clean.code_font_size
+        });
         if let Some(page) = &mut self.settings {
             page.appearance = clean.clone();
             if sync_inputs {
                 let ui = clean.ui_font_family.clone();
                 let code = clean.code_font_family.clone();
+                let hex = clean.capsule_custom_hex.clone();
                 page.inputs
                     .ui_font
                     .update(cx, |s, cx| s.set_value(ui, w, cx));
                 page.inputs
                     .code_font
                     .update(cx, |s, cx| s.set_value(code, w, cx));
+                page.inputs
+                    .capsule_hex
+                    .update(cx, |s, cx| s.set_value(hex, w, cx));
             }
         }
         self.error = None;
-        self.receipt = Some(format!(
-            "已更新字体 · 页面 {}px / 代码 {}px",
-            clean.ui_font_size, clean.code_font_size
-        ));
+        self.receipt = Some(if font_changed {
+            format!(
+                "已更新字体 · 页面 {}px / 代码 {}px",
+                clean.ui_font_size, clean.code_font_size
+            )
+        } else {
+            "已更新外观与通知胶囊设置".to_owned()
+        });
         Self::apply_appearance(&clean, Some(w), cx);
         cx.notify();
     }
@@ -1864,6 +1885,7 @@ impl WorkspacePreview {
             .unwrap_or_default();
         let ui_font_input = self.settings.as_ref().map(|s| s.inputs.ui_font.clone());
         let code_font_input = self.settings.as_ref().map(|s| s.inputs.code_font.clone());
+        let capsule_hex_input = self.settings.as_ref().map(|s| s.inputs.capsule_hex.clone());
 
         let theme_card = card("外观", None, None, cx)
             .child(card_row(
@@ -1943,29 +1965,31 @@ impl WorkspacePreview {
                 cx,
             ))
             .child(card_row(
-                "灵动状态胶囊宽度",
-                "调节顶栏右侧活动状态胶囊的固定宽度，兼顾状态展示与工作区标签空间。",
+                "中部内容区透明材质",
+                "控制开启毛玻璃时中部工作区的通透程度，消除多余不透明遮挡层。",
                 {
                     let mut seg = shell::segmented_wrap(cx);
                     for (val, lbl) in [
-                        ("compact", "紧凑"),
-                        ("standard", "标准"),
-                        ("wide", "宽幅"),
+                        ("translucent", "通透毛玻璃"),
+                        ("balanced", "均衡磨砂"),
+                        ("solid", "实色底托"),
                     ] {
                         let c = app_cfg.clone();
                         let v_str = val.to_owned();
                         seg = seg.child(
                             shell::segmented_item(
-                                SharedString::from(format!("island-w-{val}")),
-                                app_cfg.island_width == val,
+                                SharedString::from(format!("frosted-content-{val}")),
+                                app_cfg.frosted_content_style == val,
                                 cx,
                             )
                             .child(lbl)
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                let mut next = c.clone();
-                                next.island_width = v_str.clone();
-                                v.save_and_apply_appearance(next, false, w, cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |v, _, w, cx| {
+                                    let mut next = c.clone();
+                                    next.frosted_content_style = v_str.clone();
+                                    v.save_and_apply_appearance(next, false, w, cx);
+                                },
+                            )),
                         );
                     }
                     seg
@@ -1973,6 +1997,267 @@ impl WorkspacePreview {
                 true,
                 cx,
             ));
+
+        let capsule_card = card(
+            "通知胶囊与动效",
+            Some("全应用所有消息、回执与告警均通过右上角信息胶囊与下拉通知中心呈现，不弹出打断式弹窗。"),
+            None,
+            cx,
+        )
+        .child(card_row(
+            "胶囊形状",
+            "在经典圆润药丸胶囊与利落圆角方形胶囊之间切换。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for (val, lbl) in [("pill", "圆形胶囊"), ("square", "方形胶囊")] {
+                    let c = app_cfg.clone();
+                    let v_str = val.to_owned();
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("cap-shape-{val}")),
+                            app_cfg.capsule_shape == val,
+                            cx,
+                        )
+                        .child(lbl)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            let mut next = c.clone();
+                            next.capsule_shape = v_str.clone();
+                            v.save_and_apply_appearance(next, false, w, cx);
+                        })),
+                    );
+                }
+                seg
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "表面材质",
+            "调整胶囊底色与描边的对比强度。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for (val, lbl) in [
+                    ("glass", "毛玻璃"),
+                    ("tinted", "柔和着色"),
+                    ("solid", "高对比实色"),
+                ] {
+                    let c = app_cfg.clone();
+                    let v_str = val.to_owned();
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("cap-surface-{val}")),
+                            app_cfg.capsule_surface == val,
+                            cx,
+                        )
+                        .child(lbl)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            let mut next = c.clone();
+                            next.capsule_surface = v_str.clone();
+                            v.save_and_apply_appearance(next, false, w, cx);
+                        })),
+                    );
+                }
+                seg
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "胶囊主题色",
+            "选择预设配色或填写自定义 #RRGGBB 十六进制色值。",
+            {
+                let mut row = h_flex().gap_1p5().flex_wrap().items_center();
+                for (key, lbl, swatch_rgb) in [
+                    ("auto", "自动", None),
+                    ("obsidian", "曜石", Some(0x18181b)),
+                    ("ocean", "海洋", Some(0x0284c7)),
+                    ("violet", "紫罗兰", Some(0x7c3aed)),
+                    ("emerald", "翠绿", Some(0x059669)),
+                    ("amber", "琥珀", Some(0xd97706)),
+                    ("rose", "玫瑰", Some(0xe11d48)),
+                ] {
+                    let active = app_cfg.capsule_color == key;
+                    let c = app_cfg.clone();
+                    let k_str = key.to_owned();
+                    row = row.child(
+                        h_flex()
+                            .id(SharedString::from(format!("cap-color-{key}")))
+                            .h(px(24.))
+                            .px_2()
+                            .gap_1()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if active {
+                                cx.theme().primary
+                            } else {
+                                cx.theme().border.opacity(0.8)
+                            })
+                            .bg(if active {
+                                cx.theme().primary.opacity(0.12)
+                            } else {
+                                shell::elevated_bg(cx)
+                            })
+                            .text_xs()
+                            .cursor_pointer()
+                            .when_some(swatch_rgb, |el, hex| {
+                                el.child(div().size(px(10.)).rounded_full().bg(rgb(hex)))
+                            })
+                            .child(lbl)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                let mut next = c.clone();
+                                next.capsule_color = k_str.clone();
+                                v.save_and_apply_appearance(next, false, w, cx);
+                            })),
+                    );
+                }
+                if let Some(hex_in) = &capsule_hex_input {
+                    let c_hex = app_cfg.clone();
+                    let hi = hex_in.clone();
+                    row = row
+                        .child(div().w(px(92.)).child(Input::new(hex_in).xsmall()))
+                        .child(
+                            Button::new("cap-color-apply-hex")
+                                .xsmall()
+                                .outline()
+                                .label("应用")
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    let val = hi.read(cx).value().trim().to_owned();
+                                    let mut next = c_hex.clone();
+                                    if shell::parse_hex_rgb(&val).is_some() {
+                                        next.capsule_color = "custom".into();
+                                        next.capsule_custom_hex = if val.starts_with('#') {
+                                            val
+                                        } else {
+                                            format!("#{val}")
+                                        };
+                                        v.save_and_apply_appearance(next, true, w, cx);
+                                    } else {
+                                        cx.emit(WorkspaceEvent::Notify {
+                                            level: spatial::NotifyLevel::Warning,
+                                            title: "色值格式无效".into(),
+                                            message: "请输入 6 位十六进制颜色，例如 #6366f1。"
+                                                .into(),
+                                            action: spatial::NotifyAction::None,
+                                        });
+                                    }
+                                })),
+                        );
+                }
+                row
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "默认宽度",
+            "调节顶栏右上角胶囊空闲态宽度，播报消息时自动弹簧展宽。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for (val, lbl) in [
+                    ("compact", "紧凑"),
+                    ("standard", "标准"),
+                    ("wide", "宽幅"),
+                ] {
+                    let c = app_cfg.clone();
+                    let v_str = val.to_owned();
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("island-w-{val}")),
+                            app_cfg.island_width == val,
+                            cx,
+                        )
+                        .child(lbl)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            let mut next = c.clone();
+                            next.island_width = v_str.clone();
+                            v.save_and_apply_appearance(next, false, w, cx);
+                        })),
+                    );
+                }
+                seg
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "播报自动收起时长",
+            "高亮提示在胶囊内停留的秒数，设为「常驻」需手动展开或关闭。",
+            {
+                let mut seg = shell::segmented_wrap(cx);
+                for (secs, lbl) in [(3u8, "3 秒"), (5, "5 秒"), (8, "8 秒"), (0, "常驻")] {
+                    let c = app_cfg.clone();
+                    seg = seg.child(
+                        shell::segmented_item(
+                            SharedString::from(format!("cap-dur-{secs}")),
+                            app_cfg.capsule_duration_secs == secs,
+                            cx,
+                        )
+                        .child(lbl)
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            let mut next = c.clone();
+                            next.capsule_duration_secs = secs;
+                            v.save_and_apply_appearance(next, false, w, cx);
+                        })),
+                    );
+                }
+                seg
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "动效预览",
+            "立即在右上角信息胶囊触发不同语义级别的播报动画。",
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    Button::new("cap-test-ok")
+                        .xsmall()
+                        .outline()
+                        .label("测试成功")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(WorkspaceEvent::Notify {
+                                level: spatial::NotifyLevel::Success,
+                                title: "测试成功".into(),
+                                message: "右上角信息胶囊已切换为当前配置的外观与弹簧动画。".into(),
+                                action: spatial::NotifyAction::None,
+                            });
+                        })),
+                )
+                .child(
+                    Button::new("cap-test-warn")
+                        .xsmall()
+                        .outline()
+                        .label("测试警告")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(WorkspaceEvent::Notify {
+                                level: spatial::NotifyLevel::Warning,
+                                title: "测试警告".into(),
+                                message: "点击胶囊可展开完整详情、复制全文或查看实时活动。".into(),
+                                action: spatial::NotifyAction::None,
+                            });
+                        })),
+                )
+                .child(
+                    Button::new("cap-test-err")
+                        .xsmall()
+                        .outline()
+                        .label("测试错误")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(WorkspaceEvent::Notify {
+                                level: spatial::NotifyLevel::Error,
+                                title: "测试错误".into(),
+                                message: "示例异常消息：非阻塞提示不会再弹出打断操作的消息窗口。"
+                                    .into(),
+                                action: spatial::NotifyAction::OpenCicd,
+                            });
+                        })),
+                ),
+            true,
+            cx,
+        ));
 
         let perf_card = card(
             "本机性能预算",
@@ -2046,10 +2331,16 @@ impl WorkspacePreview {
         } else {
             app_cfg.code_font_family.clone()
         };
-        let ui_presets: Vec<&'static str> = ["PingFang SC", "Hiragino Sans GB", "SF Pro", "Helvetica Neue", "Noto Sans SC"]
-            .into_iter()
-            .filter(|name| installed_fonts.iter().any(|f| f.eq_ignore_ascii_case(name)))
-            .collect();
+        let ui_presets: Vec<&'static str> = [
+            "PingFang SC",
+            "Hiragino Sans GB",
+            "SF Pro",
+            "Helvetica Neue",
+            "Noto Sans SC",
+        ]
+        .into_iter()
+        .filter(|name| installed_fonts.iter().any(|f| f.eq_ignore_ascii_case(name)))
+        .collect();
         let code_presets: Vec<&'static str> = [
             "JetBrains Mono",
             "Fira Code",
@@ -2077,7 +2368,14 @@ impl WorkspacePreview {
             ""
         };
         let display_presets: Vec<(&str, &str, u16, u16, &str, &str)> = vec![
-            ("clarity-balanced", "清晰平衡（推荐）", 14, 13, "crisp", "normal"),
+            (
+                "clarity-balanced",
+                "清晰平衡（推荐）",
+                14,
+                13,
+                "crisp",
+                "normal",
+            ),
             ("clarity-external", "外接屏抗发虚", 14, 13, "high", "medium"),
             ("clarity-compact", "紧凑高密度", 13, 12, "crisp", "normal"),
             ("clarity-large", "大字护眼", 15, 14, "high", "normal"),
@@ -2097,6 +2395,12 @@ impl WorkspacePreview {
         let cur_weight = app_cfg.ui_font_weight.clone();
         let cur_vibrancy = app_cfg.window_vibrancy;
         let cur_island_width = app_cfg.island_width.clone();
+        let cur_frosted = app_cfg.frosted_content_style.clone();
+        let cur_cap_shape = app_cfg.capsule_shape.clone();
+        let cur_cap_color = app_cfg.capsule_color.clone();
+        let cur_cap_hex = app_cfg.capsule_custom_hex.clone();
+        let cur_cap_surface = app_cfg.capsule_surface.clone();
+        let cur_cap_dur = app_cfg.capsule_duration_secs;
         let cfg_ui_dec = app_cfg.clone();
         let cfg_ui_inc = app_cfg.clone();
         let cfg_code_dec = app_cfg.clone();
@@ -2138,6 +2442,11 @@ impl WorkspacePreview {
                     let cl = clarity.to_owned();
                     let wt = weight.to_owned();
                     let iw = cur_island_width.clone();
+                    let fr = cur_frosted.clone();
+                    let cs = cur_cap_shape.clone();
+                    let cc = cur_cap_color.clone();
+                    let ch = cur_cap_hex.clone();
+                    let csf = cur_cap_surface.clone();
                     row = row.child(
                         Button::new(pid)
                             .xsmall()
@@ -2154,7 +2463,13 @@ impl WorkspacePreview {
                                     text_clarity: cl.clone(),
                                     ui_font_weight: wt.clone(),
                                     window_vibrancy: cur_vibrancy,
+                                    frosted_content_style: fr.clone(),
                                     island_width: iw.clone(),
+                                    capsule_shape: cs.clone(),
+                                    capsule_color: cc.clone(),
+                                    capsule_custom_hex: ch.clone(),
+                                    capsule_surface: csf.clone(),
+                                    capsule_duration_secs: cur_cap_dur,
                                 };
                                 v.save_and_apply_appearance(next, true, w, cx);
                             })),
@@ -2572,7 +2887,7 @@ impl WorkspacePreview {
                         .rounded(px(6.))
                         .border_1()
                         .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
+                        .bg(shell::elevated_bg(cx))
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_size(cx.theme().mono_font_size)
                         .child(
@@ -2619,6 +2934,7 @@ impl WorkspacePreview {
             "settings-appearance",
             vec![
                 theme_card.into_any_element(),
+                capsule_card.into_any_element(),
                 font_card.into_any_element(),
                 perf_card.into_any_element(),
             ],
@@ -3049,7 +3365,72 @@ impl WorkspacePreview {
                 .text_color(cx.theme().muted_foreground)
                 .child("显示分组"),
         )
-        .child(checkbox_grid(ref_checks, 3));
+        .child(checkbox_grid(ref_checks, 3))
+        .child({
+            let ws_rules = self.ui_state.git_workspace_hidden_ref_rules.clone();
+            let mut row = v_flex()
+                .px_4()
+                .py_2p5()
+                .gap_1p5()
+                .border_t_1()
+                .border_color(cx.theme().border.opacity(0.45));
+            let mut head_row = h_flex().items_center().justify_between().gap_2();
+            head_row = head_row.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("工作区继承的隐藏分支规则（{}）", ws_rules.len())),
+            );
+            if !ws_rules.is_empty() {
+                head_row = head_row.child(
+                    Button::new("set-ws-hidden-clear")
+                        .xsmall()
+                        .ghost()
+                        .label("清空全部")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.clear_workspace_hidden_ref_rules(w, cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            row = row.child(head_row);
+            if ws_rules.is_empty() {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("暂无全局隐藏规则；可在 Git 引用栏菜单中将当前隐藏规则保存为工作区默认。"),
+                );
+            } else {
+                let mut chips = h_flex().flex_wrap().gap_1p5();
+                for (idx, rule) in ws_rules.into_iter().enumerate() {
+                    let r_rm = rule.clone();
+                    chips = chips.child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .h(px(22.))
+                            .rounded(px(6.))
+                            .bg(cx.theme().muted.opacity(0.55))
+                            .text_xs()
+                            .child(div().max_w(px(220.)).truncate().child(rule))
+                            .child(
+                                Button::new(SharedString::from(format!("ws-hide-rm-{idx}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("x").size(px(11.)))
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.toggle_workspace_hidden_ref_rule(r_rm.clone(), w, cx);
+                                    })),
+                            ),
+                    );
+                }
+                row = row.child(chips);
+            }
+            row
+        });
 
         scroll_column(
             "settings-git-prefs",
@@ -5467,7 +5848,7 @@ impl WorkspacePreview {
             );
 
         let cicd_res_card = {
-            let (jobs, up_jobs, node_mb, jvm_mb, pull_def) = self
+            let (jobs, up_jobs, node_mb, jvm_mb, pull_def, fail_fast, dirty_pol) = self
                 .ops
                 .as_ref()
                 .map(|o| {
@@ -5478,9 +5859,19 @@ impl WorkspacePreview {
                         c.resources.node_heap_mb,
                         c.resources.jvm_heap_mb,
                         c.pull_before_primary_build,
+                        c.fail_fast,
+                        c.dirty_branch_policy,
                     )
                 })
-                .unwrap_or((1, 2, 4096, 2048, false));
+                .unwrap_or((
+                    1,
+                    2,
+                    4096,
+                    2048,
+                    false,
+                    true,
+                    gitspace_workspace::DirtyBranchPolicy::Fail,
+                ));
             card(
                 "CI/CD 资源与构建默认策略",
                 Some("控制本机构建/上传并发上限、内存预算及主检出分支构建前是否自动拉取最新代码。"),
@@ -5526,7 +5917,7 @@ impl WorkspacePreview {
             ))
             .child(card_row(
                 "主检出构建前自动拉取远端",
-                "仅对干净工作区生效；未提交变更时仍会阻断并提示。",
+                "仅对干净工作区或已配置「丢弃变更继续」的目标生效。",
                 Switch::new("set-cicd-pull-before-build")
                     .checked(pull_def)
                     .disabled(self.ops.is_none())
@@ -5536,6 +5927,63 @@ impl WorkspacePreview {
                         }
                         v.persist_cicd_config("已更新主检出构建前拉取策略", cx);
                     })),
+                false,
+                cx,
+            ))
+            .child(card_row(
+                "原子整体构建（失败即全停）",
+                "选中目标视为一体：任一目标失败立即中止其余在途与队列目标。",
+                Switch::new("set-cicd-fail-fast")
+                    .checked(fail_fast)
+                    .disabled(self.ops.is_none())
+                    .on_click(cx.listener(|v, checked: &bool, _, cx| {
+                        if let Some(ops) = &mut v.ops {
+                            ops.cicd.config.fail_fast = *checked;
+                        }
+                        v.persist_cicd_config("已更新原子构建策略", cx);
+                    })),
+                false,
+                cx,
+            ))
+            .child(card_row(
+                "构建分支未提交变更处理",
+                "可全局配置直接失败、丢弃变更继续或保留按磁盘构建（单仓可覆写）。",
+                {
+                    let mut seg = shell::segmented_wrap(cx);
+                    for (pol, id, lbl) in [
+                        (
+                            gitspace_workspace::DirtyBranchPolicy::Fail,
+                            "set-cicd-dirty-fail",
+                            "直接失败",
+                        ),
+                        (
+                            gitspace_workspace::DirtyBranchPolicy::DiscardAndContinue,
+                            "set-cicd-dirty-discard",
+                            "丢弃继续",
+                        ),
+                        (
+                            gitspace_workspace::DirtyBranchPolicy::KeepAndBuild,
+                            "set-cicd-dirty-keep",
+                            "保留构建",
+                        ),
+                    ] {
+                        let enabled = self.ops.is_some();
+                        seg = seg.child(
+                            shell::segmented_item(id, dirty_pol == pol, cx)
+                                .when(!enabled, |el| el.opacity(0.5))
+                                .child(lbl)
+                                .when(enabled, |el| {
+                                    el.on_click(cx.listener(move |v, _, _, cx| {
+                                        if let Some(ops) = &mut v.ops {
+                                            ops.cicd.config.dirty_branch_policy = pol;
+                                        }
+                                        v.persist_cicd_config("已更新脏分支构建策略", cx);
+                                    }))
+                                }),
+                        );
+                    }
+                    seg
+                },
                 true,
                 cx,
             ))
@@ -5567,7 +6015,11 @@ impl WorkspacePreview {
                             pv.server.host.trim(),
                             pv.server.port,
                             pv.server.auth_mode.label(),
-                            if pv.conf_is_0600 { "0600" } else { "权限待核" }
+                            if pv.conf_is_0600 {
+                                "0600"
+                            } else {
+                                "权限待核"
+                            }
                         )
                     } else if let Some(ls) = env.deploy_script.as_deref() {
                         format!("本地脚本：{ls}")
@@ -5689,7 +6141,9 @@ impl WorkspacePreview {
                         .py_3()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("当前环境尚未配置原生 SSH 服务器模板，点击「编辑环境与模板」完成配置。"),
+                        .child(
+                            "当前环境尚未配置原生 SSH 服务器模板，点击「编辑环境与模板」完成配置。",
+                        ),
                 );
             }
             c

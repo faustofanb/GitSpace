@@ -128,7 +128,59 @@ impl WorkspacePreview {
                         .disabled(busy),
                 ),
             )
-            .child(pills);
+            .child(pills)
+            .when(!b.available_tags.is_empty(), |panel| {
+                let mut tag_bar = h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .px_2()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.55));
+                if b.tag_filter.is_some() {
+                    tag_bar = tag_bar.child(
+                        shell::pill("work-tag-clear", "全部标签".into(), false)
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(b) = &mut v.board {
+                                    b.tag_filter = None;
+                                    b.update(cx);
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                for (ti, (tag, count)) in b.available_tags.iter().take(12).enumerate() {
+                    let active = b
+                        .tag_filter
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(tag));
+                    let t_set = tag.clone();
+                    tag_bar = tag_bar.child(
+                        shell::pill(
+                            SharedString::from(format!("work-tag-filter-{ti}")),
+                            format!("{tag} {count}"),
+                            active,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(b) = &mut v.board {
+                                if b.tag_filter
+                                    .as_deref()
+                                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&t_set))
+                                {
+                                    b.tag_filter = None;
+                                } else {
+                                    b.tag_filter = Some(t_set.clone());
+                                }
+                                b.update(cx);
+                                cx.notify();
+                            }
+                        })),
+                    );
+                }
+                panel.child(tag_bar)
+            });
         if b.tree_rows.is_empty() {
             panel = panel.child(shell::empty(
                 "inbox",
@@ -213,14 +265,21 @@ impl WorkspacePreview {
                                         let target = entry.focus.clone();
                                         let selected = b.active_focus().as_ref() == Some(&target);
                                         let indent = 8. + (*depth).min(12) as f32 * 14.;
+                                        let tags_line = if entry.tags.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("\n标签：{}", entry.tags.join("、"))
+                                        };
                                         let tip = match &entry.rel_path {
                                             Some(rel) => format!(
-                                                "{} · {}\n{}",
+                                                "{} · {}{tags_line}\n{}",
                                                 entry.id,
                                                 entry.title,
                                                 rel.display()
                                             ),
-                                            None => format!("{} · {}", entry.id, entry.title),
+                                            None => {
+                                                format!("{} · {}{tags_line}", entry.id, entry.title)
+                                            }
                                         };
                                         Some(
                                             shell::row(
@@ -237,6 +296,20 @@ impl WorkspacePreview {
                                                 ("work-title", *entry_idx),
                                                 entry.title.clone(),
                                             ))
+                                            .children(entry.tags.iter().take(2).map(|tag| {
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .max_w(px(68.))
+                                                    .truncate()
+                                                    .px_1()
+                                                    .h(px(16.))
+                                                    .line_height(px(16.))
+                                                    .rounded(px(4.))
+                                                    .bg(cx.theme().primary.opacity(0.11))
+                                                    .text_size(px(10.))
+                                                    .text_color(cx.theme().primary)
+                                                    .child(tag.clone())
+                                            }))
                                             .child({
                                                 let tone = match entry.state {
                                                     "待核实" => shell::Tone::Danger,
@@ -365,6 +438,64 @@ impl WorkspacePreview {
                         Input::new(&form.slug).small().disabled(busy),
                         cx,
                     ))
+                    .child({
+                        let mut tag_field = field(
+                            "业务标签 · 逗号分隔（方便后续搜索与同业务需求关联）",
+                            Input::new(&form.tags)
+                                .small()
+                                .cleanable(true)
+                                .disabled(busy),
+                            cx,
+                        );
+                        let existing_tags: Vec<(String, usize)> = self
+                            .board
+                            .as_ref()
+                            .map(|b| b.available_tags().iter().take(12).cloned().collect())
+                            .unwrap_or_default();
+                        if !existing_tags.is_empty() {
+                            let cur_val = form.tags.read(cx).value().to_string();
+                            let mut chips = h_flex().flex_wrap().gap_1().pt_1();
+                            for (ti, (tag, count)) in existing_tags.into_iter().enumerate() {
+                                let active = cur_val
+                                    .split([',', '，', ';', '；'])
+                                    .any(|p| p.trim().eq_ignore_ascii_case(&tag));
+                                let inp = form.tags.clone();
+                                let t_toggle = tag.clone();
+                                chips = chips.child(
+                                    shell::pill(
+                                        SharedString::from(format!("form-tag-chip-{ti}")),
+                                        format!("{tag} {count}"),
+                                        active,
+                                    )
+                                    .disabled(busy)
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            inp.update(cx, |state, cx| {
+                                                let mut list =
+                                                    gitspace_domain::documents::normalize_tags(
+                                                        state
+                                                            .value()
+                                                            .split([',', '，', ';', '；'])
+                                                            .map(str::to_owned),
+                                                    );
+                                                if let Some(pos) = list
+                                                    .iter()
+                                                    .position(|x| x.eq_ignore_ascii_case(&t_toggle))
+                                                {
+                                                    list.remove(pos);
+                                                } else {
+                                                    list.push(t_toggle.clone());
+                                                }
+                                                state.set_value(list.join(", "), w, cx);
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            tag_field = tag_field.child(chips);
+                        }
+                        tag_field
+                    })
                     .child(field(
                         "原始诉求 · 可用 Markdown，标题由上方生成",
                         Textarea::new(&form.body).h(px(114.)).disabled(busy),
@@ -480,7 +611,7 @@ impl WorkspacePreview {
             .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .bg(shell::elevated_bg(cx))
             .child(shell::section_header("关联工作树", Some(links.len()), cx));
         for (idx, wt) in links.iter().enumerate() {
             let co_git = wt.checkout.clone();
@@ -557,6 +688,190 @@ impl WorkspacePreview {
         card
     }
 
+    /// 渲染本地模板开发环境工作树卡片（无强关联需求工作树时也可一键启停、开终端或查看 Git）。
+    fn render_template_worktrees_card(&self, links: &[WorktreeLink], cx: &Context<Self>) -> Div {
+        let busy = self.busy();
+        let mut card = v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(shell::elevated_bg(cx))
+            .child(shell::section_header(
+                "本地模板开发环境",
+                Some(links.len()),
+                cx,
+            ));
+        for (idx, wt) in links.iter().enumerate() {
+            let co_git = wt.checkout.clone();
+            let co_term = wt.checkout.clone();
+            let repo_ops = wt.repo.clone();
+            let path_ops = wt.path.clone();
+            let path_term = wt.path.clone();
+            let br_tip = wt.branch.clone();
+            card = card.child(
+                v_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .gap_1p5()
+                    .when(idx > 0, |r| {
+                        r.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .items_center()
+                            .child(shell::badge("模板", shell::Tone::Primary, cx))
+                            .child(shell::badge(wt.repo.clone(), shell::Tone::Neutral, cx))
+                            .child(
+                                div()
+                                    .id(("tpl-wt-br", idx))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .tooltip(move |w, cx| Tooltip::new(br_tip.clone()).build(w, cx))
+                                    .child(wt.branch.clone()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(("tpl-wt-ops", idx))
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(busy)
+                                    .icon(shell::icon("play").size(px(12.)))
+                                    .label("运维启动")
+                                    .tooltip("在运维视图切换至该模板工作树执行命令")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.open_ops_for_checkout(
+                                            repo_ops.clone(),
+                                            path_ops.clone(),
+                                            w,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(
+                                Button::new(("tpl-wt-term", idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(shell::icon("square-terminal").size(px(12.)))
+                                    .label("终端")
+                                    .tooltip("在内置终端打开该模板工作树")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        let id = v.start_terminal_session(
+                                            co_term.clone(),
+                                            path_term.clone(),
+                                            w,
+                                            cx,
+                                        );
+                                        v.focus_bg_run(id, w, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("tpl-wt-git", idx))
+                                    .xsmall()
+                                    .ghost()
+                                    .disabled(busy)
+                                    .icon(shell::icon("git-branch").size(px(12.)))
+                                    .label("Git")
+                                    .tooltip("在 Git 视图打开该模板工作树")
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        let q = v.query_for_checkout(co_git.clone());
+                                        v.open_git(q, w, cx)
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        card
+    }
+
+    /// 渲染基于共享业务标签自动推荐的同业务关联需求（最多 6 条，按重合数降序）。
+    fn render_tag_related_reqs(&self, b: &Board, page: &Page, cx: &Context<Self>) -> Option<Div> {
+        if page.document.tags.is_empty() {
+            return None;
+        }
+        let my_tags: BTreeSet<String> = page
+            .document
+            .tags
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect();
+        let mut hits: Vec<(usize, String, String, Vec<String>, u64)> = Vec::new();
+        for other in b.library().pages.values() {
+            if other.document.kind != Kind::Requirement
+                || other.document.key.id == page.document.key.id
+            {
+                continue;
+            }
+            let shared: Vec<String> = other
+                .document
+                .tags
+                .iter()
+                .filter(|t| my_tags.contains(&t.to_lowercase()))
+                .cloned()
+                .collect();
+            if !shared.is_empty() {
+                hits.push((
+                    shared.len(),
+                    other.document.key.id.clone(),
+                    other.document.title.clone(),
+                    shared,
+                    other.document.round.unwrap_or_default(),
+                ));
+            }
+        }
+        if hits.is_empty() {
+            return None;
+        }
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut box_el = v_flex()
+            .w_full()
+            .gap_1()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(cx.theme().border.opacity(0.55))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("同标签业务关联 ({})", hits.len())),
+            );
+        for (idx, (_, oid, otitle, shared, round)) in hits.into_iter().take(6).enumerate() {
+            let focus = Focus::Page(oid.clone(), round);
+            box_el = box_el.child(
+                shell::row(("tag-rel-req", idx), false, false, cx)
+                    .gap_1p5()
+                    .child(shell::badge(shared.join("·"), shell::Tone::Primary, cx))
+                    .child(shell::text(
+                        ("tag-rel-title", idx),
+                        format!("{oid} · {otitle}"),
+                    ))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if let Some(b) = &mut v.board {
+                            b.filter = Filter::All;
+                            b.tag_filter = None;
+                            b.search.update(cx, |s, cx| s.set_value("", w, cx));
+                        }
+                        v.pick_work(ItemFocus::Saved(focus.clone()), w, cx);
+                    })),
+            );
+        }
+        Some(box_el)
+    }
+
     /// 渲染侧栏紧凑版「关联工作树」卡片（两行布局，避免在 300px 侧栏内挤压按钮）。
     fn render_linked_worktrees_sidebar(&self, links: &[WorktreeLink], cx: &Context<Self>) -> Div {
         let busy = self.busy();
@@ -567,7 +882,7 @@ impl WorkspacePreview {
             .rounded(px(8.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .bg(shell::elevated_bg(cx))
             .child(shell::section_header("关联工作树", Some(links.len()), cx));
         for (idx, wt) in links.iter().enumerate() {
             let co_git = wt.checkout.clone();
@@ -1187,8 +1502,7 @@ impl WorkspacePreview {
                     );
                 if doc.state.as_deref() != Some("done") {
                     let has_adopt_draft = b.data.book.drafts.values().any(|d| {
-                        d.action == gitspace_application::work::Action::Adopt
-                            && d.id == doc.key.id
+                        d.action == gitspace_application::work::Action::Adopt && d.id == doc.key.id
                     });
                     if has_adopt_draft {
                         bar = bar.child(shell::badge("有立项草案", shell::Tone::Primary, cx));
@@ -1210,10 +1524,68 @@ impl WorkspacePreview {
                 {
                     body = body.child(self.render_linked_worktrees(&req.worktrees, cx));
                 }
+                if !b.template_worktrees().is_empty() {
+                    body =
+                        body.child(self.render_template_worktrees_card(b.template_worktrees(), cx));
+                }
                 if let Some(card) = self.render_session_docs_card(b, page, false, cx) {
                     body = body.child(card);
                 }
                 body = body.child(self.relations(b, page, cx));
+                if let Some(same_tags) = self.render_tag_related_reqs(b, page, cx) {
+                    body = body.child(same_tags);
+                }
+            }
+            {
+                let can_edit_tags = page.document.state.as_deref() != Some("done")
+                    && page
+                        .document
+                        .project
+                        .as_ref()
+                        .is_none_or(|proj| proj.closure.is_none());
+                let edit_id = doc.key.id.clone();
+                let mut tag_row = h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("业务标签："),
+                    );
+                if doc.tags.is_empty() {
+                    tag_row = tag_row.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("未标记"),
+                    );
+                } else {
+                    for tag in &doc.tags {
+                        tag_row =
+                            tag_row.child(shell::badge(tag.clone(), shell::Tone::Primary, cx));
+                    }
+                }
+                if can_edit_tags {
+                    tag_row = tag_row.child(
+                        Button::new("edit-req-tags-btn")
+                            .xsmall()
+                            .ghost()
+                            .disabled(self.busy())
+                            .icon(shell::icon("file-text").size(px(12.)))
+                            .label(if doc.tags.is_empty() {
+                                "添加标签"
+                            } else {
+                                "编辑标签"
+                            })
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.edit_requirement_tags_dialog(edit_id.clone(), w, cx);
+                            })),
+                    );
+                }
+                body = body.child(tag_row);
             }
             let owner_md = cx.weak_entity();
             let from_id_md = doc.key.id.clone();
@@ -1477,6 +1849,10 @@ impl WorkspacePreview {
                     details_inner = details_inner
                         .child(self.render_linked_worktrees_sidebar(&req.worktrees, cx));
                 }
+                if !b.template_worktrees().is_empty() {
+                    details_inner = details_inner
+                        .child(self.render_template_worktrees_card(b.template_worktrees(), cx));
+                }
                 if let Some(session_card) = self.render_session_docs_card(b, page, true, cx) {
                     details_inner = details_inner.child(session_card);
                 }
@@ -1489,6 +1865,14 @@ impl WorkspacePreview {
                     .iter()
                     .filter(|e| &e.from == active_id || &e.to == active_id)
                     .count();
+                let mut rel_body = v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_2()
+                    .child(self.relations(b, page, cx));
+                if let Some(same_tags) = self.render_tag_related_reqs(b, page, cx) {
+                    rel_body = rel_body.child(same_tags);
+                }
                 let rel_card = v_flex()
                     .w_full()
                     .flex_shrink_0()
@@ -1496,14 +1880,17 @@ impl WorkspacePreview {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
+                    .bg(shell::elevated_bg(cx))
                     .child(shell::section_header(
                         "关联需求",
                         (rel_count > 0).then_some(rel_count),
                         cx,
                     ))
-                    .child(div().w_full().p_2().child(self.relations(b, page, cx)));
+                    .child(rel_body);
                 details_inner = details_inner.child(rel_card);
+            } else if !b.template_worktrees().is_empty() {
+                details_inner = details_inner
+                    .child(self.render_template_worktrees_card(b.template_worktrees(), cx));
             }
 
             let mut meta_card = v_flex()
@@ -1513,7 +1900,7 @@ impl WorkspacePreview {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(cx.theme().border)
-                .bg(cx.theme().background)
+                .bg(shell::elevated_bg(cx))
                 .overflow_hidden()
                 .child(shell::field(
                     0,
