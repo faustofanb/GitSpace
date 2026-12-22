@@ -1,0 +1,898 @@
+//! 工作区级 MCP 需求管理、交接快照与附件工具。
+
+#[derive(Default, Deserialize)]
+struct RequirementListArgs {
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct RequirementGetArgs {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct RequirementHandoffGetArgs {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    req_id: Option<String>,
+}
+
+use super::{
+    MAX_DOC_READ_BYTES, WorkspaceMcpHandler,
+    helpers::{
+        ensure_single_h1, format_name, format_save_error, next_requirement_id, opt_str,
+        opt_str_vec, parse_args, pick_repo, req_str, require_arg, session_doc_json,
+        strip_leading_seq, truncate_utf8,
+    },
+};
+use crate::{LocalWorkspace, registry::mcp::audit::record_workspace_event};
+use gitspace_application::{
+    Registry, WorkspaceRef,
+    documents::{
+        Library, create_document, create_file_document, save_raw, set_requirement_state,
+        set_requirement_tags,
+    },
+    work::{Action as WorkAction, Proposal, TaskInput},
+};
+use gitspace_domain::{
+    documents::{
+        DocKey, Draft, Kind, Workflow, is_sensitive_doc_name, normalize_tags, parse_numeric_prefix,
+        valid_extension,
+    },
+    trees::{SlugStyle, resolve_slug, safe_relative, slug_policy},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
+use uuid::Uuid;
+
+impl WorkspaceMcpHandler<'_> {
+    pub(super) fn tool_requirement_list(&self, args: &Value) -> Result<Value, String> {
+        let params: RequirementListArgs = parse_args(args)?;
+        let (entry, _) = self.resolve_workspace(params.workspace.as_deref())?;
+        let (_, library) = self.open_vault_and_library(&entry)?;
+        let state_filter = opt_str(args, "state")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tag_filter = opt_str(args, "tag")
+            .map(|s| s.trim().trim_start_matches('#').to_lowercase())
+            .filter(|s| !s.is_empty());
+        let query = opt_str(args, "query")
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        let mut available_tags_map: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        let mut items = Vec::new();
+        for page in library.pages.values() {
+            let doc = &page.document;
+            if doc.kind != Kind::Requirement {
+                continue;
+            }
+            for tag in &doc.tags {
+                let folded = tag.to_lowercase();
+                available_tags_map
+                    .entry(folded)
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert_with(|| (tag.clone(), 1));
+            }
+            let st = doc.state.as_deref().unwrap_or("new");
+            if let Some(want) = state_filter
+                && st != want
+            {
+                continue;
+            }
+            if let Some(ref want_tag) = tag_filter
+                && !doc.tags.iter().any(|t| t.to_lowercase() == *want_tag)
+            {
+                continue;
+            }
+            if let Some(ref q) = query
+                && !doc.key.id.to_lowercase().contains(q)
+                && !doc.title.to_lowercase().contains(q)
+                && !doc.tags.iter().any(|t| t.to_lowercase().contains(q))
+            {
+                continue;
+            }
+            items.push(json!({
+                "id": doc.key.id,
+                "title": doc.title,
+                "slug": doc.slug,
+                "tags": doc.tags,
+                "state": st,
+                "round": doc.round.unwrap_or(1),
+                "managed": doc.project.is_some(),
+                "path": page.path.display().to_string(),
+            }));
+        }
+        items.sort_by(|a, b| {
+            let ai = a["id"].as_str().unwrap_or("");
+            let bi = b["id"].as_str().unwrap_or("");
+            bi.cmp(ai)
+        });
+        let available_tags: BTreeMap<String, usize> =
+            available_tags_map.into_values().collect();
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "requirements": items,
+            "available_tags": available_tags,
+            "total": items.len(),
+        }))
+    }
+
+    pub(super) fn tool_requirement_get(&self, args: &Value) -> Result<Value, String> {
+        let params: RequirementGetArgs = parse_args(args)?;
+        let id = require_arg(params.id, "id")?;
+        let (entry, _) = self.resolve_workspace(params.workspace.as_deref())?;
+        let (vault, library) = self.open_vault_and_library(&entry)?;
+        let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+        let page = library
+            .find(&DocKey {
+                workspace: entry.key,
+                id: id.to_owned(),
+            })
+            .filter(|p| p.document.kind == Kind::Requirement)
+            .ok_or_else(|| format!("未找到需求：{id}"))?;
+        let linked_wts = self.find_req_worktrees(&entry, &id);
+        let body = truncate_utf8(page.body(), MAX_DOC_READ_BYTES);
+        let req_dir = page.path.parent().map(|p| p.display().to_string());
+        let next_seq = library.next_session_seq(&id, &layout);
+        let docs: Vec<Value> = library
+            .requirement_docs(&id)
+            .into_iter()
+            .map(|p| session_doc_json(&vault, &p, &id))
+            .collect();
+        let my_tags: std::collections::BTreeSet<String> = page
+            .document
+            .tags
+            .iter()
+            .map(|t| t.to_lowercase())
+            .collect();
+        let mut related: Vec<(usize, Value)> = Vec::new();
+        if !my_tags.is_empty() {
+            for other in library.pages.values() {
+                let od = &other.document;
+                if od.kind != Kind::Requirement || od.key.id == page.document.key.id {
+                    continue;
+                }
+                let shared: Vec<String> = od
+                    .tags
+                    .iter()
+                    .filter(|t| my_tags.contains(&t.to_lowercase()))
+                    .cloned()
+                    .collect();
+                if !shared.is_empty() {
+                    related.push((
+                        shared.len(),
+                        json!({
+                            "id": od.key.id,
+                            "title": od.title,
+                            "state": od.state.as_deref().unwrap_or("new"),
+                            "shared_tags": shared,
+                        }),
+                    ));
+                }
+            }
+            related.sort_by(|a, b| {
+                b.0.cmp(&a.0).then_with(|| {
+                    let ai = a.1["id"].as_str().unwrap_or("");
+                    let bi = b.1["id"].as_str().unwrap_or("");
+                    bi.cmp(ai)
+                })
+            });
+            related.truncate(5);
+        }
+        let related_by_tags: Vec<Value> = related.into_iter().map(|(_, v)| v).collect();
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "id": page.document.key.id,
+            "title": page.document.title,
+            "slug": page.document.slug,
+            "tags": page.document.tags,
+            "related_by_tags": related_by_tags,
+            "state": page.document.state.as_deref().unwrap_or("new"),
+            "round": page.document.round.unwrap_or(1),
+            "managed": page.document.project.is_some(),
+            "path": page.path.display().to_string(),
+            "disk_path": vault.disk_path(page).display().to_string(),
+            "req_dir": req_dir,
+            "next_seq": next_seq,
+            "next_prefix": layout.session_docs.format_prefix(next_seq),
+            "documents": docs,
+            "worktrees": linked_wts,
+            "body": body.0,
+            "truncated": body.1,
+        }))
+    }
+
+    pub(super) fn tool_requirement_create(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let title = req_str(args, "title")?;
+        let raw_body = req_str(args, "body")?;
+        let want_state = opt_str(args, "state")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("new");
+        if !matches!(want_state, "new" | "active" | "review" | "done") {
+            return Err(format!("不支持的需求状态：{want_state}"));
+        }
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, library) = self.open_vault_and_library(&entry)?;
+            let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+            let (_, effective) = self.load_effective_policy(&entry, ".")?;
+            let (style, max_chars) = slug_policy(&effective)?;
+            let explicit_slug = opt_str(args, "slug")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let draft_slug = if style != SlugStyle::DocSlug || explicit_slug.is_some() {
+                Some(resolve_slug(
+                    explicit_slug,
+                    None,
+                    Some(title),
+                    style,
+                    max_chars,
+                )?)
+            } else {
+                None
+            };
+            let id = match opt_str(args, "id").map(str::trim).filter(|s| !s.is_empty()) {
+                Some(custom) => custom.to_owned(),
+                None => next_requirement_id(&library, &layout),
+            };
+            let tags = normalize_tags(
+                args.get("tags")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+            let body = ensure_single_h1(title, raw_body);
+            let draft = Draft {
+                id: id.clone(),
+                kind: Kind::Requirement,
+                title: title.to_owned(),
+                slug: draft_slug,
+                tags,
+                body,
+            };
+            let created = create_document(&vault, &draft).map_err(format_save_error)?;
+            let final_page = if want_state != "new" {
+                set_requirement_state(&vault, created, want_state).map_err(format_save_error)?
+            } else {
+                created
+            };
+            let mut created_docs = Vec::new();
+            let mut next_seq = layout.session_docs.start_index;
+            if layout.session_docs.enabled
+                && let Some(req_dir) = final_page.path.parent()
+            {
+                for slot in &layout.session_docs.slots {
+                    if !slot.auto_create {
+                        continue;
+                    }
+                    let seq = slot.seq.unwrap_or(next_seq);
+                    let ext = slot
+                        .extension
+                        .trim()
+                        .trim_start_matches('.')
+                        .to_ascii_lowercase();
+                    if let Ok(filename) = layout.session_docs.format_filename(seq, &slot.name, &ext)
+                    {
+                        let rel = req_dir.join(&filename);
+                        let content = if ext == "md" || ext == "markdown" {
+                            ensure_single_h1(&slot.name, &slot.template)
+                        } else {
+                            slot.template.clone()
+                        };
+                        if let Ok(sub) = create_file_document(&vault, rel, content) {
+                            created_docs.push(session_doc_json(
+                                &vault,
+                                &sub,
+                                &final_page.document.key.id,
+                            ));
+                            next_seq = next_seq.max(seq.saturating_add(1));
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "id": final_page.document.key.id,
+                "title": final_page.document.title,
+                "slug": final_page.document.slug,
+                "tags": final_page.document.tags,
+                "state": final_page.document.state.as_deref().unwrap_or(want_state),
+                "path": final_page.path.display().to_string(),
+                "disk_path": vault.disk_path(&final_page).display().to_string(),
+                "req_dir": final_page.path.parent().map(|p| p.display().to_string()),
+                "next_seq": next_seq,
+                "created_docs": created_docs,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_create",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    pub(super) fn tool_requirement_set_state(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let id = req_str(args, "id")?;
+        let next_state = req_str(args, "state")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, library) = self.open_vault_and_library(&entry)?;
+            let page = library
+                .find(&DocKey {
+                    workspace: entry.key,
+                    id: id.to_owned(),
+                })
+                .filter(|p| p.document.kind == Kind::Requirement)
+                .cloned()
+                .ok_or_else(|| format!("未找到需求：{id}"))?;
+            let prev = page.document.state.clone().unwrap_or_else(|| "new".into());
+            let updated =
+                set_requirement_state(&vault, page, next_state).map_err(format_save_error)?;
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "id": updated.document.key.id,
+                "previous_state": prev,
+                "state": updated.document.state.as_deref().unwrap_or(next_state),
+                "path": updated.path.display().to_string(),
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_set_state",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    pub(super) fn tool_requirement_set_tags(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let id = req_str(args, "id")?;
+        let raw_tags = args
+            .get("tags")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "参数 tags 必须是字符串数组（传空数组可清空全部标签）".to_owned())?;
+        let tags = normalize_tags(
+            raw_tags
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, library) = self.open_vault_and_library(&entry)?;
+            let page = library
+                .find(&DocKey {
+                    workspace: entry.key,
+                    id: id.to_owned(),
+                })
+                .filter(|p| p.document.kind == Kind::Requirement)
+                .cloned()
+                .ok_or_else(|| format!("未找到需求：{id}"))?;
+            let prev = page.document.tags.clone();
+            let updated = set_requirement_tags(&vault, page, &tags).map_err(format_save_error)?;
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "id": updated.document.key.id,
+                "previous_tags": prev,
+                "tags": updated.document.tags,
+                "path": updated.path.display().to_string(),
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_set_tags",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+
+    pub(super) fn tool_requirement_plan_draft(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let raw_repos: Vec<String> = args
+            .get("repos")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "参数 repos 必须是字符串数组".to_owned())?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let workflow = match opt_str(args, "workflow")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("development")
+        {
+            "development" => Workflow::Development,
+            "investigation" => Workflow::Investigation,
+            other => {
+                return Err(format!(
+                    "不支持的 workflow：{other}（仅允许 development / investigation）"
+                ));
+            }
+        };
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, library) = self.open_vault_and_library(&entry)?;
+            let profile = self.read_profile(&entry)?;
+            let page = library
+                .pages
+                .get(req_id)
+                .ok_or_else(|| format!("未找到需求：{req_id}"))?;
+            let mut draft = Proposal::from_page(page).map_err(|e| e.to_string())?;
+            if draft.action != WorkAction::Adopt {
+                return Err(format!("需求 {req_id} 已立项或不可提交立项草案"));
+            }
+            draft.workflow = workflow;
+            draft.tasks.clear();
+            let mut repos_out = Vec::with_capacity(raw_repos.len());
+            for raw in &raw_repos {
+                let (repo_query, desc) = if let Some((l, r)) = raw.split_once(':') {
+                    (l.trim(), r.trim())
+                } else if let Some((l, r)) = raw.split_once('：') {
+                    (l.trim(), r.trim())
+                } else {
+                    (raw.trim(), "")
+                };
+                if repo_query.is_empty() {
+                    return Err(format!("无效的分工条目：{raw}"));
+                }
+                let co = pick_repo(&profile.repositories, Some(repo_query))?;
+                let repo_rel = co.relative_path.display().to_string();
+                if draft.tasks.contains_key(&repo_rel) {
+                    return Err(format!("分工仓重复：{repo_rel}"));
+                }
+                let mut task =
+                    TaskInput::for_checkout(co).map_err(|e| format!("构造仓库身份失败 · {e}"))?;
+                task.item = if desc.is_empty() {
+                    format!("{} · {repo_rel} 实现", page.document.title)
+                } else {
+                    desc.to_owned()
+                };
+                repos_out.push(json!({
+                    "repo": repo_rel,
+                    "item": task.item,
+                }));
+                draft.tasks.insert(repo_rel, task);
+            }
+            if workflow == Workflow::Development && draft.tasks.is_empty() {
+                return Err("研发立项草案至少需指定一个已登记仓库".into());
+            }
+            let mut book = vault
+                .notebook()
+                .map_err(|e| format!("读取立项草稿本失败 · {e}"))?;
+            let existing_token = book
+                .drafts
+                .values()
+                .find(|d| d.action == WorkAction::Adopt && d.id == req_id)
+                .map(|d| d.token);
+            let action_label = if let Some(tok) = existing_token {
+                draft.token = tok;
+                "updated"
+            } else {
+                "created"
+            };
+            let draft_token = draft.token;
+            book.drafts.insert(draft_token, draft);
+            vault
+                .save_notebook(book)
+                .map_err(|e| format!("保存立项草案失败 · {e}"))?;
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "req_id": &req_id,
+                "draft_token": draft_token.to_string(),
+                "action": action_label,
+                "workflow": match workflow {
+                    Workflow::Development => "development",
+                    Workflow::Investigation => "investigation",
+                },
+                "repos": repos_out,
+                "status": "draft_pending_human_confirmation",
+                "next_step": "请在 GitSpace 桌面端「需求」页核对「审核立项草案」并点击确认立项，随后即可进入受管任务树流程。",
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_plan_draft",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    pub(super) fn tool_requirement_doc_list(&self, args: &Value) -> Result<Value, String> {
+        let req_id = req_str(args, "req_id")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let (vault, library) = self.open_vault_and_library(&entry)?;
+        let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+        let req_page = library
+            .find(&DocKey {
+                workspace: entry.key,
+                id: req_id.to_owned(),
+            })
+            .filter(|p| p.document.kind == Kind::Requirement)
+            .ok_or_else(|| format!("未找到需求：{req_id}"))?;
+        let req_dir = req_page
+            .path
+            .parent()
+            .ok_or_else(|| format!("需求 {req_id} 缺少独立目录"))?;
+        let next_seq = library.next_session_seq(req_id, &layout);
+        let docs: Vec<Value> = library
+            .requirement_docs(req_id)
+            .into_iter()
+            .map(|p| session_doc_json(&vault, &p, req_id))
+            .collect();
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "req_id": &req_id,
+            "req_title": req_page.document.title,
+            "req_dir": req_dir.display().to_string(),
+            "disk_dir": vault.root().join(req_dir).display().to_string(),
+            "next_seq": next_seq,
+            "next_prefix": layout.session_docs.format_prefix(next_seq),
+            "session_docs": layout.session_docs,
+            "documents": docs,
+            "total": docs.len(),
+        }))
+    }
+
+    pub(super) fn tool_requirement_doc_upsert(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let name = req_str(args, "name")?;
+        let content = req_str(args, "content")?;
+        let ext_raw = opt_str(args, "extension")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("md");
+        let ext = ext_raw.trim_start_matches('.').to_ascii_lowercase();
+        let explicit_seq = args.get("seq").and_then(Value::as_u64).map(|n| n as u16);
+        let title_arg = opt_str(args, "title")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let subdir = opt_str(args, "subdir")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let link_from_primary = args
+            .get("link_from_primary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = self.upsert_requirement_doc_inner(
+            &entry,
+            req_id,
+            name,
+            content,
+            &ext,
+            explicit_seq,
+            title_arg,
+            subdir,
+            link_from_primary,
+        );
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_doc_upsert",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upsert_requirement_doc_inner(
+        &self,
+        entry: &WorkspaceRef,
+        req_id: &str,
+        name: &str,
+        content: &str,
+        ext: &str,
+        explicit_seq: Option<u16>,
+        title_arg: Option<&str>,
+        subdir: Option<&str>,
+        link_from_primary: bool,
+    ) -> Result<Value, String> {
+        let (vault, library) = self.open_vault_and_library(entry)?;
+        let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
+        if !valid_extension(ext) {
+            return Err(format!("不支持的文件扩展名：{ext}"));
+        }
+        let is_md = matches!(ext, "md" | "markdown");
+        if !is_md
+            && (!layout.enable_script_docs
+                || !layout
+                    .effective_script_extensions()
+                    .iter()
+                    .any(|e| e == ext))
+        {
+            return Err(format!(
+                "扩展名 .{ext} 未在文档库脚本支持列表中启用（可用 doc_config_get 查看）"
+            ));
+        }
+        let req_page = library
+            .find(&DocKey {
+                workspace: entry.key,
+                id: req_id.to_owned(),
+            })
+            .filter(|p| p.document.kind == Kind::Requirement)
+            .cloned()
+            .ok_or_else(|| format!("未找到需求：{req_id}"))?;
+        let req_dir = req_page
+            .path
+            .parent()
+            .ok_or_else(|| format!("需求 {req_id} 缺少独立目录"))?
+            .to_path_buf();
+        let mut target_dir = req_dir.clone();
+        if let Some(sub) = subdir {
+            if !safe_relative(sub) || sub.split('/').any(|s| s.starts_with('.')) {
+                return Err(format!("子目录路径不合法：{sub}"));
+            }
+            target_dir = target_dir.join(sub);
+        }
+        let existing_docs = library.requirement_docs(req_id);
+        let name_clean = name
+            .trim()
+            .strip_suffix(&format!(".{ext}"))
+            .unwrap_or(name.trim());
+        let name_no_prefix = strip_leading_seq(name_clean);
+        let matched = existing_docs.iter().find(|p| {
+            if p.document.key.id == req_id && p.document.kind == Kind::Requirement {
+                return false;
+            }
+            if p.path.parent() != Some(target_dir.as_path()) {
+                return false;
+            }
+            let Some(fname) = p.path.file_name().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            let f_ext = p
+                .path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if f_ext != ext {
+                return false;
+            }
+            let f_stem = p.path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            fname == name.trim()
+                || f_stem == name_clean
+                || (explicit_seq.is_none() && strip_leading_seq(f_stem) == name_no_prefix)
+                || (explicit_seq.is_some()
+                    && parse_numeric_prefix(fname).map(|n| n as u16) == explicit_seq
+                    && strip_leading_seq(f_stem) == name_no_prefix)
+        });
+        let final_body = if is_md {
+            if content.trim_start().starts_with("---\n")
+                || content.trim_start().starts_with("---\r\n")
+            {
+                if content.ends_with('\n') {
+                    content.to_owned()
+                } else {
+                    format!("{content}\n")
+                }
+            } else {
+                let heading = title_arg.unwrap_or(name_no_prefix);
+                ensure_single_h1(heading, content)
+            }
+        } else {
+            content.to_owned()
+        };
+        let (action, saved_page) = if let Some(existing) = matched {
+            let updated =
+                save_raw(&vault, existing.clone(), final_body).map_err(format_save_error)?;
+            ("updated", updated)
+        } else {
+            let seq = explicit_seq.unwrap_or_else(|| library.next_session_seq(req_id, &layout));
+            let filename = layout.session_docs.format_filename(seq, name, ext)?;
+            let rel_path = target_dir.join(&filename);
+            if is_sensitive_doc_name(&rel_path) {
+                return Err("敏感文件名禁止写入需求目录".into());
+            }
+            let created =
+                create_file_document(&vault, rel_path, final_body).map_err(format_save_error)?;
+            ("created", created)
+        };
+        let mut linked = false;
+        if link_from_primary && req_page.document.state.as_deref() != Some("done") {
+            let wiki = saved_page.wiki();
+            let target_rel = saved_page.path.display().to_string();
+            let already = req_page.raw.contains(&target_rel)
+                || req_page
+                    .path
+                    .with_extension("")
+                    .to_str()
+                    .is_some_and(|no_ext| req_page.raw.contains(no_ext));
+            if !already {
+                let mut next_raw = req_page.raw.to_string();
+                if !next_raw.ends_with('\n') {
+                    next_raw.push('\n');
+                }
+                next_raw.push_str(&format!("\n- {wiki}\n"));
+                if save_raw(&vault, req_page, next_raw).is_ok() {
+                    linked = true;
+                }
+            }
+        }
+        let next_seq = {
+            let sources = vault
+                .collect(None, None)
+                .map_err(|e| format!("回读文档库失败 · {e}"))?;
+            Library::assemble(entry.key, &sources).next_session_seq(req_id, &layout)
+        };
+        Ok(json!({
+            "action": action,
+            "workspace": entry.key.0.to_string(),
+            "req_id": &req_id,
+            "id": saved_page.document.key.id,
+            "title": saved_page.document.title,
+            "extension": ext,
+            "format": format_name(&saved_page.document.format),
+            "path": saved_page.path.display().to_string(),
+            "disk_path": vault.disk_path(&saved_page).display().to_string(),
+            "wiki_link": saved_page.wiki(),
+            "linked_from_primary": linked,
+            "next_seq": next_seq,
+        }))
+    }
+
+
+    pub(super) fn find_req_worktrees(&self, entry: &WorkspaceRef, req_id: &str) -> Vec<Value> {
+        let scoped = self.db.scoped(entry.clone());
+        let (Ok(profile), Ok(catalog)) = (scoped.read(entry), scoped.load()) else {
+            return vec![];
+        };
+        let port = LocalWorkspace::new(scoped, catalog);
+        let mut out = Vec::new();
+        for co in &profile.repositories {
+            let rel = co.relative_path.display().to_string();
+            let Ok(opts) = port.repo_checkout_options(co) else {
+                continue;
+            };
+            for opt in opts {
+                if opt.is_primary {
+                    continue;
+                }
+                let path_s = opt.path.display().to_string();
+                if opt.branch.contains(req_id) || path_s.contains(req_id) {
+                    out.push(json!({
+                        "repo": rel,
+                        "branch": opt.branch,
+                        "path": path_s,
+                    }));
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn tool_requirement_handoff_get(&self, args: &Value) -> Result<Value, String> {
+        let params: RequirementHandoffGetArgs = parse_args(args)?;
+        let req_id = require_arg(params.req_id, "req_id")?;
+        let (entry, _) = self.resolve_workspace(params.workspace.as_deref())?;
+        let (vault, _) = self.open_vault_and_library(&entry)?;
+        let artifacts = vault
+            .inspect_requirement_artifacts(&req_id)
+            .map_err(|e| format!("检查需求产物失败 · {e}"))?;
+        let content = vault
+            .read_requirement_handoff(&req_id)
+            .map_err(|e| format!("读取 handoff.md 失败 · {e}"))?;
+        Ok(json!({
+            "workspace": entry.key.0.to_string(),
+            "req_id": &req_id,
+            "exists": content.is_some(),
+            "handoff_lines": artifacts.handoff_lines,
+            "content": content,
+            "artifacts": {
+                "has_original": artifacts.has_original,
+                "has_handoff": artifacts.has_handoff,
+                "assets": artifacts.assets,
+                "extra_docs": artifacts.extra_docs,
+            },
+        }))
+    }
+
+    pub(super) fn tool_requirement_handoff_compact(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let goal = req_str(args, "goal")?;
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, _) = self.open_vault_and_library(&entry)?;
+            let digest = crate::HandoffDigest {
+                req_id: req_id.to_owned(),
+                updated_at: String::new(),
+                goal: goal.to_owned(),
+                completed: opt_str_vec(args, "completed"),
+                decisions: opt_str_vec(args, "decisions"),
+                blockers_or_risks: opt_str_vec(args, "blockers_or_risks"),
+                next_actions: opt_str_vec(args, "next_actions"),
+                evidence_refs: opt_str_vec(args, "evidence_refs"),
+            };
+            let path = vault
+                .compact_requirement_handoff(req_id, &digest)
+                .map_err(|e| format!("写入 handoff.md 失败 · {e}"))?;
+            let line_count = fs::read_to_string(&path)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "req_id": &req_id,
+                "path": path.display().to_string(),
+                "handoff_lines": line_count,
+                "max_lines": crate::registry::documents::MAX_HANDOFF_LINES,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_handoff_compact",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+    pub(super) fn tool_requirement_asset_attach(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+        let started = Instant::now();
+        let req_id = req_str(args, "req_id")?;
+        let text = opt_str(args, "text");
+        let image_paths: Vec<PathBuf> = opt_str_vec(args, "image_paths")
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
+        let res = (|| -> Result<Value, String> {
+            let (vault, _) = self.open_vault_and_library(&entry)?;
+            let (orig_path, saved_assets) = vault
+                .append_original_requirement(req_id, text, &image_paths)
+                .map_err(|e| format!("附加原始需求或图片失败 · {e}"))?;
+            Ok(json!({
+                "workspace": entry.key.0.to_string(),
+                "req_id": &req_id,
+                "original_path": orig_path.display().to_string(),
+                "saved_assets": saved_assets,
+            }))
+        })();
+        let _ = record_workspace_event(
+            self.db,
+            entry.key,
+            client,
+            "requirement_asset_attach",
+            if res.is_ok() { "ok" } else { "error" },
+            started.elapsed().as_millis(),
+        );
+        res
+    }
+
+}

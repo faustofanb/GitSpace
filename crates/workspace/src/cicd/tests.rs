@@ -1,13 +1,24 @@
 //! 本地 CI/CD 引擎与 Git 原语的隔离集成单元测试。
 //! 全部使用 `tempfile` 临时仓库与本地 stub 脚本运行，无网络访问，不使用 `.unwrap()` / `.expect()`。
 
-use super::*;
+use super::{
+    *,
+    discovery::base_target_config,
+    process::{resolve_js_preflight_commands, summarize_command_failure},
+};
 use gitspace_git::cicd::{
     CommitDeployStatus, ReleaseBranchOutcome, ReleaseCheckoutMode,
     assemble_selective_release_branch, compare_branch_with_deployed, delete_local_branch,
     fetch_remote_branch, list_recent_commits, resolve_commit_oid, sync_reusable_deploy_dir,
 };
-use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+};
 
 /// 在临时仓库中执行一次确定性 Git 命令（固定作者、关闭钩子与签名）。
 fn run_git(dir: &Path, args: &[&str]) -> io::Result<String> {

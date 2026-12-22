@@ -648,27 +648,27 @@ impl WorkspacePreview {
             while let Some(dir) = cur {
                 let s = dir.display().to_string();
                 if !s.is_empty() {
-                    p.repo_files_folded.remove(&s);
+                    p.repo_files.folded.remove(&s);
                 }
                 cur = dir.parent();
             }
-            let q = p.repo_files_search.read(cx).value().trim().to_lowercase();
+            let q = p.repo_files.search.read(cx).value().trim().to_lowercase();
             if !q.is_empty() && !path.display().to_string().to_lowercase().contains(&q) {
                 need_clear_filter = true;
             }
         }
         if need_clear_filter && let Some(p) = &mut self.git {
-            p.repo_files_search
+            p.repo_files.search
                 .update(cx, |s, cx| s.set_value(String::new(), w, cx));
-            p.filter_repo_files(cx);
+            p.repo_files.filter(cx);
         }
-        let need_list = self.git.as_ref().is_some_and(|p| !p.repo_files_loaded);
+        let need_list = self.git.as_ref().is_some_and(|p| !p.repo_files.loaded);
         if need_list {
             self.load_repo_files(w, cx);
         }
         self.load_repo_file_preview(path.clone(), w, cx);
         if let Some(p) = &mut self.git {
-            p.scroll_to_repo_file(&path);
+            p.repo_files.scroll_to_file(&path, p.file_tree_mode);
         }
     }
 
@@ -816,31 +816,31 @@ impl WorkspacePreview {
             return;
         }
         let Some(p) = &mut self.git else { return };
-        p.action = action;
-        p.action_target = id.or_else(|| p.detail.commit.map(|i| p.snapshot.commits[i].oid.clone()));
+        p.action_modal.kind = action;
+        p.action_modal.target = id.or_else(|| p.detail.commit.map(|i| p.snapshot.commits[i].oid.clone()));
         if matches!(action, CommitIndex | AmendCommit)
             && let Some(raw) = param
         {
             let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
             let first = normalized.lines().next().unwrap_or("").trim().to_owned();
-            p.action_multiline = Some(normalized);
-            p.parameter = cx.new(|cx| InputState::new(w, cx).default_value(first));
+            p.action_modal.multiline = Some(normalized);
+            p.action_modal.parameter = cx.new(|cx| InputState::new(w, cx).default_value(first));
         } else {
-            p.action_multiline = None;
-            p.parameter = if let Some(name) = param {
+            p.action_modal.multiline = None;
+            p.action_modal.parameter = if let Some(name) = param {
                 cx.new(|cx| InputState::new(w, cx).default_value(name.to_owned()))
             } else {
                 GitPage::input(&p.snapshot, &p.query, action, w, cx)
             };
         }
-        p.action_open = action.parameter().is_some()
+        p.action_modal.open = action.parameter().is_some()
             && param.is_none()
             && !(matches!(action, Fetch | Pull | Push) && p.snapshot.remotes.len() == 1);
         cx.notify();
-        if !p.action_open {
+        if !p.action_modal.open {
             self.preview_action(w, cx)
         } else {
-            p.parameter.read(cx).focus_handle(cx).focus(w, cx);
+            p.action_modal.parameter.read(cx).focus_handle(cx).focus(w, cx);
         }
     }
 
@@ -1375,7 +1375,7 @@ impl WorkspacePreview {
                 }),
         );
 
-        let term_active = p.term_open;
+        let term_active = p.term.open;
         let term_btn = shell::tool("git-term", "terminal", "切换单仓内置终端")
             .xsmall()
             .when(term_active, |el| {
@@ -1384,8 +1384,8 @@ impl WorkspacePreview {
             .on_click(cx.listener(|v, _, w, cx| {
                 let opening = match &mut v.git {
                     Some(p) => {
-                        p.term_open = !p.term_open;
-                        p.term_open
+                        p.term.open = !p.term.open;
+                        p.term.open
                     }
                     None => return,
                 };
@@ -1471,11 +1471,11 @@ impl WorkspacePreview {
         let mut bar = shell::toolbar(cx)
             .flex_shrink_0()
             .bg(cx.theme().muted.opacity(0.38))
-            .child(shell::icon(glyph(p.action)))
-            .child(shell::title(p.action.label()));
-        if let Some(id) = p.action_target.as_ref().filter(|_| {
+            .child(shell::icon(glyph(p.action_modal.kind)))
+            .child(shell::title(p.action_modal.kind.label()));
+        if let Some(id) = p.action_modal.target.as_ref().filter(|_| {
             !matches!(
-                p.action,
+                p.action_modal.kind,
                 Fetch
                     | Pull
                     | Push
@@ -1490,12 +1490,12 @@ impl WorkspacePreview {
         }) {
             bar = bar.child(div().text_xs().child(id.short().to_owned()));
         }
-        if p.action.parameter().is_some() {
+        if p.action_modal.kind.parameter().is_some() {
             bar = bar.child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&p.parameter).small().disabled(self.busy())),
+                    .child(Input::new(&p.action_modal.parameter).small().disabled(self.busy())),
             );
         }
         bar.child(
@@ -1506,7 +1506,7 @@ impl WorkspacePreview {
                 .disabled(self.busy())
                 .on_click(cx.listener(|v, _, w, cx| v.preview_action(w, cx))),
         )
-        .when(p.action == Rebase, |b| {
+        .when(p.action_modal.kind == Rebase, |b| {
             b.child(
                 Button::new("visual-rebase")
                     .small()
@@ -1519,8 +1519,8 @@ impl WorkspacePreview {
         .child(
             shell::tool("cancel-action", "x", "收起操作栏").on_click(cx.listener(|v, _, w, cx| {
                 if let Some(p) = &mut v.git {
-                    p.action_open = false;
-                    p.action_target = None;
+                    p.action_modal.open = false;
+                    p.action_modal.target = None;
                     w.focus(&v.focus, cx);
                     cx.notify();
                 }
@@ -1532,7 +1532,7 @@ impl WorkspacePreview {
     pub(super) fn open_rebase_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.git else { return };
         let Some(base) = p
-            .action_target
+            .action_modal.target
             .clone()
             .or_else(|| p.detail.commit.map(|i| p.snapshot.commits[i].oid.clone()))
         else {

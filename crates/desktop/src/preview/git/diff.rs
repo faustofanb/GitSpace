@@ -2612,6 +2612,7 @@ impl WorkspacePreview {
         let cur_side_key = side_key(&file.side);
         let checkout_notes: Vec<gitspace_workspace::GitLineAnnotation> = p
             .annotations
+            .items
             .iter()
             .filter(|n| n.checkout_rel == co_rel)
             .cloned()
@@ -2707,9 +2708,9 @@ impl WorkspacePreview {
                 .child(
                     shell::tool("diff-find-toggle", "search", "差异内查找   ⌘F")
                         .xsmall()
-                        .when(p.diff_find_open, Button::primary)
+                        .when(p.diff_find.open, Button::primary)
                         .on_click(cx.listener(|v, _, w, cx| {
-                            if v.git.as_ref().is_some_and(|p| p.diff_find_open) {
+                            if v.git.as_ref().is_some_and(|p| p.diff_find.open) {
                                 v.close_diff_find(w, cx);
                             } else {
                                 v.open_diff_find(w, cx);
@@ -2741,8 +2742,8 @@ impl WorkspacePreview {
                 .child(
                     Button::new("diff-toggle-notes")
                         .xsmall()
-                        .when(p.annotations_open, Button::primary)
-                        .when(!p.annotations_open, Button::ghost)
+                        .when(p.annotations.open, Button::primary)
+                        .when(!p.annotations.open, Button::ghost)
                         .icon(shell::icon("list-checks").size(px(12.)))
                         .label(if open_note_count > 0 {
                             format!("批注 {open_note_count}")
@@ -2752,7 +2753,7 @@ impl WorkspacePreview {
                         .tooltip("展开或收起代码批注侧栏")
                         .on_click(cx.listener(|v, _, _, cx| {
                             if let Some(p) = &mut v.git {
-                                p.annotations_open = !p.annotations_open;
+                                p.annotations.open = !p.annotations.open;
                                 cx.notify();
                             }
                         })),
@@ -2939,12 +2940,12 @@ impl WorkspacePreview {
                     })),
                 ),
         );
-        if p.diff_find_open {
-            let match_count = p.diff_find_matches.len();
+        if p.diff_find.open {
+            let match_count = p.diff_find.matches.len();
             let count_label = if match_count == 0 {
                 "0 / 0".to_owned()
             } else {
-                format!("{} / {match_count}", p.diff_find_cursor + 1)
+                format!("{} / {match_count}", p.diff_find.cursor + 1)
             };
             panel = panel.child(
                 h_flex()
@@ -2964,7 +2965,7 @@ impl WorkspacePreview {
                     .child(
                         div()
                             .w(px(220.))
-                            .child(Input::new(&p.diff_find_input).xsmall()),
+                            .child(Input::new(&p.diff_find.input).xsmall()),
                     )
                     .child(
                         div()
@@ -3026,8 +3027,8 @@ impl WorkspacePreview {
             cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
                 let Some(p) = &v.git else { return vec![] };
                 let patch = &p.detail.patch;
-                let search_matches = p.diff_find_matches.as_slice();
-                let search_cursor = p.diff_find_cursor;
+                let search_matches = p.diff_find.matches.as_slice();
+                let search_cursor = p.diff_find.cursor;
                 range
                     .filter_map(|i| {
                         let (prev_visible_oid, has_prev_visible) =
@@ -3248,10 +3249,10 @@ impl WorkspacePreview {
         .when(wide, |e| {
             e.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         });
-        if !p.annotations_open {
+        if !p.annotations.open {
             return panel.child(list);
         }
-        let scope_all = p.annotations_scope_all;
+        let scope_all = p.annotations.scope_all;
         let visible_notes = if scope_all {
             checkout_notes
         } else {
@@ -3435,7 +3436,7 @@ impl WorkspacePreview {
                             .xsmall()
                             .on_click(cx.listener(|v, _, _, cx| {
                                 if let Some(p) = &mut v.git {
-                                    p.annotations_open = false;
+                                    p.annotations.open = false;
                                     cx.notify();
                                 }
                             })),
@@ -3456,7 +3457,7 @@ impl WorkspacePreview {
                                     .child("当前文件")
                                     .on_click(cx.listener(|v, _, _, cx| {
                                         if let Some(p) = &mut v.git {
-                                            p.annotations_scope_all = false;
+                                            p.annotations.scope_all = false;
                                             cx.notify();
                                         }
                                     })),
@@ -3466,7 +3467,7 @@ impl WorkspacePreview {
                                     .child("全部文件")
                                     .on_click(cx.listener(|v, _, _, cx| {
                                         if let Some(p) = &mut v.git {
-                                            p.annotations_scope_all = true;
+                                            p.annotations.scope_all = true;
                                             cx.notify();
                                         }
                                     })),

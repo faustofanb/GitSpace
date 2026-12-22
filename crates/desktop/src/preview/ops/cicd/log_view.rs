@@ -1,0 +1,1011 @@
+//! CI/CD 独立执行日志面板实体（`Entity<CicdLogView>`）。
+//! 高频构建/上传/CD 日志流仅更新并重绘本实体，不触发 `WorkspacePreview` 全树重绘。
+
+use super::*;
+
+/// 日志面板向宿主 `WorkspacePreview` 上报的布局/标签协作事件。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::preview::ops) enum CicdLogEvent {
+    /// 请求增减上方摘要/战情区高度（正值增高摘要区，负值增高日志区）。
+    AdjustSummaryHeight(f32),
+    /// 用户切换了日志区最大化状态，宿主需同步显隐上方摘要面板与分割条。
+    ToggleMaximize,
+    /// 当前激活的仓库日志标签发生变化，宿主战情行高亮需同步刷新。
+    ActiveTabChanged,
+}
+
+/// 独立持有的 CI/CD 日志状态与滚动视图。
+pub(in crate::preview::ops) struct CicdLogView {
+    live_logs: Vec<String>,
+    tab_log_lines: Vec<String>,
+    log_tab: LogViewTab,
+    open_log_repos: Vec<String>,
+    closed_log_repos: BTreeSet<String>,
+    repo_log_stages: BTreeMap<String, Option<RepoLogStage>>,
+    log_scroll: ScrollHandle,
+    log_follow: bool,
+    log_just_jumped: bool,
+    log_maximized: bool,
+    running: bool,
+    active_run_header: Option<String>,
+    targets: Vec<TargetRunRecord>,
+}
+
+impl EventEmitter<CicdLogEvent> for CicdLogView {}
+
+impl CicdLogView {
+    /// 创建初始日志面板实体并按历史目标同步打开的仓库日志标签。
+    pub(super) fn new(
+        initial_logs: Vec<String>,
+        initial_targets: Vec<TargetRunRecord>,
+        active_run_header: Option<String>,
+    ) -> Self {
+        let mut this = Self {
+            live_logs: initial_logs,
+            tab_log_lines: Vec::new(),
+            log_tab: LogViewTab::Summary,
+            open_log_repos: Vec::new(),
+            closed_log_repos: BTreeSet::new(),
+            repo_log_stages: BTreeMap::new(),
+            log_scroll: ScrollHandle::new(),
+            log_follow: true,
+            log_just_jumped: false,
+            log_maximized: false,
+            running: false,
+            active_run_header,
+            targets: initial_targets,
+        };
+        this.sync_open_log_repos_inner();
+        this
+    }
+
+    /// 返回当前日志区是否最大化。
+    pub(super) fn is_maximized(&self) -> bool {
+        self.log_maximized
+    }
+
+    /// 返回当前激活的仓库日志标签 ID（若位于总日志则返回 `None`）。
+    pub(super) fn active_repo_id(&self) -> Option<&str> {
+        match &self.log_tab {
+            LogViewTab::Repo(id) => Some(id.as_str()),
+            LogViewTab::Summary => None,
+        }
+    }
+
+    /// 导出最近总日志尾部（供外部安装/脚本失败提示提取最后一行错误）。
+    pub(in crate::preview::ops) fn live_logs(&self) -> &[String] {
+        &self.live_logs
+    }
+
+    /// 格式化当前运行标题栏文本。
+    pub(super) fn format_run_header(rec: &CicdRunRecord) -> String {
+        format!(
+            "{} · {} · {}",
+            rec.started_at,
+            rec.env_name,
+            if rec.passed {
+                "通过"
+            } else if rec.cancelled {
+                "已中止"
+            } else {
+                "存在失败"
+            }
+        )
+    }
+
+    /// 切换回「总日志」标签并跳到底部跟随。
+    pub(super) fn focus_summary(&mut self, cx: &mut Context<Self>) {
+        self.log_tab = LogViewTab::Summary;
+        self.tab_log_lines.clear();
+        self.log_follow = true;
+        self.log_just_jumped = true;
+        self.log_scroll.scroll_to_bottom();
+        cx.emit(CicdLogEvent::ActiveTabChanged);
+        cx.notify();
+    }
+
+    /// 清空全部仓库日志标签状态并回到「总日志」。
+    pub(super) fn reset_log_tabs_inner(&mut self) {
+        self.log_tab = LogViewTab::Summary;
+        self.tab_log_lines.clear();
+        self.open_log_repos.clear();
+        self.closed_log_repos.clear();
+        self.repo_log_stages.clear();
+    }
+
+    /// 清空历史并准备开始新一轮流水线、脚本或 mise 任务输出。
+    pub(in crate::preview::ops) fn reset_for_new_run(
+        &mut self,
+        initial_targets: Vec<TargetRunRecord>,
+        header_line: Option<String>,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.running = running;
+        self.active_run_header = None;
+        self.targets = initial_targets;
+        self.live_logs.clear();
+        if let Some(line) = header_line {
+            self.live_logs.push(line);
+        }
+        self.reset_log_tabs_inner();
+        self.log_follow = true;
+        self.log_just_jumped = true;
+        self.log_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// 清除面板状态与全部日志内容（点击「清除状态」时调用）。
+    pub(super) fn clear_state(&mut self, cx: &mut Context<Self>) {
+        self.running = false;
+        self.active_run_header = None;
+        self.targets.clear();
+        self.live_logs.clear();
+        self.reset_log_tabs_inner();
+        self.log_maximized = false;
+        cx.notify();
+    }
+
+    /// 追加一批总日志行（自动维持 1000 行上限并仅重绘日志实体）。
+    pub(in crate::preview::ops) fn append_summary_logs(&mut self, lines: Vec<String>, cx: &mut Context<Self>) {
+        if lines.is_empty() {
+            return;
+        }
+        if self.log_follow {
+            if self.log_just_jumped {
+                self.log_just_jumped = false;
+            } else if !shell::is_scroll_near_bottom(&self.log_scroll) {
+                self.log_follow = false;
+            }
+        }
+        for line in lines {
+            if self.live_logs.len() >= 1000 {
+                let drop_n = self.live_logs.len() - 999;
+                self.live_logs.drain(..drop_n);
+            }
+            self.live_logs.push(line);
+        }
+        if self.log_tab == LogViewTab::Summary && self.log_follow {
+            self.log_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// 同步最新目标状态快照并自动打开新生成日志的仓库标签。
+    pub(super) fn sync_targets(
+        &mut self,
+        targets: Vec<TargetRunRecord>,
+        running: bool,
+        active_run_header: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.targets = targets;
+        self.running = running;
+        self.active_run_header = active_run_header;
+        self.sync_open_log_repos_inner();
+        cx.notify();
+    }
+
+    /// 在运行结束后一次性同步最终目标、日志尾部，并按需自动聚焦失败阶段日志标签。
+    pub(super) fn finish_run(
+        &mut self,
+        targets: Vec<TargetRunRecord>,
+        log_tail: Vec<String>,
+        active_run_header: Option<String>,
+        auto_open_failed: Option<(String, RepoLogStage)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.running = false;
+        self.targets = targets;
+        self.live_logs = log_tail;
+        self.active_run_header = active_run_header;
+        self.sync_open_log_repos_inner();
+        if let Some((tid, stage)) = auto_open_failed {
+            self.open_repo_log_tab_inner(&tid, Some(stage));
+            cx.emit(CicdLogEvent::ActiveTabChanged);
+        } else if self.log_follow {
+            self.log_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// 在加载历史记录回看时替换日志内容与目标标签，并按需聚焦失败目标。
+    pub(super) fn load_history_run(
+        &mut self,
+        targets: Vec<TargetRunRecord>,
+        log_tail: Vec<String>,
+        active_run_header: Option<String>,
+        auto_open_failed: Option<(String, RepoLogStage)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.running = false;
+        self.targets = targets;
+        self.live_logs = log_tail;
+        self.active_run_header = active_run_header;
+        self.reset_log_tabs_inner();
+        self.sync_open_log_repos_inner();
+        if let Some((tid, stage)) = auto_open_failed {
+            self.open_repo_log_tab_inner(&tid, Some(stage));
+        } else {
+            self.log_follow = true;
+            self.log_just_jumped = true;
+            self.log_scroll.scroll_to_bottom();
+        }
+        cx.emit(CicdLogEvent::ActiveTabChanged);
+        cx.notify();
+    }
+
+    /// 按需轮询当前激活分目标日志的文件变化并仅在发生变化时重绘日志实体。
+    pub(super) fn refresh_active_tab_log(
+        &mut self,
+        last_meta: &mut Option<(String, RepoLogStage, String, u64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((active_id, active_stage, path)) = self.resolved_active_log_source() else {
+            if self.log_tab == LogViewTab::Summary {
+                *last_meta = None;
+            }
+            return;
+        };
+        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let changed = last_meta
+            .as_ref()
+            .is_none_or(|(lid, lstage, lp, ll)| {
+                lid != &active_id || *lstage != active_stage || lp != &path || *ll != file_len
+            });
+        if !changed {
+            return;
+        }
+        if self.log_follow {
+            if self.log_just_jumped {
+                self.log_just_jumped = false;
+            } else if !shell::is_scroll_near_bottom(&self.log_scroll) {
+                self.log_follow = false;
+            }
+        }
+        if let Ok(lines) = read_log_tail_lines(Path::new(&path), 1500) {
+            self.tab_log_lines = lines;
+            if self.log_follow {
+                self.log_scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        }
+        *last_meta = Some((active_id, active_stage, path, file_len));
+    }
+
+    /// 结束非流水线运行（外部 Bash 脚本 / mise / 远端运维）时更新运行态标志。
+    pub(in crate::preview::ops) fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        self.running = running;
+        cx.notify();
+    }
+
+    /// 同步打开的仓库日志标签（自动纳入新生成日志的目标，尊重用户手动关闭集合）。
+    fn sync_open_log_repos_inner(&mut self) {
+        let valid_ids: BTreeSet<&str> = self
+            .targets
+            .iter()
+            .filter(|r| target_has_any_log(r))
+            .map(|r| r.id.as_str())
+            .collect();
+        self.open_log_repos
+            .retain(|id| valid_ids.contains(id.as_str()));
+        self.closed_log_repos
+            .retain(|id| valid_ids.contains(id.as_str()));
+        for rec in &self.targets {
+            if target_has_any_log(rec)
+                && !self.closed_log_repos.contains(&rec.id)
+                && !self.open_log_repos.iter().any(|x| x == &rec.id)
+            {
+                self.open_log_repos.push(rec.id.clone());
+            }
+        }
+        if let LogViewTab::Repo(ref active_id) = self.log_tab
+            && !self.open_log_repos.iter().any(|x| x == active_id)
+        {
+            self.log_tab = LogViewTab::Summary;
+            self.tab_log_lines.clear();
+        }
+    }
+
+    /// 计算当前激活仓库日志标签实际生效的 `(target_id, 阶段, 日志文件路径)`。
+    fn resolved_active_log_source(&self) -> Option<(String, RepoLogStage, String)> {
+        let LogViewTab::Repo(ref id) = self.log_tab else {
+            return None;
+        };
+        let rec = self.targets.iter().find(|r| &r.id == id)?;
+        let pinned = self.repo_log_stages.get(id).copied().flatten();
+        resolve_repo_log_stage(rec, pinned).map(|(stage, path)| (id.clone(), stage, path))
+    }
+
+    /// 重新加载指定仓库标签对应阶段的日志内容并跳到底部跟随。
+    fn reload_repo_log_lines(&mut self, target_id: &str) {
+        if let Some(rec) = self.targets.iter().find(|r| r.id == target_id) {
+            let pinned = self.repo_log_stages.get(target_id).copied().flatten();
+            if let Some((stage, path)) = resolve_repo_log_stage(rec, pinned) {
+                self.tab_log_lines = read_log_tail_lines(Path::new(&path), 1500)
+                    .unwrap_or_else(|e| vec![format!("读取{}日志失败 · {e}", stage.label())]);
+            } else {
+                self.tab_log_lines.clear();
+            }
+        } else {
+            self.tab_log_lines.clear();
+        }
+        self.log_follow = true;
+        self.log_just_jumped = true;
+        self.log_scroll.scroll_to_bottom();
+    }
+
+    fn open_repo_log_tab_inner(
+        &mut self,
+        target_id: &str,
+        stage_override: Option<RepoLogStage>,
+    ) {
+        self.closed_log_repos.remove(target_id);
+        if !self.open_log_repos.iter().any(|x| x == target_id) {
+            self.open_log_repos.push(target_id.to_owned());
+        }
+        if let Some(stage) = stage_override {
+            self.repo_log_stages
+                .insert(target_id.to_owned(), Some(stage));
+        }
+        self.log_tab = LogViewTab::Repo(target_id.to_owned());
+        self.reload_repo_log_lines(target_id);
+    }
+
+    /// 打开并聚焦指定仓库日志标签；`stage_override` 为 `Some` 时锁定该阶段。
+    pub(super) fn open_repo_log_tab(
+        &mut self,
+        target_id: &str,
+        stage_override: Option<RepoLogStage>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_repo_log_tab_inner(target_id, stage_override);
+        cx.emit(CicdLogEvent::ActiveTabChanged);
+        cx.notify();
+    }
+
+    /// 设置指定仓库的阶段显示模式（`None` = 自动跟随最新阶段），并刷新当前视图。
+    fn set_repo_log_stage(
+        &mut self,
+        target_id: &str,
+        pinned: Option<RepoLogStage>,
+        cx: &mut Context<Self>,
+    ) {
+        self.closed_log_repos.remove(target_id);
+        if !self.open_log_repos.iter().any(|x| x == target_id) {
+            self.open_log_repos.push(target_id.to_owned());
+        }
+        self.repo_log_stages.insert(target_id.to_owned(), pinned);
+        self.log_tab = LogViewTab::Repo(target_id.to_owned());
+        self.reload_repo_log_lines(target_id);
+        cx.emit(CicdLogEvent::ActiveTabChanged);
+        cx.notify();
+    }
+
+    /// 关闭指定仓库日志标签；若关闭的是当前激活标签则平滑切换到相邻标签或「总日志」。
+    fn close_repo_log_tab(&mut self, target_id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self.open_log_repos.iter().position(|x| x == target_id) else {
+            return;
+        };
+        self.open_log_repos.remove(pos);
+        self.closed_log_repos.insert(target_id.to_owned());
+        if self.log_tab == LogViewTab::Repo(target_id.to_owned()) {
+            let next_id = self
+                .open_log_repos
+                .get(pos)
+                .or_else(|| pos.checked_sub(1).and_then(|p| self.open_log_repos.get(p)))
+                .cloned();
+            if let Some(nid) = next_id {
+                self.log_tab = LogViewTab::Repo(nid.clone());
+                self.reload_repo_log_lines(&nid);
+            } else {
+                self.log_tab = LogViewTab::Summary;
+                self.tab_log_lines.clear();
+                self.log_follow = true;
+                self.log_just_jumped = true;
+                self.log_scroll.scroll_to_bottom();
+            }
+            cx.emit(CicdLogEvent::ActiveTabChanged);
+        }
+        cx.notify();
+    }
+
+    /// 重新打开所有已有日志文件的仓库标签。
+    fn reopen_all_log_repos(&mut self, cx: &mut Context<Self>) {
+        self.closed_log_repos.clear();
+        self.sync_open_log_repos_inner();
+        cx.notify();
+    }
+
+    /// 关闭全部仓库日志标签并回到「总日志」。
+    fn close_all_log_repos(&mut self, cx: &mut Context<Self>) {
+        for id in self.open_log_repos.drain(..) {
+            self.closed_log_repos.insert(id);
+        }
+        self.log_tab = LogViewTab::Summary;
+        self.tab_log_lines.clear();
+        self.log_follow = true;
+        self.log_just_jumped = true;
+        self.log_scroll.scroll_to_bottom();
+        cx.emit(CicdLogEvent::ActiveTabChanged);
+        cx.notify();
+    }
+}
+
+impl Render for CicdLogView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown_logs = if self.log_tab == LogViewTab::Summary {
+            &self.live_logs
+        } else {
+            &self.tab_log_lines
+        };
+        let copy_logs = shown_logs.join("\n");
+        let has_summary_split = !self.targets.is_empty() && !self.log_maximized;
+        let header_title = self
+            .active_run_header
+            .clone()
+            .unwrap_or_else(|| "执行日志".into());
+        let log_bar = h_flex()
+            .flex_shrink_0()
+            .px_3()
+            .py_1p5()
+            .gap_1p5()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border.opacity(0.6))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(header_title),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("cicd-log-follow")
+                    .xsmall()
+                    .when(self.log_follow, |b| b.outline())
+                    .when(!self.log_follow, |b| b.ghost())
+                    .label(if self.log_follow {
+                        "跟随中"
+                    } else {
+                        "自动滚底"
+                    })
+                    .tooltip("切换日志自动跟随最新行（向上滚动会自动暂停）")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.log_follow = !this.log_follow;
+                        if this.log_follow {
+                            this.log_just_jumped = true;
+                            this.log_scroll.scroll_to_bottom();
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cicd-log-bottom")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("arrow-down").size(px(12.)))
+                    .label("最新")
+                    .tooltip("跳转到最新一行并恢复自动跟随")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some((_active_id, active_stage, path)) =
+                            this.resolved_active_log_source()
+                        {
+                            if let Ok(lines) = read_log_tail_lines(Path::new(&path), 1500) {
+                                this.tab_log_lines = lines;
+                            } else {
+                                this.tab_log_lines =
+                                    vec![format!("读取{}日志失败", active_stage.label())];
+                            }
+                        }
+                        this.log_follow = true;
+                        this.log_just_jumped = true;
+                        this.log_scroll.scroll_to_bottom();
+                        cx.notify();
+                    })),
+            )
+            .when(has_summary_split, |bar| {
+                bar.child(
+                    Button::new("cicd-log-taller")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("chevron-up").size(px(12.)))
+                        .tooltip("增高日志窗口")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(CicdLogEvent::AdjustSummaryHeight(-64.0));
+                        })),
+                )
+                .child(
+                    Button::new("cicd-log-shorter")
+                        .xsmall()
+                        .ghost()
+                        .icon(shell::icon("chevron-down").size(px(12.)))
+                        .tooltip("降低日志窗口")
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(CicdLogEvent::AdjustSummaryHeight(64.0));
+                        })),
+                )
+            })
+            .child(
+                Button::new("cicd-max-log")
+                    .xsmall()
+                    .ghost()
+                    .icon(
+                        shell::icon(if self.log_maximized {
+                            "minimize-2"
+                        } else {
+                            "maximize-2"
+                        })
+                        .size(px(12.)),
+                    )
+                    .tooltip(if self.log_maximized {
+                        "还原摘要与日志分栏"
+                    } else {
+                        "最大化日志窗口"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.log_maximized = !this.log_maximized;
+                        cx.emit(CicdLogEvent::ToggleMaximize);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cicd-copy-log")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("copy").size(px(12.)))
+                    .tooltip("复制完整输出")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_logs.clone()));
+                    }),
+            )
+            .child(
+                Button::new("cicd-clear-log")
+                    .xsmall()
+                    .ghost()
+                    .label("清空")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.log_tab == LogViewTab::Summary {
+                            this.live_logs.clear();
+                        } else {
+                            this.tab_log_lines.clear();
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        let t_log = cx.theme();
+        let summary_active = self.log_tab == LogViewTab::Summary;
+        let mut log_tabs = h_flex()
+            .id("cicd-log-tabs")
+            .h(px(36.))
+            .flex_shrink_0()
+            .px_2p5()
+            .gap(px(5.))
+            .items_center()
+            .overflow_x_scroll()
+            .bg(t_log.muted.opacity(0.24))
+            .border_b_1()
+            .border_color(t_log.border.opacity(0.6))
+            .child(
+                h_flex()
+                    .id("cicd-log-tab-summary")
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if summary_active {
+                        t_log.border.opacity(0.88)
+                    } else {
+                        transparent_black()
+                    })
+                    .bg(if summary_active {
+                        t_log.popover
+                    } else {
+                        transparent_black()
+                    })
+                    .when(summary_active, |el| el.shadow_xs())
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if summary_active {
+                            s
+                        } else {
+                            s.bg(t_log.list_hover)
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.focus_summary(cx);
+                    }))
+                    .child(
+                        shell::icon("terminal")
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(if summary_active {
+                                t_log.primary
+                            } else {
+                                t_log.muted_foreground
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if summary_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if summary_active {
+                                t_log.foreground
+                            } else {
+                                t_log.muted_foreground
+                            })
+                            .child("总日志"),
+                    ),
+            );
+
+        let closed_log_items: Vec<(String, String)> = self
+            .targets
+            .iter()
+            .filter(|r| target_has_any_log(r) && !self.open_log_repos.iter().any(|x| x == &r.id))
+            .map(|r| (r.id.clone(), r.label.clone()))
+            .collect();
+        let self_weak = cx.weak_entity();
+        let run_cancelled = self
+            .active_run_header
+            .as_deref()
+            .is_some_and(|h| h.ends_with("已中止"));
+        for (tidx, open_id) in self.open_log_repos.iter().enumerate() {
+            let Some(rec) = self.targets.iter().find(|r| &r.id == open_id) else {
+                continue;
+            };
+            let tab_active = matches!(&self.log_tab, LogViewTab::Repo(id) if id == open_id);
+            let pinned_stage = self.repo_log_stages.get(open_id).copied().flatten();
+            let resolved_stage = resolve_repo_log_stage(rec, pinned_stage);
+            let latest_auto_stage = resolve_repo_log_stage(rec, None).map(|(st, _)| st);
+            let current_stage = resolved_stage
+                .as_ref()
+                .map(|(st, _)| *st)
+                .unwrap_or(RepoLogStage::Build);
+            let eff_stage = effective_target_stage(rec.stage, self.running, run_cancelled);
+            let is_fail = eff_stage == TargetStage::Failed;
+            let is_passed = eff_stage == TargetStage::Passed;
+            let is_skip = matches!(eff_stage, TargetStage::Skipped | TargetStage::Cancelled);
+            let is_live_dot = self.running
+                && matches!(
+                    eff_stage,
+                    TargetStage::Preflight
+                        | TargetStage::Building
+                        | TargetStage::Verifying
+                        | TargetStage::Uploading
+                        | TargetStage::Uploaded
+                        | TargetStage::Deploying
+                );
+            let dot_color = if is_fail {
+                t_log.danger
+            } else if is_passed {
+                t_log.success
+            } else if is_skip {
+                t_log.warning
+            } else if is_live_dot {
+                t_log.primary
+            } else {
+                t_log.muted_foreground.opacity(0.55)
+            };
+            let failed_stage_only = is_fail
+                .then(|| failed_log_stage_for(rec).map(|(s, _)| s))
+                .flatten();
+            let stage_avail = [
+                (RepoLogStage::Build, rec.build_log_path.is_some()),
+                (RepoLogStage::Upload, rec.upload_log_path.is_some()),
+                (RepoLogStage::Cd, rec.cd_log_path.is_some()),
+            ];
+            let tid_select = open_id.clone();
+            let tid_mid = open_id.clone();
+            let tid_close = open_id.clone();
+            let tid_menu = open_id.clone();
+            let owner_menu = self_weak.clone();
+            let tlabel = rec.label.clone();
+            let tlabel_tip = format!(
+                "{} · 当前阶段：{}{}（中键或点击 × 关闭标签）",
+                rec.label,
+                current_stage.label(),
+                if pinned_stage.is_none() {
+                    "（自动最新）"
+                } else {
+                    "（已锁定）"
+                }
+            );
+            let stage_btn_label = format!("{} ▾", current_stage.label());
+            let stage_btn = div()
+                .id(("cicd-log-stage-wrap", tidx))
+                .flex_shrink_0()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    Button::new(("cicd-log-stage-dd", tidx))
+                        .xsmall()
+                        .ghost()
+                        .label(stage_btn_label)
+                        .tooltip("切换该仓库的日志阶段（默认跟随最新阶段）")
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let auto_label = match latest_auto_stage {
+                                Some(st) => format!("最新阶段（自动 · {}）", st.label()),
+                                None => "最新阶段（自动）".into(),
+                            };
+                            let o_auto = owner_menu.clone();
+                            let t_auto = tid_menu.clone();
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new(if pinned_stage.is_none() {
+                                        format!("✓ {auto_label}")
+                                    } else {
+                                        auto_label
+                                    })
+                                    .icon(shell::menu_icon("sparkles"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o_auto.update(cx, |lv, cx| {
+                                            lv.set_repo_log_stage(&t_auto, None, cx);
+                                        });
+                                    }),
+                                )
+                                .separator();
+                            for (st, exists) in stage_avail {
+                                let is_cur_pinned = pinned_stage == Some(st);
+                                let is_st_fail = failed_stage_only == Some(st);
+                                let mut text = st.menu_label().to_owned();
+                                if is_st_fail {
+                                    text.push_str("（失败）");
+                                }
+                                if !exists {
+                                    text.push_str("（暂无）");
+                                } else if is_cur_pinned {
+                                    text = format!("✓ {text}");
+                                }
+                                let o_st = owner_menu.clone();
+                                let t_st = tid_menu.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(text).disabled(!exists).on_click(
+                                        move |_, _, cx| {
+                                            let _ = o_st.update(cx, |lv, cx| {
+                                                lv.set_repo_log_stage(&t_st, Some(st), cx);
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
+                            menu
+                        }),
+                );
+
+            let close_btn = div()
+                .id(("cicd-log-tab-close", tidx))
+                .flex_shrink_0()
+                .size(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_color(t_log.muted_foreground)
+                .hover(|s| s.bg(t_log.muted).text_color(t_log.foreground))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_repo_log_tab(&tid_close, cx);
+                }))
+                .child(shell::icon("x").size(px(11.)));
+
+            log_tabs = log_tabs.child(
+                h_flex()
+                    .id(("cicd-log-repo-tab", tidx))
+                    .flex_shrink_0()
+                    .h(px(26.))
+                    .pl_2()
+                    .pr_1()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if tab_active && is_fail {
+                        t_log.danger.opacity(0.46)
+                    } else if tab_active {
+                        t_log.primary.opacity(0.42)
+                    } else if is_fail {
+                        t_log.danger.opacity(0.30)
+                    } else {
+                        transparent_black()
+                    })
+                    .bg(if tab_active {
+                        t_log.popover
+                    } else if is_fail {
+                        t_log.danger.opacity(0.06)
+                    } else {
+                        transparent_black()
+                    })
+                    .when(tab_active, |el| el.shadow_xs())
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if tab_active {
+                            s
+                        } else {
+                            s.bg(t_log.list_hover)
+                        }
+                    })
+                    .tooltip(move |w, cx| Tooltip::new(tlabel_tip.clone()).build(w, cx))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_repo_log_tab(&tid_mid, cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_repo_log_tab(&tid_select, None, cx);
+                    }))
+                    .child(if is_live_dot {
+                        shell::pulse_dot(("cicd-log-tab-dot", tidx), dot_color).into_any_element()
+                    } else {
+                        div()
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_color)
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .max_w(px(160.))
+                            .truncate()
+                            .text_xs()
+                            .font_weight(if tab_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if tab_active && is_fail {
+                                t_log.danger
+                            } else if tab_active {
+                                t_log.foreground
+                            } else {
+                                t_log.muted_foreground
+                            })
+                            .child(tlabel),
+                    )
+                    .child(stage_btn)
+                    .child(close_btn),
+            );
+        }
+
+        if !closed_log_items.is_empty() || self.open_log_repos.len() > 1 {
+            let owner_mgr = self_weak;
+            let closed_list = closed_log_items;
+            let has_open = !self.open_log_repos.is_empty();
+            log_tabs = log_tabs.child(
+                Button::new("cicd-log-tab-more")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("plus").size(px(12.)))
+                    .tooltip("重新打开已关闭仓库日志或批量管理标签")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        if !closed_list.is_empty() {
+                            menu = menu.label("已关闭的仓库日志");
+                            for (cid, clabel) in &closed_list {
+                                let o_re = owner_mgr.clone();
+                                let id_re = cid.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(clabel.clone())
+                                        .icon(shell::menu_icon("file-text"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = o_re.update(cx, |lv, cx| {
+                                                lv.open_repo_log_tab(&id_re, None, cx);
+                                            });
+                                        }),
+                                );
+                            }
+                            menu = menu.separator();
+                            let o_all = owner_mgr.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("打开全部仓库标签")
+                                    .icon(shell::menu_icon("layers"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o_all.update(cx, |lv, cx| {
+                                            lv.reopen_all_log_repos(cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        if has_open {
+                            let o_cls = owner_mgr.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("关闭全部仓库标签")
+                                    .icon(shell::menu_icon("x"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o_cls.update(cx, |lv, cx| {
+                                            lv.close_all_log_repos(cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
+        }
+
+        let mut log_el = v_flex()
+            .id("cicd-log-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.log_scroll)
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let dy = ev.delta.pixel_delta(px(18.)).y;
+                if dy > px(0.) && this.log_follow {
+                    this.log_follow = false;
+                    cx.notify();
+                } else if dy < px(0.)
+                    && !this.log_follow
+                    && shell::is_scroll_near_bottom(&this.log_scroll)
+                {
+                    this.log_follow = true;
+                    cx.notify();
+                }
+            }))
+            .p_3()
+            .pr(px(16.))
+            .gap(px(2.))
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_xs()
+            .line_height(px(18.))
+            .bg(cx.theme().muted.opacity(0.2));
+        if shown_logs.is_empty() {
+            log_el = log_el.child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if self.log_tab == LogViewTab::Summary {
+                        "选择仓库目标及源码来源（主检出 / 工作树 / 发布分支 / 挑提交），点击「预演」「仅构建」「仅发布」或「构建并发布」查看实时输出。"
+                    } else {
+                        "当前标签暂无日志输出。"
+                    }),
+            );
+        } else {
+            for line in shown_logs {
+                log_el = log_el.child(div().whitespace_normal().child(line.clone()));
+            }
+        }
+        let log_tab_hash = {
+            let mut h = DefaultHasher::new();
+            match &self.log_tab {
+                LogViewTab::Summary => 0u8.hash(&mut h),
+                LogViewTab::Repo(id) => {
+                    1u8.hash(&mut h);
+                    id.hash(&mut h);
+                    if let Some((_, st, _)) = self.resolved_active_log_source() {
+                        st.hash(&mut h);
+                    }
+                }
+            }
+            h.finish()
+        };
+        v_flex()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .child(log_bar)
+            .child(log_tabs)
+            .child(shell::enter_fade(
+                ("cicd-log-stage", log_tab_hash),
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(shell::log_scroll_box(
+                        "cicd-log-vbar",
+                        &self.log_scroll,
+                        log_el,
+                    )),
+            ))
+    }
+}

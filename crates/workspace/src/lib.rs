@@ -3,6 +3,7 @@
 pub mod ai_agent;
 pub mod cicd;
 pub mod external;
+pub mod facade;
 mod history;
 pub mod presets;
 mod registry;

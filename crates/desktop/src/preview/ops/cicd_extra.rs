@@ -1799,16 +1799,18 @@ impl WorkspacePreview {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<io::Result<i32>>();
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
-        ops.cicd.reset_log_tabs();
-        ops.cicd.live_logs.clear();
-        ops.cicd.live_logs.push(format!(
+        let log_view = ops.cicd.log_view.clone();
+        let header = format!(
             "=== 开始 mise 安装 · {} ===",
             if tool_spec.is_empty() {
                 "mise install".into()
             } else {
                 format!("mise use -g {tool_spec}")
             }
-        ));
+        );
+        log_view.update(cx, |lv, cx| {
+            lv.reset_for_new_run(Vec::new(), Some(header), true, cx);
+        });
         cx.notify();
 
         std::thread::spawn(move || {
@@ -1829,29 +1831,34 @@ impl WorkspacePreview {
                     batch.push(line);
                 }
                 let finished = done_rx.try_recv().ok();
-                if !batch.is_empty() || finished.is_some() {
-                    let done_now = finished.is_some();
+                if finished.is_none() && !batch.is_empty() {
+                    cx.update(|cx| {
+                        log_view.update(cx, |lv, cx| lv.append_summary_logs(batch, cx));
+                    });
+                    continue;
+                }
+                if let Some(res) = finished {
                     cx.update(|cx| {
                         let _ = owner.update(cx, |v, cx| {
                             if let Some(ops) = &mut v.ops {
-                                ops.cicd.live_logs.extend(batch);
-                                if let Some(res) = finished {
-                                    ops.cicd.running = false;
-                                    ops.cicd.cancel = None;
-                                    match res {
+                                ops.cicd.running = false;
+                                ops.cicd.cancel = None;
+                                log_view.update(cx, |lv, cx| {
+                                    lv.append_summary_logs(batch, cx);
+                                    match &res {
                                         Ok(code) => {
-                                            let last_err = ops
-                                                .cicd
-                                                .live_logs
+                                            let last_err = lv
+                                                .live_logs()
                                                 .iter()
                                                 .rev()
                                                 .map(|s| s.trim())
                                                 .find(|s| !s.is_empty() && !s.starts_with("==="))
                                                 .map(str::to_owned);
-                                            ops.cicd
-                                                .live_logs
-                                                .push(format!("=== mise 结束 · 退出码 {code} ==="));
-                                            if code == 0 {
+                                            lv.append_summary_logs(
+                                                vec![format!("=== mise 结束 · 退出码 {code} ===")],
+                                                cx,
+                                            );
+                                            if *code == 0 {
                                                 v.error = None;
                                                 v.receipt = Some("mise 安装完成".into());
                                             } else {
@@ -1869,18 +1876,20 @@ impl WorkspacePreview {
                                             }
                                         }
                                         Err(e) => {
-                                            ops.cicd.live_logs.push(format!("[错误] {e}"));
+                                            lv.append_summary_logs(
+                                                vec![format!("[错误] {e}")],
+                                                cx,
+                                            );
                                             v.error = Some(format!("mise 安装失败 · {e}"));
                                         }
                                     }
-                                }
+                                    lv.set_running(false, cx);
+                                });
                             }
                             cx.notify();
                         });
                     });
-                    if done_now {
-                        break;
-                    }
+                    break;
                 }
             }
         })
@@ -1932,13 +1941,15 @@ impl WorkspacePreview {
 
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
-        ops.cicd.reset_log_tabs();
-        ops.cicd.live_logs.clear();
-        ops.cicd.live_logs.push(format!(
+        let log_view = ops.cicd.log_view.clone();
+        let header = format!(
             "=== 启动外部 Bash 脚本 · {} {} ===",
             script_path.display(),
             args.join(" ")
-        ));
+        );
+        log_view.update(cx, |lv, cx| {
+            lv.reset_for_new_run(Vec::new(), Some(header), true, cx);
+        });
         cx.notify();
 
         std::thread::spawn(move || {
@@ -1970,21 +1981,20 @@ impl WorkspacePreview {
                     batch.push(line);
                 }
                 let finished = done_rx.try_recv().ok();
-                if !batch.is_empty() || finished.is_some() {
-                    let done_now = finished.is_some();
+                if finished.is_none() && !batch.is_empty() {
+                    cx.update(|cx| {
+                        log_view.update(cx, |lv, cx| lv.append_summary_logs(batch, cx));
+                    });
+                    continue;
+                }
+                if let Some(res) = finished {
                     cx.update(|cx| {
                         let _ = owner.update(cx, |v, cx| {
                             if let Some(ops) = &mut v.ops {
-                                for line in batch {
-                                    if ops.cicd.live_logs.len() >= 1000 {
-                                        let drop_n = ops.cicd.live_logs.len() - 999;
-                                        ops.cicd.live_logs.drain(..drop_n);
-                                    }
-                                    ops.cicd.live_logs.push(line);
-                                }
-                                if let Some(res) = finished {
-                                    ops.cicd.running = false;
-                                    ops.cicd.cancel = None;
+                                ops.cicd.running = false;
+                                ops.cicd.cancel = None;
+                                log_view.update(cx, |lv, cx| {
+                                    lv.append_summary_logs(batch, cx);
                                     match res {
                                         Ok(r) => {
                                             let last_err = r
@@ -1994,10 +2004,13 @@ impl WorkspacePreview {
                                                 .map(|s| s.trim())
                                                 .find(|s| !s.is_empty() && !s.starts_with("==="))
                                                 .map(str::to_owned);
-                                            ops.cicd.live_logs.push(format!(
-                                                "=== 外部脚本结束 · 退出码 {} ({}ms) ===",
-                                                r.exit_code, r.elapsed_ms
-                                            ));
+                                            lv.append_summary_logs(
+                                                vec![format!(
+                                                    "=== 外部脚本结束 · 退出码 {} ({}ms) ===",
+                                                    r.exit_code, r.elapsed_ms
+                                                )],
+                                                cx,
+                                            );
                                             if r.passed {
                                                 v.error = None;
                                                 v.receipt =
@@ -2021,18 +2034,20 @@ impl WorkspacePreview {
                                             }
                                         }
                                         Err(e) => {
-                                            ops.cicd.live_logs.push(format!("[错误] {e}"));
+                                            lv.append_summary_logs(
+                                                vec![format!("[错误] {e}")],
+                                                cx,
+                                            );
                                             v.error = Some(format!("执行外部脚本失败 · {e}"));
                                         }
                                     }
-                                }
+                                    lv.set_running(false, cx);
+                                });
                             }
                             cx.notify();
                         });
                     });
-                    if done_now {
-                        break;
-                    }
+                    break;
                 }
             }
         })
@@ -2237,18 +2252,13 @@ impl WorkspacePreview {
         let scrubber = SecretScrubber::from_credentials(&creds);
         let cancel = Arc::new(AtomicBool::new(false));
         ops.cicd.running = true;
-        ops.cicd.remote_ops_busy = true;
-        ops.cicd.remote_ops_exit = None;
-        ops.cicd.remote_ops_output.clear();
-        ops.cicd.remote_ops_output.push(header_line.clone());
-        ops.cicd.remote_ops_scroll.scroll_to_bottom();
         ops.cicd.cancel = Some(Arc::clone(&cancel));
-        ops.cicd.reset_log_tabs();
-        ops.cicd.live_logs.clear();
-        ops.cicd.live_logs.push(header_line);
-        ops.cicd.log_follow = true;
-        ops.cicd.log_just_jumped = true;
-        ops.cicd.log_scroll.scroll_to_bottom();
+        let remote_console = ops.cicd.remote_console.clone();
+        remote_console.update(cx, |rc, cx| rc.start(Some(header_line.clone()), cx));
+        let log_view = ops.cicd.log_view.clone();
+        log_view.update(cx, |lv, cx| {
+            lv.reset_for_new_run(Vec::new(), Some(header_line), true, cx);
+        });
         cx.notify();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<io::Result<(i32, Vec<String>)>>();
@@ -2275,7 +2285,6 @@ impl WorkspacePreview {
                         let _ = owner.update(cx, |v, cx| {
                             if let Some(ops) = &mut v.ops {
                                 ops.cicd.running = false;
-                                ops.cicd.remote_ops_busy = false;
                                 ops.cicd.cancel = None;
                                 match res {
                                     Ok((code, lines)) => {
@@ -2288,15 +2297,17 @@ impl WorkspacePreview {
                                         });
                                         let end_line =
                                             format!("=== 远端运维结束 · 退出码 {code} ===");
-                                        ops.cicd.remote_ops_exit = Some(code);
-                                        ops.cicd.remote_ops_output.extend(cleaned.iter().cloned());
-                                        ops.cicd.remote_ops_output.push(end_line.clone());
-                                        ops.cicd.remote_ops_scroll.scroll_to_bottom();
-                                        ops.cicd.live_logs.extend(cleaned);
-                                        ops.cicd.live_logs.push(end_line);
-                                        if ops.cicd.log_follow {
-                                            ops.cicd.log_scroll.scroll_to_bottom();
-                                        }
+                                        let mut out_lines = cleaned.clone();
+                                        out_lines.push(end_line.clone());
+                                        remote_console.update(cx, |rc, cx| {
+                                            rc.finish(Some(code), out_lines, cx);
+                                        });
+                                        let mut log_lines = cleaned;
+                                        log_lines.push(end_line);
+                                        log_view.update(cx, |lv, cx| {
+                                            lv.append_summary_logs(log_lines, cx);
+                                            lv.set_running(false, cx);
+                                        });
                                         if let Some(msg) = err_msg {
                                             v.receipt = None;
                                             v.error = Some(msg);
@@ -2307,13 +2318,13 @@ impl WorkspacePreview {
                                     }
                                     Err(e) => {
                                         let err_line = format!("[错误] {e}");
-                                        ops.cicd.remote_ops_exit = Some(-1);
-                                        ops.cicd.remote_ops_output.push(err_line.clone());
-                                        ops.cicd.remote_ops_scroll.scroll_to_bottom();
-                                        ops.cicd.live_logs.push(err_line);
-                                        if ops.cicd.log_follow {
-                                            ops.cicd.log_scroll.scroll_to_bottom();
-                                        }
+                                        remote_console.update(cx, |rc, cx| {
+                                            rc.finish(Some(-1), vec![err_line.clone()], cx);
+                                        });
+                                        log_view.update(cx, |lv, cx| {
+                                            lv.append_summary_logs(vec![err_line], cx);
+                                            lv.set_running(false, cx);
+                                        });
                                         v.error = Some(format!("{op_label} 失败 · {e}"));
                                     }
                                 }
@@ -2988,13 +2999,15 @@ impl WorkspacePreview {
 
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
-        ops.cicd.reset_log_tabs();
-        ops.cicd.live_logs.clear();
-        ops.cicd.live_logs.push(format!(
+        let log_view = ops.cicd.log_view.clone();
+        let header = format!(
             "=== 启动 mise 任务 · {} {} ===",
             task_name,
             extra_args.join(" ")
-        ));
+        );
+        log_view.update(cx, |lv, cx| {
+            lv.reset_for_new_run(Vec::new(), Some(header), true, cx);
+        });
         cx.notify();
 
         let task_clone = task_name.clone();
@@ -3027,27 +3040,29 @@ impl WorkspacePreview {
                     batch.push(line);
                 }
                 let finished = done_rx.try_recv().ok();
-                if !batch.is_empty() || finished.is_some() {
-                    let done_now = finished.is_some();
+                if finished.is_none() && !batch.is_empty() {
+                    cx.update(|cx| {
+                        log_view.update(cx, |lv, cx| lv.append_summary_logs(batch, cx));
+                    });
+                    continue;
+                }
+                if let Some(res) = finished {
                     cx.update(|cx| {
                         let _ = owner.update(cx, |v, cx| {
                             if let Some(ops) = &mut v.ops {
-                                for line in batch {
-                                    if ops.cicd.live_logs.len() >= 1000 {
-                                        let drop_n = ops.cicd.live_logs.len() - 999;
-                                        ops.cicd.live_logs.drain(..drop_n);
-                                    }
-                                    ops.cicd.live_logs.push(line);
-                                }
-                                if let Some(res) = finished {
-                                    ops.cicd.running = false;
-                                    ops.cicd.cancel = None;
+                                ops.cicd.running = false;
+                                ops.cicd.cancel = None;
+                                log_view.update(cx, |lv, cx| {
+                                    lv.append_summary_logs(batch, cx);
                                     match res {
                                         Ok(r) => {
-                                            ops.cicd.live_logs.push(format!(
-                                                "=== mise 任务结束 · 退出码 {} ({}ms) ===",
-                                                r.exit_code, r.elapsed_ms
-                                            ));
+                                            lv.append_summary_logs(
+                                                vec![format!(
+                                                    "=== mise 任务结束 · 退出码 {} ({}ms) ===",
+                                                    r.exit_code, r.elapsed_ms
+                                                )],
+                                                cx,
+                                            );
                                             if r.passed {
                                                 v.error = None;
                                                 v.receipt =
@@ -3065,18 +3080,20 @@ impl WorkspacePreview {
                                             }
                                         }
                                         Err(e) => {
-                                            ops.cicd.live_logs.push(format!("[错误] {e}"));
+                                            lv.append_summary_logs(
+                                                vec![format!("[错误] {e}")],
+                                                cx,
+                                            );
                                             v.error = Some(format!("执行 mise 任务失败 · {e}"));
                                         }
                                     }
-                                }
+                                    lv.set_running(false, cx);
+                                });
                             }
                             cx.notify();
                         });
                     });
-                    if done_now {
-                        break;
-                    }
+                    break;
                 }
             }
         })
