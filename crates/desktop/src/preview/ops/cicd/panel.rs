@@ -303,7 +303,9 @@ impl WorkspacePreview {
             CicdViewMode::Config => self.render_cicd_config_center(ops, window, cx),
         };
 
-        shell::pane(cx)
+        shell::panel(cx)
+            .flex_1()
+            .w_full()
             .child(top_bar)
             .child(action_bar)
             .child(content)
