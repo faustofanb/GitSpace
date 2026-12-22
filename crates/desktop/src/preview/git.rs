@@ -2103,7 +2103,12 @@ impl WorkspacePreview {
     }
 
     /// 切换 Git 顶层模式（提交历史 / 工作区变更 / 仓库文件）。
-    fn switch_git_mode(&mut self, target: GitMode, w: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn switch_git_mode(
+        &mut self,
+        target: GitMode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match target {
             GitMode::Changes => {
                 self.refresh_changes_context(w, cx);
@@ -4125,6 +4130,11 @@ impl WorkspacePreview {
         }
     }
 
+    /// 返回当前工作区配置的 Git 拉取整合策略（默认变基）。
+    fn pull_strategy(&self) -> gitspace_domain::history::PullStrategy {
+        self.ui_state.git_pull_strategy
+    }
+
     /// 只传送已选对象和参数。预览核验后不隐式执行任何动作。
     fn preview_action(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.git else { return };
@@ -4132,6 +4142,7 @@ impl WorkspacePreview {
         let q = p.query.clone();
         let catalog = self.session.catalog.clone();
         let fetch_scope = self.fetch_scope();
+        let pull_strategy = self.pull_strategy();
         let intent = Intent {
             action: p.action_modal.kind,
             parameter: if matches!(
@@ -4153,8 +4164,14 @@ impl WorkspacePreview {
         };
         self.run("复核引用和权限", None, w, cx, move |db| {
             let reader = LocalWorkspace::new(db, catalog);
-            let plan =
-                reader.prepare_action_tips_with_scope(h, q.tips(), q.limit, intent, fetch_scope)?;
+            let plan = reader.prepare_action_tips_with_options(
+                h,
+                q.tips(),
+                q.limit,
+                intent,
+                fetch_scope,
+                pull_strategy,
+            )?;
             Ok(Response::Impact(Box::new(plan)).outcome())
         });
     }
@@ -4212,9 +4229,17 @@ impl WorkspacePreview {
         let limit = p.query.limit;
         let catalog = self.session.catalog.clone();
         let fetch_scope = self.fetch_scope();
+        let pull_strategy = self.pull_strategy();
         self.run("丢弃未提交变更并拉取", None, w, cx, move |db| {
             let reader = LocalWorkspace::new(db, catalog);
-            match reader.discard_all_and_pull_with_scope(&co, &remote, &tips, limit, fetch_scope) {
+            match reader.discard_all_and_pull_with_options(
+                &co,
+                &remote,
+                &tips,
+                limit,
+                fetch_scope,
+                pull_strategy,
+            ) {
                 Ok(msg) => Ok(Response::Executed(Ok(msg)).outcome()),
                 Err(e) => Ok(Response::Executed(Err(e.to_string())).outcome()),
             }
@@ -4249,6 +4274,38 @@ impl WorkspacePreview {
                 path.display()
             )))
             .outcome())
+        });
+    }
+
+    /// 受控执行进行中 Git 操作的继续、跳过、中止或仅清理状态标记（无论成败均刷新快照）。
+    pub(super) fn control_git_operation(
+        &mut self,
+        op_label: String,
+        action: gitspace_workspace::OperationAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &self.git else { return };
+        let co = p.snapshot.checkout.clone();
+        let catalog = self.session.catalog.clone();
+        let toolchain = self.load_workspace_toolchain();
+        let label: &'static str = match action {
+            gitspace_workspace::OperationAction::Continue => "继续进行中的 Git 操作",
+            gitspace_workspace::OperationAction::Skip => "跳过当前提交",
+            gitspace_workspace::OperationAction::Abort => {
+                if op_label == "二分定位" {
+                    "退出二分定位"
+                } else {
+                    "中止进行中的 Git 操作"
+                }
+            }
+            gitspace_workspace::OperationAction::Quit => "清理 Git 操作状态标记",
+        };
+        self.run(label, None, w, cx, move |db| {
+            let res = LocalWorkspace::new(db, catalog)
+                .control_git_operation(&co, action, Some(&toolchain))
+                .map_err(|e| e.to_string());
+            Ok(Response::Executed(res).outcome())
         });
     }
 

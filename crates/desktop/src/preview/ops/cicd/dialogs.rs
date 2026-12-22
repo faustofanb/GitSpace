@@ -1496,13 +1496,30 @@ impl WorkspacePreview {
                                                                             lines.len()
                                                                         ),
                                                                         Ok((code, lines)) => {
-                                                                            let tail = lines
-                                                                                .last()
-                                                                                .map(|s| s.as_str())
-                                                                                .unwrap_or("无输出");
-                                                                            format!(
-                                                                                "已连通但命令退出码 {code} · {tail}"
-                                                                            )
+                                                                            let cleaned: Vec<String> = lines
+                                                                                .into_iter()
+                                                                                .map(|s| {
+                                                                                    gitspace_domain::strip_ansi_and_control(&s)
+                                                                                        .trim_end()
+                                                                                        .to_owned()
+                                                                                })
+                                                                                .filter(|s| !s.trim().is_empty())
+                                                                                .collect();
+                                                                            if cleaned.is_empty() {
+                                                                                format!(
+                                                                                    "已连通但命令退出码 {code}（无附加输出）"
+                                                                                )
+                                                                            } else if cleaned.len() == 1 {
+                                                                                format!(
+                                                                                    "已连通但命令退出码 {code} · {}",
+                                                                                    cleaned[0]
+                                                                                )
+                                                                            } else {
+                                                                                format!(
+                                                                                    "已连通但命令退出码 {code}：\n{}",
+                                                                                    cleaned.join("\n")
+                                                                                )
+                                                                            }
                                                                         }
                                                                         Err(e) => format!(
                                                                             "连接测试失败 · {e}"

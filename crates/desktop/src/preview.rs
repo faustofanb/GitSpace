@@ -2223,11 +2223,24 @@ impl WorkspacePreview {
                         .child(format!("{commits_len} 提交")),
                 )
                 .when_some(op, |row, op_name| {
-                    row.child(shell::badge(
-                        format!("{op_name}中"),
-                        shell::Tone::Warning,
-                        cx,
-                    ))
+                    let op_tip = format!(
+                        "当前处于「{op_name}」中，点击前往工作区变更继续、跳过或中止"
+                    );
+                    row.child(
+                        div()
+                            .id("status-git-op")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .tooltip(move |w, cx| Tooltip::new(op_tip.clone()).build(w, cx))
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.switch_git_mode(git::GitMode::Changes, w, cx);
+                            }))
+                            .child(shell::badge(
+                                format!("{op_name}中"),
+                                shell::Tone::Warning,
+                                cx,
+                            )),
+                    )
                 })
                 .into_any_element();
         }

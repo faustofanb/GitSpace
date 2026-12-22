@@ -17,6 +17,15 @@ fn capsule_preset_accent(style: &shell::CapsuleStyleConfig, cx: &App) -> Option<
     }
 }
 
+/// 将多行文本折叠为单行预览（仅用于顶部单行胶囊与折叠态卡片，绝不修改原始消息正文）。
+fn single_line_preview(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(super) fn notify_accent_and_icon(level: NotifyLevel, cx: &App) -> (Hsla, &'static str) {
     let t = cx.theme();
     match level {
@@ -388,7 +397,7 @@ pub(in crate::preview) fn render_dynamic_island(
         } else {
             accent
         };
-        let summary = format!("{} · {}", notif.title, notif.message.replace('\n', " "));
+        let summary = format!("{} · {}", notif.title, single_line_preview(&notif.message));
         let msg_row = EffectTransition::new(Duration::from_millis(220))
             .ease(ease_out_cubic)
             .slide_y(px(-8.), px(0.))
@@ -951,7 +960,7 @@ pub(in crate::preview) fn render_notification_popover(
                                                         .truncate()
                                                         .text_size(px(11.))
                                                         .text_color(t.muted_foreground)
-                                                        .child(item.message.replace('\n', " ")),
+                                                        .child(single_line_preview(&item.message)),
                                                 )
                                             }),
                                     )
@@ -972,6 +981,46 @@ pub(in crate::preview) fn render_notification_popover(
                             );
 
                     if expanded {
+                        let use_diag_box = is_err || item.message.contains('\n');
+                        let message_el: AnyElement = if use_diag_box {
+                            let mut box_el = v_flex()
+                                .id(("notify-detail-scroll", item.id))
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(340.))
+                                .overflow_y_scroll()
+                                .p_2()
+                                .gap(px(2.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(accent.opacity(0.24))
+                                .bg(t.muted.opacity(if dark { 0.35 } else { 0.45 }))
+                                .font_family(t.mono_font_family.clone())
+                                .text_xs()
+                                .line_height(px(17.))
+                                .text_color(t.foreground);
+                            for line in item.message.split('\n') {
+                                box_el = box_el.child(
+                                    div().w_full().min_w_0().whitespace_normal().child(
+                                        if line.is_empty() {
+                                            " ".to_owned()
+                                        } else {
+                                            line.to_owned()
+                                        },
+                                    ),
+                                );
+                            }
+                            box_el.into_any_element()
+                        } else {
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .line_height(px(17.))
+                                .whitespace_normal()
+                                .text_color(t.foreground)
+                                .child(item.message.clone())
+                                .into_any_element()
+                        };
                         let detail = v_flex()
                             .w_full()
                             .px_2p5()
@@ -980,16 +1029,7 @@ pub(in crate::preview) fn render_notification_popover(
                             .gap_2()
                             .border_t_1()
                             .border_color(accent.opacity(0.22))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_xs()
-                                    .line_height(px(17.))
-                                    .whitespace_normal()
-                                    .when(is_err, |el| el.font_family(t.mono_font_family.clone()))
-                                    .text_color(t.foreground)
-                                    .child(item.message.clone()),
-                            )
+                            .child(message_el)
                             .child(
                                 h_flex()
                                     .w_full()
@@ -1341,6 +1381,17 @@ pub(in crate::preview) fn render_notification_popover(
         }
     }
 
+    let has_expanded_wide = hub.active_tab == NotificationTab::Messages
+        && hub
+            .expanded_item_id
+            .and_then(|id| hub.items.iter().find(|n| n.id == id))
+            .is_some_and(|n| n.level == NotifyLevel::Error || n.message.contains('\n'));
+    let popover_w = if has_expanded_wide {
+        px(540.)
+    } else {
+        px(420.)
+    };
+
     div()
         .id("notify-popover-layer")
         .absolute()
@@ -1353,6 +1404,7 @@ pub(in crate::preview) fn render_notification_popover(
                 .id("notify-popover-backdrop")
                 .absolute()
                 .inset_0()
+                .occlude()
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = sw_backdrop.update(cx, |this, cx| {
                         this.notifications.popover_open = false;
@@ -1366,9 +1418,10 @@ pub(in crate::preview) fn render_notification_popover(
                 .absolute()
                 .top(px(2. + 6. * p))
                 .right(px(12.))
-                .w(px(400.))
-                .max_h(px(540.))
+                .w(popover_w)
+                .max_h(px(620.))
                 .overflow_hidden()
+                .occlude()
                 .rounded(radius)
                 .border_1()
                 .border_color(if dark {
@@ -1407,7 +1460,7 @@ pub(in crate::preview) fn render_notification_popover(
                         .id("notify-popover-scroll")
                         .flex_1()
                         .min_h_0()
-                        .max_h(px(450.))
+                        .max_h(px(530.))
                         .overflow_y_scroll()
                         .child(content),
                 ),

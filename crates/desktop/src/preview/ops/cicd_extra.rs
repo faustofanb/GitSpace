@@ -41,6 +41,29 @@ struct ReleasePickerDraft {
     dropped_oids: BTreeSet<String>,
 }
 
+/// 清洗并完整保留命令失败输出行（去除 ANSI/控制符与分隔行，不截断）。
+fn format_tail_failure(prefix: &str, code: i32, lines: &[String]) -> String {
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|s| {
+            gitspace_domain::strip_ansi_and_control(s)
+                .trim_end()
+                .to_owned()
+        })
+        .filter(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty() && !trimmed.starts_with("===")
+        })
+        .collect();
+    if cleaned.is_empty() {
+        format!("{prefix}失败（退出码 {code}），请查看右侧执行日志")
+    } else if cleaned.len() == 1 {
+        format!("{prefix}失败（退出码 {code}）：{}", cleaned[0])
+    } else {
+        format!("{prefix}失败（退出码 {code}）：\n{}", cleaned.join("\n"))
+    }
+}
+
 /// 构造默认新建发布分支名：`release/<env>/<unix_ts>`。
 fn default_release_branch_name(env_id: &str) -> String {
     let ts = SystemTime::now()
@@ -1847,13 +1870,13 @@ impl WorkspacePreview {
                                     lv.append_summary_logs(batch, cx);
                                     match &res {
                                         Ok(code) => {
-                                            let last_err = lv
-                                                .live_logs()
-                                                .iter()
-                                                .rev()
-                                                .map(|s| s.trim())
-                                                .find(|s| !s.is_empty() && !s.starts_with("==="))
-                                                .map(str::to_owned);
+                                            let err_detail = (*code != 0).then(|| {
+                                                format_tail_failure(
+                                                    "mise 安装",
+                                                    *code,
+                                                    lv.live_logs(),
+                                                )
+                                            });
                                             lv.append_summary_logs(
                                                 vec![format!("=== mise 结束 · 退出码 {code} ===")],
                                                 cx,
@@ -1863,16 +1886,7 @@ impl WorkspacePreview {
                                                 v.receipt = Some("mise 安装完成".into());
                                             } else {
                                                 v.receipt = None;
-                                                v.error = Some(match last_err {
-                                                    Some(line) => {
-                                                        format!(
-                                                            "mise 安装失败（退出码 {code}）：{line}"
-                                                        )
-                                                    }
-                                                    None => format!(
-                                                        "mise 安装失败（退出码 {code}），请查看右侧执行日志"
-                                                    ),
-                                                });
+                                                v.error = err_detail;
                                             }
                                         }
                                         Err(e) => {
@@ -1997,13 +2011,6 @@ impl WorkspacePreview {
                                     lv.append_summary_logs(batch, cx);
                                     match res {
                                         Ok(r) => {
-                                            let last_err = r
-                                                .log_tail
-                                                .iter()
-                                                .rev()
-                                                .map(|s| s.trim())
-                                                .find(|s| !s.is_empty() && !s.starts_with("==="))
-                                                .map(str::to_owned);
                                             lv.append_summary_logs(
                                                 vec![format!(
                                                     "=== 外部脚本结束 · 退出码 {} ({}ms) ===",
@@ -2021,16 +2028,11 @@ impl WorkspacePreview {
                                                     Some("外部 Bash 脚本已中止".into());
                                             } else {
                                                 v.receipt = None;
-                                                v.error = Some(match last_err {
-                                                    Some(line) => format!(
-                                                        "外部 Bash 脚本失败（退出码 {}）：{line}",
-                                                        r.exit_code
-                                                    ),
-                                                    None => format!(
-                                                        "外部 Bash 脚本失败（退出码 {}），请查看右侧执行日志",
-                                                        r.exit_code
-                                                    ),
-                                                });
+                                                v.error = Some(format_tail_failure(
+                                                    "外部 Bash 脚本",
+                                                    r.exit_code,
+                                                    &r.log_tail,
+                                                ));
                                             }
                                         }
                                         Err(e) => {
@@ -3073,9 +3075,10 @@ impl WorkspacePreview {
                                                     Some(format!("mise 任务「{task_name}」已中止"));
                                             } else {
                                                 v.receipt = None;
-                                                v.error = Some(format!(
-                                                    "mise 任务「{task_name}」失败（退出码 {}），请查看右侧执行日志",
-                                                    r.exit_code
+                                                v.error = Some(format_tail_failure(
+                                                    &format!("mise 任务「{task_name}」"),
+                                                    r.exit_code,
+                                                    &r.log_tail,
                                                 ));
                                             }
                                         }

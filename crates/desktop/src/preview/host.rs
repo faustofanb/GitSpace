@@ -2351,13 +2351,22 @@ impl AppShell {
             cx,
         );
         if let Some(err) = &self.error {
-            empty = empty.child(
-                div()
-                    .mt_1()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(err.clone()),
-            );
+            let mut err_col = v_flex()
+                .mt_1()
+                .max_w(px(560.))
+                .gap(px(2.))
+                .text_xs()
+                .text_color(cx.theme().danger);
+            for line in err.split('\n') {
+                err_col = err_col.child(div().w_full().min_w_0().whitespace_normal().child(
+                    if line.is_empty() {
+                        " ".to_owned()
+                    } else {
+                        line.to_owned()
+                    },
+                ));
+            }
+            empty = empty.child(err_col);
         }
         if self.loaded {
             let mut actions = h_flex().mt_2().gap_2();

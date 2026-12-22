@@ -2,7 +2,7 @@
 use super::{delivery::checked_command_with_path, query};
 use gitspace_domain::{
     Head,
-    history::{FetchScope, GitAction, History, Intent, Oid, blockers},
+    history::{FetchScope, GitAction, History, Intent, Oid, PullStrategy, blockers},
     policy::branch_name,
 };
 use std::{
@@ -159,6 +159,7 @@ fn transmit(
     address: &str,
     extra_path: Option<&str>,
     fetch_scope: FetchScope,
+    pull_strategy: PullStrategy,
 ) -> io::Result<()> {
     let remote = i.parameter.as_str();
     let push = i.action == GitAction::Push;
@@ -216,10 +217,10 @@ fn transmit(
         let now_status = super::history::read_status(root, &h.checkout.git_dir)?;
         if !pull_local_state_unchanged(h, &now, &now_status) {
             return Err(io::Error::other(
-                "拉取过程中本地分支或工作区状态发生变化，已中止合并并保留现场",
+                "拉取过程中本地分支或工作区状态发生变化，已中止整合并保留现场",
             ));
         }
-        return merge_fetched_oid(root, oid.as_str(), extra_path);
+        return integrate_fetched_oid(root, oid.as_str(), pull_strategy, extra_path);
     }
     let branch = remote_branch(h, i)?;
     let oid = h
@@ -253,14 +254,42 @@ fn transmit(
     Ok(())
 }
 
+/// 按指定策略（变基或合并）将已获取的远端提交整合到当前分支（冲突则中止保留现场）。
+pub(crate) fn integrate_fetched_oid(
+    root: &Path,
+    oid: &str,
+    strategy: PullStrategy,
+    extra_path: Option<&str>,
+) -> io::Result<()> {
+    let mut cmd = checked_command_with_path(root, true, true, extra_path)?;
+    match strategy {
+        PullStrategy::Merge => {
+            perform(cmd.args(["merge", "--no-overwrite-ignore", "--no-edit", oid]))
+        }
+        PullStrategy::Rebase => {
+            cmd.env("GIT_EDITOR", "true");
+            perform(cmd.args([
+                "-c",
+                "core.editor=true",
+                "rebase",
+                "--no-autosquash",
+                "--no-autostash",
+                "--no-update-refs",
+                "--no-rebase-merges",
+                oid,
+            ]))
+        }
+    }
+}
+
 /// 将已获取的远端提交合入当前分支（可快进时自动快进，分叉时生成合并提交，冲突则中止保留现场）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn merge_fetched_oid(
     root: &Path,
     oid: &str,
     extra_path: Option<&str>,
 ) -> io::Result<()> {
-    let mut merge_cmd = checked_command_with_path(root, true, true, extra_path)?;
-    perform(merge_cmd.args(["merge", "--no-overwrite-ignore", "--no-edit", oid]))
+    integrate_fetched_oid(root, oid, PullStrategy::Merge, extra_path)
 }
 
 /// 只接受完整排列，禁止通过指令、消息或省略变相执行脚本和删除提交。
@@ -539,7 +568,7 @@ pub fn execute_with_options(
     )
 }
 
-/// 分派从预览得到的单一意图，并显式指定远端获取/拉取的分支同步范围。
+/// 分派从预览得到的单一意图，并显式指定远端获取/拉取的分支同步范围（拉取默认使用变基）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute_with_fetch_scope(
     root: &Path,
@@ -550,6 +579,32 @@ pub fn execute_with_fetch_scope(
     extra_path: Option<&str>,
     force_worktree: bool,
     fetch_scope: FetchScope,
+) -> io::Result<()> {
+    execute_with_pull_options(
+        root,
+        h,
+        i,
+        address,
+        order,
+        extra_path,
+        force_worktree,
+        fetch_scope,
+        PullStrategy::default(),
+    )
+}
+
+/// 分派从预览得到的单一意图，并显式指定分支同步范围与拉取整合策略。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_with_pull_options(
+    root: &Path,
+    h: &History,
+    i: &Intent,
+    address: Option<&str>,
+    order: &[Oid],
+    extra_path: Option<&str>,
+    force_worktree: bool,
+    fetch_scope: FetchScope,
+    pull_strategy: PullStrategy,
 ) -> io::Result<()> {
     use GitAction::*;
     let dot_git = root.join(".git");
@@ -654,6 +709,7 @@ pub fn execute_with_fetch_scope(
                 address.ok_or_else(|| action_err("缺少已核对的远端传输地址"))?,
                 extra_path,
                 fetch_scope,
+                pull_strategy,
             );
         }
         NewBranch => vec!["branch", "--no-track", "--", name, selected()?],
@@ -752,6 +808,180 @@ pub fn execute_with_fetch_scope(
     perform(cmd.args(args))
 }
 
+/// 进行中 Git 操作（变基/合并/优选/反做/序列/二分）的受控恢复动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationAction {
+    /// 继续完成当前进行中的操作（要求已无未解决冲突）。
+    Continue,
+    /// 跳过当前阻塞或空变更提交（适用于变基、优选、反做、应用补丁与序列操作）。
+    Skip,
+    /// 中止当前操作并还原到操作前现场（二分定位为退出二分）。
+    Abort,
+    /// 仅清理残留的操作状态标记，保留当前提交与工作区改动（`--quit`）。
+    Quit,
+}
+
+/// 某类进行中 Git 操作支持的恢复动作集合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperationCapabilities {
+    /// 是否支持继续（`--continue`）。
+    pub can_continue: bool,
+    /// 是否支持跳过当前提交（`--skip`）。
+    pub can_skip: bool,
+    /// 是否支持中止/退出（`--abort` / `bisect reset`）。
+    pub can_abort: bool,
+    /// 是否支持仅清理状态标记（`--quit`）。
+    pub can_quit: bool,
+}
+
+/// 返回指定进行中 Git 操作类型（来自 `Status::operation`）支持的恢复动作集合。
+pub fn operation_capabilities(op: &str) -> OperationCapabilities {
+    match op {
+        "变基" | "变基或应用补丁" | "优选" | "反做" | "序列操作" => OperationCapabilities {
+            can_continue: true,
+            can_skip: true,
+            can_abort: true,
+            can_quit: true,
+        },
+        "合并" => OperationCapabilities {
+            can_continue: true,
+            can_skip: false,
+            can_abort: true,
+            can_quit: true,
+        },
+        "二分定位" => OperationCapabilities {
+            can_continue: false,
+            can_skip: false,
+            can_abort: true,
+            can_quit: false,
+        },
+        _ => OperationCapabilities {
+            can_continue: false,
+            can_skip: false,
+            can_abort: false,
+            can_quit: false,
+        },
+    }
+}
+
+/// 受控执行进行中 Git 操作的继续、跳过、中止或仅清理状态标记。
+pub fn control_operation(
+    root: &Path,
+    git_dir: &Path,
+    action: OperationAction,
+    extra_path: Option<&str>,
+) -> io::Result<String> {
+    let Some(op) = super::history::active_operation(git_dir)? else {
+        return Ok("当前仓库已无进行中的 Git 操作".into());
+    };
+    if op == "索引被锁定" {
+        return Err(action_err(
+            "仓库存在 index.lock 锁文件，请确认没有其他 Git 进程在运行后再处理",
+        ));
+    }
+    if action == OperationAction::Continue {
+        let status = super::history::read_status(root, git_dir)?;
+        if status
+            .changes
+            .iter()
+            .any(|c| c.side == gitspace_domain::history::Side::Conflict)
+        {
+            return Err(action_err("尚有未解决的代码冲突，请先逐个解决后再继续"));
+        }
+    }
+
+    let flag = match action {
+        OperationAction::Continue => "--continue",
+        OperationAction::Skip => "--skip",
+        OperationAction::Abort => "--abort",
+        OperationAction::Quit => "--quit",
+    };
+
+    let args: Vec<&str> = if git_dir.join("rebase-merge").try_exists()? {
+        vec!["rebase", flag]
+    } else if git_dir.join("rebase-apply").try_exists()? {
+        let is_am = git_dir.join("rebase-apply/applying").try_exists()?;
+        if is_am {
+            vec!["am", flag]
+        } else {
+            vec!["rebase", flag]
+        }
+    } else if git_dir.join("MERGE_HEAD").try_exists()? {
+        if action == OperationAction::Skip {
+            return Err(action_err(
+                "合并操作不支持「跳过」，请选择继续、中止或清理状态",
+            ));
+        }
+        vec!["merge", flag]
+    } else if git_dir.join("CHERRY_PICK_HEAD").try_exists()? {
+        vec!["cherry-pick", flag]
+    } else if git_dir.join("REVERT_HEAD").try_exists()? {
+        vec!["revert", flag]
+    } else if git_dir.join("sequencer/todo").try_exists()?
+        || git_dir.join("sequencer/head").try_exists()?
+    {
+        let todo_path = git_dir.join("sequencer/todo");
+        let is_revert = std::fs::read_to_string(&todo_path)
+            .ok()
+            .and_then(|txt| {
+                txt.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(|l| l == "revert" || l.starts_with("revert "))
+            })
+            .unwrap_or(false);
+        if is_revert {
+            vec!["revert", flag]
+        } else {
+            vec!["cherry-pick", flag]
+        }
+    } else if git_dir.join("BISECT_START").try_exists()? {
+        if action != OperationAction::Abort {
+            return Err(action_err("二分定位仅支持「退出二分」"));
+        }
+        vec!["bisect", "reset"]
+    } else {
+        return Err(action_err(format!("未识别的进行中 Git 操作：{op}")));
+    };
+
+    let is_forward = matches!(action, OperationAction::Continue | OperationAction::Skip);
+    let mut cmd = if is_forward {
+        let mut c = checked_command_with_path(root, true, true, extra_path)?;
+        c.env("GIT_EDITOR", "true").args(["-c", "core.editor=true"]);
+        c
+    } else {
+        checked_command_with_path(root, false, false, None)?
+    };
+    perform(cmd.args(args))?;
+
+    let remaining = super::history::active_operation(git_dir)?;
+    let msg = match (action, remaining) {
+        (OperationAction::Continue, None) => format!("已完成{op}"),
+        (OperationAction::Continue, Some(next)) => {
+            format!("已继续{op}，当前仍处于{next}中，请继续处理下一笔提交")
+        }
+        (OperationAction::Skip, None) => format!("已跳过当前{op}提交，操作已结束"),
+        (OperationAction::Skip, Some(next)) => {
+            format!("已跳过当前{op}提交，当前仍处于{next}中，请继续处理下一笔提交")
+        }
+        (OperationAction::Abort, None) => {
+            if op == "二分定位" {
+                "已退出二分定位".to_owned()
+            } else {
+                format!("已中止{op}并恢复仓库状态")
+            }
+        }
+        (OperationAction::Abort, Some(next)) => {
+            format!("已执行中止，当前仍处于{next}中")
+        }
+        (OperationAction::Quit, None) => format!("已清理{op}残留状态标记"),
+        (OperationAction::Quit, Some(next)) => {
+            format!("已执行清理，当前仍处于{next}中")
+        }
+    };
+    Ok(msg)
+}
+
 /// 单文件受控冲突处置：`ours` / `theirs` 检出对应侧并暂存，`mark` 仅在无冲突标记后暂存。
 pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> {
     let rel = path
@@ -797,9 +1027,30 @@ pub fn quick_index(
 ) -> io::Result<gitspace_domain::history::Status> {
     use GitAction::*;
     if let Some(op) = super::history::active_operation(git_dir)? {
-        return Err(io::Error::other(format!(
-            "仓库正处于 {op} 中，请先处理当前操作"
-        )));
+        if matches!(op.as_str(), "索引被锁定" | "二分定位") {
+            return Err(io::Error::other(format!(
+                "仓库正处于 {op} 中，请先处理当前操作"
+            )));
+        }
+        let conflict_err = "存在未解决的代码冲突，请先使用冲突解决工具处理并标记已解决";
+        match action {
+            Stage | Unstage => {
+                if change.is_some_and(|c| c.side == gitspace_domain::history::Side::Conflict) {
+                    return Err(action_err(conflict_err));
+                }
+            }
+            StageAll | UnstageAll => {
+                let st = super::history::read_status(root, git_dir)?;
+                if st
+                    .changes
+                    .iter()
+                    .any(|c| c.side == gitspace_domain::history::Side::Conflict)
+                {
+                    return Err(action_err(conflict_err));
+                }
+            }
+            _ => {}
+        }
     }
     let mut cmd = checked_command_with_path(root, false, false, None)?;
     match action {
@@ -857,13 +1108,29 @@ pub fn quick_index_paths(
     paths: &[PathBuf],
 ) -> io::Result<gitspace_domain::history::Status> {
     use GitAction::*;
-    if let Some(op) = super::history::active_operation(git_dir)? {
-        return Err(io::Error::other(format!(
-            "仓库正处于 {op} 中，请先处理当前操作"
-        )));
-    }
     if paths.is_empty() {
         return super::history::read_status_after_filter_check(root, git_dir, None);
+    }
+    if let Some(op) = super::history::active_operation(git_dir)? {
+        if matches!(op.as_str(), "索引被锁定" | "二分定位") {
+            return Err(io::Error::other(format!(
+                "仓库正处于 {op} 中，请先处理当前操作"
+            )));
+        }
+        if matches!(action, Stage | Unstage | DiscardFile) {
+            let st = super::history::read_status(root, git_dir)?;
+            let conflict_paths: std::collections::BTreeSet<&Path> = st
+                .changes
+                .iter()
+                .filter(|c| c.side == gitspace_domain::history::Side::Conflict)
+                .map(|c| c.path.as_path())
+                .collect();
+            if paths.iter().any(|p| conflict_paths.contains(p.as_path())) {
+                return Err(action_err(
+                    "存在未解决的代码冲突，请先使用冲突解决工具处理并标记已解决",
+                ));
+            }
+        }
     }
     for p in paths {
         if !gitspace_domain::history::work_path(p) {
@@ -1974,6 +2241,333 @@ mod tests {
             assert_eq!(
                 std::fs::read_to_string(canon.join("shared.txt"))?,
                 "local-dirty\n"
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn control_operation_handles_empty_cherry_pick_conflicts_rebase_and_guards() -> io::Result<()> {
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-ctrl-op-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let res = (|| -> io::Result<()> {
+            std::fs::create_dir_all(&base)?;
+            let run_git = |args: &[&str]| -> io::Result<std::process::Output> {
+                Command::new("git")
+                    .current_dir(&base)
+                    .env("GIT_AUTHOR_NAME", "Tester")
+                    .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "Tester")
+                    .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .args([
+                        "-c",
+                        "commit.gpgSign=false",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                    ])
+                    .args(args)
+                    .output()
+            };
+            let ok_git = |args: &[&str]| -> io::Result<String> {
+                let out = run_git(args)?;
+                if !out.status.success() {
+                    return Err(io::Error::other(format!(
+                        "git {args:?} failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+
+            ok_git(&["init", "-b", "main"])?;
+            ok_git(&["config", "user.name", "Tester"])?;
+            ok_git(&["config", "user.email", "tester@example.invalid"])?;
+            ok_git(&["config", "commit.gpgSign", "false"])?;
+            std::fs::write(base.join("shared.txt"), "base\n")?;
+            std::fs::write(base.join("other.txt"), "o1\n")?;
+            ok_git(&["add", "-A"])?;
+            ok_git(&["commit", "-m", "base"])?;
+            let canon = base.canonicalize()?;
+            let git_dir = canon.join(".git");
+
+            // 空 sequencer 目录不应误报进行中操作
+            std::fs::create_dir_all(git_dir.join("sequencer"))?;
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+            let _ = std::fs::remove_dir(git_dir.join("sequencer"));
+
+            // 1. 构造空 cherry-pick（CHERRY_PICK_HEAD 存在但 0 条变更）
+            let head_oid = ok_git(&["rev-parse", "HEAD"])?;
+            let start_empty_pick = || -> io::Result<()> {
+                ok_git(&["reset", "--hard", &head_oid])?;
+                std::fs::write(git_dir.join("CHERRY_PICK_HEAD"), format!("{head_oid}\n"))?;
+                Ok(())
+            };
+
+            start_empty_pick()?;
+            assert_eq!(
+                super::super::history::active_operation(&git_dir)?.as_deref(),
+                Some("优选")
+            );
+            let cont_err = control_operation(&canon, &git_dir, OperationAction::Continue, None);
+            assert!(cont_err.is_err());
+            let _ = control_operation(&canon, &git_dir, OperationAction::Skip, None)?;
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+
+            start_empty_pick()?;
+            let _ = control_operation(&canon, &git_dir, OperationAction::Abort, None)?;
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+
+            start_empty_pick()?;
+            let _ = control_operation(&canon, &git_dir, OperationAction::Quit, None)?;
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+
+            // 2. 冲突 cherry-pick：验证未解决冲突拦截 Continue、quick_index 分流、解决后 Continue 成功、Abort 还原
+            ok_git(&["checkout", "-b", "topic"])?;
+            std::fs::write(canon.join("shared.txt"), "topic-val\n")?;
+            ok_git(&["add", "shared.txt"])?;
+            ok_git(&["commit", "-m", "topic change"])?;
+            let topic_oid = ok_git(&["rev-parse", "HEAD"])?;
+
+            ok_git(&["checkout", "main"])?;
+            std::fs::write(canon.join("shared.txt"), "main-val\n")?;
+            ok_git(&["add", "shared.txt"])?;
+            ok_git(&["commit", "-m", "main change"])?;
+            let main_oid = ok_git(&["rev-parse", "HEAD"])?;
+
+            let cp = run_git(&["cherry-pick", &topic_oid])?;
+            assert!(!cp.status.success());
+            assert_eq!(
+                super::super::history::active_operation(&git_dir)?.as_deref(),
+                Some("优选")
+            );
+            assert!(control_operation(&canon, &git_dir, OperationAction::Continue, None).is_err());
+            // 优选冲突期间允许暂存普通文件、拒绝直接暂存冲突文件
+            std::fs::write(canon.join("other.txt"), "o2\n")?;
+            let _ = quick_index(
+                &canon,
+                &git_dir,
+                true,
+                GitAction::Stage,
+                Some(&gitspace_domain::history::Change {
+                    side: gitspace_domain::history::Side::Working,
+                    code: 'M',
+                    path: PathBuf::from("other.txt"),
+                    previous: None,
+                }),
+            )?;
+            assert!(
+                quick_index(
+                    &canon,
+                    &git_dir,
+                    true,
+                    GitAction::Stage,
+                    Some(&gitspace_domain::history::Change {
+                        side: gitspace_domain::history::Side::Conflict,
+                        code: 'U',
+                        path: PathBuf::from("shared.txt"),
+                        previous: None,
+                    }),
+                )
+                .is_err()
+            );
+            assert!(quick_index(&canon, &git_dir, true, GitAction::UnstageAll, None).is_err());
+            assert!(
+                quick_index_paths(
+                    &canon,
+                    &git_dir,
+                    true,
+                    GitAction::Unstage,
+                    &[PathBuf::from("shared.txt")],
+                )
+                .is_err()
+            );
+            assert!(
+                quick_index_paths(
+                    &canon,
+                    &git_dir,
+                    true,
+                    GitAction::DiscardFile,
+                    &[PathBuf::from("shared.txt")],
+                )
+                .is_err()
+            );
+            ok_git(&["reset", "-q", "HEAD", "--", "other.txt"])?;
+            ok_git(&["checkout", "--", "other.txt"])?;
+            let _ = control_operation(&canon, &git_dir, OperationAction::Abort, None)?;
+            assert_eq!(ok_git(&["rev-parse", "HEAD"])?, main_oid);
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+
+            let cp2 = run_git(&["cherry-pick", &topic_oid])?;
+            assert!(!cp2.status.success());
+            resolve_conflict(&canon, Path::new("shared.txt"), "theirs")?;
+            let _ = control_operation(&canon, &git_dir, OperationAction::Continue, None)?;
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+            assert_ne!(ok_git(&["rev-parse", "HEAD"])?, main_oid);
+            assert_eq!(
+                std::fs::read_to_string(canon.join("shared.txt"))?,
+                "topic-val\n"
+            );
+
+            // 3. 冲突 merge：Abort 与 resolve + Continue
+            ok_git(&["reset", "--hard", &main_oid])?;
+            let mg = run_git(&["merge", "topic"])?;
+            assert!(!mg.status.success());
+            assert_eq!(
+                super::super::history::active_operation(&git_dir)?.as_deref(),
+                Some("合并")
+            );
+            let _ = control_operation(&canon, &git_dir, OperationAction::Abort, None)?;
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+            let mg2 = run_git(&["merge", "topic"])?;
+            assert!(!mg2.status.success());
+            resolve_conflict(&canon, Path::new("shared.txt"), "ours")?;
+            let _ = control_operation(&canon, &git_dir, OperationAction::Continue, None)?;
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+
+            // 4. 冲突 rebase：Skip 与 resolve + Continue
+            ok_git(&["reset", "--hard", &main_oid])?;
+            let rb = run_git(&["rebase", "topic"])?;
+            assert!(!rb.status.success());
+            assert_eq!(
+                super::super::history::active_operation(&git_dir)?.as_deref(),
+                Some("变基")
+            );
+            let _ = control_operation(&canon, &git_dir, OperationAction::Skip, None)?;
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+            ok_git(&["reset", "--hard", &main_oid])?;
+            let rb2 = run_git(&["rebase", "topic"])?;
+            assert!(!rb2.status.success());
+            resolve_conflict(&canon, Path::new("shared.txt"), "theirs")?;
+            let _ = control_operation(&canon, &git_dir, OperationAction::Continue, None)?;
+            assert_eq!(super::super::history::active_operation(&git_dir)?, None);
+
+            // 5. index.lock 拒绝自动删除
+            std::fs::write(git_dir.join("index.lock"), "")?;
+            let lock_err = control_operation(&canon, &git_dir, OperationAction::Abort, None);
+            assert!(lock_err.is_err());
+            assert!(git_dir.join("index.lock").exists());
+            let _ = std::fs::remove_file(git_dir.join("index.lock"));
+
+            // 6. 二分定位拒绝 Quit（与 operation_capabilities 一致）
+            std::fs::write(git_dir.join("BISECT_START"), "main\n")?;
+            let bisect_quit_err =
+                control_operation(&canon, &git_dir, OperationAction::Quit, None);
+            assert!(bisect_quit_err.is_err());
+            let _ = std::fs::remove_file(git_dir.join("BISECT_START"));
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn pull_rebases_diverged_branches_linearly_and_fast_forwards() -> io::Result<()> {
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-rebase-pull-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let res = (|| -> io::Result<()> {
+            std::fs::create_dir_all(&base)?;
+            let run_git = |args: &[&str]| -> io::Result<String> {
+                let out = Command::new("git")
+                    .current_dir(&base)
+                    .env("GIT_AUTHOR_NAME", "Tester")
+                    .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "Tester")
+                    .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .args([
+                        "-c",
+                        "commit.gpgSign=false",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                    ])
+                    .args(args)
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(format!(
+                        "git {args:?} failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    )));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+
+            run_git(&["init", "-b", "main"])?;
+            run_git(&["config", "user.name", "Tester"])?;
+            run_git(&["config", "user.email", "tester@example.invalid"])?;
+            run_git(&["config", "commit.gpgSign", "false"])?;
+            std::fs::write(base.join("base.txt"), "base\n")?;
+            run_git(&["add", "-A"])?;
+            run_git(&["commit", "-m", "base"])?;
+            let base_oid = run_git(&["rev-parse", "HEAD"])?;
+
+            // 远端提交
+            run_git(&["checkout", "-b", "upstream"])?;
+            std::fs::write(base.join("remote.txt"), "remote\n")?;
+            run_git(&["add", "remote.txt"])?;
+            run_git(&["commit", "-m", "remote commit"])?;
+            let c_remote = run_git(&["rev-parse", "HEAD"])?;
+            let c_remote_oid =
+                Oid::parse(&c_remote).ok_or_else(|| io::Error::other("bad remote oid"))?;
+
+            // 1. 快进场景：本地纯落后远端时 Rebase 直接快进到 c_remote
+            run_git(&["checkout", "main"])?;
+            run_git(&["reset", "--hard", &base_oid])?;
+            let canon = base.canonicalize()?;
+            integrate_fetched_oid(&canon, &c_remote, PullStrategy::Rebase, None)?;
+            assert_eq!(run_git(&["rev-parse", "HEAD"])?, c_remote);
+
+            // 2. 分叉场景：本地提交变基到远端提交之上，生成线性历史（单父提交）
+            run_git(&["reset", "--hard", &base_oid])?;
+            std::fs::write(base.join("local.txt"), "local\n")?;
+            run_git(&["add", "local.txt"])?;
+            run_git(&["commit", "-m", "local commit"])?;
+            let c_local_before = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad local oid"))?;
+
+            integrate_fetched_oid(&canon, &c_remote, PullStrategy::Rebase, None)?;
+            let new_head = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad new head"))?;
+            let parents = run_git(&["rev-list", "--parents", "-n", "1", "HEAD"])?;
+            assert_eq!(
+                parents.split_whitespace().count(),
+                2,
+                "expected linear single-parent commit after rebase, got: {parents}"
+            );
+            assert!(super::super::history::ancestor(
+                &canon,
+                &c_remote_oid,
+                &new_head
+            )?);
+            assert!(!super::super::history::ancestor(
+                &canon,
+                &c_local_before,
+                &new_head
+            )?);
+            assert_eq!(
+                std::fs::read_to_string(canon.join("remote.txt"))?,
+                "remote\n"
+            );
+            assert_eq!(std::fs::read_to_string(canon.join("local.txt"))?, "local\n");
+            assert_eq!(
+                super::super::history::active_operation(&canon.join(".git"))?,
+                None
             );
             Ok(())
         })();

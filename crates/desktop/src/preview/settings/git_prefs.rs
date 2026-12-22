@@ -494,31 +494,61 @@ impl WorkspacePreview {
         });
 
         let pull_all_branches = self.ui_state.git_pull_all_branches;
-        let remote_sync_card = card("远端同步", None, None, cx).child(card_row(
-            "拉取与获取分支范围",
-            "控制点击「拉取」或「获取」时仅同步当前检出分支对应的远端分支，还是拉取该远端全部远程分支（合并仍仅作用于当前检出分支）。",
-            shell::segmented_wrap(cx)
-                .child(
-                    shell::segmented_item("set-pull-current", !pull_all_branches, cx)
-                        .child("仅当前检出分支")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.ui_state.git_pull_all_branches = false;
-                            v.persist_ui_state(cx);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    shell::segmented_item("set-pull-all", pull_all_branches, cx)
-                        .child("全部远端分支")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.ui_state.git_pull_all_branches = true;
-                            v.persist_ui_state(cx);
-                            cx.notify();
-                        })),
-                ),
-            true,
-            cx,
-        ));
+        let pull_strategy = self.ui_state.git_pull_strategy;
+        let is_rebase = pull_strategy == gitspace_domain::history::PullStrategy::Rebase;
+        let remote_sync_card = card("远端同步", None, None, cx)
+            .child(card_row(
+                "同步分支范围",
+                "控制拉取或获取时仅同步当前分支对应的远端分支，还是同步全部远端分支；整合仅作用于当前分支。",
+                shell::segmented_wrap(cx)
+                    .child(
+                        shell::segmented_item("set-pull-current", !pull_all_branches, cx)
+                            .child("仅当前分支")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.ui_state.git_pull_all_branches = false;
+                                v.persist_ui_state(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        shell::segmented_item("set-pull-all", pull_all_branches, cx)
+                            .child("全部远端分支")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.ui_state.git_pull_all_branches = true;
+                                v.persist_ui_state(cx);
+                                cx.notify();
+                            })),
+                    ),
+                false,
+                cx,
+            ))
+            .child(card_row(
+                "拉取整合方式",
+                "控制本地与远端分叉时采用变基拉取还是合并拉取，默认变基以保持线性历史；可快进时均直接快进。",
+                shell::segmented_wrap(cx)
+                    .child(
+                        shell::segmented_item("set-pull-rebase", is_rebase, cx)
+                            .child("变基拉取")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.ui_state.git_pull_strategy =
+                                    gitspace_domain::history::PullStrategy::Rebase;
+                                v.persist_ui_state(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        shell::segmented_item("set-pull-merge", !is_rebase, cx)
+                            .child("合并拉取")
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.ui_state.git_pull_strategy =
+                                    gitspace_domain::history::PullStrategy::Merge;
+                                v.persist_ui_state(cx);
+                                cx.notify();
+                            })),
+                    ),
+                true,
+                cx,
+            ));
 
         scroll_column(
             "settings-git-prefs",

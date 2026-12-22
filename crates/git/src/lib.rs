@@ -248,6 +248,14 @@ pub(crate) fn format_git_failure(
     let Some(msg) = detail else {
         return format!("{action}失败（{exit_desc}，无附加输出）");
     };
+    let is_multiline = msg.contains('\n');
+    let join_detail = |headline: &str| -> String {
+        if is_multiline {
+            format!("{headline}\n{msg}")
+        } else {
+            format!("{headline} · {msg}")
+        }
+    };
     let lower = msg.to_ascii_lowercase();
     if lower.contains("authentication failed")
         || lower.contains("permission denied (publickey)")
@@ -255,7 +263,9 @@ pub(crate) fn format_git_failure(
         || lower.contains("invalid username or token")
         || lower.contains("invalid username or password")
     {
-        return format!("{action}失败：远端认证未通过（请检查 SSH 密钥或 HTTPS 凭据）· {msg}");
+        return join_detail(&format!(
+            "{action}失败：远端认证未通过（请检查 SSH 密钥或 HTTPS 凭据）"
+        ));
     }
     if lower.contains("could not resolve host")
         || lower.contains("failed to connect")
@@ -263,91 +273,108 @@ pub(crate) fn format_git_failure(
         || lower.contains("connection refused")
         || lower.contains("unable to access")
     {
-        return format!("{action}失败：无法连接远端服务器（请检查网络、代理或远端地址）· {msg}");
+        return join_detail(&format!(
+            "{action}失败：无法连接远端服务器（请检查网络、代理或远端地址）"
+        ));
     }
     if lower.contains("non-fast-forward")
         || lower.contains("fetch first")
         || lower.contains("rejected")
     {
-        return format!(
-            "{action}失败：远端存在本地未包含的新提交，请先执行「拉取」合入后再推送 · {msg}"
-        );
+        return join_detail(&format!(
+            "{action}失败：远端存在本地未包含的新提交，请先执行「拉取」合入后再推送"
+        ));
     }
     if lower.contains("would be overwritten") {
-        return format!("{action}失败：本地未提交或未跟踪文件将被覆盖，请先处理本地改动 · {msg}");
+        return join_detail(&format!(
+            "{action}失败：本地未提交或未跟踪文件将被覆盖，请先处理本地改动"
+        ));
     }
     if lower.contains("conflict")
         || lower.contains("automatic merge failed")
         || lower.contains("could not apply")
     {
-        return format!(
-            "{action}失败：发生代码冲突并已保留现场，请前往「工作区变更」解决冲突 · {msg}"
-        );
+        return join_detail(&format!(
+            "{action}失败：发生代码冲突并已保留现场，请前往「工作区变更」解决冲突"
+        ));
     }
     if lower.contains("index.lock")
         || (lower.contains("unable to create") && lower.contains(".lock"))
     {
-        return format!(
-            "{action}失败：仓库存在锁文件（index.lock），请确认没有其他 Git 进程在运行 · {msg}"
-        );
+        return join_detail(&format!(
+            "{action}失败：仓库存在锁文件（index.lock），请确认没有其他 Git 进程在运行"
+        ));
     }
     if lower.contains("hook declined")
+        || lower.contains("lefthook")
+        || lower.contains("pre-commit")
+        || lower.contains("commit-msg")
+        || lower.contains("pre-push")
         || lower.contains("husky")
         || lower.contains("lint-staged")
         || lower.contains("commitlint")
     {
-        return format!("{action}失败：仓库 Git 钩子校验未通过 · {msg}");
+        return if is_multiline {
+            format!("{action}失败：仓库 Git 钩子校验未通过（{exit_desc}）\n{msg}")
+        } else {
+            format!("{action}失败：仓库 Git 钩子校验未通过 · {msg}")
+        };
     }
-    format!("{action}失败（{exit_desc}）：{msg}")
+    if is_multiline {
+        format!("{action}失败（{exit_desc}）：\n{msg}")
+    } else {
+        format!("{action}失败（{exit_desc}）：{msg}")
+    }
 }
 
-/// 脱敏提取 Git 失败输出中的前 2 条有效错误行（去除 ANSI 转义、隐去 URL 凭据并有界截断）。
+/// 完整清洗单路 Git 字节输出：规范换行、取 `\r` 刷新行的最后有效分段、去除 ANSI/控制符并脱敏 URL 凭据。
+fn clean_git_stream(bytes: &[u8]) -> String {
+    let decoded = String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in decoded.split('\n') {
+        let resolved = if raw_line.contains('\r') {
+            raw_line
+                .split('\r')
+                .map(|seg| {
+                    gitspace_domain::strip_ansi_and_control(seg)
+                        .trim_end()
+                        .to_owned()
+                })
+                .rfind(|s| !s.trim().is_empty())
+                .unwrap_or_default()
+        } else {
+            gitspace_domain::strip_ansi_and_control(raw_line)
+                .trim_end()
+                .to_owned()
+        };
+        lines.push(redact_url_credentials(&resolved));
+    }
+    let start = lines.iter().position(|l| !l.trim().is_empty());
+    let end = lines.iter().rposition(|l| !l.trim().is_empty());
+    match (start, end) {
+        (Some(s), Some(e)) => lines[s..=e].join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// 完整脱敏提取 Git 失败输出（同时保留 `stderr` 与 `stdout` 两路内容，不按行数或字节截断）。
 pub(crate) fn scrub_git_stderr(stderr: &[u8], stdout: &[u8]) -> Option<String> {
-    let src = if stderr.iter().any(|b| !b.is_ascii_whitespace()) {
-        stderr
-    } else if stdout.iter().any(|b| !b.is_ascii_whitespace()) {
-        stdout
-    } else {
-        return None;
-    };
-    let limit = src.len().min(8 * 1024);
-    let raw = gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&src[..limit]));
-    let mut non_hint = Vec::new();
-    let mut all_lines = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let redacted = redact_url_credentials(trimmed);
-        if !trimmed.starts_with("hint:") && non_hint.len() < 2 {
-            non_hint.push(redacted.clone());
-        }
-        if all_lines.len() < 2 {
-            all_lines.push(redacted);
-        }
-        if non_hint.len() >= 2 {
-            break;
+    let err_text = clean_git_stream(stderr);
+    let out_text = clean_git_stream(stdout);
+    match (err_text.is_empty(), out_text.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(err_text),
+        (true, false) => Some(out_text),
+        (false, false) => {
+            if err_text.contains(&out_text) {
+                Some(err_text)
+            } else if out_text.contains(&err_text) {
+                Some(out_text)
+            } else {
+                Some(format!("{err_text}\n{out_text}"))
+            }
         }
     }
-    let lines = if non_hint.is_empty() {
-        all_lines
-    } else {
-        non_hint
-    };
-    if lines.is_empty() {
-        return None;
-    }
-    let joined = lines.join(" | ");
-    let max_bytes = 240;
-    if joined.len() <= max_bytes {
-        return Some(joined);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !joined.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(format!("{}…", &joined[..end]))
 }
 
 /// 将字符串中的 `://user:pass@` 脱敏为 `://***@`。
@@ -574,12 +601,12 @@ pub fn add_detached_worktree(
     )
     .output()?;
     if !add_out.status.success() {
-        let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
-        return Err(io::Error::other(if stderr.is_empty() {
-            "创建隔离构建工作树失败".to_owned()
-        } else {
-            format!("创建隔离构建工作树失败 · {stderr}")
-        }));
+        return Err(io::Error::other(format_git_failure(
+            "创建隔离构建工作树",
+            add_out.status,
+            &add_out.stderr,
+            &add_out.stdout,
+        )));
     }
     Ok(oid)
 }
@@ -687,21 +714,73 @@ mod tests {
     }
 
     #[test]
-    fn scrub_git_stderr_prefers_non_hint_error_lines() {
+    fn scrub_git_stderr_preserves_all_hint_and_error_lines_with_newlines() {
         let raw = b"hint: Diverging branches can't be fast-forwarded, you need to either:\n\
                     hint:   git config pull.rebase false\n\
                     fatal: Need to specify how to reconcile divergent branches.\n\
                     error: failed to merge remote ref\n";
         let msg = scrub_git_stderr(raw, b"").unwrap_or_default();
-        assert!(!msg.contains("hint:"));
+        assert!(msg.contains("hint: Diverging branches"));
+        assert!(msg.contains("hint:   git config pull.rebase false"));
         assert!(msg.contains("fatal: Need to specify"));
         assert!(msg.contains("error: failed to merge remote ref"));
+        assert!(!msg.contains(" | "));
 
         let hints_only = b"hint: line one\nhint: line two\n";
         assert_eq!(
             scrub_git_stderr(hints_only, b"").as_deref(),
-            Some("hint: line one | hint: line two")
+            Some("hint: line one\nhint: line two")
         );
+    }
+
+    #[test]
+    fn format_git_failure_preserves_full_lefthook_stderr_and_stdout_without_truncation() {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(1 << 8)
+        };
+        #[cfg(not(unix))]
+        let status = match std::process::Command::new("sh")
+            .args(["-c", "exit 1"])
+            .status()
+        {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+
+        let stderr = "\
+╭───────────────────────────────────────╮
+│ 🥊 lefthook v1.13.6  hook: pre-commit │
+╰───────────────────────────────────────╯
+┃  lint ❯\x20
+  syncing with https://bot:topsecret@example.invalid/org/repo.git
+\rspinner...\r┃  typecheck ❯ failed (exit status 1)
+";
+        let stdout = "\
+packages/app/src/views/index.vue
+  124:9   error  'unusedVar' is assigned a value but never used  @typescript-eslint/no-unused-vars
+  218:15  error  Property 'cancelReason' does not exist on type 'OrderItem'  ts(2339)
+
+✖ 2 problems (2 errors, 0 warnings)
+summary: (done in 4.21 seconds)
+🥊  eslint (1.82 seconds)
+🥊  vue-tsc (2.39 seconds)
+";
+        assert!(stderr.len() + stdout.len() > 240);
+        let formatted =
+            format_git_failure("Git 操作", status, stderr.as_bytes(), stdout.as_bytes());
+        assert!(formatted.contains("仓库 Git 钩子校验未通过（退出码 1）\n"));
+        assert!(!formatted.contains('…'));
+        assert!(!formatted.contains("topsecret"));
+        assert!(formatted.contains("https://***@example.invalid/org/repo.git"));
+        assert!(formatted.contains("╭───────────────────────────────────────╮"));
+        assert!(formatted.contains("lefthook v1.13.6  hook: pre-commit"));
+        assert!(!formatted.contains("spinner..."));
+        assert!(formatted.contains("┃  typecheck ❯ failed (exit status 1)"));
+        assert!(formatted.contains("124:9   error  'unusedVar'"));
+        assert!(formatted.contains("ts(2339)"));
+        assert!(formatted.contains("vue-tsc (2.39 seconds)"));
     }
 
     #[test]

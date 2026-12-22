@@ -186,76 +186,67 @@ pub(crate) fn summarize_command_failure(
             || low.contains("build failure")
     };
 
-    let mut picked: Vec<String> = Vec::new();
-    let collect = |src: &[String], dst: &mut Vec<String>, high_only: bool| {
-        for raw in src.iter().rev() {
-            let clean = gitspace_domain::strip_ansi_and_control(raw)
-                .trim()
-                .to_owned();
-            if is_noise(&clean) {
-                continue;
-            }
-            if high_only && !is_high_signal(&clean) {
-                continue;
-            }
-            if dst.iter().any(|x| x == &clean) {
-                continue;
-            }
-            dst.push(clean);
-            if dst.len() >= 2 {
-                return;
-            }
-        }
+    let clean_lines = |src: &[String]| -> Vec<String> {
+        src.iter()
+            .map(|raw| {
+                gitspace_domain::strip_ansi_and_control(raw)
+                    .trim_end()
+                    .to_owned()
+            })
+            .filter(|line| !is_noise(line))
+            .collect()
     };
-
-    collect(stderr_tail, &mut picked, true);
-    if picked.len() < 2 {
-        collect(combined_tail, &mut picked, true);
-    }
-    if picked.is_empty() {
-        collect(stderr_tail, &mut picked, false);
-    }
-    if picked.is_empty() {
-        collect(combined_tail, &mut picked, false);
-    }
-    picked.reverse();
-
-    let joined_raw = picked.join(" | ");
-    let joined_lower = joined_raw.to_ascii_lowercase();
+    let clean_stderr = clean_lines(stderr_tail);
+    let clean_combined = clean_lines(combined_tail);
+    let all_text = if clean_stderr.is_empty() {
+        clean_combined.join("\n")
+    } else if clean_combined.is_empty() {
+        clean_stderr.join("\n")
+    } else {
+        format!("{}\n{}", clean_combined.join("\n"), clean_stderr.join("\n"))
+    };
+    let all_lower = all_text.to_ascii_lowercase();
     let hint = if !signal_hint.is_empty() {
         signal_hint
-    } else if joined_lower.contains("node_modules missing")
-        || (joined_lower.contains("command \"") && joined_lower.contains("\" not found"))
+    } else if all_lower.contains("node_modules missing")
+        || (all_lower.contains("command \"") && all_lower.contains("\" not found"))
     {
         "（提示：当前构建目录缺少依赖，请先执行依赖安装或核对所选工作树目录）".to_owned()
-    } else if joined_lower.contains("can't find stylesheet to import")
-        || joined_lower.contains("cannot find module")
+    } else if all_lower.contains("can't find stylesheet to import")
+        || all_lower.contains("cannot find module")
     {
         "（提示：Monorepo 工作区内部依赖可能尚未构建，请检查 build:deps 或在目标配置中填写前置构建命令）".to_owned()
-    } else if joined_lower.contains("no such file or directory") || status.code() == Some(127) {
+    } else if all_lower.contains("no such file or directory") || status.code() == Some(127) {
         "（提示：命令或文件不存在，请检查「工具链 / mise」配置与命令参数）".to_owned()
-    } else if joined_lower.contains("heap out of memory")
-        || joined_lower.contains("outofmemoryerror")
-    {
+    } else if all_lower.contains("heap out of memory") || all_lower.contains("outofmemoryerror") {
         "（提示：内存不足，请降低并发目标数或调大 Node/JVM 堆上限）".to_owned()
-    } else if joined_lower.contains("permission denied") || status.code() == Some(126) {
+    } else if all_lower.contains("permission denied") || status.code() == Some(126) {
         "（提示：权限不足，请检查文件可执行权限或目录归属）".to_owned()
     } else {
         String::new()
     };
 
-    let detail = if joined_raw.len() <= 320 {
-        joined_raw
-    } else {
-        let mut end = 320;
-        while end > 0 && !joined_raw.is_char_boundary(end) {
-            end -= 1;
+    let mut picked: Vec<String> = Vec::new();
+    if let Some(first_hi) = clean_combined.iter().position(|l| is_high_signal(l)) {
+        picked.extend(clean_combined[first_hi..].iter().cloned());
+        let seen: std::collections::HashSet<&str> =
+            clean_combined.iter().map(String::as_str).collect();
+        for line in &clean_stderr {
+            if !seen.contains(line.as_str()) {
+                picked.push(line.clone());
+            }
         }
-        format!("{}…", &joined_raw[..end])
-    };
+    } else if !clean_stderr.is_empty() {
+        picked.extend(clean_stderr);
+    } else {
+        picked.extend(clean_combined);
+    }
 
+    let detail = picked.join("\n");
     if detail.is_empty() {
         format!("「{prog}」执行失败（{exit_label}，无附加输出）{hint}")
+    } else if detail.contains('\n') {
+        format!("执行失败（{exit_label}）{hint}：\n{detail}")
     } else {
         format!("执行失败（{exit_label}）：{detail}{hint}")
     }
@@ -694,19 +685,19 @@ pub(crate) fn run_streaming_cmd(
             }
         }));
     }
-    let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(40);
-    let mut combined_tail: VecDeque<String> = VecDeque::with_capacity(60);
+    let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(500);
+    let mut combined_tail: VecDeque<String> = VecDeque::with_capacity(500);
     let mut record_line = |is_err: bool, raw_line: &str| {
         let line = scrubber.scrub(raw_line);
         if let Some(ref mut f) = target_file {
             let _ = writeln!(f, "{line}");
         }
-        if combined_tail.len() >= 60 {
+        if combined_tail.len() >= 500 {
             combined_tail.pop_front();
         }
         combined_tail.push_back(line.clone());
         if is_err {
-            if stderr_tail.len() >= 40 {
+            if stderr_tail.len() >= 500 {
                 stderr_tail.pop_front();
             }
             stderr_tail.push_back(line.clone());

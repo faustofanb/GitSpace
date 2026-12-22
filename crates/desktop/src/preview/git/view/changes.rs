@@ -840,12 +840,70 @@ impl WorkspacePreview {
             .gap(px(2.));
 
         if total == 0 {
-            body = body.child(shell::empty(
-                "circle-check",
-                "工作区干净",
-                "当前没有未提交的文件变更。",
-                cx,
-            ));
+            if let Some(op) = &p.snapshot.status.operation {
+                let t = cx.theme();
+                let caps = gitspace_workspace::operation_capabilities(op);
+                let empty_hint = if op == "索引被锁定" {
+                    "仓库存在 index.lock 锁文件，请确认没有其他 Git 进程在运行后再刷新核对。"
+                        .to_owned()
+                } else if op == "二分定位" {
+                    "排查完成后可在上方点击「退出二分」回到原分支。".to_owned()
+                } else if !caps.can_skip {
+                    format!("当前无待提交变更，请在上方选择继续{op}、中止或清理状态。")
+                } else {
+                    "当前无待提交变更，可能是空提交、改动已合入或残留状态；请在上方选择跳过、中止或清理状态。"
+                        .to_owned()
+                };
+                body = body.child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_4()
+                        .py_8()
+                        .text_color(t.muted_foreground)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(40.))
+                                .rounded_full()
+                                .bg(t.warning.opacity(0.12))
+                                .border_1()
+                                .border_color(t.warning.opacity(0.35))
+                                .child(
+                                    shell::icon("triangle-alert")
+                                        .size(px(18.))
+                                        .text_color(t.warning),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.foreground)
+                                .child(format!("{op}进行中，暂无变更")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(px(17.))
+                                .whitespace_normal()
+                                .text_color(t.muted_foreground)
+                                .child(empty_hint),
+                        ),
+                );
+            } else {
+                body = body.child(shell::empty(
+                    "circle-check",
+                    "工作区干净",
+                    "当前没有未提交的文件变更。",
+                    cx,
+                ));
+            }
         } else {
             body = body.child(
                 h_flex()
@@ -958,21 +1016,152 @@ impl WorkspacePreview {
 
         let mut container = pane(cx).child(header);
         if let Some(op) = &p.snapshot.status.operation {
-            container = container.child(
-                h_flex()
-                    .px_2p5()
-                    .py_1p5()
-                    .gap_1p5()
-                    .flex_shrink_0()
-                    .items_center()
-                    .bg(cx.theme().danger.opacity(0.1))
-                    .border_b_1()
-                    .border_color(cx.theme().danger.opacity(0.28))
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(shell::icon("circle-alert").size(px(13.)))
-                    .child(format!("仓库状态 · {op}")),
-            );
+            let conflict_count = p
+                .detail
+                .files
+                .iter()
+                .filter(|c| c.side == Side::Conflict)
+                .count();
+            let caps = gitspace_workspace::operation_capabilities(op);
+            let op_owned = op.clone();
+            let hint = if conflict_count > 0 {
+                format!("剩余 {conflict_count} 个冲突文件，请先解决冲突后再继续")
+            } else if op == "索引被锁定" {
+                "请确认没有其他 Git 进程在运行后再刷新核对".to_owned()
+            } else if op == "二分定位" {
+                "排查完成后可退出二分定位并回到原分支".to_owned()
+            } else if total == 0 {
+                if caps.can_skip {
+                    "当前无变更，可能是空提交或残留状态，可跳过、中止或清理状态".to_owned()
+                } else {
+                    format!("当前无待提交变更，可继续完成{op}、中止或清理状态")
+                }
+            } else {
+                "已无未解决冲突，可继续完成、跳过或中止".to_owned()
+            };
+            let has_any_action =
+                caps.can_continue || caps.can_skip || caps.can_abort || caps.can_quit;
+            let mut op_bar = v_flex()
+                .w_full()
+                .px_2p5()
+                .py_2()
+                .gap_1p5()
+                .flex_shrink_0()
+                .bg(cx.theme().danger.opacity(0.1))
+                .border_b_1()
+                .border_color(cx.theme().danger.opacity(0.28))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_1p5()
+                        .items_start()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(shell::icon("circle-alert").size(px(13.)).mt(px(2.)).flex_shrink_0())
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!("正在进行「{op}」")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .line_height(px(15.))
+                                        .whitespace_normal()
+                                        .text_color(cx.theme().foreground.opacity(0.85))
+                                        .child(hint),
+                                ),
+                        ),
+                );
+            if has_any_action {
+                let mut btns = h_flex().w_full().gap_1p5().flex_wrap().items_center();
+                if caps.can_continue {
+                    let op_c = op_owned.clone();
+                    let btn = Button::new("op-continue")
+                        .xsmall()
+                        .disabled(busy || conflict_count > 0)
+                        .label(format!("继续{op}"));
+                    let btn = if total == 0 && conflict_count == 0 && caps.can_skip {
+                        btn.outline()
+                    } else {
+                        btn.primary()
+                    };
+                    btns = btns.child(btn.on_click(cx.listener(move |v, _, w, cx| {
+                        v.control_git_operation(
+                            op_c.clone(),
+                            gitspace_workspace::OperationAction::Continue,
+                            w,
+                            cx,
+                        );
+                    })));
+                }
+                if caps.can_skip {
+                    let op_s = op_owned.clone();
+                    let btn = Button::new("op-skip").xsmall().disabled(busy).label("跳过提交");
+                    let btn = if total == 0 && conflict_count == 0 {
+                        btn.primary()
+                    } else {
+                        btn.outline()
+                    };
+                    btns = btns.child(btn.on_click(cx.listener(move |v, _, w, cx| {
+                        v.control_git_operation(
+                            op_s.clone(),
+                            gitspace_workspace::OperationAction::Skip,
+                            w,
+                            cx,
+                        );
+                    })));
+                }
+                if caps.can_abort {
+                    let op_a = op_owned.clone();
+                    let abort_label = if op == "二分定位" {
+                        "退出二分".to_owned()
+                    } else {
+                        format!("中止{op}")
+                    };
+                    btns = btns.child(
+                        Button::new("op-abort")
+                            .xsmall()
+                            .danger()
+                            .disabled(busy)
+                            .label(abort_label)
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.control_git_operation(
+                                    op_a.clone(),
+                                    gitspace_workspace::OperationAction::Abort,
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                if caps.can_quit {
+                    let op_q = op_owned.clone();
+                    btns = btns.child(
+                        Button::new("op-quit")
+                            .xsmall()
+                            .ghost()
+                            .disabled(busy)
+                            .label("清理状态")
+                            .tooltip("仅移除 Git 操作状态标记，保留当前提交与工作区改动")
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                v.control_git_operation(
+                                    op_q.clone(),
+                                    gitspace_workspace::OperationAction::Quit,
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                op_bar = op_bar.child(btns);
+            }
+            container = container.child(op_bar);
         }
         if total > 0 {
             container = container.child(

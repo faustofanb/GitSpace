@@ -380,13 +380,8 @@ fn find_newest_codex_binary() -> Option<PathBuf> {
         .clone()
 }
 
-/// 从 CLI 的 `stderr`/`stdout` 中提取末尾真正的错误原因，跳过 `rmcp::transport::worker` 等 MCP 噪音。
+/// 从 CLI 的 `stderr`/`stdout` 中完整提取错误原因（跳过 `rmcp::transport::worker` 等 MCP 噪音，不截断）。
 fn summarize_cli_failure(stderr: &str, stdout: &str) -> String {
-    let source = if stderr.trim().is_empty() {
-        stdout
-    } else {
-        stderr
-    };
     let is_noise = |line: &str| -> bool {
         let t = line.trim();
         t.is_empty()
@@ -395,62 +390,77 @@ fn summarize_cli_failure(stderr: &str, stdout: &str) -> String {
             || t.contains("codex_mcp_startup")
             || t.to_ascii_lowercase().starts_with("warning:")
     };
-    for line in source.lines().rev() {
-        let trimmed = line.trim();
-        if is_noise(trimmed) {
-            continue;
-        }
-        let payload = trimmed
-            .find("ERROR:")
-            .map(|idx| trimmed[idx + "ERROR:".len()..].trim())
-            .unwrap_or(trimmed);
-        if let Some(json_start) = payload.find('{')
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload[json_start..])
-        {
-            if let Some(msg) = val
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return truncate_utf8(msg, 300).to_owned();
+    let clean_err = gitspace_domain::strip_ansi_and_control(stderr);
+    let clean_out = gitspace_domain::strip_ansi_and_control(stdout);
+    let extract_json_error = |src: &str| -> Option<String> {
+        for line in src.lines().rev() {
+            let trimmed = line.trim();
+            if is_noise(trimmed) {
+                continue;
             }
-            if let Some(msg) = val
-                .get("message")
-                .and_then(|m| m.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let payload = trimmed
+                .find("ERROR:")
+                .map(|idx| trimmed[idx + "ERROR:".len()..].trim())
+                .unwrap_or(trimmed);
+            if let Some(json_start) = payload.find('{')
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&payload[json_start..])
             {
-                return truncate_utf8(msg, 300).to_owned();
+                if let Some(msg) = val
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(msg.to_owned());
+                }
+                if let Some(msg) = val
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(msg.to_owned());
+                }
             }
         }
-        if payload != trimmed {
-            return truncate_utf8(payload, 300).to_owned();
+        None
+    };
+    if let Some(msg) = extract_json_error(&clean_err).or_else(|| extract_json_error(&clean_out)) {
+        return msg;
+    }
+    let collect_non_noise = |src: &str| -> String {
+        src.lines()
+            .map(str::trim_end)
+            .filter(|l| !is_noise(l))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let err_lines = collect_non_noise(&clean_err);
+    let out_lines = collect_non_noise(&clean_out);
+    match (err_lines.is_empty(), out_lines.is_empty()) {
+        (false, true) => err_lines,
+        (true, false) => out_lines,
+        (false, false) => {
+            if err_lines.contains(&out_lines) {
+                err_lines
+            } else if out_lines.contains(&err_lines) {
+                out_lines
+            } else {
+                format!("{err_lines}\n{out_lines}")
+            }
+        }
+        (true, true) => {
+            let e = clean_err.trim();
+            let o = clean_out.trim();
+            match (e.is_empty(), o.is_empty()) {
+                (false, true) => e.to_owned(),
+                (true, false) => o.to_owned(),
+                (false, false) => format!("{e}\n{o}"),
+                (true, true) => String::new(),
+            }
         }
     }
-    let mut kept: Vec<&str> = Vec::new();
-    let mut total_bytes = 0usize;
-    for line in source.lines().rev() {
-        let trimmed = line.trim();
-        if is_noise(trimmed) {
-            continue;
-        }
-        let add = trimmed.len() + usize::from(!kept.is_empty());
-        if !kept.is_empty() && total_bytes + add > 300 {
-            break;
-        }
-        total_bytes += add;
-        kept.push(trimmed);
-        if kept.len() >= 4 {
-            break;
-        }
-    }
-    if !kept.is_empty() {
-        kept.reverse();
-        return truncate_utf8(&kept.join(" · "), 300).to_owned();
-    }
-    truncate_utf8(source.trim(), 300).to_owned()
 }
 
 /// 只读探测本机已安装的常见第三方 AI Agent CLI。
@@ -1426,17 +1436,35 @@ fn invoke_http_api(agent: &AiAgentProfile, prompt: &str, timeout: Duration) -> i
     drop(header_guard);
 
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let body_err = String::from_utf8_lossy(&output.stdout);
-        let msg = if err.trim().is_empty() {
-            body_err.trim()
-        } else {
-            err.trim()
+        let err = gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&output.stderr))
+            .trim()
+            .to_owned();
+        let body_err =
+            gitspace_domain::strip_ansi_and_control(&String::from_utf8_lossy(&output.stdout))
+                .trim()
+                .to_owned();
+        let msg = match (err.is_empty(), body_err.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => err,
+            (true, false) => body_err,
+            (false, false) => {
+                if err.contains(&body_err) {
+                    err
+                } else {
+                    format!("{err}\n{body_err}")
+                }
+            }
         };
-        return Err(io::Error::other(format!(
-            "接口调用失败 · {}",
-            truncate_utf8(msg, 300)
-        )));
+        return Err(io::Error::other(if msg.is_empty() {
+            format!(
+                "接口调用失败（退出码 {}）",
+                output.status.code().unwrap_or(-1)
+            )
+        } else if msg.contains('\n') {
+            format!("接口调用失败：\n{msg}")
+        } else {
+            format!("接口调用失败 · {msg}")
+        }));
     }
     let val: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| io::Error::other(format!("响应解析失败 · {e}")))?;
@@ -1654,5 +1682,22 @@ ERROR: {\"error\":{\"code\":\"model_not_found\",\"message\":\"The requested mode
         let plain_summary = summarize_cli_failure(plain, "");
         assert!(plain_summary.contains("real failure line 1"));
         assert!(plain_summary.contains("real failure line 2"));
+    }
+
+    #[test]
+    fn summarize_cli_failure_keeps_long_json_and_multiline_stderr_stdout() {
+        let long_msg = "model_error_detail: ".to_owned() + &"x".repeat(480);
+        let json_err = format!("ERROR: {{\"error\":{{\"message\":\"{long_msg}\"}}}}\n");
+        let extracted = summarize_cli_failure(&json_err, "");
+        assert_eq!(extracted, long_msg);
+
+        let stderr =
+            "line-1\nline-2\nline-3\nline-4\nline-5\nline-6\n".to_owned() + &"z".repeat(360);
+        let stdout = "stdout diagnostic detail line";
+        let combined = summarize_cli_failure(&stderr, stdout);
+        assert!(combined.contains("line-1"));
+        assert!(combined.contains("line-6"));
+        assert!(combined.contains(&"z".repeat(360)));
+        assert!(combined.contains(stdout));
     }
 }
