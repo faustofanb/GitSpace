@@ -245,6 +245,14 @@ impl WorkspacePreview {
             p.active_bg_run = Some(new_id);
             p.term_open = true;
         }
+        if let Some(ops) = &mut self.ops {
+            if ops.selected_bg_run == Some(id) {
+                ops.selected_bg_run = Some(new_id);
+            }
+            if ops.repo_ops.active_bg_run == Some(id) {
+                ops.repo_ops.active_bg_run = Some(new_id);
+            }
+        }
         cx.notify();
     }
 

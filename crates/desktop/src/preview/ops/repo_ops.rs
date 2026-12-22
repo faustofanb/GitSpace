@@ -6,8 +6,7 @@ use crate::preview::settings::SettingsSection;
 use gitspace_application::Registry;
 use gitspace_domain::{discovery::Override, jobs::command as valid_command};
 use gitspace_workspace::{
-    CommandOrigin, LiveLogBuffer, apply_command_origins, apply_repo_command_order,
-    parse_diagnostic_locations, run_repo_command_streaming, upsert_repo_command_policy,
+    CommandOrigin, apply_command_origins, apply_repo_command_order, upsert_repo_command_policy,
 };
 pub(in crate::preview) use gitspace_workspace::{RepoCommand, assemble_repo_commands};
 use gpui_kit::component::{
@@ -16,13 +15,7 @@ use gpui_kit::component::{
     resizable::{ResizableState, h_resizable, resizable_panel},
     tooltip::Tooltip,
 };
-use std::{
-    collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::collections::BTreeSet;
 
 /// 拖拽仓库命令排序时的载荷（Ops 列表与 Git 快捷命令栏共享）。
 #[derive(Clone)]
@@ -95,20 +88,7 @@ pub(in crate::preview) struct RepoOpsEntry {
     pub(super) detected: Vec<String>,
 }
 
-/// 最近一次运行结果快照（有界 800 行）。
-#[derive(Clone, Debug, Default)]
-pub(super) struct RunSnapshot {
-    pub(super) repo_rel: String,
-    pub(super) key: String,
-    pub(super) cwd: PathBuf,
-    pub(super) lines: Vec<String>,
-    pub(super) exit_code: Option<i32>,
-    pub(super) elapsed_ms: Option<u64>,
-    pub(super) cancelled: bool,
-    pub(super) error: Option<String>,
-}
-
-/// 运维「仓库命令」模式的 UI 状态。
+/// 运维「仓库命令」模式的 UI 状态（命令统一托管至工作区级 `bg_runs` PTY 终端）。
 pub(in crate::preview) struct RepoOpsState {
     pub(in crate::preview) repos: Vec<RepoOpsEntry>,
     pub(super) active_repo: usize,
@@ -116,12 +96,8 @@ pub(in crate::preview) struct RepoOpsState {
     pub(super) origin_filter: Option<CommandOrigin>,
     pub(super) group_by_origin: bool,
     pub(super) collapsed_origins: BTreeSet<CommandOrigin>,
-    pub(super) running: bool,
-    pub(super) cancel: Option<Arc<AtomicBool>>,
-    pub(super) run: Option<RunSnapshot>,
-    pub(super) log_scroll: ScrollHandle,
-    pub(super) log_follow: bool,
-    pub(super) log_just_jumped: bool,
+    /// 当前右侧面板聚焦展示的工作区级后台会话编号。
+    pub(in crate::preview) active_bg_run: Option<u64>,
     pub(super) panes: Entity<ResizableState>,
     pub(super) _sizing: Subscription,
 }
@@ -194,15 +170,9 @@ impl RepoOpsState {
         Ok((repos, active_repo))
     }
 
-    /// 供「运行结果」区域获取当前仓库与命令信息。
+    /// 供「运行结果」区域获取当前仓库信息。
     fn current_repo(&self) -> Option<&RepoOpsEntry> {
         self.repos.get(self.active_repo)
-    }
-
-    fn current_command(&self) -> Option<&RepoCommand> {
-        let repo = self.current_repo()?;
-        let key = self.selected_key.as_deref()?;
-        repo.commands.iter().find(|c| c.key == key)
     }
 }
 
@@ -924,7 +894,29 @@ impl WorkspacePreview {
         });
     }
 
-    /// 后台受控执行仓库命令，继承登录 Shell / `mise` 工具链并支持取消令牌回收。
+    /// 将仓库命令启动为工作区级 PTY 会话，并同步选中至「仓库命令」右栏与「服务与终端」页。
+    #[allow(clippy::too_many_arguments)]
+    fn launch_repo_bg_run(
+        &mut self,
+        cmd_key: String,
+        title: String,
+        cmd_text: String,
+        checkout: gitspace_domain::CheckoutIdentity,
+        cwd: PathBuf,
+        args: Vec<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.start_background_run(Some(title), cmd_text, checkout, cwd, Ok(args), w, cx);
+        if let Some(ops) = &mut self.ops {
+            ops.repo_ops.selected_key = Some(cmd_key);
+            ops.repo_ops.active_bg_run = Some(id);
+            ops.selected_bg_run = Some(id);
+        }
+        cx.notify();
+    }
+
+    /// 统一通过工作区级 `bg_runs` 启动仓库命令（支持框选复制、交互输入、多任务并行与跨视图同步）。
     fn spawn_repo_command(
         &mut self,
         repo_rel: String,
@@ -933,155 +925,67 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let toolchain = self
-            .workspace_db()
-            .ok()
-            .and_then(|db| {
-                self.workspace_key()
-                    .and_then(|k| db.load_cicd_config(k).ok())
-            })
-            .map(|c| c.toolchain)
-            .unwrap_or_default();
-        let Some(ops) = &mut self.ops else { return };
-        if ops.repo_ops.running {
-            return;
-        }
         if cmd.args.is_empty() {
             return;
         }
-        let cmd_args = cmd.args.clone();
-        let cwd_bg = cwd.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_bg = cancel.clone();
-        let live = LiveLogBuffer::new(800);
-        let live_bg = live.clone();
-        let live_poll = live.clone();
         let cmd_text = cmd.args.join(" ");
-        let header_lines = vec![
-            format!("$ {cmd_text}"),
-            format!("# 工作目录：{}", cwd.display()),
-        ];
-        let header_poll = header_lines.clone();
-        let started = std::time::Instant::now();
-        let ticket = self.ticket;
-        ops.repo_ops.running = true;
-        ops.repo_ops.cancel = Some(cancel);
-        ops.repo_ops.selected_key = Some(cmd.key.clone());
-        ops.repo_ops.log_follow = true;
-        ops.repo_ops.log_just_jumped = true;
-        ops.repo_ops.log_scroll.scroll_to_bottom();
-        ops.repo_ops.run = Some(RunSnapshot {
-            repo_rel: repo_rel.clone(),
-            key: cmd.key.clone(),
-            cwd: cwd.clone(),
-            lines: header_lines.clone(),
-            exit_code: None,
-            elapsed_ms: Some(0),
-            cancelled: false,
-            error: None,
-        });
-        cx.notify();
-
-        let task = cx.background_spawn(async move {
-            run_repo_command_streaming(
-                &cwd_bg,
-                &cmd_args,
-                &toolchain,
-                None,
-                Some(&cancel_bg),
-                Some(&live_bg),
-            )
-        });
-
-        // 每 100ms 将后台实时日志增量同步至输出面板并自动滚动至底部。
-        cx.spawn_in(w, async move |owner, cx| {
-            let mut last_rev = 0usize;
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(100))
-                    .await;
-                let rev = live_poll.revision();
-                let keep = cx.update(|_, cx| {
-                    owner.update(cx, |v, cx| {
-                        if v.ticket != ticket {
-                            return false;
-                        }
-                        let Some(ops) = &mut v.ops else {
-                            return false;
-                        };
-                        if !ops.repo_ops.running {
-                            return false;
-                        }
-                        if let Some(run) = &mut ops.repo_ops.run {
-                            let elapsed = started.elapsed().as_millis() as u64;
-                            run.elapsed_ms = Some(elapsed);
-                            if rev != last_rev {
-                                if ops.repo_ops.log_follow {
-                                    if ops.repo_ops.log_just_jumped {
-                                        ops.repo_ops.log_just_jumped = false;
-                                    } else if !shell::is_scroll_near_bottom(
-                                        &ops.repo_ops.log_scroll,
-                                    ) {
-                                        ops.repo_ops.log_follow = false;
-                                    }
-                                }
-                                let (chunk, _) = live_poll.snapshot();
-                                let mut combined = header_poll.clone();
-                                combined.extend(chunk);
-                                run.lines = combined;
-                                if ops.repo_ops.log_follow {
-                                    ops.repo_ops.log_scroll.scroll_to_bottom();
-                                }
-                                last_rev = rev;
-                            }
-                            cx.notify();
-                        }
-                        true
-                    })
-                });
-                if !matches!(keep, Ok(Ok(true))) {
-                    break;
-                }
+        if let Some((existing_id, focus)) = self
+            .bg_runs
+            .iter()
+            .find(|r| r.is_running() && !r.is_shell && r.cwd == cwd && r.display_cmd == cmd_text)
+            .map(|r| (r.id, r.terminal.read(cx).focus_handle()))
+        {
+            if let Some(ops) = &mut self.ops {
+                ops.repo_ops.selected_key = Some(cmd.key);
+                ops.repo_ops.active_bg_run = Some(existing_id);
+                ops.selected_bg_run = Some(existing_id);
             }
-        })
-        .detach();
-
+            self.receipt = Some("相同命令已在后台运行，已定位至实时终端".into());
+            w.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+        let repo_info = self
+            .ops
+            .as_ref()
+            .and_then(|o| o.repo_ops.repos.iter().find(|r| r.rel == repo_rel))
+            .map(|r| {
+                let is_primary = r.checkouts.first().is_some_and(|(_, p)| p == &cwd);
+                (r.checkout.clone(), is_primary)
+            });
+        let Some((primary_co, is_primary_cwd)) = repo_info else {
+            return;
+        };
+        let repo_short = self.repo_short_name(Path::new(&repo_rel));
+        let title = format!("{repo_short} · {}", cmd.name);
+        if is_primary_cwd {
+            self.launch_repo_bg_run(cmd.key, title, cmd_text, primary_co, cwd, cmd.args, w, cx);
+            return;
+        }
+        let Ok(db) = self.workspace_db() else {
+            self.launch_repo_bg_run(cmd.key, title, cmd_text, primary_co, cwd, cmd.args, w, cx);
+            return;
+        };
+        let catalog = self.session.catalog.clone();
+        let ticket = self.ticket;
+        let primary_resolve = primary_co.clone();
+        let primary_fallback = primary_co;
+        let wt_cwd = cwd.clone();
+        let cmd_key = cmd.key;
+        let cmd_args = cmd.args;
+        let task = cx.background_spawn(async move {
+            let port = LocalWorkspace::new(db, catalog);
+            port.resolve_worktree(&primary_resolve, &wt_cwd)
+        });
         cx.spawn_in(w, async move |owner, cx| {
             let res = task.await;
-            let _ = cx.update(|_, cx| {
+            let _ = cx.update(|w, cx| {
                 let _ = owner.update(cx, |v, cx| {
-                    if let Some(ops) = &mut v.ops {
-                        ops.repo_ops.running = false;
-                        ops.repo_ops.cancel = None;
-                        if let Some(run) = &mut ops.repo_ops.run {
-                            match res {
-                                Ok(out) => {
-                                    let mut combined = header_lines.clone();
-                                    combined.extend(out.lines);
-                                    if out.cancelled {
-                                        combined.push("（已手动中止）".into());
-                                    } else if combined.len() == header_lines.len() {
-                                        combined.push(format!(
-                                            "（执行完成，无输出，退出码 {}）",
-                                            out.exit_code.unwrap_or(-1)
-                                        ));
-                                    }
-                                    run.lines = combined;
-                                    run.exit_code = out.exit_code;
-                                    run.elapsed_ms = Some(out.elapsed_ms);
-                                    run.cancelled = out.cancelled;
-                                }
-                                Err(e) => {
-                                    run.error = Some(e.to_string());
-                                    run.lines.push(format!("启动失败 · {e}"));
-                                }
-                            }
-                            if ops.repo_ops.log_follow {
-                                ops.repo_ops.log_scroll.scroll_to_bottom();
-                            }
-                        }
+                    if v.ticket != ticket {
+                        return;
                     }
-                    cx.notify();
+                    let co = res.unwrap_or(primary_fallback);
+                    v.launch_repo_bg_run(cmd_key, title, cmd_text, co, cwd, cmd_args, w, cx);
                 });
             });
         })
@@ -1092,7 +996,6 @@ impl WorkspacePreview {
     pub(super) fn repo_ops_body(&self, ops: &Ops, top_bar: Div, cx: &Context<Self>) -> AnyElement {
         let state = &ops.repo_ops;
         let busy = self.busy();
-        let running = state.running;
 
         // 左栏：已登记仓库列表
         let mut repo_list = v_flex()
@@ -1637,11 +1540,27 @@ impl WorkspacePreview {
                 let render_cmd_card = |ci: usize, cmd: &RepoCommand| -> AnyElement {
                     let selected = state.selected_key.as_deref() == Some(cmd.key.as_str());
                     let manual_blocked = ops.manual && !cmd.allowed_under_manual();
-                    let can_run = !busy
-                        && !running
-                        && !cmd.disabled
-                        && !manual_blocked
-                        && !cmd.args.is_empty();
+                    let cmd_str = cmd.args.join(" ");
+                    let cmd_running_id = self
+                        .bg_runs
+                        .iter()
+                        .find(|r| {
+                            r.is_running()
+                                && !r.is_shell
+                                && r.cwd == active_co_path
+                                && r.display_cmd == cmd_str
+                        })
+                        .map(|r| r.id);
+                    let cmd_any_bg_id = cmd_running_id.or_else(|| {
+                        self.bg_runs
+                            .iter()
+                            .rev()
+                            .find(|r| {
+                                !r.is_shell && r.cwd == active_co_path && r.display_cmd == cmd_str
+                            })
+                            .map(|r| r.id)
+                    });
+                    let can_run = !busy && !cmd.disabled && !manual_blocked && !cmd.args.is_empty();
                     let quick_slot = quick_slots.get(&cmd.key).copied();
                     let sel_key = cmd.key.clone();
                     let c_run = cmd.clone();
@@ -1751,6 +1670,10 @@ impl WorkspacePreview {
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if let Some(ops) = &mut v.ops {
                                 ops.repo_ops.selected_key = Some(sel_key.clone());
+                                if let Some(rid) = cmd_any_bg_id {
+                                    ops.repo_ops.active_bg_run = Some(rid);
+                                    ops.selected_bg_run = Some(rid);
+                                }
                                 cx.notify();
                             }
                         }))
@@ -1968,23 +1891,40 @@ impl WorkspacePreview {
                                             );
                                         })),
                                 )
-                                .child(
+                                .child(if let Some(rid) = cmd_running_id {
+                                    let sel_k = cmd.key.clone();
+                                    Button::new(SharedString::from(format!("ops-run-{ci}")))
+                                        .xsmall()
+                                        .outline()
+                                        .icon(shell::icon("terminal").size(px(12.)))
+                                        .label("运行中")
+                                        .tooltip("点击在右侧查看该运行中终端，也可前往「服务与终端」管理")
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(ops) = &mut v.ops {
+                                                ops.repo_ops.selected_key = Some(sel_k.clone());
+                                                ops.repo_ops.active_bg_run = Some(rid);
+                                                ops.selected_bg_run = Some(rid);
+                                            }
+                                            if let Some(run) = v.bg_run_by_id(rid) {
+                                                let fh = run.terminal.read(cx).focus_handle();
+                                                w.focus(&fh, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                } else {
                                     Button::new(SharedString::from(format!("ops-run-{ci}")))
                                         .xsmall()
                                         .primary()
                                         .icon(shell::icon("play").size(px(12.)))
-                                        .label(if running && selected {
-                                            "运行中"
-                                        } else {
-                                            "运行"
-                                        })
+                                        .label("运行")
                                         .disabled(!can_run)
                                         .tooltip(if manual_blocked {
                                             "人工验收保护中，仅允许运行构建（compile）"
                                         } else if cmd.disabled {
                                             "该命令已被禁用"
                                         } else {
-                                            "在选定目录内核对并运行"
+                                            "在选定目录内核对并启动内置 PTY 终端"
                                         })
                                         .on_click(cx.listener(move |v, _, w, cx| {
                                             cx.stop_propagation();
@@ -1995,8 +1935,8 @@ impl WorkspacePreview {
                                                 w,
                                                 cx,
                                             );
-                                        })),
-                                ),
+                                        }))
+                                }),
                         )
                         .into_any_element()
                 };
@@ -2132,252 +2072,252 @@ impl WorkspacePreview {
             ));
         }
 
-        // 右栏：命令详情与实时输出日志
-        let mut right_pane = shell::pane(cx);
-        let run_snap = state.run.as_ref();
-        let active_cmd = state.current_command();
-        let header_title = run_snap
-            .map(|r| format!("{} · {}", r.repo_rel, r.key))
-            .or_else(|| active_cmd.map(|c| c.name.clone()))
-            .unwrap_or_else(|| "执行输出".into());
-        let mut r_bar = shell::toolbar(cx)
-            .px_3()
-            .gap_1p5()
-            .child(shell::title(header_title));
-        if running {
-            let cancel_flag = state.cancel.clone();
-            r_bar = r_bar.child(Spinner::new().xsmall()).child(
-                Button::new("ops-rcmd-stop")
-                    .xsmall()
-                    .outline()
-                    .label("中止")
-                    .on_click(move |_, _, _| {
-                        if let Some(flag) = &cancel_flag {
-                            flag.store(true, Ordering::Relaxed);
-                        }
-                    }),
-            );
-        }
-        if let Some(snap) = run_snap {
-            let copy_text = snap.lines.join("\n");
-            let ext_cwd = snap.cwd.clone();
-            let following = state.log_follow;
-            r_bar = r_bar
-                .child(
-                    Button::new("ops-rcmd-follow")
-                        .xsmall()
-                        .when(following, |b| b.outline())
-                        .when(!following, |b| b.ghost())
-                        .label(if following {
-                            "跟随中"
-                        } else {
-                            "自动滚底"
-                        })
-                        .tooltip("切换输出自动跟随最新行")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(ops) = &mut v.ops {
-                                ops.repo_ops.log_follow = !ops.repo_ops.log_follow;
-                                if ops.repo_ops.log_follow {
-                                    ops.repo_ops.log_just_jumped = true;
-                                    ops.repo_ops.log_scroll.scroll_to_bottom();
-                                }
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("ops-rcmd-latest")
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("arrow-down").size(px(12.)))
-                        .label("最新")
-                        .tooltip("跳转到最新一行并恢复自动跟随")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(ops) = &mut v.ops {
-                                ops.repo_ops.log_follow = true;
-                                ops.repo_ops.log_just_jumped = true;
-                                ops.repo_ops.log_scroll.scroll_to_bottom();
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("ops-rcmd-copy")
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("copy").size(px(12.)))
-                        .tooltip("复制完整输出")
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.copy_with_receipt(copy_text.clone(), "已复制命令输出", cx);
-                        })),
-                )
-                .child(
-                    Button::new("ops-rcmd-term")
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("square-terminal").size(px(12.)))
-                        .tooltip("在当前仓库默认终端打开此目录")
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            let rel = v.repo_rel_for_dir(&ext_cwd);
-                            v.open_path_in_external(ext_cwd.clone(), &rel, None, None, true, cx);
-                        })),
-                )
-                .child(
-                    Button::new("ops-rcmd-clear")
-                        .xsmall()
-                        .ghost()
-                        .label("清空")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(ops) = &mut v.ops {
-                                ops.repo_ops.run = None;
-                                cx.notify();
-                            }
-                        })),
-                );
-        }
-        right_pane = right_pane.child(r_bar);
-        if let Some(snap) = run_snap {
-            let status_badge = if running {
-                shell::badge("运行中", shell::Tone::Primary, cx)
-            } else if snap.cancelled {
-                shell::badge("已中止", shell::Tone::Warning, cx)
-            } else if snap.error.is_some() || snap.exit_code.is_some_and(|c| c != 0) {
-                shell::badge(
-                    format!("退出 {}", snap.exit_code.unwrap_or(-1)),
-                    shell::Tone::Danger,
-                    cx,
-                )
-            } else {
-                shell::badge("退出 0 · 通过", shell::Tone::Success, cx)
-            };
-            let meta = h_flex()
-                .flex_shrink_0()
-                .px_3()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(cx.theme().border.opacity(0.6))
-                .child(status_badge)
-                .when_some(snap.elapsed_ms, |b, ms| {
-                    b.child(
-                        div()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{ms} ms")),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(snap.cwd.display().to_string()),
-                );
-            let diag_locs = parse_diagnostic_locations(&snap.cwd, &snap.lines, 8);
-            let code_px = f32::from(cx.theme().mono_font_size).clamp(10.0, 20.0);
-            let mut log = v_flex()
-                .id("ops-rcmd-log")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&state.log_scroll)
-                .on_scroll(cx.listener(|v, ev: &ScrollEvent, _, cx| {
-                    if let Some(ops) = &mut v.ops {
-                        let dy = ev.delta.pixel_delta(px(18.)).y;
-                        if dy > px(0.) && ops.repo_ops.log_follow {
-                            ops.repo_ops.log_follow = false;
-                            cx.notify();
-                        } else if dy < px(0.)
-                            && !ops.repo_ops.log_follow
-                            && shell::is_scroll_near_bottom(&ops.repo_ops.log_scroll)
-                        {
-                            ops.repo_ops.log_follow = true;
-                            cx.notify();
-                        }
-                    }
-                }))
-                .p_3()
-                .pr(px(16.))
-                .gap(px(2.))
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(code_px))
-                .line_height(px((code_px * 1.55).round()))
-                .bg(cx.theme().muted.opacity(0.2));
-            for line in &snap.lines {
-                let lower = line.to_lowercase();
-                let item = div().whitespace_normal();
-                let item = if line.starts_with("$ ") {
-                    item.text_color(cx.theme().primary)
-                        .font_weight(FontWeight::MEDIUM)
-                } else if line.starts_with("# ") {
-                    item.text_color(cx.theme().muted_foreground)
-                } else if line.contains("[ERROR]")
-                    || line.starts_with("启动失败")
-                    || lower.contains("error:")
-                    || lower.contains("build failure")
+        // 右栏：复用工作区级原生 PTY 终端（支持框选复制、交互输入、多任务并行与「服务与终端」互通）
+        let current_repo = state.current_repo();
+        let active_run = state
+            .active_bg_run
+            .and_then(|id| self.bg_run_by_id(id))
+            .or_else(|| {
+                let repo = current_repo?;
+                let active_path = repo.checkouts.get(repo.active_co).map(|(_, p)| p);
+                if let Some(p) = active_path
+                    && let Some(hit) = self
+                        .bg_runs
+                        .iter()
+                        .rev()
+                        .find(|r| !r.is_shell && &r.cwd == p)
                 {
-                    item.text_color(cx.theme().danger)
-                } else if line.contains("[WARNING]") || lower.contains("warning:") {
-                    item.text_color(cx.theme().warning)
-                } else {
-                    item
-                };
-                log = log.child(item.child(line.clone()));
-            }
-            right_pane = right_pane.child(meta);
-            if !diag_locs.is_empty() {
-                let mut loc_bar = h_flex()
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_1p5()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(cx.theme().border.opacity(0.6))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("定位："),
-                    );
-                for (li, (rel_label, abs_path, line_no)) in diag_locs.into_iter().enumerate() {
-                    let preview_label = format!("{rel_label}:{line_no}");
-                    loc_bar = loc_bar.child(
-                        Button::new(("ops-rcmd-loc", li))
+                    return Some(hit);
+                }
+                self.bg_runs
+                    .iter()
+                    .rev()
+                    .find(|r| !r.is_shell && r.checkout.repo.common == repo.checkout.repo.common)
+            });
+
+        let right_pane: Div = if let Some(run) = active_run {
+            let rid = run.id;
+            let is_run = run.is_running();
+            let is_cancel = run.is_cancelled(cx);
+            let exit_code = run.exit_code(cx);
+            let ms = run.elapsed_ms(cx);
+            let term = run.terminal.clone();
+            let copy_term = term.clone();
+            let scroll_term = term.clone();
+            let ext_cwd = run.cwd.clone();
+            let cwd_full = run.cwd.display().to_string();
+            let cwd_short = self
+                .workspace_root_path()
+                .and_then(|root| run.cwd.strip_prefix(root).ok())
+                .map(|rel| {
+                    let s = rel.display().to_string();
+                    if s.is_empty() { ".".to_owned() } else { s }
+                })
+                .unwrap_or_else(|| cwd_full.clone());
+            let badge_txt = if is_run {
+                format!(
+                    "运行中 · {}",
+                    crate::preview::bg_jobs::format_bg_elapsed(ms)
+                )
+            } else if is_cancel {
+                "已中止".into()
+            } else {
+                match exit_code {
+                    Some(0) => format!(
+                        "退出 0 · {}",
+                        crate::preview::bg_jobs::format_bg_elapsed(ms)
+                    ),
+                    Some(c) => format!("退出 {c}"),
+                    None => "已结束".into(),
+                }
+            };
+            let badge_tone = if is_run {
+                shell::Tone::Primary
+            } else if is_cancel {
+                shell::Tone::Warning
+            } else if exit_code == Some(0) {
+                shell::Tone::Success
+            } else if exit_code.is_some() {
+                shell::Tone::Danger
+            } else {
+                shell::Tone::Neutral
+            };
+            let cwd_copy = cwd_full.clone();
+            let cwd_tip = cwd_full.clone();
+            let cmd_label = (!run.is_shell && !run.display_cmd.trim().is_empty())
+                .then(|| run.display_cmd.clone());
+
+            shell::pane(cx)
+                .child(
+                    shell::toolbar(cx)
+                        .px_3()
+                        .gap_1p5()
+                        .child(shell::icon("terminal").size(px(14.)))
+                        .child(shell::title(run.title.clone()))
+                        .child(shell::badge(badge_txt, badge_tone, cx))
+                        .when(is_run, |b| b.child(Spinner::new().xsmall()))
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("ops-rcmd-to-svc")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("terminal").size(px(12.)))
+                                .label("服务与终端")
+                                .tooltip("在「服务与终端」页全屏查看与管理全部后台会话")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if let Some(ops) = &mut v.ops {
+                                        ops.selected_bg_run = Some(rid);
+                                        ops.mode = Mode::Services;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .when(is_run, |b| {
+                            b.child(
+                                Button::new("ops-rcmd-stop")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(shell::icon("x").size(px(11.)))
+                                    .label("中止")
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.stop_background_run(rid, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            shell::tool("ops-rcmd-restart", "rotate-ccw", "重启此会话")
+                                .xsmall()
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.restart_background_run(rid, w, cx);
+                                })),
+                        )
+                        .child(
+                            shell::tool("ops-rcmd-latest", "arrow-down", "滚动到终端最新输出")
+                                .xsmall()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    scroll_term.update(cx, |t, cx| t.scroll_to_bottom(cx));
+                                })),
+                        )
+                        .child(
+                            shell::tool(
+                                "ops-rcmd-copy",
+                                "copy",
+                                "复制选中内容（未选中时复制当前终端屏幕）",
+                            )
                             .xsmall()
-                            .ghost()
-                            .label(preview_label.clone())
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.preview_repo_diag_file(
-                                    abs_path.clone(),
-                                    preview_label.clone(),
-                                    line_no,
-                                    w,
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let text = copy_term.read(cx).copy_selection_or_screen();
+                                if !text.is_empty() {
+                                    v.copy_with_receipt(text, "已复制终端内容", cx);
+                                }
+                            })),
+                        )
+                        .child(
+                            shell::tool(
+                                "ops-rcmd-term",
+                                "square-terminal",
+                                "在当前仓库默认终端打开此目录",
+                            )
+                            .xsmall()
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let rel = v.repo_rel_for_dir(&ext_cwd);
+                                v.open_path_in_external(
+                                    ext_cwd.clone(),
+                                    &rel,
+                                    None,
+                                    None,
+                                    true,
                                     cx,
                                 );
                             })),
-                    );
-                }
-                right_pane = right_pane.child(loc_bar);
-            }
-            right_pane = right_pane.child(shell::log_scroll_box(
-                "ops-rcmd-log-vbar",
-                &state.log_scroll,
-                log,
-            ));
+                        )
+                        .child(
+                            shell::tool("ops-rcmd-clear", "trash", "清空终端画面与回滚缓冲")
+                                .xsmall()
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.clear_bg_run_lines(rid, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .h(px(24.))
+                        .flex_shrink_0()
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.5))
+                        .bg(cx.theme().muted.opacity(0.16))
+                        .child(
+                            h_flex()
+                                .id("ops-rcmd-cwd")
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .items_center()
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .hover(|s| s.text_color(cx.theme().foreground))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(format!("{cwd_tip}\n点击复制完整路径"))
+                                        .build(w, cx)
+                                })
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    v.copy_with_receipt(
+                                        cwd_copy.clone(),
+                                        "已复制终端工作目录",
+                                        cx,
+                                    );
+                                }))
+                                .child(shell::icon("folder-open").size(px(11.)).flex_shrink_0())
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .truncate()
+                                        .child(cwd_short),
+                                ),
+                        )
+                        .when_some(cmd_label, |row, cmd_txt| {
+                            let tip = cmd_txt.clone();
+                            row.child(
+                                div()
+                                    .id("ops-rcmd-cmd")
+                                    .flex_shrink_0()
+                                    .max_w(px(300.))
+                                    .h(px(17.))
+                                    .px_1p5()
+                                    .rounded(px(4.))
+                                    .bg(cx.theme().muted.opacity(0.75))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(10.5))
+                                    .line_height(px(17.))
+                                    .text_color(cx.theme().foreground.opacity(0.82))
+                                    .truncate()
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    .child(format!("$ {cmd_txt}")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(term),
+                )
         } else {
-            right_pane = right_pane.child(shell::empty(
-                "terminal",
-                "等待执行",
-                "在中间列表点击任意命令的「运行」即可查看实时输出、耗时与退出码。",
-                cx,
-            ));
-        }
+            shell::pane(cx)
+                .child(shell::toolbar(cx).px_3().child(shell::title("执行输出")))
+                .child(shell::empty(
+                    "terminal",
+                    "等待执行",
+                    "点击任意命令的「运行」即在内置 PTY 终端中启动，支持框选复制、交互输入并自动同步至「服务与终端」。",
+                    cx,
+                ))
+        };
 
         let group = h_resizable("ops-repo-columns")
             .with_state(&state.panes)
@@ -2407,49 +2347,5 @@ impl WorkspacePreview {
             .child(top_bar)
             .child(div().flex_1().min_h_0().w_full().child(group))
             .into_any_element()
-    }
-
-    /// 只读弹窗预览命令报错定位到的源码片段（限制 1 MiB）。
-    fn preview_repo_diag_file(
-        &self,
-        path: PathBuf,
-        title: String,
-        line_no: usize,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Ok(meta) = std::fs::metadata(&path) else {
-            return;
-        };
-        if !meta.is_file() || meta.len() > 1024 * 1024 {
-            return;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let ed = cx.new(|cx| {
-            EditorState::new(w, cx)
-                .line_number(true)
-                .searchable(true)
-                .soft_wrap(false)
-                .default_value(text)
-        });
-        let jump_line = line_no.saturating_sub(1);
-        ed.update(cx, |s, cx| {
-            s.set_cursor_position(
-                gpui_kit::component::input::Position {
-                    line: jump_line as u32,
-                    character: 0,
-                },
-                w,
-                cx,
-            );
-        });
-        w.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .w(px(760.))
-                .title(title.clone())
-                .child(Editor::new(&ed).h(px(460.)))
-        });
     }
 }

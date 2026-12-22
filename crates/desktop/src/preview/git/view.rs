@@ -10,6 +10,33 @@ use gpui_kit::component::{
 };
 use std::time::Duration;
 
+/// 按 Git 变更状态码返回中文说明，用于悬停提示解释 `?` 等状态徽标含义。
+fn git_change_status_label(code: char) -> &'static str {
+    match code {
+        '?' => "未跟踪新文件（尚未暂存，暂存后变为新增 A）",
+        'A' => "新增文件",
+        'M' => "已修改",
+        'D' => "已删除",
+        'R' => "已重命名",
+        'C' => "已复制",
+        'U' => "合并冲突",
+        _ => "已变更",
+    }
+}
+
+/// 按需求页签组色盘下标返回高对比主题适配强调色。
+fn git_tab_group_color(req_id: &str, cx: &App) -> Hsla {
+    let dark = cx.theme().is_dark();
+    match req_group_color_index(req_id) {
+        0 => rgb(if dark { 0x818cf8 } else { 0x4f46e5 }).into(),
+        1 => rgb(if dark { 0x34d399 } else { 0x059669 }).into(),
+        2 => rgb(if dark { 0xfbbf24 } else { 0xd97706 }).into(),
+        3 => rgb(if dark { 0xc084fc } else { 0x9333ea }).into(),
+        4 => rgb(if dark { 0x38bdf8 } else { 0x0284c7 }).into(),
+        _ => rgb(if dark { 0xfb7185 } else { 0xe11d48 }).into(),
+    }
+}
+
 /// 按 Git 变更状态返回高对比语义色（徽标色、文件名着色、删除线标记），脱离中性主题的近黑主色。
 fn git_change_style(code: char, cx: &App) -> (Hsla, Hsla, bool) {
     let dark = cx.theme().is_dark();
@@ -832,7 +859,13 @@ impl WorkspacePreview {
                                             .font_weight(FontWeight::BOLD)
                                             .child(f.code.to_string()),
                                     )
-                                    .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
+                                    .tooltip({
+                                        let status_tip = format!(
+                                            "{path}\n状态：{}",
+                                            git_change_status_label(f.code)
+                                        );
+                                        move |w, cx| Tooltip::new(status_tip.clone()).build(w, cx)
+                                    })
                                     .on_click(cx.listener(move |v, _, w, cx| v.git_patch(i, w, cx)))
                                     .context_menu(move |mut menu, w, cx| {
                                         let _ = &rel_copy;
@@ -1170,7 +1203,10 @@ impl WorkspacePreview {
                         .font_weight(FontWeight::BOLD)
                         .child(f.code.to_string()),
                 )
-                .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
+                .tooltip({
+                    let status_tip = format!("{path}\n状态：{}", git_change_status_label(f.code));
+                    move |w, cx| Tooltip::new(status_tip.clone()).build(w, cx)
+                })
                 .on_click(cx.listener(move |v, event: &ClickEvent, w, cx| {
                     let mods = event.modifiers();
                     if mods.platform {
@@ -2018,7 +2054,7 @@ impl WorkspacePreview {
 
         let msg_entity = p.commit_msg.clone();
         let amend = p.commit_amend;
-        let ai_generating = p.ai_generating;
+        let ai_generating = self.is_ai_generating_for(&p.snapshot.checkout);
         let head_oid = p.snapshot.oid.clone();
         let mut prefix_bar = h_flex().gap_1().flex_wrap().items_center();
         for pfx in ["feat: ", "fix: ", "refactor: ", "docs: ", "chore: "] {
@@ -2053,7 +2089,11 @@ impl WorkspacePreview {
                 } else {
                     "AI 生成"
                 })
-                .tooltip("调用默认第三方 AI Agent 根据当前变更生成多行提交说明")
+                .tooltip(if ai_generating {
+                    "AI 正在后台异步生成提交说明，可自由切换其他仓库或视图，完成后自动回填"
+                } else {
+                    "调用默认第三方 AI Agent 根据当前变更生成多行提交说明（后台异步运行）"
+                })
                 .on_click(cx.listener(|v, _, w, cx| {
                     v.generate_commit_message(w, cx);
                 })),
@@ -4982,131 +5022,430 @@ impl WorkspacePreview {
         center
     }
 
-    /// 次级仓库页签条（下划线风格），与顶部应用级工作区标签明确区分视觉层级。
+    /// 次级仓库页签条：支持同需求工作树自动归组（可折叠彩色边框组容器），与顶部应用级工作区标签明确区分视觉层级。
     fn git_tabs(&self, p: &GitPage, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let dark = cx.theme().is_dark();
+        let items = plan_tab_strip(&p.tabs, |co| self.checkout_req_group(p, co));
         let mut row = h_flex()
             .id("git-tabs")
             .w_full()
-            .h(px(30.))
-            .px_1()
+            .h(px(34.))
+            .px_1p5()
             .flex_shrink_0()
             .items_center()
-            .gap(px(2.))
+            .gap(px(4.))
             .bg(cx.theme().muted.opacity(0.32))
             .border_b_1()
             .border_color(cx.theme().border)
             .overflow_x_scroll();
-        for (i, co) in p.tabs.iter().enumerate() {
-            let active = co == &p.query.checkout;
-            if i > 0 {
-                let prev_active = p
-                    .tabs
-                    .get(i - 1)
-                    .is_some_and(|prev| prev == &p.query.checkout);
-                if !active && !prev_active {
-                    row = row.child(
-                        div()
-                            .w(px(1.))
-                            .h(px(14.))
-                            .flex_shrink_0()
-                            .bg(cx.theme().border.opacity(0.75)),
-                    );
-                }
-            }
-            let path = self.repo_full_display(co.relative_path.as_path());
-            let label = self.repo_short_name(co.relative_path.as_path());
-            let query = p
-                .inactive
-                .iter()
-                .find(|t| &t.query.checkout == co)
-                .map(|t| t.query.clone());
-            let closed = co.clone();
-            let closed_mid = co.clone();
-            row = row.child(
-                h_flex()
-                    .id(("checkout-tab", i))
-                    .relative()
-                    .h_full()
-                    .px_2()
-                    .gap_1()
-                    .text_size(px(12.))
-                    .flex_shrink_0()
-                    .items_center()
-                    .when(active, |e| {
-                        e.text_color(cx.theme().foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_0()
-                                    .left(px(6.))
-                                    .right(px(6.))
-                                    .h(px(2.))
-                                    .rounded_t(px(2.))
-                                    .bg(cx.theme().primary)
-                                    .with_animation(
-                                        ("git-tab-bar", i),
-                                        Animation::new(Duration::from_millis(150))
-                                            .with_easing(ease_out_cubic),
-                                        |bar, t| bar.opacity(t),
-                                    ),
-                            )
-                    })
-                    .when(!active, |e| {
-                        e.text_color(cx.theme().muted_foreground)
-                            .hover(|s| s.bg(cx.theme().list_hover))
-                    })
-                    .child(
-                        shell::icon(if co.git_dir == co.repo.common.path {
-                            "folder-git-2"
-                        } else {
-                            "panels-top-left"
+
+        for (item_idx, item) in items.into_iter().enumerate() {
+            match item {
+                TabStripItem::Group {
+                    req_id,
+                    title,
+                    members,
+                } => {
+                    let color = git_tab_group_color(&req_id, cx);
+                    let collapsed = p.collapsed_tab_groups.contains(&req_id);
+                    let contains_active = members
+                        .iter()
+                        .any(|&idx| p.tabs.get(idx) == Some(&p.query.checkout));
+                    let has_inactive_member = members
+                        .iter()
+                        .any(|&idx| p.tabs.get(idx) != Some(&p.query.checkout));
+                    let group_label = short_req_group_label(&req_id, &title);
+                    let member_count = members.len();
+                    let header_tip = if title.trim().is_empty() {
+                        format!(
+                            "{req_id}\n包含 {member_count} 个工作树页签 · 点击折叠/展开 · 右键管理"
+                        )
+                    } else {
+                        format!(
+                            "{req_id} · {title}\n包含 {member_count} 个工作树页签 · 点击折叠/展开 · 右键管理"
+                        )
+                    };
+                    let req_toggle = req_id.clone();
+                    let req_menu_toggle = req_id.clone();
+                    let req_menu_open = req_id.clone();
+                    let req_menu_close = req_id.clone();
+                    let owner_menu = cx.weak_entity();
+                    let header = h_flex()
+                        .id(("git-tab-grp", item_idx))
+                        .h_full()
+                        .px(px(7.))
+                        .gap(px(4.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(color.opacity(if dark { 0.22 } else { 0.14 }))
+                        .hover(|s| s.bg(color.opacity(if dark { 0.30 } else { 0.20 })))
+                        .when(!collapsed, |h| {
+                            h.border_r_1()
+                                .border_color(color.opacity(if dark { 0.38 } else { 0.26 }))
                         })
-                        .size(px(13.)),
-                    )
-                    .child(div().max_w(px(206.)).truncate().child(label))
-                    .when(self.running_bg_for_checkout(co).is_some(), |e| {
-                        e.child(shell::pulse_dot(("git-tab-live", i), cx.theme().success))
-                    })
-                    .when(co.git_dir != co.repo.common.path, |e| {
-                        e.child(
+                        .child(
+                            shell::icon(if collapsed {
+                                "chevron-right"
+                            } else {
+                                "chevron-down"
+                            })
+                            .size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(color),
+                        )
+                        .when(collapsed && contains_active, |h| {
+                            h.child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(color))
+                        })
+                        .child(
                             div()
+                                .max_w(px(124.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .child(group_label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
                                 .px(px(4.))
                                 .h(px(15.))
                                 .line_height(px(15.))
-                                .rounded(px(4.))
-                                .bg(cx.theme().link.opacity(0.14))
+                                .rounded_full()
+                                .bg(color.opacity(if dark { 0.26 } else { 0.18 }))
                                 .text_size(px(10.))
-                                .text_color(cx.theme().link)
-                                .child("树"),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .child(member_count.to_string()),
                         )
-                    })
-                    .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
-                    .when_some(query, |e, query| {
-                        e.cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Middle,
-                                cx.listener(move |v, _, _, cx| {
-                                    cx.stop_propagation();
-                                    v.close_git_tab(&closed_mid, cx);
-                                }),
-                            )
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                v.switch_git_tab(query.clone(), w, cx)
-                            }))
+                        .tooltip(move |w, cx| Tooltip::new(header_tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.toggle_git_tab_group(&req_toggle, cx);
+                        }))
+                        .context_menu(move |mut menu, _, _| {
+                            let o1 = owner_menu.clone();
+                            let t1 = req_menu_toggle.clone();
+                            let o2 = owner_menu.clone();
+                            let t2 = req_menu_open.clone();
+                            let o3 = owner_menu.clone();
+                            let t3 = req_menu_close.clone();
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new(if collapsed {
+                                        "展开页签组"
+                                    } else {
+                                        "折叠页签组"
+                                    })
+                                    .icon(shell::menu_icon(if collapsed {
+                                        "chevron-down"
+                                    } else {
+                                        "chevron-right"
+                                    }))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o1.update(cx, |v, cx| {
+                                            v.toggle_git_tab_group(&t1, cx);
+                                        });
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("查看需求详情")
+                                        .icon(shell::menu_icon("book-open"))
+                                        .on_click(move |_, w, cx| {
+                                            let _ = o2.update(cx, |v, cx| {
+                                                v.jump_to_work(
+                                                    WorkJump {
+                                                        req_id: Some(t2.clone()),
+                                                        repo: None,
+                                                        kind: WorkJumpKind::View,
+                                                    },
+                                                    w,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                );
+                            if has_inactive_member {
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new(if contains_active {
+                                        "关闭组内其他页签"
+                                    } else {
+                                        "关闭整组页签"
+                                    })
+                                    .icon(shell::menu_icon("x"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = o3.update(cx, |v, cx| {
+                                            v.close_git_tab_group(&t3, cx);
+                                        });
+                                    }),
+                                );
+                            }
+                            menu
+                        });
+
+                    let mut frame = h_flex()
+                        .h(px(26.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(color.opacity(if dark { 0.42 } else { 0.30 }))
+                        .bg(color.opacity(if dark { 0.12 } else { 0.07 }))
+                        .overflow_hidden()
+                        .child(header);
+
+                    if !collapsed {
+                        let mut members_row = h_flex()
+                            .h_full()
+                            .px(px(2.))
+                            .gap(px(2.))
+                            .items_center()
+                            .flex_shrink_0();
+                        for &i in &members {
+                            let Some(co) = p.tabs.get(i) else { continue };
+                            let active = co == &p.query.checkout;
+                            let path = self.repo_full_display(co.relative_path.as_path());
+                            let label = self.repo_short_name(co.relative_path.as_path());
+                            let tip = if title.trim().is_empty() {
+                                format!("{req_id}\n{path}")
+                            } else {
+                                format!("{req_id} · {title}\n{path}")
+                            };
+                            let query = p
+                                .inactive
+                                .iter()
+                                .find(|t| &t.query.checkout == co)
+                                .map(|t| t.query.clone());
+                            let closed = co.clone();
+                            let closed_mid = co.clone();
+                            members_row = members_row.child(
+                                h_flex()
+                                    .id(("checkout-tab", i))
+                                    .relative()
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .gap_1()
+                                    .rounded(px(5.))
+                                    .text_size(px(12.))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .when(active, |e| {
+                                        e.bg(cx.theme().background)
+                                            .border_1()
+                                            .border_color(color.opacity(0.45))
+                                            .text_color(cx.theme().foreground)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom_0()
+                                                    .left(px(6.))
+                                                    .right(px(6.))
+                                                    .h(px(2.))
+                                                    .rounded_t(px(2.))
+                                                    .bg(color)
+                                                    .with_animation(
+                                                        ("git-tab-bar", i),
+                                                        Animation::new(Duration::from_millis(150))
+                                                            .with_easing(ease_out_cubic),
+                                                        |bar, t| bar.opacity(t),
+                                                    ),
+                                            )
+                                    })
+                                    .when(!active, |e| {
+                                        e.text_color(cx.theme().muted_foreground)
+                                            .hover(|s| s.bg(color.opacity(0.14)))
+                                    })
+                                    .child(
+                                        shell::icon("panels-top-left")
+                                            .size(px(12.))
+                                            .text_color(if active {
+                                                color
+                                            } else {
+                                                color.opacity(0.75)
+                                            }),
+                                    )
+                                    .child(div().max_w(px(184.)).truncate().child(label))
+                                    .when(self.running_bg_for_checkout(co).is_some(), |e| {
+                                        e.child(shell::pulse_dot(
+                                            ("git-tab-live", i),
+                                            cx.theme().success,
+                                        ))
+                                    })
+                                    .when(self.is_ai_generating_for(co), |e| {
+                                        e.child(
+                                            gpui_kit::component::spinner::Spinner::new().xsmall(),
+                                        )
+                                    })
+                                    .when(
+                                        !self.is_ai_generating_for(co)
+                                            && self.has_ready_ai_commit_for(co),
+                                        |e| {
+                                            e.child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(cx.theme().primary),
+                                            )
+                                        },
+                                    )
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    .when_some(query, |e, query| {
+                                        e.cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Middle,
+                                                cx.listener(move |v, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    v.close_git_tab(&closed_mid, cx);
+                                                }),
+                                            )
+                                            .on_click(cx.listener(move |v, _, w, cx| {
+                                                v.switch_git_tab(query.clone(), w, cx)
+                                            }))
+                                            .child(
+                                                Button::new(("close-tab", i))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(shell::icon("x").size(px(11.)))
+                                                    .tooltip("关闭后台工作树页签")
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        v.close_git_tab(&closed, cx)
+                                                    })),
+                                            )
+                                    }),
+                            );
+                        }
+                        frame = frame.child(members_row);
+                    }
+                    row = row.child(frame);
+                }
+                TabStripItem::Standalone(i) => {
+                    let Some(co) = p.tabs.get(i) else { continue };
+                    let active = co == &p.query.checkout;
+                    let path = self.repo_full_display(co.relative_path.as_path());
+                    let label = self.repo_short_name(co.relative_path.as_path());
+                    let tip = match self.checkout_req_group(p, co) {
+                        Some((req_id, title)) if !title.trim().is_empty() => {
+                            format!("{req_id} · {title}\n{path}")
+                        }
+                        Some((req_id, _)) => format!("{req_id}\n{path}"),
+                        None => path,
+                    };
+                    let query = p
+                        .inactive
+                        .iter()
+                        .find(|t| &t.query.checkout == co)
+                        .map(|t| t.query.clone());
+                    let closed = co.clone();
+                    let closed_mid = co.clone();
+                    row = row.child(
+                        h_flex()
+                            .id(("checkout-tab", i))
+                            .relative()
+                            .h(px(26.))
+                            .px_2()
+                            .gap_1()
+                            .rounded(px(6.))
+                            .text_size(px(12.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .when(active, |e| {
+                                e.bg(cx.theme().background)
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.85))
+                                    .text_color(cx.theme().foreground)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom_0()
+                                            .left(px(6.))
+                                            .right(px(6.))
+                                            .h(px(2.))
+                                            .rounded_t(px(2.))
+                                            .bg(cx.theme().primary)
+                                            .with_animation(
+                                                ("git-tab-bar", i),
+                                                Animation::new(Duration::from_millis(150))
+                                                    .with_easing(ease_out_cubic),
+                                                |bar, t| bar.opacity(t),
+                                            ),
+                                    )
+                            })
+                            .when(!active, |e| {
+                                e.text_color(cx.theme().muted_foreground)
+                                    .hover(|s| s.bg(cx.theme().list_hover))
+                            })
                             .child(
-                                Button::new(("close-tab", i))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(shell::icon("x").size(px(11.)))
-                                    .tooltip("关闭后台仓库页签")
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        cx.stop_propagation();
-                                        v.close_git_tab(&closed, cx)
-                                    })),
+                                shell::icon(if co.git_dir == co.repo.common.path {
+                                    "folder-git-2"
+                                } else {
+                                    "panels-top-left"
+                                })
+                                .size(px(13.)),
                             )
-                    }),
-            );
+                            .child(div().max_w(px(206.)).truncate().child(label))
+                            .when(self.running_bg_for_checkout(co).is_some(), |e| {
+                                e.child(shell::pulse_dot(("git-tab-live", i), cx.theme().success))
+                            })
+                            .when(self.is_ai_generating_for(co), |e| {
+                                e.child(gpui_kit::component::spinner::Spinner::new().xsmall())
+                            })
+                            .when(
+                                !self.is_ai_generating_for(co) && self.has_ready_ai_commit_for(co),
+                                |e| {
+                                    e.child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(cx.theme().primary),
+                                    )
+                                },
+                            )
+                            .when(co.git_dir != co.repo.common.path, |e| {
+                                e.child(
+                                    div()
+                                        .px(px(4.))
+                                        .h(px(15.))
+                                        .line_height(px(15.))
+                                        .rounded(px(4.))
+                                        .bg(cx.theme().link.opacity(0.14))
+                                        .text_size(px(10.))
+                                        .text_color(cx.theme().link)
+                                        .child("树"),
+                                )
+                            })
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .when_some(query, |e, query| {
+                                e.cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |v, _, _, cx| {
+                                            cx.stop_propagation();
+                                            v.close_git_tab(&closed_mid, cx);
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        v.switch_git_tab(query.clone(), w, cx)
+                                    }))
+                                    .child(
+                                        Button::new(("close-tab", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(shell::icon("x").size(px(11.)))
+                                            .tooltip("关闭后台仓库页签")
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                cx.stop_propagation();
+                                                v.close_git_tab(&closed, cx)
+                                            })),
+                                    )
+                            }),
+                    );
+                }
+            }
         }
         row.child(
             shell::tool("add-repo-tab", "plus", "打开其他仓库或受管工作树")

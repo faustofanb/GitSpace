@@ -85,6 +85,10 @@ pub(super) struct CachedPatch {
     pub(super) note: String,
     /// 回退展示的原始文本。
     pub(super) raw: Option<Arc<str>>,
+    /// 大文件基于统一差异补丁渲染的仅变更块模式（不支持整文件展开与分块暂存）。
+    pub(super) hunk_only: bool,
+    /// 仅变更块模式下对应 `Comparison` 起始行下标的 `@@ ... @@` 补丁头映射。
+    pub(super) hunk_headers: Arc<std::collections::BTreeMap<usize, String>>,
     /// 行尾缺少换行符的源码行索引集合（仅作视觉提示，不污染源码文本与复制结果）。
     pub(super) no_eof_newline: Arc<std::collections::BTreeSet<usize>>,
     /// 包含原始 `\t` 的行文本映射（仅在文件含 Tab 时非空，供复制时保真还原 `\t`）。
@@ -284,6 +288,8 @@ mod tests {
             diff: None,
             note: String::new(),
             raw: None,
+            hunk_only: false,
+            hunk_headers: Arc::default(),
             no_eof_newline: Arc::default(),
             tab_lines: Arc::default(),
             added: 1,

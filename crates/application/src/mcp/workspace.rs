@@ -668,6 +668,32 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             ),
         ],
     },
+    WsTool {
+        name: "workspace_refresh",
+        description: "通知 GitSpace 桌面端立即静默刷新工作区视图（默认刷新 git 工作区变更与提交，可选 scopes: git / work / documents / ops / all；AI 修改代码或外部写入后调用此工具可让桌面端即时看到最新结果，无需手动刷新）。",
+        write: false,
+        params: &[
+            p_opt_str_array(
+                "scopes",
+                "可选刷新范围数组：git / work / documents / ops / all（留空默认 [\"git\"]）",
+            ),
+            p_str(
+                "repo",
+                "可选目标仓库相对路径或工作树路径提示（留空刷新当前活跃检出）",
+                false,
+            ),
+            p_str(
+                "reason",
+                "可选触发原因简述（如已完成某模块代码修改）",
+                false,
+            ),
+            p_str(
+                "workspace",
+                "工作区 UUID、根路径或唯一目录名（可省略）",
+                false,
+            ),
+        ],
+    },
 ];
 
 impl WsTool {
@@ -1053,7 +1079,7 @@ mod tests {
                 .is_none()
         );
 
-        // tools/list 完整导出 29 项工具
+        // tools/list 完整导出 30 项工具
         let listed = session.handle(
             &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
             &handler,
@@ -1062,8 +1088,8 @@ mod tests {
             .as_ref()
             .and_then(|v| v["result"]["tools"].as_array())
             .map(Vec::len);
-        assert_eq!(count, Some(29));
-        assert_eq!(tool_names().len(), 29);
+        assert_eq!(count, Some(30));
+        assert_eq!(tool_names().len(), 30);
         assert!(WorkspaceSession::is_write_tool("requirement_set_tags"));
         assert!(WorkspaceSession::is_write_tool(
             "requirement_handoff_compact"
@@ -1076,6 +1102,7 @@ mod tests {
             "git_log_recent",
             "cicd_status",
             "cicd_run_logs",
+            "workspace_refresh",
         ] {
             assert!(
                 !WorkspaceSession::is_write_tool(ro),

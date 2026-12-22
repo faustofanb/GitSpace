@@ -10,6 +10,7 @@ mod cache;
 pub mod cd;
 pub mod conf;
 pub mod logs;
+pub mod pipeline;
 pub mod toolchain;
 
 #[cfg(test)]
@@ -39,10 +40,15 @@ pub use logs::{
     DeployedVersionInfo, compare_target_with_deployed, infer_latest_deployed_version,
     read_log_tail_lines,
 };
+pub use pipeline::{
+    DeployStage, ExecutionWave, PipelinePlan, effective_deploy_stage, format_plan_waves_summary,
+    generate_mise_pipeline_toml, resolve_build_plan, resolve_deploy_plan,
+};
 pub use toolchain::{
-    CicdToolchainConfig, DetectedTool, ToolchainStatus, build_effective_toolchain_env,
-    build_effective_toolchain_env_for_dir, detect_toolchains, install_tool_with_mise,
-    resolve_executable_in_path, resolve_shell_env_var,
+    CicdToolchainConfig, DetectedTool, MiseTaskInfo, MiseTasksSnapshot, ToolchainStatus,
+    build_effective_toolchain_env, build_effective_toolchain_env_for_dir, detect_toolchains,
+    discover_mise_tasks, execute_mise_task, install_tool_with_mise, resolve_executable_in_path,
+    resolve_shell_env_var, validate_mise_task_name,
 };
 
 use crate::registry::{LocalRegistry, read_json, require_directory, write_json};
@@ -411,6 +417,18 @@ pub struct CicdTargetConfig {
     /// 单仓覆写：构建分支存在未提交变更时的处理策略（`None` 继承工作区默认）。
     #[serde(default)]
     pub dirty_branch_policy: Option<DirtyBranchPolicy>,
+    /// 发布阶段角色（`Auto` 时按产物与命令自动推断基础设施/后端/前端/后置）。
+    #[serde(default)]
+    pub deploy_stage: DeployStage,
+    /// 同阶段内发布与构建优先顺序（数值越小越优先，默认 `0`）。
+    #[serde(default)]
+    pub deploy_order: i32,
+    /// 显式发布前置依赖的目标 ID 列表（全部完成并通过健康检查后才部署本目标）。
+    #[serde(default)]
+    pub deploy_depends_on: Vec<String>,
+    /// 显式构建前置依赖的目标 ID 列表（全部构建完成后才启动本目标构建）。
+    #[serde(default)]
+    pub build_depends_on: Vec<String>,
 }
 
 impl CicdTargetConfig {
@@ -476,6 +494,9 @@ pub struct CicdWorkspaceConfig {
     /// 工作区默认脏分支处理策略（默认 `Fail`，检测到未提交变更时直接构建失败）。
     #[serde(default)]
     pub dirty_branch_policy: DirtyBranchPolicy,
+    /// 是否默认强制后端服务先于前端应用完成发布与健康检查（默认 `true`）。
+    #[serde(default = "default_true")]
+    pub enforce_backend_before_frontend: bool,
 }
 
 impl Default for CicdWorkspaceConfig {
@@ -497,6 +518,7 @@ impl Default for CicdWorkspaceConfig {
             pull_before_primary_build: false,
             fail_fast: true,
             dirty_branch_policy: DirtyBranchPolicy::default(),
+            enforce_backend_before_frontend: true,
         }
     }
 }
@@ -588,6 +610,8 @@ pub enum TargetStage {
     Verifying,
     /// 并发上传制品至服务器暂存目录。
     Uploading,
+    /// 制品已上传至远端暂存区，等待按编排顺序串行部署。
+    Uploaded,
     /// 执行预演或受控发布。
     Deploying,
     /// 当前目标执行通过。
@@ -609,6 +633,7 @@ impl TargetStage {
             Self::Building => "构建中",
             Self::Verifying => "校验中",
             Self::Uploading => "上传中",
+            Self::Uploaded => "已上传",
             Self::Deploying => "发布中",
             Self::Passed => "已通过",
             Self::Failed => "失败",
@@ -778,6 +803,8 @@ pub struct CicdRunContext {
     pub fail_fast: bool,
     /// 工作区默认脏分支处理策略。
     pub dirty_branch_policy: DirtyBranchPolicy,
+    /// 是否默认强制后端服务先于前端应用完成发布与健康检查。
+    pub enforce_backend_before_frontend: bool,
 }
 
 impl LocalRegistry {
@@ -1058,6 +1085,10 @@ fn base_target_config(rel: &str, key: String) -> CicdTargetConfig {
         pull_before_primary_build: None,
         pre_build_cmd: Vec::new(),
         dirty_branch_policy: None,
+        deploy_stage: DeployStage::Auto,
+        deploy_order: 0,
+        deploy_depends_on: Vec::new(),
+        build_depends_on: Vec::new(),
     }
 }
 
@@ -1978,6 +2009,7 @@ pub fn execute_cicd_run(
         pull_before_primary_build: false,
         fail_fast: true,
         dirty_branch_policy: DirtyBranchPolicy::default(),
+        enforce_backend_before_frontend: true,
     };
     execute_cicd_run_with_context(ctx, env, mode, resources, requests, cancel, on_event)
 }
@@ -2078,6 +2110,7 @@ pub fn execute_cicd_run_with_context(
                         | TargetStage::Building
                         | TargetStage::Verifying
                         | TargetStage::Uploading
+                        | TargetStage::Uploaded
                         | TargetStage::Deploying
                 ) {
                     rec.stage = if cancelled {
@@ -2381,7 +2414,107 @@ pub fn execute_cicd_run_with_context(
             .or_insert_with(|| Arc::new(Mutex::new(())));
     }
 
-    let queue = Mutex::new((0..requests.len()).collect::<VecDeque<usize>>());
+    // 预检编排计划：校验构建与发布依赖无环，提前输出拓扑波次摘要。
+    let target_refs: Vec<&CicdTargetConfig> = requests.iter().map(|r| &r.config).collect();
+    let build_plan =
+        match pipeline::resolve_build_plan(&target_refs, ctx.enforce_backend_before_frontend) {
+            Ok(p) => p,
+            Err(msg) => {
+                emit_log(format!("[编排错误] {msg}"));
+                for idx in 0..requests.len() {
+                    let mut rec = records
+                        .lock()
+                        .ok()
+                        .and_then(|l| l.get(idx).cloned())
+                        .unwrap_or_default();
+                    rec.stage = TargetStage::Failed;
+                    rec.failed_stage = Some(TargetStage::Preflight);
+                    rec.error = Some(msg.clone());
+                    emit_target(idx, &rec);
+                }
+                return finish(false, false);
+            }
+        };
+    let deploy_plan =
+        match pipeline::resolve_deploy_plan(&target_refs, ctx.enforce_backend_before_frontend) {
+            Ok(p) => p,
+            Err(msg) => {
+                emit_log(format!("[编排错误] {msg}"));
+                for idx in 0..requests.len() {
+                    let mut rec = records
+                        .lock()
+                        .ok()
+                        .and_then(|l| l.get(idx).cloned())
+                        .unwrap_or_default();
+                    rec.stage = TargetStage::Failed;
+                    rec.failed_stage = Some(TargetStage::Preflight);
+                    rec.error = Some(msg.clone());
+                    emit_target(idx, &rec);
+                }
+                return finish(false, false);
+            }
+        };
+    if !deploy_plan.waves.is_empty() && mode != CicdRunMode::BuildOnly {
+        let wave_summary = pipeline::format_plan_waves_summary(&target_refs, &deploy_plan);
+        emit_log(format!(
+            "=== 发布编排计划（共 {} 波{}）：{wave_summary} ===",
+            deploy_plan.waves.len(),
+            if ctx.enforce_backend_before_frontend {
+                " · 后端优先"
+            } else {
+                ""
+            }
+        ));
+    }
+    for (label, dep_id) in &deploy_plan.ignored_unselected_deps {
+        emit_log(format!(
+            "[编排提示] 目标「{label}」声明的发布依赖「{dep_id}」未在本次勾选集合中，已忽略该依赖边"
+        ));
+    }
+    for (label, dep_id) in &build_plan.ignored_unselected_deps {
+        emit_log(format!(
+            "[编排提示] 目标「{label}」声明的构建依赖「{dep_id}」未在本次勾选集合中，已忽略该依赖边"
+        ));
+    }
+
+    // 构造构建阶段 DAG 调度器（按 build_depends_on 解锁，按 build_plan 优先级出队）。
+    let mut build_prio_pos = vec![0usize; requests.len()];
+    for (pos, &idx) in build_plan.ordered_indices.iter().enumerate() {
+        build_prio_pos[idx] = pos;
+    }
+    let mut build_id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, req) in requests.iter().enumerate() {
+        build_id_to_idx.insert(req.config.id.as_str(), idx);
+    }
+    let mut build_dependents = vec![Vec::<usize>::new(); requests.len()];
+    let mut build_remaining_deps = vec![0usize; requests.len()];
+    for (idx, req) in requests.iter().enumerate() {
+        let mut seen_dep = BTreeSet::new();
+        for raw_dep in &req.config.build_depends_on {
+            if let Some(&dep_idx) = build_id_to_idx.get(raw_dep.trim())
+                && seen_dep.insert(dep_idx)
+            {
+                build_dependents[dep_idx].push(idx);
+                build_remaining_deps[idx] += 1;
+            }
+        }
+    }
+    struct BuildSchedulerState {
+        // 0 = 等待依赖/排队, 1 = 执行中, 2 = 成功, 3 = 失败, 4 = 中止或跳过
+        status: Vec<u8>,
+        prio_pos: Vec<usize>,
+        dependents: Vec<Vec<usize>>,
+        remaining_deps: Vec<usize>,
+    }
+    let sched_pair = (
+        Mutex::new(BuildSchedulerState {
+            status: vec![0u8; requests.len()],
+            prio_pos: build_prio_pos,
+            dependents: build_dependents,
+            remaining_deps: build_remaining_deps,
+        }),
+        std::sync::Condvar::new(),
+    );
     let any_failed = AtomicBool::new(false);
     let any_cancelled = AtomicBool::new(false);
     let fail_abort = Arc::new(AtomicBool::new(false));
@@ -2405,17 +2538,93 @@ pub fn execute_cicd_run_with_context(
     let prepared_slot: Mutex<Vec<PreparedTarget>> = Mutex::new(Vec::new());
     let worker_count = resources.build_jobs.clamp(1, 8).min(requests.len()).max(1);
 
+    let mark_build_done = |idx: usize, succeeded: bool, was_cancelled: bool| {
+        let mut dep_skipped = Vec::new();
+        if let Ok(mut st) = sched_pair.0.lock() {
+            if succeeded {
+                st.status[idx] = 2;
+                let deps = st.dependents[idx].clone();
+                for next in deps {
+                    st.remaining_deps[next] = st.remaining_deps[next].saturating_sub(1);
+                }
+            } else {
+                st.status[idx] = if was_cancelled { 4 } else { 3 };
+                if !ctx.fail_fast {
+                    let mut bfs = VecDeque::from(st.dependents[idx].clone());
+                    while let Some(next) = bfs.pop_front() {
+                        if st.status[next] == 0 {
+                            st.status[next] = 4;
+                            dep_skipped.push(next);
+                            for downstream in st.dependents[next].clone() {
+                                bfs.push_back(downstream);
+                            }
+                        }
+                    }
+                }
+            }
+            sched_pair.1.notify_all();
+        }
+        if !dep_skipped.is_empty() {
+            let reason = format!(
+                "因前置构建依赖「{}」未通过已跳过",
+                requests[idx].config.label
+            );
+            for skip_idx in dep_skipped {
+                let mut rec = records
+                    .lock()
+                    .ok()
+                    .and_then(|l| l.get(skip_idx).cloned())
+                    .unwrap_or_default();
+                rec.stage = TargetStage::Skipped;
+                rec.error = Some(reason.clone());
+                emit_target(skip_idx, &rec);
+                emit_log(format!("[{}] {reason}", requests[skip_idx].config.repo_rel));
+            }
+        }
+    };
+
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| {
                 loop {
-                    let next_idx = {
-                        let Ok(mut q) = queue.lock() else {
+                    let next_item = {
+                        let Ok(mut st) = sched_pair.0.lock() else {
                             return;
                         };
-                        q.pop_front()
+                        loop {
+                            let aborted = cancel.load(Ordering::Acquire)
+                                || (ctx.fail_fast && fail_abort.load(Ordering::Acquire));
+                            if aborted {
+                                if let Some(idx) = st.status.iter().position(|&s| s == 0) {
+                                    st.status[idx] = 4;
+                                    sched_pair.1.notify_all();
+                                    break Some((idx, true));
+                                }
+                                break None;
+                            }
+                            let ready_idx = st
+                                .status
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, s)| **s == 0 && st.remaining_deps[*i] == 0)
+                                .min_by_key(|(i, _)| st.prio_pos[*i])
+                                .map(|(i, _)| i);
+                            if let Some(idx) = ready_idx {
+                                st.status[idx] = 1;
+                                break Some((idx, false));
+                            }
+                            let has_waiting = st.status.contains(&0);
+                            let has_running = st.status.contains(&1);
+                            if !has_waiting || !has_running {
+                                break None;
+                            }
+                            st = match sched_pair.1.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
                     };
-                    let Some(idx) = next_idx else {
+                    let Some((idx, aborted_before_start)) = next_item else {
                         return;
                     };
                     let req = &requests[idx];
@@ -2425,21 +2634,23 @@ pub fn execute_cicd_run_with_context(
                         .and_then(|l| l.get(idx).cloned())
                         .unwrap_or_default();
 
-                    if cancel.load(Ordering::Acquire) {
-                        any_cancelled.store(true, Ordering::SeqCst);
-                        rec.stage = TargetStage::Cancelled;
-                        rec.error = Some("用户中止".into());
-                        emit_target(idx, &rec);
-                        continue;
-                    }
-                    if ctx.fail_fast && fail_abort.load(Ordering::Acquire) {
-                        let reason = read_first_failed()
-                            .map(|name| format!("因「{name}」失败已跳过（原子构建）"))
-                            .unwrap_or_else(|| "因其他目标构建失败已跳过".into());
-                        rec.stage = TargetStage::Skipped;
-                        rec.error = Some(reason.clone());
-                        emit_target(idx, &rec);
-                        emit_log(format!("[{}] {reason}", req.config.repo_rel));
+                    if aborted_before_start || cancel.load(Ordering::Acquire) {
+                        if cancel.load(Ordering::Acquire) {
+                            any_cancelled.store(true, Ordering::SeqCst);
+                            rec.stage = TargetStage::Cancelled;
+                            rec.error = Some("用户中止".into());
+                            emit_target(idx, &rec);
+                            mark_build_done(idx, false, true);
+                        } else {
+                            let reason = read_first_failed()
+                                .map(|name| format!("因「{name}」失败已跳过（原子构建）"))
+                                .unwrap_or_else(|| "因其他目标构建失败已跳过".into());
+                            rec.stage = TargetStage::Skipped;
+                            rec.error = Some(reason.clone());
+                            emit_target(idx, &rec);
+                            emit_log(format!("[{}] {reason}", req.config.repo_rel));
+                            mark_build_done(idx, false, false);
+                        }
                         continue;
                     }
 
@@ -2930,6 +3141,7 @@ pub fn execute_cicd_run_with_context(
                                     format!("源准备失败：{msg}")
                                 }
                             ));
+                            mark_build_done(idx, false, is_int);
                             continue;
                         }
                     };
@@ -3084,6 +3296,7 @@ pub fn execute_cicd_run_with_context(
                                 tmp_guard,
                                 cleanup_branch,
                             }]);
+                            mark_build_done(idx, false, is_int);
                             continue;
                         }
                         emit_log(format!(
@@ -3142,6 +3355,7 @@ pub fn execute_cicd_run_with_context(
                                 tmp_guard,
                                 cleanup_branch,
                             }]);
+                            mark_build_done(idx, false, is_int);
                             continue;
                         }
                         if req.include_extra && !req.config.extra_build_cmd.is_empty() {
@@ -3201,6 +3415,7 @@ pub fn execute_cicd_run_with_context(
                                     tmp_guard,
                                     cleanup_branch,
                                 }]);
+                                mark_build_done(idx, false, is_int);
                                 continue;
                             }
                         }
@@ -3304,6 +3519,7 @@ pub fn execute_cicd_run_with_context(
                                         tmp_guard,
                                         cleanup_branch,
                                     }]);
+                                    mark_build_done(idx, false, false);
                                     continue;
                                 }
                             }
@@ -3337,6 +3553,7 @@ pub fn execute_cicd_run_with_context(
                                         tmp_guard,
                                         cleanup_branch,
                                     }]);
+                                    mark_build_done(idx, false, false);
                                     continue;
                                 }
                             }
@@ -3374,13 +3591,18 @@ pub fn execute_cicd_run_with_context(
                             cleanup_branch,
                         });
                     }
+                    mark_build_done(idx, true, false);
                 }
             });
         }
     });
 
     let mut prepared = prepared_slot.into_inner().unwrap_or_default();
-    prepared.sort_by_key(|p| p.idx);
+    let mut deploy_pos = vec![usize::MAX; requests.len()];
+    for (pos, &idx) in deploy_plan.ordered_indices.iter().enumerate() {
+        deploy_pos[idx] = pos;
+    }
+    prepared.sort_by_key(|p| (deploy_pos[p.idx], p.idx));
     let build_all_ok = !any_failed.load(Ordering::Relaxed);
     let mut cancelled = any_cancelled.load(Ordering::Relaxed);
 
@@ -3551,8 +3773,9 @@ pub fn execute_cicd_run_with_context(
                     rec.elapsed_ms += elapsed;
                     match res {
                         Ok(staged) => {
+                            rec.stage = TargetStage::Uploaded;
                             rec.remote_staged_path = Some(staged);
-                            emit_log(format!("[{}] 上传完成", rec.repo_rel));
+                            emit_log(format!("[{}] 上传完成，等待按序部署", rec.repo_rel));
                         }
                         Err(msg) => {
                             rec.stage = if msg.contains("中止") {
@@ -3590,7 +3813,10 @@ pub fn execute_cicd_run_with_context(
                     .ok()
                     .and_then(|l| l.get(p.idx).cloned())
                     .unwrap_or_default();
-                if matches!(rec.stage, TargetStage::Uploading | TargetStage::Verifying) {
+                if matches!(
+                    rec.stage,
+                    TargetStage::Uploading | TargetStage::Uploaded | TargetStage::Verifying
+                ) {
                     rec.stage = TargetStage::Skipped;
                     rec.error = Some(msg.into());
                     emit_target(p.idx, &rec);
@@ -3602,7 +3828,24 @@ pub fn execute_cicd_run_with_context(
             return finish(false, cancelled);
         }
 
-        // Stage 5b: 串行远端部署与健康检查
+        // Stage 5b: 按发布拓扑编排顺序串行远端部署与健康检查
+        let deploy_seq_labels: Vec<String> = prepared
+            .iter()
+            .map(|p| {
+                let req = &requests[p.idx];
+                format!(
+                    "{}({})",
+                    req.config.label,
+                    pipeline::effective_deploy_stage(&req.config).short_label()
+                )
+            })
+            .collect();
+        if !deploy_seq_labels.is_empty() {
+            emit_log(format!(
+                "=== 开始按编排顺序串行远端部署：{} ===",
+                deploy_seq_labels.join(" → ")
+            ));
+        }
         let mut deployed_labels: Vec<String> = Vec::new();
         let mut aborted_reason: Option<(bool, String)> = None;
         for p in &prepared {
@@ -3866,6 +4109,7 @@ pub fn execute_cicd_run_with_context(
                 if matches!(
                     rec.stage,
                     TargetStage::Uploading
+                        | TargetStage::Uploaded
                         | TargetStage::Verifying
                         | TargetStage::Pending
                         | TargetStage::Preflight
@@ -4092,6 +4336,7 @@ pub fn execute_cicd_run_with_context(
                 if matches!(
                     rec.stage,
                     TargetStage::Uploading
+                        | TargetStage::Uploaded
                         | TargetStage::Verifying
                         | TargetStage::Pending
                         | TargetStage::Preflight

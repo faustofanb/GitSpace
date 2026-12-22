@@ -1056,7 +1056,7 @@ impl WorkspacePreview {
                     .child(shell::empty(
                         "terminal",
                         "暂无活跃服务或终端会话",
-                        "这里统一托管两类进程：① 从 Git 快捷命令或内置终端启动的后台会话；② 受管研发需求任务树下的常驻服务（service.*）与交互 PTY（terminal.*）。",
+                        "这里统一托管两类进程：① 从运维「仓库命令」、Git 快捷命令或内置终端启动的后台会话；② 受管研发需求任务树下的常驻服务（service.*）与交互 PTY（terminal.*）。",
                         cx,
                     )),
             )

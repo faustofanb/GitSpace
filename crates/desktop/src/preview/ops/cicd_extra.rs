@@ -1,16 +1,16 @@
 //! CI/CD 扩展交互弹窗：发布分支与挑提交（含线上版本对比）、外部独立 Bash 脚本解析与受控运行、服务器快捷运维与回滚确认。
 
-use super::{
-    cicd::{LogViewTab, split_argv_pub},
-    *,
-};
+use super::cicd::split_argv_pub;
+use super::*;
 use gitspace_workspace::{
     BashScriptTemplate, BranchCompareReport, CdToolOverrides, CicdSource, CommitDeployStatus,
-    DeployedVersionInfo, EnvServerCredentials, ParsedBashScript, ReleaseCheckoutStrategy,
-    RemoteOpKind, SecretScrubber, compare_target_with_deployed, create_bash_script_from_template,
-    describe_remote_failure, detect_toolchains, discover_bash_deploy_scripts,
-    execute_external_bash_script_with_toolchain, execute_remote_op, install_tool_with_mise,
-    load_env_from_conf, normalize_conf_prefix, read_bash_script_content,
+    DeployStage, DeployedVersionInfo, EnvServerCredentials, ParsedBashScript,
+    ReleaseCheckoutStrategy, RemoteOpKind, SecretScrubber, compare_target_with_deployed,
+    create_bash_script_from_template, describe_remote_failure, detect_toolchains,
+    discover_bash_deploy_scripts, discover_mise_tasks, effective_deploy_stage,
+    execute_external_bash_script_with_toolchain, execute_mise_task, execute_remote_op,
+    format_plan_waves_summary, generate_mise_pipeline_toml, install_tool_with_mise,
+    load_env_from_conf, normalize_conf_prefix, read_bash_script_content, resolve_deploy_plan,
     resolve_env_server_preview, save_bash_script_content, suggest_config_from_bash_script,
 };
 use gpui_kit::component::{
@@ -1799,8 +1799,7 @@ impl WorkspacePreview {
         let (done_tx, done_rx) = std::sync::mpsc::channel::<io::Result<i32>>();
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
-        ops.cicd.log_tab = LogViewTab::Summary;
-        ops.cicd.tab_log_lines.clear();
+        ops.cicd.reset_log_tabs();
         ops.cicd.live_logs.clear();
         ops.cicd.live_logs.push(format!(
             "=== 开始 mise 安装 · {} ===",
@@ -1933,8 +1932,7 @@ impl WorkspacePreview {
 
         ops.cicd.running = true;
         ops.cicd.cancel = Some(Arc::clone(&cancel));
-        ops.cicd.log_tab = LogViewTab::Summary;
-        ops.cicd.tab_log_lines.clear();
+        ops.cicd.reset_log_tabs();
         ops.cicd.live_logs.clear();
         ops.cicd.live_logs.push(format!(
             "=== 启动外部 Bash 脚本 · {} {} ===",
@@ -2245,8 +2243,7 @@ impl WorkspacePreview {
         ops.cicd.remote_ops_output.push(header_line.clone());
         ops.cicd.remote_ops_scroll.scroll_to_bottom();
         ops.cicd.cancel = Some(Arc::clone(&cancel));
-        ops.cicd.log_tab = LogViewTab::Summary;
-        ops.cicd.tab_log_lines.clear();
+        ops.cicd.reset_log_tabs();
         ops.cicd.live_logs.clear();
         ops.cicd.live_logs.push(header_line);
         ops.cicd.log_follow = true;
@@ -2325,6 +2322,761 @@ impl WorkspacePreview {
                         });
                     });
                     break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 打开「流水线编排与 mise 任务」配置弹窗（支持发布阶段/顺序/依赖 DAG 编辑与本地 mise 任务协同）。
+    pub(super) fn open_pipeline_orchestration_dialog(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let (cfg_snapshot, active_env_idx) = {
+            let Some(ops) = &mut self.ops else { return };
+            ops.cicd.mise_tasks = discover_mise_tasks(&ws_root, &ops.cicd.config.toolchain);
+            (ops.cicd.config.clone(), ops.cicd.active_env)
+        };
+        let active_tab = Rc::new(std::cell::Cell::new(0u8));
+        let enforce_be_first = Rc::new(std::cell::Cell::new(
+            cfg_snapshot.enforce_backend_before_frontend,
+        ));
+        let targets_draft = Rc::new(RefCell::new(cfg_snapshot.targets.clone()));
+        let mise_snap = Rc::new(RefCell::new({
+            self.ops
+                .as_ref()
+                .map(|o| o.cicd.mise_tasks.clone())
+                .unwrap_or_default()
+        }));
+        let cfg_base = cfg_snapshot.clone();
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let tab_val = active_tab.get();
+            let enforce_val = enforce_be_first.get();
+            let draft_now = targets_draft.borrow().clone();
+            let snap_now = mise_snap.borrow().clone();
+            let target_refs: Vec<_> = draft_now.iter().collect();
+            let plan_res = resolve_deploy_plan(&target_refs, enforce_val);
+            let can_save = plan_res.is_ok();
+
+            let (o_t0, o_t1) = (owner.clone(), owner.clone());
+            let (t_c0, t_c1) = (active_tab.clone(), active_tab.clone());
+            let tab_bar = shell::segmented_wrap(cx)
+                .child(
+                    shell::segmented_item("cicd-orch-tab-dag", tab_val == 0, cx)
+                        .child("原生依赖编排")
+                        .on_click(move |_, w, cx| {
+                            t_c0.set(0);
+                            let _ = o_t0.update(cx, |_, cx| cx.notify());
+                            w.refresh();
+                        }),
+                )
+                .child(
+                    shell::segmented_item("cicd-orch-tab-mise", tab_val == 1, cx)
+                        .child(format!("mise 任务编排 ({})", snap_now.tasks.len()))
+                        .on_click(move |_, w, cx| {
+                            t_c1.set(1);
+                            let _ = o_t1.update(cx, |_, cx| cx.notify());
+                            w.refresh();
+                        }),
+                );
+
+            let content: AnyElement = if tab_val == 0 {
+                let ef_c = enforce_be_first.clone();
+                let o_ef = owner.clone();
+                let wave_banner: AnyElement = match &plan_res {
+                    Ok(plan) => {
+                        let summary = if draft_now.is_empty() {
+                            "当前工作区尚无已登记目标".into()
+                        } else {
+                            format_plan_waves_summary(&target_refs, plan)
+                        };
+                        v_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_1()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(cx.theme().success.opacity(0.32))
+                            .bg(cx.theme().success.opacity(0.06))
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        shell::icon("git-merge")
+                                            .size(px(12.))
+                                            .text_color(cx.theme().success),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(cx.theme().success)
+                                            .child(format!(
+                                                "拓扑发布波次（共 {} 波）",
+                                                plan.waves.len()
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(17.))
+                                    .whitespace_normal()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(summary),
+                            )
+                            .into_any_element()
+                    }
+                    Err(err_msg) => shell::dialog_notice(
+                        "circle-alert",
+                        err_msg.clone(),
+                        shell::Tone::Danger,
+                        cx,
+                    )
+                    .into_any_element(),
+                };
+
+                let all_ids: Vec<(String, String)> = draft_now
+                    .iter()
+                    .map(|t| (t.id.clone(), t.label.clone()))
+                    .collect();
+                let mut rows_col = v_flex().w_full().gap_2();
+                for (tidx, tgt) in draft_now.iter().enumerate() {
+                    let eff_stage = effective_deploy_stage(tgt);
+                    let mut stage_seg = shell::segmented_wrap(cx);
+                    for st in DeployStage::ALL {
+                        let d_rc = targets_draft.clone();
+                        let o_st = owner.clone();
+                        stage_seg = stage_seg.child(
+                            shell::segmented_item(
+                                SharedString::from(format!("cicd-orch-st-{tidx}-{}", st.rank())),
+                                tgt.deploy_stage == st,
+                                cx,
+                            )
+                            .child(st.short_label())
+                            .on_click(move |_, w, cx| {
+                                if let Some(slot) = d_rc.borrow_mut().get_mut(tidx) {
+                                    slot.deploy_stage = st;
+                                }
+                                let _ = o_st.update(cx, |_, cx| cx.notify());
+                                w.refresh();
+                            }),
+                        );
+                    }
+                    let d_up = targets_draft.clone();
+                    let d_dn = targets_draft.clone();
+                    let o_up = owner.clone();
+                    let o_dn = owner.clone();
+                    let mut dep_chips = h_flex().w_full().flex_wrap().gap_1().items_center();
+                    for (other_id, other_lbl) in &all_ids {
+                        if other_id == &tgt.id {
+                            continue;
+                        }
+                        let selected = tgt.deploy_depends_on.iter().any(|x| x == other_id);
+                        let oid = other_id.clone();
+                        let d_cp = targets_draft.clone();
+                        let o_cp = owner.clone();
+                        dep_chips = dep_chips.child(
+                            Button::new(SharedString::from(format!(
+                                "cicd-orch-ddep-{tidx}-{other_id}"
+                            )))
+                            .xsmall()
+                            .when(selected, |b| b.primary())
+                            .when(!selected, |b| b.outline())
+                            .label(if selected {
+                                format!("✓ {other_lbl}")
+                            } else {
+                                other_lbl.clone()
+                            })
+                            .on_click(move |_, w, cx| {
+                                if let Some(slot) = d_cp.borrow_mut().get_mut(tidx) {
+                                    if let Some(pos) =
+                                        slot.deploy_depends_on.iter().position(|x| x == &oid)
+                                    {
+                                        slot.deploy_depends_on.remove(pos);
+                                    } else {
+                                        slot.deploy_depends_on.push(oid.clone());
+                                    }
+                                }
+                                let _ = o_cp.update(cx, |_, cx| cx.notify());
+                                w.refresh();
+                            }),
+                        );
+                    }
+
+                    let mut bdep_chips = h_flex().w_full().flex_wrap().gap_1().items_center();
+                    for (other_id, other_lbl) in &all_ids {
+                        if other_id == &tgt.id {
+                            continue;
+                        }
+                        let selected = tgt.build_depends_on.iter().any(|x| x == other_id);
+                        let oid = other_id.clone();
+                        let d_cp = targets_draft.clone();
+                        let o_cp = owner.clone();
+                        bdep_chips = bdep_chips.child(
+                            Button::new(SharedString::from(format!(
+                                "cicd-orch-bdep-{tidx}-{other_id}"
+                            )))
+                            .xsmall()
+                            .when(selected, |b| b.primary())
+                            .when(!selected, |b| b.outline())
+                            .label(if selected {
+                                format!("✓ {other_lbl}")
+                            } else {
+                                other_lbl.clone()
+                            })
+                            .on_click(move |_, w, cx| {
+                                if let Some(slot) = d_cp.borrow_mut().get_mut(tidx) {
+                                    if let Some(pos) =
+                                        slot.build_depends_on.iter().position(|x| x == &oid)
+                                    {
+                                        slot.build_depends_on.remove(pos);
+                                    } else {
+                                        slot.build_depends_on.push(oid.clone());
+                                    }
+                                }
+                                let _ = o_cp.update(cx, |_, cx| cx.notify());
+                                w.refresh();
+                            }),
+                        );
+                    }
+
+                    rows_col = rows_col.child(
+                        v_flex()
+                            .w_full()
+                            .p_2p5()
+                            .gap_1p5()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.75))
+                            .bg(cx.theme().muted.opacity(0.14))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(tgt.label.clone()),
+                                    )
+                                    .child(shell::badge(
+                                        format!("生效: {}", eff_stage.short_label()),
+                                        match eff_stage {
+                                            DeployStage::Infra => shell::Tone::Warning,
+                                            DeployStage::Backend => shell::Tone::Primary,
+                                            DeployStage::Post => shell::Tone::Success,
+                                            _ => shell::Tone::Neutral,
+                                        },
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("序 {}", tgt.deploy_order)),
+                                    )
+                                    .child(
+                                        Button::new(("cicd-orch-up", tidx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("arrow-up").size(px(11.)))
+                                            .tooltip("提前顺序（deploy_order - 10）")
+                                            .on_click(move |_, w, cx| {
+                                                if let Some(slot) =
+                                                    d_up.borrow_mut().get_mut(tidx)
+                                                {
+                                                    slot.deploy_order =
+                                                        slot.deploy_order.saturating_sub(10);
+                                                }
+                                                let _ = o_up.update(cx, |_, cx| cx.notify());
+                                                w.refresh();
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(("cicd-orch-dn", tidx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(shell::icon("arrow-down").size(px(11.)))
+                                            .tooltip("延后顺序（deploy_order + 10）")
+                                            .on_click(move |_, w, cx| {
+                                                if let Some(slot) =
+                                                    d_dn.borrow_mut().get_mut(tidx)
+                                                {
+                                                    slot.deploy_order =
+                                                        slot.deploy_order.saturating_add(10);
+                                                }
+                                                let _ = o_dn.update(cx, |_, cx| cx.notify());
+                                                w.refresh();
+                                            }),
+                                    ),
+                            )
+                            .child(stage_seg)
+                            .when(all_ids.len() > 1, |c| {
+                                c.child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(56.))
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("发布依赖"),
+                                        )
+                                        .child(div().flex_1().child(dep_chips)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .w(px(56.))
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("构建依赖"),
+                                        )
+                                        .child(div().flex_1().child(bdep_chips)),
+                                )
+                            }),
+                    );
+                }
+
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Switch::new("cicd-orch-be-first")
+                                    .checked(enforce_val)
+                                    .on_click(move |checked, w, cx| {
+                                        ef_c.set(*checked);
+                                        let _ = o_ef.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .child("默认后端优先于前端发布（基础设施 → 后端服务 → 前端应用 → 后置任务 阶段闸门）"),
+                            ),
+                    )
+                    .child(wave_banner)
+                    .child(
+                        v_flex()
+                            .id("cicd-orch-targets-scroll")
+                            .w_full()
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .pr_2()
+                            .child(rows_col),
+                    )
+                    .into_any_element()
+            } else {
+                let mut tmp_cfg = cfg_base.clone();
+                tmp_cfg.enforce_backend_before_frontend = enforce_val;
+                tmp_cfg.targets = draft_now.clone();
+                let generated_toml =
+                    generate_mise_pipeline_toml(&tmp_cfg, tmp_cfg.environments.get(active_env_idx));
+                let copy_toml = generated_toml.clone();
+                let ms_ref = mise_snap.clone();
+                let o_ref = owner.clone();
+                let ws_ref = ws_root.clone();
+                let tc_ref = cfg_base.toolchain.clone();
+                let status_line = if !snap_now.mise_available {
+                    "本机未检测到 mise 可执行文件（可点击顶部「工具链」查看或安装）。"
+                        .to_owned()
+                } else if !snap_now.has_config {
+                    "当前工作区尚无 mise.toml / .mise/tasks，可将下方模板复制为 mise.toml 使用。"
+                        .to_owned()
+                } else {
+                    format!("已发现 {} 个本地 mise 任务。", snap_now.tasks.len())
+                };
+                let mut task_rows = v_flex().w_full().gap_1p5();
+                for (midx, task) in snap_now.tasks.iter().enumerate() {
+                    let tname_dry = task.name.clone();
+                    let tname_run = task.name.clone();
+                    let o_dry = owner.clone();
+                    let o_run = owner.clone();
+                    let dep_summary = if !task.depends.is_empty() {
+                        format!("depends: {}", task.depends.join(", "))
+                    } else if !task.wait_for.is_empty() {
+                        format!("wait_for: {}", task.wait_for.join(", "))
+                    } else {
+                        String::new()
+                    };
+                    task_rows = task_rows.child(
+                        h_flex()
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(cx.theme().border.opacity(0.65))
+                            .bg(cx.theme().muted.opacity(0.14))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(task.name.clone()),
+                                            )
+                                            .when(!dep_summary.is_empty(), |r| {
+                                                r.child(shell::badge(
+                                                    dep_summary.clone(),
+                                                    shell::Tone::Neutral,
+                                                    cx,
+                                                ))
+                                            }),
+                                    )
+                                    .when(!task.description.is_empty(), |c| {
+                                        c.child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(task.description.clone()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new(("cicd-mise-dry", midx))
+                                    .xsmall()
+                                    .outline()
+                                    .label("预演 -n")
+                                    .on_click(move |_, w, cx| {
+                                        let tn = tname_dry.clone();
+                                        w.close_dialog(cx);
+                                        let _ = o_dry.update(cx, |v, cx| {
+                                            v.start_mise_task(tn, vec!["-n".into()], cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(("cicd-mise-run", midx))
+                                    .xsmall()
+                                    .primary()
+                                    .label("运行")
+                                    .on_click(move |_, w, cx| {
+                                        let tn = tname_run.clone();
+                                        w.close_dialog(cx);
+                                        let _ = o_run.update(cx, |v, cx| {
+                                            v.start_mise_task(tn, Vec::new(), cx);
+                                        });
+                                    }),
+                            ),
+                    );
+                }
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(status_line),
+                            )
+                            .child(
+                                Button::new("cicd-mise-refresh")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(shell::icon("refresh-cw").size(px(11.)))
+                                    .label("刷新任务")
+                                    .on_click(move |_, w, cx| {
+                                        let refreshed = discover_mise_tasks(&ws_ref, &tc_ref);
+                                        *ms_ref.borrow_mut() = refreshed.clone();
+                                        let _ = o_ref.update(cx, |v, cx| {
+                                            if let Some(o) = &mut v.ops {
+                                                o.cicd.mise_tasks = refreshed;
+                                            }
+                                            cx.notify();
+                                        });
+                                        w.refresh();
+                                    }),
+                            ),
+                    )
+                    .when_some(snap_now.error.as_ref(), |c, err| {
+                        c.child(shell::dialog_notice(
+                            "triangle-alert",
+                            err.clone(),
+                            shell::Tone::Warning,
+                            cx,
+                        ))
+                    })
+                    .when(!snap_now.tasks.is_empty(), |c| {
+                        c.child(
+                            v_flex()
+                                .id("cicd-mise-tasks-scroll")
+                                .w_full()
+                                .max_h(px(180.))
+                                .overflow_y_scroll()
+                                .pr_2()
+                                .child(task_rows),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(cx.theme().border.opacity(0.6))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("导出标准 mise.toml 编排模板"),
+                                    )
+                                    .child(
+                                        Button::new("cicd-mise-copy-toml")
+                                            .xsmall()
+                                            .outline()
+                                            .icon(shell::icon("copy").size(px(11.)))
+                                            .label("复制 TOML")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_toml.clone(),
+                                                ));
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("cicd-mise-toml-preview")
+                                    .w_full()
+                                    .max_h(px(200.))
+                                    .overflow_y_scroll()
+                                    .p_2p5()
+                                    .rounded(px(7.))
+                                    .border_1()
+                                    .border_color(cx.theme().border.opacity(0.65))
+                                    .bg(cx.theme().muted.opacity(0.24))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .line_height(px(16.))
+                                    .whitespace_normal()
+                                    .child(generated_toml),
+                            ),
+                    )
+                    .into_any_element()
+            };
+
+            let o_save = owner.clone();
+            let d_save = targets_draft.clone();
+            let ef_save = enforce_be_first.clone();
+            dialog
+                .title("流水线依赖编排与 mise 任务")
+                .description("原生 Rust DAG 调度默认保障后端服务先于前端发布并完成健康检查；也可协同工作区 mise 任务编排。")
+                .width(px(760.))
+                .child(v_flex().w_full().gap_2p5().child(tab_bar).child(content))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cicd-orch-cancel")
+                                .small()
+                                .label("关闭")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("cicd-orch-save")
+                                .small()
+                                .primary()
+                                .disabled(!can_save)
+                                .label("保存编排")
+                                .on_click(move |_, w, cx| {
+                                    let updated = d_save.borrow().clone();
+                                    let enforce = ef_save.get();
+                                    w.close_dialog(cx);
+                                    let _ = o_save.update(cx, |v, cx| {
+                                        if let Some(ops) = &mut v.ops {
+                                            ops.cicd.config.enforce_backend_before_frontend =
+                                                enforce;
+                                            ops.cicd.config.targets = updated;
+                                        }
+                                        v.persist_cicd_config("已保存流水线编排与依赖配置", cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 在后台线程受控流式运行本地 `mise` 任务，输出脱敏并写入右侧总日志。
+    pub(super) fn start_mise_task(
+        &mut self,
+        task_name: String,
+        extra_args: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
+            return;
+        };
+        if ops.cicd.running {
+            return;
+        }
+        let (log_root, _, _) = db.resolve_cicd_dirs(ops.key, &ops.cicd.config);
+        let keep_logs = ops.cicd.config.keep_logs;
+        let toolchain = ops.cicd.config.toolchain.clone();
+        let manual_protected = ops.manual;
+
+        let mut creds = EnvServerCredentials::default();
+        if let Some(env) = ops.cicd.current_env()
+            && let Some(cfg_path) = env.config_path.as_deref().filter(|s| !s.trim().is_empty())
+        {
+            let prefix = env
+                .server
+                .as_ref()
+                .map(|s| normalize_conf_prefix(&s.conf_prefix, &env.id))
+                .unwrap_or_else(|| normalize_conf_prefix("", &env.id));
+            if let Ok((_, loaded)) = load_env_from_conf(Path::new(cfg_path), &prefix, false) {
+                creds = loaded;
+            }
+        }
+        let scrubber = SecretScrubber::from_credentials(&creds);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let (done_tx, done_rx) =
+            std::sync::mpsc::channel::<io::Result<gitspace_workspace::BashScriptRunResult>>();
+
+        ops.cicd.running = true;
+        ops.cicd.cancel = Some(Arc::clone(&cancel));
+        ops.cicd.reset_log_tabs();
+        ops.cicd.live_logs.clear();
+        ops.cicd.live_logs.push(format!(
+            "=== 启动 mise 任务 · {} {} ===",
+            task_name,
+            extra_args.join(" ")
+        ));
+        cx.notify();
+
+        let task_clone = task_name.clone();
+        std::thread::spawn(move || {
+            let res = execute_mise_task(
+                &ws_root,
+                &task_clone,
+                &extra_args,
+                &log_root,
+                keep_logs,
+                manual_protected,
+                &scrubber,
+                &toolchain,
+                &cancel,
+                &move |line| {
+                    let _ = tx.send(line);
+                },
+            );
+            let _ = done_tx.send(res);
+        });
+
+        let owner = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let mut batch = Vec::new();
+                while let Ok(line) = rx.try_recv() {
+                    batch.push(line);
+                }
+                let finished = done_rx.try_recv().ok();
+                if !batch.is_empty() || finished.is_some() {
+                    let done_now = finished.is_some();
+                    cx.update(|cx| {
+                        let _ = owner.update(cx, |v, cx| {
+                            if let Some(ops) = &mut v.ops {
+                                for line in batch {
+                                    if ops.cicd.live_logs.len() >= 1000 {
+                                        let drop_n = ops.cicd.live_logs.len() - 999;
+                                        ops.cicd.live_logs.drain(..drop_n);
+                                    }
+                                    ops.cicd.live_logs.push(line);
+                                }
+                                if let Some(res) = finished {
+                                    ops.cicd.running = false;
+                                    ops.cicd.cancel = None;
+                                    match res {
+                                        Ok(r) => {
+                                            ops.cicd.live_logs.push(format!(
+                                                "=== mise 任务结束 · 退出码 {} ({}ms) ===",
+                                                r.exit_code, r.elapsed_ms
+                                            ));
+                                            if r.passed {
+                                                v.error = None;
+                                                v.receipt =
+                                                    Some(format!("mise 任务「{task_name}」通过"));
+                                            } else if r.cancelled {
+                                                v.error = None;
+                                                v.receipt =
+                                                    Some(format!("mise 任务「{task_name}」已中止"));
+                                            } else {
+                                                v.receipt = None;
+                                                v.error = Some(format!(
+                                                    "mise 任务「{task_name}」失败（退出码 {}），请查看右侧执行日志",
+                                                    r.exit_code
+                                                ));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            ops.cicd.live_logs.push(format!("[错误] {e}"));
+                                            v.error = Some(format!("执行 mise 任务失败 · {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                            cx.notify();
+                        });
+                    });
+                    if done_now {
+                        break;
+                    }
                 }
             }
         })
