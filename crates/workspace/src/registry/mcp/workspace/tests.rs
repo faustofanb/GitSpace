@@ -1614,3 +1614,93 @@ fn mcp_audit_fixes_governance_fixed_template_and_handoff_conflict() -> io::Resul
     assert!(err.is_err());
     Ok(())
 }
+
+/// 回归测试：MCP `doc_search` 过滤含敏感串的项目/脚本文档，且纯 `\0` 查询返回 0 条命中。
+#[test]
+fn doc_search_filters_sensitive_project_snippets_and_nul_query() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ws_dir = dir.path().join("SecWS");
+    let api_dir = ws_dir.join("api");
+    fs::create_dir_all(ws_dir.join("docs"))?;
+    fs::create_dir_all(&api_dir)?;
+    let ws_canon = ws_dir.canonicalize()?;
+    let api_canon = ws_canon.join("api");
+    run_git(&api_canon, &["init", "-b", "main"])?;
+    fs::write(api_canon.join("lib.rs"), "pub fn v1() {}\n")?;
+    run_git(&api_canon, &["add", "lib.rs"])?;
+    run_git(&api_canon, &["commit", "-m", "init"])?;
+    let db = LocalRegistry::at(dir.path().join("data"));
+    let ws_key = WorkspaceKey(Uuid::new_v4());
+    let co = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: ws_key,
+            common: identity(&api_canon.join(".git"))?,
+        },
+        git_dir: api_canon.join(".git"),
+        relative_path: PathBuf::from("api"),
+    };
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: identity(&ws_canon)?,
+        version: Uuid::new_v4(),
+    };
+    let before = db.load()?;
+    let mut next = before.clone();
+    next.active = Some(ws_key);
+    next.workspaces.push(entry.clone());
+    db.publish(
+        &before,
+        &next,
+        Some(&Registration {
+            workspace: entry.clone(),
+            repositories: vec![co],
+        }),
+    )?;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("expected proposed vault"));
+    };
+    let _vault = db.enable_vault(vplan)?;
+    fs::write(
+        ws_canon.join("docs/deploy.md"),
+        "# 部署说明\n\n使用 api_key=sk-live-secret1234567890 连接服务\n",
+    )?;
+    let replies = send(
+        &db,
+        &[
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "doc_search",
+                    "arguments": { "query": "api_key", "mode": "section" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "doc_search",
+                    "arguments": { "query": "\0\0\0" }
+                }
+            }),
+        ],
+    )?;
+    let secret_body: Value = serde_json::from_str(
+        replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("{}"),
+    )
+    .map_err(io::Error::other)?;
+    assert_eq!(secret_body["total"], 0, "{secret_body}");
+
+    let nul_body: Value = serde_json::from_str(
+        replies[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("{}"),
+    )
+    .map_err(io::Error::other)?;
+    assert_eq!(nul_body["total"], 0, "{nul_body}");
+    Ok(())
+}

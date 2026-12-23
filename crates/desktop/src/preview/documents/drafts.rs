@@ -96,6 +96,7 @@ impl Desk {
     /// 安排 2 秒空闲静默自动暂存：仅更新 `editor-drafts.json`，不修改原文或 Git 树。
     pub(super) fn schedule_autosave(&mut self, cx: &mut Context<WorkspacePreview>) {
         self.autosave_task = None;
+        self.autosave_gen = self.autosave_gen.wrapping_add(1);
         self.autosave_status = Some("未保存修改（待自动暂存…）".into());
         let expected_ws = self.opened.vault.workspace();
         self.autosave_task = Some(cx.spawn(async move |owner, cx| {
@@ -114,11 +115,11 @@ impl Desk {
                         return None;
                     }
                     desk.autosave_in_flight = true;
-                    Some((desk.opened.vault.clone(), drafts))
+                    Some((desk.opened.vault.clone(), drafts, desk.autosave_gen))
                 })
                 .ok()
                 .flatten();
-            let Some((vault, drafts)) = payload else {
+            let Some((vault, drafts, save_gen)) = payload else {
                 return;
             };
             let result = cx
@@ -128,17 +129,27 @@ impl Desk {
                 if view.workspace_key() != Some(expected_ws) {
                     return;
                 }
-                let Some(desk) = &mut view.desk else { return };
-                desk.autosave_in_flight = false;
-                match result {
-                    Ok(saved) => {
-                        *desk.opened.drafts = saved;
-                        desk.autosave_own_revision = true;
-                        desk.autosave_status = Some("草稿已自动暂存".into());
+                let need_resync = {
+                    let Some(desk) = &mut view.desk else { return };
+                    desk.autosave_in_flight = false;
+                    match result {
+                        Ok(saved) => {
+                            *desk.opened.drafts = saved;
+                            if desk.autosave_gen == save_gen {
+                                desk.autosave_own_revision = true;
+                                desk.autosave_status = Some("草稿已自动暂存".into());
+                            }
+                        }
+                        Err(e) => {
+                            if desk.autosave_gen == save_gen {
+                                desk.autosave_status = Some(format!("自动暂存失败 · {e}"));
+                            }
+                        }
                     }
-                    Err(e) => {
-                        desk.autosave_status = Some(format!("自动暂存失败 · {e}"));
-                    }
+                    std::mem::take(&mut desk.pending_draft_sync)
+                };
+                if need_resync {
+                    view.sync_drafts_to_disk_quiet(cx);
                 }
                 cx.notify();
             });
@@ -186,15 +197,22 @@ impl WorkspacePreview {
         }
     }
 
-    /// 显式保存/放弃后将最新草稿快照（无脏草稿则清空）同步回 `editor-drafts.json`。
+    /// 显式保存/放弃后将最新草稿快照（无脏草稿则清空）串行同步回 `editor-drafts.json`。
     pub(super) fn sync_drafts_to_disk_quiet(&mut self, cx: &mut Context<Self>) {
         let Some(expected_ws) = self.workspace_key() else {
             return;
         };
-        let Some(d) = &mut self.desk else { return };
-        d.autosave_task = None;
-        let drafts = d.snapshot(cx);
-        let vault = d.opened.vault.clone();
+        let (vault, drafts) = {
+            let Some(d) = &mut self.desk else { return };
+            d.autosave_task = None;
+            d.autosave_gen = d.autosave_gen.wrapping_add(1);
+            if d.autosave_in_flight {
+                d.pending_draft_sync = true;
+                return;
+            }
+            d.autosave_in_flight = true;
+            (d.opened.vault.clone(), d.snapshot(cx))
+        };
         let task = cx.background_spawn(async move { vault.keep_editor(drafts) });
         cx.spawn(async move |owner, cx| {
             let res = task.await;
@@ -202,17 +220,24 @@ impl WorkspacePreview {
                 if v.workspace_key() != Some(expected_ws) {
                     return;
                 }
-                if let Some(d) = &mut v.desk
-                    && let Ok(saved) = res
-                {
-                    let has_any = saved.present();
-                    *d.opened.drafts = saved;
-                    d.autosave_own_revision = has_any;
-                    if !has_any {
-                        d.autosave_status = None;
+                let need_resync = if let Some(d) = &mut v.desk {
+                    d.autosave_in_flight = false;
+                    if let Ok(saved) = res {
+                        let has_any = saved.present();
+                        *d.opened.drafts = saved;
+                        d.autosave_own_revision = has_any;
+                        if !has_any {
+                            d.autosave_status = None;
+                        }
                     }
-                    cx.notify();
+                    std::mem::take(&mut d.pending_draft_sync)
+                } else {
+                    false
+                };
+                if need_resync {
+                    v.sync_drafts_to_disk_quiet(cx);
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -475,6 +500,8 @@ impl WorkspacePreview {
         let Some(d) = &mut self.desk else { return };
         match reply {
             Reply::Stored(saved, close) => {
+                d.autosave_gen = d.autosave_gen.wrapping_add(1);
+                d.pending_draft_sync = false;
                 let changed = saved.present()
                     && d.snapshot(cx)
                         != (Drafts {
@@ -484,6 +511,9 @@ impl WorkspacePreview {
                 d.opened.drafts = saved;
                 if changed {
                     self.error = Some("暂存期间编辑已变化，已保留窗口，请重新暂存".into());
+                    if close {
+                        self.notify_window_close_cancelled(cx);
+                    }
                 } else {
                     d.editor = None;
                     d.draft_buffers.clear();

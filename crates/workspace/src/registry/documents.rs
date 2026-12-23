@@ -1195,6 +1195,7 @@ impl LocalVault {
             ));
         };
         let _lock = self.registry.lock_registry()?;
+        self.check()?;
         let base_write = self.layout().write_policy(doc_path, None, None);
         if !base_write.is_writable() {
             return Err(io::Error::new(
@@ -1203,29 +1204,67 @@ impl LocalVault {
             ));
         }
         let doc_abs = self.location(doc_path, false)?;
-        // 复核磁盘最新文档（及所属需求主文档）写权限，防止向已完成/已结案的冻结需求写入附件。
-        if let Ok(raw) = self.raw(doc_path)
-            && let Ok(parsed) = Document::parse(self.workspace(), self.layout(), doc_path, &raw)
-            && !parsed.write_policy.is_writable()
+        let doc_meta = doc_abs.symlink_metadata()?;
+        if !doc_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "目标文档不是普通文件或为符号链接",
+            ));
+        }
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::MetadataExt;
+            if doc_meta.nlink() != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "目标文档存在额外硬链接，拒绝写入附件",
+                ));
+            }
+        }
+        // fail-closed 复核磁盘最新文档（及所属需求全部主文档）写权限，防止向已完成/已结案的冻结需求写入附件。
+        let raw = self.raw(doc_path)?;
+        let parsed = Document::parse(self.workspace(), self.layout(), doc_path, &raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if !parsed.write_policy.is_writable() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 parsed.write_policy.reason_text(),
             ));
         }
-        if let Some(req_id) = self.layout().owner_requirement_id(doc_path)
-            && let Ok(req_dir) = self.resolve_requirement_dir(&req_id)
-        {
-            let primary_abs = req_dir.join(&self.layout().primary);
-            if let Ok(rel) = primary_abs.strip_prefix(self.root())
-                && let Ok(raw) = self.raw(rel)
-                && let Ok(req_doc) = Document::parse(self.workspace(), self.layout(), rel, &raw)
-                && !req_doc.write_policy.is_writable()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    req_doc.write_policy.reason_text(),
-                ));
+        let vault_canon = self.root().canonicalize()?;
+        if let Some(req_id) = self.layout().owner_requirement_id(doc_path) {
+            let req_dir = self.resolve_requirement_dir(&req_id)?;
+            for entry in fs::read_dir(&req_dir)? {
+                let entry = entry?;
+                let meta = entry.path().symlink_metadata()?;
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let entry_canon = entry.path().canonicalize()?;
+                let Ok(rel) = entry_canon.strip_prefix(&vault_canon) else {
+                    continue;
+                };
+                if self.layout().kind(rel) == Some(Kind::Requirement) {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if meta.nlink() != 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "需求主文档存在额外硬链接，拒绝写入附件",
+                            ));
+                        }
+                    }
+                    let req_raw = self.raw(rel)?;
+                    let req_doc = Document::parse(self.workspace(), self.layout(), rel, &req_raw)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    if !req_doc.write_policy.is_writable() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            req_doc.write_policy.reason_text(),
+                        ));
+                    }
+                }
             }
         }
         let doc_parent = doc_abs
@@ -2226,14 +2265,12 @@ impl LocalVault {
         .then(|| prefix.to_owned())
     }
 
-    /// 将 `HandoffDigest` 覆盖压缩写入 `<req_dir>/handoff.md`（固定五段结构，硬上限 120 行，持登记锁并备份前像）。
-    pub fn compact_requirement_handoff(
+    /// 在已持有登记锁的前提下写入 `handoff.md`。
+    fn compact_requirement_handoff_locked(
         &self,
-        req_id: &str,
+        id: &str,
         digest: &HandoffDigest,
     ) -> io::Result<PathBuf> {
-        let _lock = self.registry.lock_registry()?;
-        let id = validate_req_id_token(req_id)?;
         let dir = self.resolve_requirement_dir(id)?;
         let mut normalized = digest.clone();
         normalized.req_id = id.to_owned();
@@ -2246,14 +2283,26 @@ impl LocalVault {
         Ok(dest)
     }
 
+    /// 将 `HandoffDigest` 覆盖压缩写入 `<req_dir>/handoff.md`（固定五段结构，硬上限 120 行，持登记锁并备份前像）。
+    pub fn compact_requirement_handoff(
+        &self,
+        req_id: &str,
+        digest: &HandoffDigest,
+    ) -> io::Result<PathBuf> {
+        let _lock = self.registry.lock_registry()?;
+        let id = validate_req_id_token(req_id)?;
+        self.compact_requirement_handoff_locked(id, digest)
+    }
+
     /// 带乐观冲突保护的五段 `handoff.md` 覆盖压缩写入（供桌面端内联编辑使用）。
-    /// 若磁盘现有内容与 `expected_before` 不符，返回 `AlreadyExists` 错误拒绝覆盖。
+    /// 在持有登记锁期间比对 `expected_before` 并写回，避免 TOCTOU 竞态。
     pub fn compact_requirement_handoff_checked(
         &self,
         req_id: &str,
         digest: &HandoffDigest,
         expected_before: Option<&str>,
     ) -> io::Result<PathBuf> {
+        let _lock = self.registry.lock_registry()?;
         let id = validate_req_id_token(req_id)?;
         let current = self.read_requirement_handoff(id)?;
         if current.as_deref() != expected_before {
@@ -2262,7 +2311,7 @@ impl LocalVault {
                 "handoff.md 已被外部修改，请先刷新核对后再保存",
             ));
         }
-        self.compact_requirement_handoff(id, digest)
+        self.compact_requirement_handoff_locked(id, digest)
     }
 
     /// 追加用户提交的原始需求文本与图片附件至 `<req_dir>/原始需求.md` 与 `<req_dir>/assets/`（持登记锁并备份前像）。

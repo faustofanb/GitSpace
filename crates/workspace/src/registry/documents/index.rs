@@ -610,6 +610,9 @@ impl LocalVault {
             return Err(io::Error::other("索引版本已变化"));
         }
         let needle = query.text.trim().replace('\0', "").to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
         let limit = if query.limit == 0 {
             50
         } else {

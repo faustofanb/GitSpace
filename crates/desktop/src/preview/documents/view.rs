@@ -1441,6 +1441,9 @@ impl WorkspacePreview {
                                                 .w_full()
                                                 .capture_key_down(cx.listener(
                                                     |v, ev: &KeyDownEvent, w, cx| {
+                                                        if ev.keystroke.modifiers.modified() {
+                                                            return;
+                                                        }
                                                         let (action, picked) = {
                                                             let Some(desk) = &mut v.desk else {
                                                                 return;

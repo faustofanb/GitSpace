@@ -1091,6 +1091,7 @@ impl WorkspacePreview {
                                     "policy" => {
                                         if let Ok(pol) = LocalRegistry::parse_policy(&raw_for_sync)
                                         {
+                                            page.policy_baseline = Some(pol.clone());
                                             page.policy = pol;
                                         }
                                     }
@@ -1713,7 +1714,7 @@ impl WorkspacePreview {
             };
             let doc_preview = card(
                 "文档库路径与结构试算",
-                Some("仅反映 documents.json，独立于 policy.json 策略草稿"),
+                Some("仅反映 document-settings.json，独立于 policy.json 策略草稿"),
                 None,
                 cx,
             )

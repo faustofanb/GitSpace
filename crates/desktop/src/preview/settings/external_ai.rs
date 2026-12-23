@@ -511,11 +511,23 @@ impl WorkspacePreview {
                                 db.bind_existing_vault(&prof.workspace, path, layout_seed)?;
                             let doc_text = db.read_documents_settings_text(key).ok();
                             let stats = vault.index_stats();
+                            let req_count = vault.refresh(None, false).ok().map(|shelf| {
+                                shelf
+                                    .library
+                                    .pages
+                                    .values()
+                                    .filter(|p| {
+                                        p.document.kind
+                                            == gitspace_domain::documents::Kind::Requirement
+                                    })
+                                    .count()
+                            });
                             Ok::<_, io::Error>((
                                 vault.root().to_path_buf(),
                                 vault.layout().clone(),
                                 doc_text,
                                 stats,
+                                req_count,
                             ))
                         });
                         cx.spawn_in(w, async move |owner, cx| {
@@ -526,7 +538,7 @@ impl WorkspacePreview {
                                         return;
                                     }
                                     match res {
-                                        Ok((bound_path, layout, doc_text, stats)) => {
+                                        Ok((bound_path, layout, doc_text, stats, req_count)) => {
                                             let doc_count = stats.doc_count;
                                             v.board = None;
                                             v.desk = None;
@@ -549,12 +561,14 @@ impl WorkspacePreview {
                                                     false,
                                                 ));
                                             }
-                                            v.runtime.publish(
-                                                runtime::DomainEvent::DocVaultUpdated {
-                                                    doc_count,
-                                                    req_count: 0,
-                                                },
-                                            );
+                                            if let Some(rc) = req_count {
+                                                v.runtime.publish(
+                                                    runtime::DomainEvent::DocVaultUpdated {
+                                                        doc_count,
+                                                        req_count: rc,
+                                                    },
+                                                );
+                                            }
                                             v.receipt = Some(format!("已绑定文档库 · {display}"));
                                         }
                                         Err(e) => {

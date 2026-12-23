@@ -988,3 +988,33 @@ fn pasted_image_saves_into_assets_and_blocks_traversal() -> io::Result<()> {
     assert!(short_hits.iter().any(|h| h.doc_id == sub.document.key.id));
     Ok(())
 }
+
+/// 回归测试：兼容主文档（`00-需求总览.md`）标记 `state: done` 且含受管 `project` 字段时，
+/// `save_pasted_image` 必须拒写子文档附件。
+#[test]
+fn save_pasted_image_blocks_frozen_compat_primary_requirement() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let vault = setup(&root)?;
+    let req_dir = PathBuf::from("需求/2026/REQ-20261222-902__兼容冻结测试");
+    let op_id = uuid::Uuid::new_v4();
+    let primary_raw = format!(
+        "---\nschema_version: 1\nid: REQ-20261222-902\nworkspace: \"{}\"\ntitle: 兼容冻结测试\nslug: 兼容冻结测试\nstate: done\nround: 1\nacceptance: approved\nopened_by: \"{op_id}\"\nworkflow: investigation\nrepositories: []\nclosure:\n  operation: \"{op_id}\"\n  conclusion: 完成\n  evidence: 单测\n  remaining: 无\n---\n# 兼容冻结测试\n",
+        vault.workspace().0
+    );
+    let req_dir_abs = vault.root().join(&req_dir);
+    fs::create_dir_all(&req_dir_abs)?;
+    fs::write(req_dir_abs.join("00-需求总览.md"), primary_raw)?;
+    let sub = gitspace_application::documents::create_file_document(
+        &vault,
+        req_dir.join("notes/01-子文档.md"),
+        "# 子文档\n".into(),
+    )
+    .map_err(failed)?;
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+    let err = vault
+        .save_pasted_image(&sub.path, "截图.png", png)
+        .expect_err("冻结兼容主文档需求目录必须拒绝写入图片");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    Ok(())
+}

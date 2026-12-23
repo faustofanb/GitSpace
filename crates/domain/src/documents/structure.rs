@@ -373,7 +373,7 @@ fn extract_wiki_from_text(
             continue;
         }
         let normalized = scoped.trim_end_matches(".md").to_owned();
-        if self_id.is_some_and(|sid| sid == normalized) {
+        if anchor.is_none() && self_id.is_some_and(|sid| sid == normalized) {
             warnings.push(HealthDiagnostic {
                 severity: HealthSeverity::Warning,
                 code: HealthCode::BrokenLink,

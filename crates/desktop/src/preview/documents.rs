@@ -887,6 +887,8 @@ pub(super) struct Desk {
     autosave_status: Option<String>,
     autosave_in_flight: bool,
     autosave_own_revision: bool,
+    autosave_gen: u64,
+    pending_draft_sync: bool,
     pub(super) last_dark: Option<bool>,
     selected_images: BTreeMap<String, PathBuf>,
     selected_disk_path: Option<PathBuf>,
@@ -1734,6 +1736,9 @@ impl WorkspacePreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy() {
+            return;
+        }
         let (req_prefetch, restored_focus) = if let Some(desk) = &mut self.desk
             && desk.opened.shelf.library.pages.contains_key(&id)
         {
@@ -2679,6 +2684,11 @@ impl WorkspacePreview {
             cx.notify();
             return;
         }
+        if !page.document.format.is_markdown() && mode == DocViewMode::Split {
+            self.error = Some("脚本文件仅支持源码编辑模式".into());
+            cx.notify();
+            return;
+        }
         match mode {
             DocViewMode::Reading => {
                 if let Some(desk) = &mut self.desk {
@@ -2882,6 +2892,8 @@ impl WorkspacePreview {
                     autosave_status: None,
                     autosave_in_flight: false,
                     autosave_own_revision: false,
+                    autosave_gen: 0,
+                    pending_draft_sync: false,
                     last_dark: Some(cx.theme().is_dark()),
                     selected_images: BTreeMap::new(),
                     selected_disk_path: None,
@@ -2941,15 +2953,25 @@ impl WorkspacePreview {
                     let Some(desk) = &mut self.desk else { return };
                     if let Some(id) = saved {
                         desk.draft_buffers.remove(&id);
-                        desk.editor = None;
+                        desk.draft_buffers.remove(&format!("@new:{id}"));
+                        let should_clear_editor = desk.editor.as_ref().is_some_and(|e| {
+                            e.before.is_none()
+                                || e.before.as_ref().is_some_and(|b| b.document.key.id == id)
+                                || e.draft_key == id
+                        });
+                        if should_clear_editor {
+                            desk.editor = None;
+                        }
                         desk.selected = Some(id);
-                        if desk.draft_buffers.is_empty() {
+                        if desk.draft_buffers.is_empty() && desk.editor.is_none() {
                             desk.autosave_task = None;
                             desk.autosave_status = None;
                         }
                         desk.search
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        window.focus(&self.focus, cx);
+                        if should_clear_editor {
+                            window.focus(&self.focus, cx);
+                        }
                     }
                     let mut req_prefetch = None;
                     let mut stats_ctx = None;
@@ -3124,10 +3146,10 @@ impl WorkspacePreview {
         );
     }
 
-    /// 新建或编辑需求/知识 Markdown 文档（默认使用工作区记忆的三态偏好，非阅读态优先分屏）。
+    /// 新建或编辑需求/知识 Markdown 文档（新建文档强制分屏以保留表单；已有文档沿用偏好）。
     fn start_editor(&mut self, new: Option<Kind>, window: &mut Window, cx: &mut Context<Self>) {
         let pref = DocViewMode::from_str(&self.ui_state.doc_view_mode);
-        let target = if pref == DocViewMode::Source {
+        let target = if new.is_none() && pref == DocViewMode::Source {
             DocViewMode::Source
         } else {
             DocViewMode::Split
@@ -3226,7 +3248,7 @@ impl WorkspacePreview {
         } else {
             EditorMode::Markdown
         };
-        let view_mode = if is_script || desired_mode == DocViewMode::Source {
+        let view_mode = if is_script || (new.is_none() && desired_mode == DocViewMode::Source) {
             DocViewMode::Source
         } else {
             DocViewMode::Split
@@ -3325,7 +3347,7 @@ impl WorkspacePreview {
             disk_changed: false,
             dirty: new.is_some(),
             raw: raw_state,
-            yaml: is_script || view_mode == DocViewMode::Source,
+            yaml: is_script || (new.is_none() && view_mode == DocViewMode::Source),
             before,
             kind,
             target_dir: None,
@@ -3707,12 +3729,23 @@ impl WorkspacePreview {
         }
     }
 
-    /// `⌘E`：在「阅读」与「分屏」之间快捷切换。
+    /// `⌘E`：在「阅读」与「分屏」之间快捷切换（脚本文档改为「阅读 ↔ 源码」）。
     pub(super) fn doc_toggle_split(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.active_view != PrimaryView::Documents {
+        if self.active_view != PrimaryView::Documents || w.has_active_dialog(cx) {
             return;
         }
-        let next = if self.desk.as_ref().is_some_and(|d| {
+        let is_script = self
+            .desk
+            .as_ref()
+            .and_then(|d| d.page())
+            .is_some_and(|p| !p.document.format.is_markdown());
+        let next = if is_script {
+            if self.desk.as_ref().is_some_and(|d| d.editor.is_some()) {
+                DocViewMode::Reading
+            } else {
+                DocViewMode::Source
+            }
+        } else if self.desk.as_ref().is_some_and(|d| {
             d.editor
                 .as_ref()
                 .is_some_and(|e| e.view_mode == DocViewMode::Split)
@@ -3724,21 +3757,33 @@ impl WorkspacePreview {
         self.switch_view_mode(next, w, cx);
     }
 
-    /// `⌘⇧E`：循环切换「阅读 → 分屏 → 源码」。
+    /// `⌘⇧E`：循环切换「阅读 → 分屏 → 源码」（脚本文档跳过「分屏」）。
     pub(super) fn doc_cycle_mode(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.active_view != PrimaryView::Documents {
+        if self.active_view != PrimaryView::Documents || w.has_active_dialog(cx) {
             return;
         }
+        let is_script = self
+            .desk
+            .as_ref()
+            .and_then(|d| d.page())
+            .is_some_and(|p| !p.document.format.is_markdown());
         let cur = self
             .desk
             .as_ref()
             .and_then(|d| d.editor.as_ref())
             .map(|e| e.view_mode)
             .unwrap_or(DocViewMode::Reading);
-        let next = match cur {
-            DocViewMode::Reading => DocViewMode::Split,
-            DocViewMode::Split => DocViewMode::Source,
-            DocViewMode::Source => DocViewMode::Reading,
+        let next = if is_script {
+            match cur {
+                DocViewMode::Reading => DocViewMode::Source,
+                _ => DocViewMode::Reading,
+            }
+        } else {
+            match cur {
+                DocViewMode::Reading => DocViewMode::Split,
+                DocViewMode::Split => DocViewMode::Source,
+                DocViewMode::Source => DocViewMode::Reading,
+            }
         };
         self.switch_view_mode(next, w, cx);
     }
@@ -3746,6 +3791,7 @@ impl WorkspacePreview {
     /// `⌘S`：仅在文档视图编辑态下显式保存当前激活文档。
     pub(super) fn doc_save_active(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.active_view == PrimaryView::Documents
+            && !w.has_active_dialog(cx)
             && self.desk.as_ref().is_some_and(|d| d.editor.is_some())
         {
             self.save_editor(w, cx);
@@ -3754,21 +3800,21 @@ impl WorkspacePreview {
 
     /// `⌘N`：仅在文档视图下新建知识文档。
     pub(super) fn doc_new_knowledge(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.active_view == PrimaryView::Documents {
+        if self.active_view == PrimaryView::Documents && !w.has_active_dialog(cx) {
             self.start_editor(Some(Kind::Knowledge), w, cx);
         }
     }
 
     /// `⌘[`：文档视图后退。
     pub(super) fn doc_nav_back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.active_view == PrimaryView::Documents {
+        if self.active_view == PrimaryView::Documents && !w.has_active_dialog(cx) {
             self.go_back_document(w, cx);
         }
     }
 
     /// `⌘]`：文档视图前进。
     pub(super) fn doc_nav_forward(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.active_view == PrimaryView::Documents {
+        if self.active_view == PrimaryView::Documents && !w.has_active_dialog(cx) {
             self.go_forward_document(w, cx);
         }
     }

@@ -367,12 +367,12 @@ impl Library {
                     index.resolve_strict(&result.pages, &reference.target)
                 };
                 let Some(to) = target.as_ref().filter(|to| *to != id).cloned() else {
-                    // 同文档锚点跳转（如 `./SELF.md#h2` 或 `[[SelfTitle#h2]]`）不计为断链。
+                    // 仅当全部引用均含锚点（同文档锚点跳转如 `[[SelfTitle#h2]]`）时才跳过自身断链提示。
                     if target.as_deref() == Some(id.as_str())
                         && reference.kind == Relation::Wiki
                         && rich_by_norm
                             .get(reference.target.as_str())
-                            .is_some_and(|v| v.iter().any(|r| r.anchor.is_some()))
+                            .is_some_and(|v| !v.is_empty() && v.iter().all(|r| r.anchor.is_some()))
                     {
                         continue;
                     }
@@ -1392,10 +1392,14 @@ impl LinkIndex {
             }
             if let Some(rel) = strip_project_prefix(&p.path) {
                 Self::insert_unique(&mut idx.stripped_paths, rel.to_path_buf(), id);
-                Self::insert_unique(&mut idx.stripped_paths, rel.with_extension(""), id);
+                if p.document.format.is_markdown() {
+                    Self::insert_unique(&mut idx.stripped_paths, rel.with_extension(""), id);
+                }
             } else if let Some((_, rel)) = parse_extra_path(&p.path) {
                 Self::insert_unique(&mut idx.stripped_paths, rel.to_path_buf(), id);
-                Self::insert_unique(&mut idx.stripped_paths, rel.with_extension(""), id);
+                if p.document.format.is_markdown() {
+                    Self::insert_unique(&mut idx.stripped_paths, rel.with_extension(""), id);
+                }
             }
             if p.document.kind == Kind::Requirement
                 && let Some(parent) = p.path.parent()

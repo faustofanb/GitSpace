@@ -281,6 +281,11 @@ fn push_text_with_wiki(builder: &mut InlineBuilder, text: &str, style: InlineSty
             break;
         };
         let inner = &text[after_open..after_open + close_rel];
+        if let Some(nested) = inner.find("[[") {
+            builder.push_text(&text[prefix_start..after_open + nested], style);
+            pos = after_open + nested;
+            continue;
+        }
         let (dest_part, alias_part) = inner
             .split_once('|')
             .map(|(d, a)| (d.trim_end_matches('\\').trim(), Some(a.trim())))

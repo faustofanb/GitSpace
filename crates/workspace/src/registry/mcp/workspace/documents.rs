@@ -9,7 +9,7 @@ use super::{
 };
 use crate::registry::mcp::audit::record_workspace_event;
 use gitspace_application::documents::{
-    SearchQuery, create_document, create_file_document, save_raw,
+    DocumentStore, SearchQuery, create_document, create_file_document, save_raw,
 };
 use gitspace_domain::{
     documents::{
@@ -137,6 +137,15 @@ impl WorkspaceMcpHandler<'_> {
             let Some(page) = shelf.library.pages.get(&hit.doc_id) else {
                 continue;
             };
+            if page.document.kind == Kind::Project
+                || is_extra_path(&page.path)
+                || !page.document.format.is_markdown()
+            {
+                let check_path = strip_project_prefix(&page.path).unwrap_or(&page.path);
+                if !snapshot_allowed(check_path, page.raw.as_bytes(), 1024 * 1024) {
+                    continue;
+                }
+            }
             let ext = page
                 .path
                 .extension()
@@ -194,8 +203,8 @@ impl WorkspaceMcpHandler<'_> {
             || !page.document.format.is_markdown()
         {
             let check_path = strip_project_prefix(&page.path).unwrap_or(&page.path);
-            // 先对包含 Frontmatter 的完整原文做敏感信息检查（放宽整文扫描上限以支持大文件切片读取）。
-            if !snapshot_allowed(check_path, page.raw.as_bytes(), 4 * 1024 * 1024) {
+            // 先对包含 Frontmatter 的完整原文做敏感信息检查（与 `snapshot_allowed` 1 MiB 硬上限一致）。
+            if !snapshot_allowed(check_path, page.raw.as_bytes(), 1024 * 1024) {
                 return Err("目标文档包含受限敏感内容或超过大小上限，拒绝返回原文".into());
             }
         }
@@ -583,7 +592,12 @@ impl WorkspaceMcpHandler<'_> {
                     return Err("新建需求文档由工作区目录布局统一管理，不支持自定义 dir".into());
                 }
                 let d_norm = d.trim_end_matches('/');
-                let (_, rendered) = draft.render(entry.key, &layout, 2026)?;
+                let (_, rendered) = draft.render_at(
+                    entry.key,
+                    &layout,
+                    DocumentStore::year(&vault),
+                    Some(DocumentStore::month(&vault)),
+                )?;
                 let raw_with_aliases = if has_aliases && !aliases_arg.is_empty() {
                     let patch = FrontmatterPatch {
                         aliases: Some(aliases_arg),
@@ -602,7 +616,12 @@ impl WorkspaceMcpHandler<'_> {
                 create_file_document(&vault, rel_path, raw_with_aliases)
                     .map_err(format_save_error)?
             } else if has_aliases && !aliases_arg.is_empty() {
-                let (rel_path, rendered) = draft.render(entry.key, &layout, 2026)?;
+                let (rel_path, rendered) = draft.render_at(
+                    entry.key,
+                    &layout,
+                    DocumentStore::year(&vault),
+                    Some(DocumentStore::month(&vault)),
+                )?;
                 let patch = FrontmatterPatch {
                     aliases: Some(aliases_arg),
                     ..FrontmatterPatch::default()
