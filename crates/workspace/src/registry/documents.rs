@@ -2206,6 +2206,26 @@ impl LocalVault {
         }
     }
 
+    /// 从需求文档路径或编号中提取 4 位年份（供桌面端与 MCP 共用）。
+    pub fn extract_req_year(path: Option<&Path>, id: &str) -> Option<String> {
+        if let Some(p) = path {
+            for comp in p.components() {
+                if let Some(s) = comp.as_os_str().to_str()
+                    && s.len() == 4
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                    && (s.starts_with("20") || s.starts_with("19"))
+                {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+        let rest = id.strip_prefix("REQ-").unwrap_or(id);
+        let prefix = rest.get(..4)?;
+        (prefix.bytes().all(|b| b.is_ascii_digit())
+            && (prefix.starts_with("20") || prefix.starts_with("19")))
+        .then(|| prefix.to_owned())
+    }
+
     /// 将 `HandoffDigest` 覆盖压缩写入 `<req_dir>/handoff.md`（固定五段结构，硬上限 120 行，持登记锁并备份前像）。
     pub fn compact_requirement_handoff(
         &self,
@@ -2224,6 +2244,25 @@ impl LocalVault {
         }
         atomic_write_regular(&dest, content.as_bytes())?;
         Ok(dest)
+    }
+
+    /// 带乐观冲突保护的五段 `handoff.md` 覆盖压缩写入（供桌面端内联编辑使用）。
+    /// 若磁盘现有内容与 `expected_before` 不符，返回 `AlreadyExists` 错误拒绝覆盖。
+    pub fn compact_requirement_handoff_checked(
+        &self,
+        req_id: &str,
+        digest: &HandoffDigest,
+        expected_before: Option<&str>,
+    ) -> io::Result<PathBuf> {
+        let id = validate_req_id_token(req_id)?;
+        let current = self.read_requirement_handoff(id)?;
+        if current.as_deref() != expected_before {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "handoff.md 已被外部修改，请先刷新核对后再保存",
+            ));
+        }
+        self.compact_requirement_handoff(id, digest)
     }
 
     /// 追加用户提交的原始需求文本与图片附件至 `<req_dir>/原始需求.md` 与 `<req_dir>/assets/`（持登记锁并备份前像）。

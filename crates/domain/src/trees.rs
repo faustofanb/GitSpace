@@ -46,6 +46,9 @@ pub struct Binding {
     pub base: Oid,
     /// 建树的确认操作。
     pub receipt: Uuid,
+    /// 是否由人工显式复核认领的既有观测工作树（允许保留原核实路径与分支）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claimed: bool,
 }
 
 /// 只用于冲突判定。磁盘访问始终使用原始名称。
@@ -138,8 +141,9 @@ pub fn slug_policy(policy: &Effective) -> Result<(SlugStyle, usize), String> {
             return Err("task.slug_style 配置冲突，请先核对来源".into());
         }
         Some(f) if !f.disabled => match f.values.first().map(String::as_str) {
-            Some(v) => SlugStyle::parse(v)
-                .ok_or_else(|| format!("task.slug_style 取值无效：{v}"))?,
+            Some(v) => {
+                SlugStyle::parse(v).ok_or_else(|| format!("task.slug_style 取值无效：{v}"))?
+            }
             None => SlugStyle::DocSlug,
         },
         _ => SlugStyle::DocSlug,
@@ -318,7 +322,10 @@ fn expand(
         .replace("{repo}", &component(repo))
         .replace("{id}", &component(id))
         .replace("{round}", &round.to_string())
-        .replace("{slug}", &component(if slug.is_empty() { id } else { slug }))
+        .replace(
+            "{slug}",
+            &component(if slug.is_empty() { id } else { slug }),
+        )
         .replace("{date}", &component(date));
     if !safe_relative(&name) || key == "task.branch" && !branch_name(&name) {
         return Err(format!("{key} 不安全或包含未知变量"));
@@ -380,11 +387,7 @@ impl Layout {
         let resolved_slug = if uses_slug {
             let (style, max_chars) = slug_policy(policy)?;
             let s = resolve_slug(None, doc_slug, doc_title, style, max_chars)?;
-            if s.is_empty() {
-                task.key.id.clone()
-            } else {
-                s
-            }
+            if s.is_empty() { task.key.id.clone() } else { s }
         } else {
             task.key.id.clone()
         };
@@ -574,3 +577,41 @@ pub fn available(h: &History, layout: &Layout, root: &Path) -> Result<(), String
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod binding_compat_tests {
+    use super::*;
+
+    #[test]
+    fn binding_without_claimed_deserializes_to_false_and_omits_default() -> Result<(), String> {
+        let ws = crate::WorkspaceKey(Uuid::nil());
+        let dir = DirectoryIdentity {
+            path: "/tmp/repo".into(),
+            inode: 1,
+            created: None,
+        };
+        let co = CheckoutIdentity {
+            repo: crate::RepoKey {
+                workspace: ws,
+                common: dir.clone(),
+            },
+            git_dir: "/tmp/repo/.git".into(),
+            relative_path: ".".into(),
+        };
+        let b = Binding {
+            owner: None,
+            checkout: co,
+            location: dir.clone(),
+            control: dir,
+            branch: "task/REQ-1".into(),
+            base: Oid::parse(&"a".repeat(40)).ok_or("oid")?,
+            receipt: Uuid::nil(),
+            claimed: false,
+        };
+        let json = serde_json::to_string(&b).map_err(|e| e.to_string())?;
+        assert!(!json.contains("\"claimed\""));
+        let decoded: Binding = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        assert!(!decoded.claimed);
+        Ok(())
+    }
+}

@@ -1,10 +1,25 @@
 //! Markdown 主记录的格式、身份和条件编辑。只处理传入的文本，不访问文件系统。
 
+mod drift;
+pub use drift::{
+    DriftKind, DriftSeverity, DriftWarning, RepoWorktreeFact, detect_drift,
+    extract_requirement_from_worktree, matches_requirement_id,
+};
 mod frontmatter;
+mod lifecycle;
+pub use lifecycle::{
+    GovernanceMode, HumanAcceptanceState, LifecycleInput, MachineVerdict, RepoExecutionState,
+    StageKind, StageLedger, StageNode, StageStatus, project_lifecycle, requirement_state_label,
+};
 mod markdown_ast;
 pub use markdown_ast::{
     CalloutTone, InlineLink, InlineStyle, InlineText, ListItemBlock, MarkdownBlock, MarkdownDoc,
     TableAlign, parse_markdown_doc,
+};
+mod query;
+pub use query::{
+    WorkGroupBy, WorkItemMeta, WorkQuery, WorkQueueFilter, WorkViewMode, WorktreeActivityFilter,
+    matches_query,
 };
 mod rounds;
 pub use rounds::{Frozen, Origin};

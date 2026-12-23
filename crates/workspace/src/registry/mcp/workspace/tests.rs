@@ -1160,3 +1160,457 @@ use std::{
         assert!(super::helpers::require_arg(Some("   ".to_owned()), "id").is_err());
         assert!(super::helpers::parse_args::<Sample>(&json!({"limit": "bad"})).is_err());
     }
+
+/// 验证：MCP `worktree_create` 在未立项时写 `linked_observed`，在已立项研发需求下写受管 `Journal`；
+/// 观测树可经两阶段显式认领转为 `claimed: true` 并通过 `preview_tree`；
+/// 清理预检拒绝脏树与受管树，仅对干净观测树安全删目录并保留分支；
+/// 并覆盖 `git_diff_summary(worktree_path)`、`requirement_list` 新筛选、`requirement_get` 富字段、
+/// `requirement_plan_draft(rationale/uncertainties)` 以及 `done` 收尾提醒。
+#[test]
+fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
+    use crate::LocalWorkspace;
+    use gitspace_application::work::{Proposal, TaskInput};
+
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("BridgeWS");
+    let api_dir = ws_dir.join("api");
+    fs::create_dir_all(&api_dir)?;
+    let ws_canon = ws_dir.canonicalize()?;
+    let api_canon = ws_canon.join("api");
+
+    run_git(&api_canon, &["init", "-b", "main"])?;
+    fs::write(api_canon.join("lib.rs"), "pub fn v1() {}\n")?;
+    run_git(&api_canon, &["add", "lib.rs"])?;
+    run_git(&api_canon, &["commit", "-m", "init"])?;
+
+    let db = LocalRegistry::at(data_dir);
+    let ws_key = WorkspaceKey(Uuid::new_v4());
+    let co = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: ws_key,
+            common: identity(&api_canon.join(".git"))?,
+        },
+        git_dir: api_canon.join(".git"),
+        relative_path: PathBuf::from("api"),
+    };
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: identity(&ws_canon)?,
+        version: Uuid::new_v4(),
+    };
+    let before = db.load()?;
+    let mut next = before.clone();
+    next.active = Some(ws_key);
+    next.workspaces.push(entry.clone());
+    db.publish(
+        &before,
+        &next,
+        Some(&Registration {
+            workspace: entry.clone(),
+            repositories: vec![co.clone()],
+        }),
+    )?;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("expected proposed vault"));
+    };
+    let vault = db.enable_vault(vplan)?;
+    let catalog = db.load()?;
+    let port = LocalWorkspace::new(db.clone(), catalog.clone());
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+    let setup_replies = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-301","title":"观测桥接测试","slug":"观测桥接","tags":["桥接"],"body":"正文"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-301","repo":"api","slug":"obs_a"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":"REQ-20261222-301","repos":["api: 补充桥接"],"rationale":"先做最小可行方案","uncertainties":["待确认旧分支命名"]}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-302","title":"认领桥接测试","slug":"认领桥接","tags":["桥接"],"body":"正文"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-302","repo":"api","slug":"claim_me"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-303","title":"受管创建测试","slug":"受管创建","tags":["受管"],"body":"正文"}}}),
+        ],
+    )?;
+    let wt_a = call_payload(&setup_replies[2]).map_err(io::Error::other)?;
+    assert_eq!(wt_a["binding_kind"], "linked_observed");
+    assert!(wt_a["cleanup_hint"].as_str().is_some());
+    let wt_a_path = PathBuf::from(wt_a["path"].as_str().unwrap_or(""));
+    let wt_a_branch = wt_a["branch"].as_str().unwrap_or("").to_owned();
+    let wt_a_rel = wt_a_path
+        .strip_prefix(&ws_canon)
+        .map_err(io::Error::other)?
+        .to_path_buf();
+
+    let draft_res = call_payload(&setup_replies[3]).map_err(io::Error::other)?;
+    assert_eq!(draft_res["source"], "external_mcp");
+    assert_eq!(draft_res["rationale"], "先做最小可行方案");
+    assert_eq!(draft_res["uncertainties"], json!(["待确认旧分支命名"]));
+    let book = vault.notebook()?;
+    let stored_draft = book
+        .drafts
+        .values()
+        .find(|d| d.id == "REQ-20261222-301")
+        .ok_or_else(|| io::Error::other("missing stored draft"))?;
+    assert_eq!(
+        stored_draft.source,
+        gitspace_application::work::ProposalSource::ExternalMcp
+    );
+
+    let wt_b = call_payload(&setup_replies[5]).map_err(io::Error::other)?;
+    assert_eq!(wt_b["binding_kind"], "linked_observed");
+    let wt_b_path = PathBuf::from(wt_b["path"].as_str().unwrap_or(""));
+    let wt_b_branch = wt_b["branch"].as_str().unwrap_or("").to_owned();
+    let wt_b_rel = wt_b_path
+        .strip_prefix(&ws_canon)
+        .map_err(io::Error::other)?
+        .to_path_buf();
+
+    // 在 wt_b 认领前制造 1 笔提交，验证 merge_base 保留历史且不误判零改动闲置。
+    let base_oid = gitspace_git::trees::resolve(&api_canon, "main")?;
+    fs::write(wt_b_path.join("claim.rs"), "pub fn c() {}\n")?;
+    run_git(&wt_b_path, &["add", "claim.rs"])?;
+    run_git(&wt_b_path, &["commit", "-m", "pre-claim commit"])?;
+
+    fs::write(wt_a_path.join("lib.rs"), "pub fn v2() {}\n")?;
+    let query_replies = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"git_diff_summary","arguments":{"worktree_path":wt_a_path.display().to_string()}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_list","arguments":{"repo":"api","year":"2026","has_worktree":true,"only_triage":true}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_get","arguments":{"id":"REQ-20261222-301"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"requirement_set_state","arguments":{"id":"REQ-20261222-301","state":"done"}}}),
+        ],
+    )?;
+    let diff_wt = call_payload(&query_replies[1]).map_err(io::Error::other)?;
+    assert_eq!(diff_wt["repo"], "api");
+    assert_eq!(diff_wt["total_files"], 1);
+
+    let triage_list = call_payload(&query_replies[2]).map_err(io::Error::other)?;
+    assert_eq!(triage_list["total"], 1);
+    assert_eq!(triage_list["requirements"][0]["id"], "REQ-20261222-301");
+    assert_eq!(triage_list["requirements"][0]["governance_mode"], "triage");
+    assert_eq!(triage_list["requirements"][0]["has_plan_draft"], true);
+
+    let detail_a = call_payload(&query_replies[3]).map_err(io::Error::other)?;
+    assert_eq!(detail_a["governance_mode"], "triage");
+    assert_eq!(detail_a["state_label"], "新建");
+    assert_eq!(detail_a["stages"].as_array().map(Vec::len), Some(5));
+    assert!(detail_a["dod_summary"].is_object());
+    assert!(detail_a["plan_draft"].is_object());
+    assert!(detail_a["artifacts"].is_object());
+    assert_eq!(detail_a["worktrees"][0]["binding_kind"], "linked_observed");
+    assert_eq!(detail_a["worktrees"][0]["dirty_count"], 1);
+
+    let done_a = call_payload(&query_replies[4]).map_err(io::Error::other)?;
+    assert_eq!(done_a["state"], "done");
+    assert_eq!(
+        done_a["cleanup_reminders"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let dirty_plan = gitspace_application::trees::preview_observed_cleanup(
+        &port,
+        co.clone(),
+        &wt_a_rel,
+        &wt_a_branch,
+    )?;
+    assert!(!dirty_plan.allowed());
+    assert!(gitspace_application::trees::confirm_observed_cleanup(&port, &dirty_plan).is_err());
+
+    run_git(&wt_a_path, &["checkout", "--", "lib.rs"])?;
+    let clean_plan = gitspace_application::trees::preview_observed_cleanup(
+        &port,
+        co.clone(),
+        &wt_a_rel,
+        &wt_a_branch,
+    )?;
+    assert!(clean_plan.allowed());
+    gitspace_application::trees::confirm_observed_cleanup(&port, &clean_plan)?;
+    assert!(!wt_a_path.exists());
+    assert!(gitspace_git::trees::resolve(&api_canon, &wt_a_branch).is_ok());
+
+    let shelf = vault.refresh(None, false)?;
+    let adopt_req =
+        |req_id: &str| -> io::Result<std::sync::Arc<gitspace_application::documents::Page>> {
+            let page = shelf.library.pages[req_id].clone();
+            let mut prop = Proposal::from_page(&page)?;
+            prop.workflow = gitspace_domain::documents::Workflow::Development;
+            let mut task_in = TaskInput::for_checkout(&co)?;
+            task_in.item = "实现".into();
+            prop.tasks.insert("api".into(), task_in);
+            let plan = gitspace_application::work::prepare_work(
+                &db,
+                &port,
+                &vault,
+                &catalog,
+                &shelf.library,
+                prop,
+            )?;
+            gitspace_application::work::confirm_work(
+                &db,
+                &port,
+                &vault,
+                &catalog,
+                &shelf.library,
+                plan,
+            )
+            .map_err(|e| match e {
+                gitspace_application::documents::SaveError::Refused(io_e) => io_e,
+                gitspace_application::documents::SaveError::Conflict(_) => {
+                    io::Error::other("conflict")
+                }
+            })
+        };
+    let page_b = adopt_req("REQ-20261222-302")?;
+    let page_c = adopt_req("REQ-20261222-303")?;
+
+    let claim_plan = gitspace_application::trees::preview_claim_worktree(
+        &port,
+        page_b.clone(),
+        "api",
+        &wt_b_rel,
+        &wt_b_branch,
+    )?;
+    assert_eq!(claim_plan.base(), &base_oid);
+    let claim_receipt = gitspace_application::trees::confirm_claim_worktree(&port, &claim_plan)?;
+    assert_eq!(
+        claim_receipt.state,
+        gitspace_application::trees::ResultState::Verified
+    );
+    let tree_plan_b = gitspace_application::trees::preview_tree(&port, page_b, "api", false)?;
+    assert!(tree_plan_b.data().tree.as_ref().is_some_and(|b| b.claimed));
+    let journal_b = gitspace_application::trees::TreePort::journal(&port, &co)?;
+    let opt_b = port
+        .repo_checkout_options(&co)?
+        .into_iter()
+        .find(|o| o.branch == wt_b_branch)
+        .ok_or_else(|| io::Error::other("missing wt_b checkout"))?;
+    let live_b = port.inspect_worktree_live_status(&co, &opt_b, &journal_b);
+    assert_eq!(live_b.ahead, 1);
+    assert!(!live_b.is_idle_zero_diff);
+    let managed_cleanup = gitspace_application::trees::preview_observed_cleanup(
+        &port,
+        co.clone(),
+        &wt_b_rel,
+        &wt_b_branch,
+    )?;
+    assert!(!managed_cleanup.allowed());
+
+    let m_replies = send(
+        &db,
+        &[
+            init,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-303","repo":"api"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-303","repo":"api"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"worktree_list","arguments":{}}}),
+        ],
+    )?;
+    let mc1 = call_payload(&m_replies[1]).map_err(io::Error::other)?;
+    assert_eq!(mc1["binding_kind"], "managed");
+    assert_eq!(mc1["is_claimed"], false);
+    assert_eq!(mc1["reused"], false);
+    let mc2 = call_payload(&m_replies[2]).map_err(io::Error::other)?;
+    assert_eq!(mc2["binding_kind"], "managed");
+    assert_eq!(mc2["reused"], true);
+    let wt_list = call_payload(&m_replies[3]).map_err(io::Error::other)?;
+    assert!(
+        wt_list["worktrees"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|w| w["req_id"] == "REQ-20261222-303"))
+    );
+    let tree_plan_c = gitspace_application::trees::preview_tree(&port, page_c, "api", false)?;
+    assert!(tree_plan_c.data().tree.as_ref().is_some_and(|b| !b.claimed));
+    Ok(())
+}
+
+/// 复核回归：覆盖受管调查/已完成/越界仓拦截、`reused` 磁盘核验、空 `repos` 调查草案、
+/// 固定模板（`owner == None`）防误删、以及 `handoff.md` 条件写入冲突保护。
+#[test]
+fn mcp_audit_fixes_governance_fixed_template_and_handoff_conflict() -> io::Result<()> {
+    use crate::{HandoffDigest, LocalWorkspace};
+    use gitspace_application::work::Proposal;
+
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let ws_dir = temp.path().join("AuditWS");
+    let api_dir = ws_dir.join("api");
+    let web_dir = ws_dir.join("web");
+    fs::create_dir_all(&api_dir)?;
+    fs::create_dir_all(&web_dir)?;
+    let ws_canon = ws_dir.canonicalize()?;
+    let api_canon = ws_canon.join("api");
+    let web_canon = ws_canon.join("web");
+    for repo in [&api_canon, &web_canon] {
+        run_git(repo, &["init", "-b", "main"])?;
+        fs::write(repo.join("README.md"), "ok\n")?;
+        run_git(repo, &["add", "README.md"])?;
+        run_git(repo, &["commit", "-m", "init"])?;
+    }
+
+    let db = LocalRegistry::at(data_dir);
+    let ws_key = WorkspaceKey(Uuid::new_v4());
+    let co_api = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: ws_key,
+            common: identity(&api_canon.join(".git"))?,
+        },
+        git_dir: api_canon.join(".git"),
+        relative_path: PathBuf::from("api"),
+    };
+    let co_web = CheckoutIdentity {
+        repo: RepoKey {
+            workspace: ws_key,
+            common: identity(&web_canon.join(".git"))?,
+        },
+        git_dir: web_canon.join(".git"),
+        relative_path: PathBuf::from("web"),
+    };
+    let entry = WorkspaceRef {
+        key: ws_key,
+        root: identity(&ws_canon)?,
+        version: Uuid::new_v4(),
+    };
+    let before = db.load()?;
+    let mut next = before.clone();
+    next.active = Some(ws_key);
+    next.workspaces.push(entry.clone());
+    db.publish(
+        &before,
+        &next,
+        Some(&Registration {
+            workspace: entry.clone(),
+            repositories: vec![co_api.clone(), co_web],
+        }),
+    )?;
+    let VaultStatus::Proposed(vplan) = db.inspect_vault(&entry)? else {
+        return Err(io::Error::other("expected proposed vault"));
+    };
+    let vault = db.enable_vault(vplan)?;
+    let catalog = db.load()?;
+    let port = LocalWorkspace::new(db.clone(), catalog.clone());
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}});
+    let r = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-401","title":"只读调查","slug":"只读调查","body":"正文"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"requirement_plan_draft","arguments":{"req_id":"REQ-20261222-401","workflow":"investigation"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"requirement_create","arguments":{"id":"REQ-20261222-402","title":"受管范围","slug":"受管范围","body":"正文"}}}),
+        ],
+    )?;
+    let inv_draft = call_payload(&r[2]).map_err(io::Error::other)?;
+    assert_eq!(inv_draft["workflow"], "investigation");
+
+    // 正式立项 REQ-401（调查）与 REQ-402（仅分工 api）
+    let shelf = vault.refresh(None, false)?;
+    let confirm = |id: &str, wf: gitspace_domain::documents::Workflow, with_api: bool| -> io::Result<()> {
+        let page = shelf.library.pages[id].clone();
+        let mut prop = Proposal::from_page(&page)?;
+        prop.workflow = wf;
+        if with_api {
+            let mut t = gitspace_application::work::TaskInput::for_checkout(&co_api)?;
+            t.item = "实现".into();
+            prop.tasks.insert("api".into(), t);
+        }
+        let plan = gitspace_application::work::prepare_work(&db, &port, &vault, &catalog, &shelf.library, prop)?;
+        gitspace_application::work::confirm_work(&db, &port, &vault, &catalog, &shelf.library, plan)
+            .map_err(|e| match e {
+                gitspace_application::documents::SaveError::Refused(io_e) => io_e,
+                gitspace_application::documents::SaveError::Conflict(_) => io::Error::other("conflict"),
+            })?;
+        Ok(())
+    };
+    confirm("REQ-20261222-401", gitspace_domain::documents::Workflow::Investigation, false)?;
+    confirm("REQ-20261222-402", gitspace_domain::documents::Workflow::Development, true)?;
+
+    let blocked_replies = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-401","repo":"api"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-402","repo":"web"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-402","repo":"api"}}}),
+        ],
+    )?;
+    assert!(call_payload(&blocked_replies[1]).is_err());
+    assert!(call_payload(&blocked_replies[2]).is_err());
+    let created = call_payload(&blocked_replies[3]).map_err(io::Error::other)?;
+    let created_path = PathBuf::from(created["path"].as_str().unwrap_or(""));
+    assert!(created_path.exists());
+
+    // 模拟外部误删目录后，worktree_create 不得返回 reused: true
+    fs::remove_dir_all(&created_path)?;
+    let stale_reply = send(
+        &db,
+        &[
+            init,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-402","repo":"api"}}}),
+        ],
+    )?;
+    assert!(call_payload(&stale_reply[1]).is_err());
+
+    // 固定模板（owner == None）必须被 preview_observed_cleanup 拦截
+    let tpl_rel = PathBuf::from(".templates/api");
+    let tpl_abs = ws_canon.join(&tpl_rel);
+    fs::create_dir_all(tpl_abs.parent().ok_or_else(|| io::Error::other("parent"))?)?;
+    let base_oid = gitspace_git::trees::resolve(&api_canon, "main")?;
+    gitspace_git::trees::mount(&api_canon, &tpl_abs, "template/local", &base_oid, true)?;
+    let tpl_git_dir = gitspace_git::inspect_linked(&tpl_abs)?.1;
+    let tpl_receipt = Uuid::new_v4();
+    let tpl_fp = gitspace_application::policy::Fingerprint::of(&("fixed", &tpl_rel))?;
+    let mut j = gitspace_application::trees::TreePort::journal(&port, &co_api)?;
+    j.steps.push(gitspace_application::trees::Receipt {
+        operation: tpl_receipt,
+        task: tpl_fp.clone(),
+        plan: tpl_fp.clone(),
+        step: "fixed".into(),
+        signature: tpl_fp,
+        state: gitspace_application::trees::ResultState::Verified,
+        at: std::time::SystemTime::now(),
+        after: Some(base_oid.clone()),
+    });
+    j.bindings.push(gitspace_domain::trees::Binding {
+        owner: None,
+        checkout: CheckoutIdentity {
+            repo: co_api.repo.clone(),
+            git_dir: tpl_git_dir.clone(),
+            relative_path: tpl_rel.clone(),
+        },
+        location: identity(&tpl_abs)?,
+        control: identity(&tpl_git_dir)?,
+        branch: "template/local".into(),
+        base: base_oid,
+        receipt: tpl_receipt,
+        claimed: false,
+    });
+    let tree_file = db.folder(co_api.repo.workspace).join(format!(
+        "trees-{}.json",
+        gitspace_application::policy::Fingerprint::of(&co_api.repo)?.0
+    ));
+    fs::write(tree_file, serde_json::to_vec(&j).map_err(io::Error::other)?)?;
+    let tpl_cleanup = gitspace_application::trees::preview_observed_cleanup(
+        &port,
+        co_api.clone(),
+        &tpl_rel,
+        "template/local",
+    )?;
+    assert!(!tpl_cleanup.allowed());
+
+    // handoff.md 乐观冲突保护
+    let digest = HandoffDigest {
+        req_id: "REQ-20261222-401".into(),
+        updated_at: String::new(),
+        goal: "初始目标".into(),
+        completed: vec!["完成 A".into()],
+        decisions: vec![],
+        blockers_or_risks: vec![],
+        next_actions: vec![],
+        evidence_refs: vec![],
+    };
+    vault.compact_requirement_handoff_checked("REQ-20261222-401", &digest, None)?;
+    let err = vault.compact_requirement_handoff_checked("REQ-20261222-401", &digest, None);
+    assert!(err.is_err());
+    Ok(())
+}

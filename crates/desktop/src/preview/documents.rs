@@ -1162,6 +1162,11 @@ impl Desk {
         Rc::new(move |raw_rel: &str| cache.get(raw_rel).cloned())
     }
 
+    /// 判断当前选中文档是否尚待异步预热磁盘路径与本地图片映射。
+    pub(super) fn needs_selected_assets(&self) -> bool {
+        self.selected_meta_key.is_none() && self.page().is_some()
+    }
+
     /// 后台预热当前选中文档的 `CompiledMarkdown` 或脚本高亮行缓存（不在 render 阶段解析）。
     pub(super) fn warm_selected(&mut self, dark: bool) {
         let Some(page) = self.page().cloned() else {
@@ -1285,8 +1290,8 @@ impl Desk {
     }
 
     /// 返回当前已加载文档库中适合总览展示的最多 8 条需求/文档摘要（含业务标签）。
-    pub(super) fn recent_pages(&self) -> Vec<(String, String, String, Vec<String>)> {
-        let mut reqs: Vec<(String, String, String, Vec<String>)> = self
+    pub(super) fn recent_pages(&self) -> Vec<(String, String, String, Vec<String>, bool)> {
+        let mut reqs: Vec<(String, String, String, Vec<String>, bool)> = self
             .opened
             .shelf
             .library
@@ -1294,12 +1299,13 @@ impl Desk {
             .values()
             .filter(|pg| pg.document.kind == Kind::Requirement)
             .map(|pg| {
-                let st = pg.document.state.clone().unwrap_or_else(|| "req".into());
+                let st = pg.document.state.clone().unwrap_or_else(|| "new".into());
                 (
                     pg.document.key.id.clone(),
                     pg.document.title.clone(),
                     st,
                     pg.document.tags.clone(),
+                    true,
                 )
             })
             .collect();
@@ -1324,6 +1330,7 @@ impl Desk {
                     pg.document.title.clone(),
                     st.into(),
                     pg.document.tags.clone(),
+                    false,
                 ));
             }
         }

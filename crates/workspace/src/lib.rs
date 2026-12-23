@@ -77,6 +77,7 @@ pub use registry::documents::{
 pub use registry::mcp;
 pub use registry::remote::Invocation;
 pub use registry::review::ReviewWatch;
+pub use registry::trees::validation_policy_for_workspace;
 pub use registry::{
     AppearanceConfig, DocSettingsDraft, GitLineAnnotation, LocalRegistry, WindowTabs,
     WorkspaceRefreshSignal, WorkspaceUiState,

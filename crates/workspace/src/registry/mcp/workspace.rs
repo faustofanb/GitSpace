@@ -327,7 +327,8 @@ impl WorkspaceHandler for WorkspaceMcpHandler<'_> {
         };
         if let Ok(ref val) = result {
             let scopes: Option<&[&str]> = match name {
-                "worktree_create" | "ops_command_run" => Some(&["git", "ops"]),
+                "worktree_create" => Some(&["work", "git", "ops"]),
+                "ops_command_run" => Some(&["git", "ops"]),
                 "ops_command_upsert" | "ops_command_set_state" => Some(&["ops", "git"]),
                 "requirement_create"
                 | "requirement_set_state"

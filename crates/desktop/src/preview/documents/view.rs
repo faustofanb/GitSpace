@@ -2159,13 +2159,14 @@ impl WorkspacePreview {
 
     /// 原文查看器和冲突查看器都提供逐版完整复制。
     /// 打开「附加原始需求与图片」弹窗，安全归档至 `<req_dir>/原始需求.md` 与 `assets/`。
-    fn open_attach_original_dialog(
+    pub(in crate::preview) fn open_attach_original_dialog(
         &self,
         vault: LocalVault,
         req_id: String,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let ticket = self.ticket;
         let text_in = cx.new(|cx| {
             gpui_kit::component::input::TextareaState::new(w, cx)
                 .rows(5)
@@ -2265,7 +2266,9 @@ impl WorkspacePreview {
                                         let res = task.await;
                                         let _ = win_handle.update(cx, |_, w, cx| {
                                             let _ = o_bg.update(cx, |v, cx| {
-                                                if v.workspace_key() != Some(expected_ws_attach) {
+                                                if v.ticket != ticket
+                                                    || v.workspace_key() != Some(expected_ws_attach)
+                                                {
                                                     return;
                                                 }
                                                 match res {
@@ -2279,6 +2282,9 @@ impl WorkspacePreview {
                                                             d.req_artifacts.remove(&rid_rm);
                                                         }
                                                         v.refresh_documents(true, false, w, cx);
+                                                        if v.board.is_some() {
+                                                            v.read_work(false, w, cx);
+                                                        }
                                                     }
                                                     Err(e) => {
                                                         v.error =
