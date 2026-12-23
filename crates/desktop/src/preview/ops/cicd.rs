@@ -118,6 +118,16 @@ pub(in crate::preview) enum CicdConfigSection {
     TemplatesScripts,
 }
 
+/// 编排工作台主视图形态（二维服务泳道矩阵 vs 自由 DAG 图谱）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::preview) enum StudioLayoutMode {
+    /// 默认：横向服务泳道 × 纵向阶段列二维矩阵（方案 C）。
+    #[default]
+    Matrix,
+    /// 自由拖拽节点与拉线连线的 DAG 图谱画布。
+    Graph,
+}
+
 /// 画布中正在拖拽移动位置的节点快照。
 #[derive(Clone, Debug)]
 pub(in crate::preview) struct DraggingDagNode {
@@ -161,9 +171,13 @@ pub(in crate::preview) struct CicdState {
     pub(in crate::preview) active_run_v2: Option<RunRecordV2>,
     pub(in crate::preview) runs_v2: Vec<RunRecordV2>,
     /// Studio 画布平移、缩放、原点与交互状态。
+    pub(in crate::preview) studio_layout: StudioLayoutMode,
     pub(in crate::preview) studio_pan: (f32, f32),
     pub(in crate::preview) studio_zoom: f32,
     pub(in crate::preview) canvas_origin: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    pub(in crate::preview) canvas_size: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    /// 勾选/关闭细粒度节点时是否自动联动同组件或产物/输出上下游。
+    pub(in crate::preview) smart_link_select: bool,
     pub(in crate::preview) selected_job_id: Option<String>,
     pub(in crate::preview) selected_edge: Option<(String, String)>,
     pub(in crate::preview) inspector_tab: u8,
@@ -357,9 +371,12 @@ impl CicdState {
             live_jobs,
             active_run_v2,
             runs_v2,
+            studio_layout: StudioLayoutMode::Matrix,
             studio_pan: (0.0, 0.0),
             studio_zoom: 1.0,
             canvas_origin: std::rc::Rc::new(std::cell::Cell::new((0.0, 0.0))),
+            canvas_size: std::rc::Rc::new(std::cell::Cell::new((960.0, 560.0))),
+            smart_link_select: true,
             selected_job_id: first_job_id,
             selected_edge: None,
             inspector_tab: 0,

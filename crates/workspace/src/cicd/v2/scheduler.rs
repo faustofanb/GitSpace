@@ -2,7 +2,9 @@
 
 use super::{
     CicdRunContextV2, JobSourceBinding,
-    steps::{StepExecCtx, append_line, execute_step, probe_disabled_version_bump},
+    steps::{
+        CountingSemaphore, StepExecCtx, append_line, execute_step, probe_disabled_version_bump,
+    },
 };
 use crate::cicd::{
     CicdRunMode, DirLockGuard, EnvServerCredentials, RemoteStagingGuard, SecretScrubber,
@@ -245,7 +247,8 @@ pub fn execute_pipeline_run(
             .map(|j| j.id.clone())
             .collect(),
     };
-    let (active_jobs, ignored_deps) = prune_subgraph(&pipeline.jobs, &selected_ids);
+    let (pruned_jobs, ignored_deps) = prune_subgraph(&pipeline.jobs, &selected_ids);
+    let active_jobs = compile_effective_jobs(&pipeline.stages, &pruned_jobs);
 
     let job_records = Arc::new(Mutex::new(
         active_jobs
@@ -523,6 +526,14 @@ pub fn execute_pipeline_run(
         active_jobs.len(),
         analysis.waves.len()
     ));
+    let barrier_names: Vec<String> = ordered_stages(&pipeline.stages)
+        .into_iter()
+        .filter(|s| s.barrier)
+        .map(|s| s.name)
+        .collect();
+    if !barrier_names.is_empty() {
+        emit_log(format!("[阶段栅栏] {}", barrier_names.join("、")));
+    }
     for (jname, dep_id) in &ignored_deps {
         emit_log(format!(
             "[编排提示] 节点「{jname}」的前置依赖「{dep_id}」未在本次运行子集中（若存在上次通过记录将自动复用其产物）"
@@ -580,9 +591,18 @@ pub fn execute_pipeline_run(
     let fail_fast = pipeline.fail_fast;
     let first_failed_name = Arc::new(Mutex::new(Option::<String>::None));
 
-    // 资源互斥锁表（同 `resource_group` 的节点自动严格串行）
+    // 资源互斥锁表（同 `resource_group` 的节点自动严格串行）与三池独立步骤并发信号量
     let resource_mutexes: Arc<Mutex<BTreeMap<String, Arc<Mutex<()>>>>> =
         Arc::new(Mutex::new(BTreeMap::new()));
+    let workdir_mutexes: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let live_staged_paths: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let build_jobs_lim = ctx.runner.build_jobs.clamp(1, 8);
+    let upload_jobs_lim = ctx.runner.upload_jobs.clamp(1, 6);
+    let deploy_jobs_lim = ctx.runner.deploy_jobs.clamp(1, 8);
+    let build_sem = Arc::new(CountingSemaphore::new(build_jobs_lim));
+    let upload_sem = Arc::new(CountingSemaphore::new(upload_jobs_lim));
+    let deploy_sem = Arc::new(CountingSemaphore::new(deploy_jobs_lim));
 
     // 6. 事件驱动拓扑调度状态
     let id_to_idx: BTreeMap<String, usize> = active_jobs
@@ -590,10 +610,9 @@ pub fn execute_pipeline_run(
         .enumerate()
         .map(|(i, j)| (j.id.clone(), i))
         .collect();
-    let max_workers = ctx
-        .runner
-        .build_jobs
-        .clamp(1, 8)
+    // 节点外层允许更多在途线程，实际重构建/上传/部署并发严格由三池信号量独立把关。
+    let max_workers = (build_jobs_lim + upload_jobs_lim + deploy_jobs_lim)
+        .clamp(4, 16)
         .min(active_jobs.len())
         .max(1);
     let state_lock = Mutex::new(SchedulerState {
@@ -752,6 +771,7 @@ pub fn execute_pipeline_run(
 
             for job_idx in to_launch {
                 let job = active_jobs[job_idx].clone();
+                let all_jobs_ref = &pipeline.jobs;
                 let source_binding = job_sources.get(&job.id).cloned();
                 let ctx_ref = &ctx;
                 let env_ref = &env;
@@ -775,7 +795,12 @@ pub fn execute_pipeline_run(
                 let scrubber_ref = &scrubber;
                 let secret_bag_ref = &secret_bag;
                 let staging_guards_ref = &staging_guards;
+                let live_staged_ref = &live_staged_paths;
                 let resource_mutexes_ref = &resource_mutexes;
+                let workdir_mutexes_ref = &workdir_mutexes;
+                let build_sem_ref = &build_sem;
+                let upload_sem_ref = &upload_sem;
+                let deploy_sem_ref = &deploy_sem;
                 let cancel_ref = &cancel;
                 let fail_abort_ref = &fail_abort;
                 let any_failed_ref = &any_failed;
@@ -877,6 +902,88 @@ pub fn execute_pipeline_run(
                             ..Default::default()
                         };
 
+                        // 无仓下游节点（如上传 / 远端部署 / WGT 发布）沿原始完整 `pipeline.jobs` 向上 BFS 继承 Git 与版本元数据，
+                        // 并回写至 `job_outputs_pub` 保证 3 段式（build → upload → deploy）每跳与单节点续跑均可透传。
+                        if job.repo_binding.is_none() {
+                            let outputs_snap = expr_ctx.job_outputs.clone();
+                            let mut visited_up = BTreeSet::new();
+                            let mut queue_up = std::collections::VecDeque::new();
+                            if let Some(orig_self) = all_jobs_ref.iter().find(|u| u.id == job.id) {
+                                for d in &orig_self.needs {
+                                    if visited_up.insert(d.job_id.clone()) {
+                                        queue_up.push_back((d.job_id.clone(), job.id.clone()));
+                                    }
+                                }
+                            }
+                            while let Some((uid, consumer_id)) = queue_up.pop_front() {
+                                let Some(u_job) = all_jobs_ref.iter().find(|u| u.id == uid) else {
+                                    continue;
+                                };
+                                let same_group =
+                                    job.group_key.is_some() && job.group_key == u_job.group_key;
+                                let refs_from_consumer = all_jobs_ref
+                                    .iter()
+                                    .find(|c| c.id == consumer_id)
+                                    .is_some_and(|c| job_references_upstream_job(c, &uid));
+                                if !(same_group || refs_from_consumer) {
+                                    continue;
+                                }
+                                if let Some(u_out) = outputs_snap.get(&uid) {
+                                    if rec.branch.is_empty()
+                                        && let Some(v) = u_out.get("git_branch")
+                                    {
+                                        rec.branch = v.clone();
+                                        expr_ctx.git.branch = v.clone();
+                                        job_outputs_pub.insert("git_branch".into(), v.clone());
+                                    }
+                                    if rec.commit_oid.is_empty()
+                                        && let Some(v) = u_out.get("git_commit")
+                                    {
+                                        rec.commit_oid = v.clone();
+                                        expr_ctx.git.commit = v.clone();
+                                        job_outputs_pub.insert("git_commit".into(), v.clone());
+                                    }
+                                    if rec.repo_rel.is_empty()
+                                        && let Some(v) = u_out.get("repo_rel")
+                                    {
+                                        rec.repo_rel = v.clone();
+                                        job_outputs_pub.insert("repo_rel".into(), v.clone());
+                                    }
+                                    if rec.base_dev_oid.is_none()
+                                        && let Some(v) = u_out.get("git_base_dev_oid")
+                                    {
+                                        rec.base_dev_oid = Some(v.clone());
+                                        job_outputs_pub
+                                            .insert("git_base_dev_oid".into(), v.clone());
+                                    }
+                                    if rec.release_branch.is_none()
+                                        && let Some(v) = u_out.get("git_release_branch")
+                                    {
+                                        rec.release_branch = Some(v.clone());
+                                        job_outputs_pub
+                                            .insert("git_release_branch".into(), v.clone());
+                                    }
+                                    if expr_ctx.version_name.is_none()
+                                        && let Some(v) = u_out.get("version_name")
+                                    {
+                                        expr_ctx.version_name = Some(v.clone());
+                                        job_outputs_pub.insert("version_name".into(), v.clone());
+                                    }
+                                    if expr_ctx.version_code.is_none()
+                                        && let Some(v) = u_out.get("version_code")
+                                    {
+                                        expr_ctx.version_code = Some(v.clone());
+                                        job_outputs_pub.insert("version_code".into(), v.clone());
+                                    }
+                                }
+                                for d in &u_job.needs {
+                                    if visited_up.insert(d.job_id.clone()) {
+                                        queue_up.push_back((d.job_id.clone(), uid.clone()));
+                                    }
+                                }
+                            }
+                        }
+
                         let mut step_ctx = StepExecCtx {
                             run_id: run_id_ref,
                             mode: mode_val,
@@ -901,6 +1008,8 @@ pub fn execute_pipeline_run(
                             scrubber: scrubber_ref,
                             secret_bag: secret_bag_ref,
                             staging_guards: staging_guards_ref,
+                            live_staged_paths: live_staged_ref,
+                            upload_sem: upload_sem_ref,
                             cancel: cancel_ref,
                             fail_abort: fail_fast.then_some(fail_abort_ref),
                             on_log: &|line| emit_log(line),
@@ -920,6 +1029,24 @@ pub fn execute_pipeline_run(
                         job_cancelled = false;
                         job_error = None;
                         let mut attempt_permission_denied = false;
+                        let mut ran_any_step = false;
+                        let mut skipped_by_mode = 0usize;
+                        let checkout_lock_path: Option<PathBuf> = source_binding
+                            .as_ref()
+                            .and_then(|s| match &s.source {
+                                crate::cicd::CicdSource::CurrentCheckout { path, .. } => {
+                                    Some(path.clone())
+                                }
+                                _ => None,
+                            });
+                        let checkout_mutex: Option<Arc<Mutex<()>>> =
+                            checkout_lock_path.and_then(|p| {
+                                let mut map = workdir_mutexes_ref.lock().ok()?;
+                                Some(Arc::clone(
+                                    map.entry(p).or_insert_with(|| Arc::new(Mutex::new(()))),
+                                ))
+                            });
+                        let mut workdir_guard = None;
 
                         match cond_ok {
                             Ok(false) => {
@@ -933,13 +1060,22 @@ pub fn execute_pipeline_run(
                             Ok(true) => {
                                 for (sidx, step) in job.steps.iter().enumerate() {
                                     if !step.enabled {
-                                        // 禁用 VersionBump 时仍只读注入当前版本号供打包/校验/通知使用。
+                                        // 禁用 VersionBump 时仍只读注入当前版本号供打包/校验/通知与下游节点使用。
                                         if let StepKind::VersionBump(ref vb) = step.kind {
                                             probe_disabled_version_bump(&mut step_ctx, step, vb);
+                                            if let Some(ref vn) = step_ctx.expr_ctx.version_name {
+                                                job_outputs_pub
+                                                    .insert("version_name".into(), vn.clone());
+                                            }
+                                            if let Some(ref vc) = step_ctx.expr_ctx.version_code {
+                                                job_outputs_pub
+                                                    .insert("version_code".into(), vc.clone());
+                                            }
                                         }
                                         continue;
                                     }
                                     if !step_runs_in_mode(step, mode_val) {
+                                        skipped_by_mode += 1;
                                         if let Some(sr) = rec.steps.get_mut(sidx) {
                                             sr.status = StepStatus::Skipped;
                                             on_event(CicdRunEventV2::Step {
@@ -1004,6 +1140,55 @@ pub fn execute_pipeline_run(
                                             Ok(true) => {}
                                         }
                                     }
+
+                                    // 仅在主检出本地阶段持有 workdir 锁；进入 Deploy 阶段立即释放以避免阻塞同仓并行。
+                                    let eff_phase = step.kind.effective_phase(step.phase);
+                                    if eff_phase == StepPhase::Deploy {
+                                        workdir_guard = None;
+                                    } else if workdir_guard.is_none()
+                                        && let Some(ref m) = checkout_mutex
+                                    {
+                                        workdir_guard = m.lock().ok();
+                                    }
+
+                                    // 先获取对应资源池配额再启动步骤超时看门狗，避免排队误判超时。
+                                    let pool_sem = match step.kind.concurrency_pool() {
+                                        StepConcurrencyPool::None => None,
+                                        StepConcurrencyPool::Build => Some(build_sem_ref),
+                                        StepConcurrencyPool::Upload => Some(upload_sem_ref),
+                                        StepConcurrencyPool::Deploy => Some(deploy_sem_ref),
+                                    };
+                                    let _pool_permit = if let Some(sem) = pool_sem {
+                                        let permit = sem.acquire(
+                                            cancel_ref.as_ref(),
+                                            fail_fast.then_some(fail_abort_ref.as_ref()),
+                                        );
+                                        if permit.is_none() {
+                                            let is_c = cancel_ref.load(Ordering::Acquire);
+                                            if is_c {
+                                                job_cancelled = true;
+                                            } else {
+                                                job_failed = true;
+                                                job_error = Some("因其他节点失败已中止".into());
+                                            }
+                                            if let Some(sr) = rec.steps.get_mut(sidx) {
+                                                sr.status = if is_c {
+                                                    StepStatus::Cancelled
+                                                } else {
+                                                    StepStatus::Skipped
+                                                };
+                                                on_event(CicdRunEventV2::Step {
+                                                    job_id: job.id.clone(),
+                                                    step: Box::new(sr.clone()),
+                                                });
+                                            }
+                                            break;
+                                        }
+                                        permit
+                                    } else {
+                                        None
+                                    };
+                                    ran_any_step = true;
 
                                     // 计算节点剩余时间与步骤超时的较严者。
                                     let job_rem = job_deadline
@@ -1123,6 +1308,8 @@ pub fn execute_pipeline_run(
                                             scrubber: step_ctx.scrubber,
                                             secret_bag: step_ctx.secret_bag,
                                             staging_guards: step_ctx.staging_guards,
+                                            live_staged_paths: step_ctx.live_staged_paths,
+                                            upload_sem: step_ctx.upload_sem,
                                             cancel: &watchdog.child_cancel,
                                             fail_abort: step_ctx.fail_abort,
                                             on_log: step_ctx.on_log,
@@ -1137,13 +1324,39 @@ pub fn execute_pipeline_run(
                                         Ok(outcome) => {
                                             let elapsed = st_started.elapsed().as_millis() as u64;
                                             if let Some(cu) = outcome.checkout_update {
-                                                rec.branch = cu.branch;
-                                                rec.commit_oid = cu.commit_oid;
+                                                rec.branch = cu.branch.clone();
+                                                rec.commit_oid = cu.commit_oid.clone();
                                                 rec.dirty = cu.dirty;
-                                                rec.base_dev_oid = cu.base_dev_oid;
-                                                rec.release_branch = cu.release_branch;
+                                                rec.base_dev_oid = cu.base_dev_oid.clone();
+                                                rec.release_branch = cu.release_branch.clone();
                                                 rec.included_commits = cu.included_commits;
                                                 rec.dropped_commits = cu.dropped_commits;
+                                                if !cu.branch.is_empty() {
+                                                    job_outputs_pub
+                                                        .insert("git_branch".into(), cu.branch);
+                                                }
+                                                if !cu.commit_oid.is_empty() {
+                                                    job_outputs_pub
+                                                        .insert("git_commit".into(), cu.commit_oid);
+                                                }
+                                                if !rec.repo_rel.is_empty() {
+                                                    job_outputs_pub.insert(
+                                                        "repo_rel".into(),
+                                                        rec.repo_rel.clone(),
+                                                    );
+                                                }
+                                                if let Some(ref bdo) = cu.base_dev_oid {
+                                                    job_outputs_pub.insert(
+                                                        "git_base_dev_oid".into(),
+                                                        bdo.clone(),
+                                                    );
+                                                }
+                                                if let Some(ref rb) = cu.release_branch {
+                                                    job_outputs_pub.insert(
+                                                        "git_release_branch".into(),
+                                                        rb.clone(),
+                                                    );
+                                                }
                                                 if cu.cleanup_worktree.is_some() {
                                                     cleanup_worktree = cu.cleanup_worktree;
                                                 }
@@ -1239,6 +1452,15 @@ pub fn execute_pipeline_run(
                                 }
                             }
                         }
+
+                        // 当前运行模式下无任何可执行步骤的节点（例如 BuildOnly 下的纯部署节点）标记为已跳过。
+                        if !job_failed && !job_cancelled && !ran_any_step && skipped_by_mode > 0 {
+                            rec.status = JobStatus::Skipped;
+                            rec.error =
+                                Some(format!("当前模式「{}」下无可执行步骤，已跳过", mode_val.label()));
+                        }
+
+                        drop(workdir_guard);
 
                         // 若本轮节点全部步骤通过，补齐声明式 `job.artifacts` 导出供下游节点引用。
                         if !job_failed
@@ -1373,12 +1595,47 @@ pub fn execute_pipeline_run(
                             {
                                 g.insert(job.id.clone(), job_artifacts_map);
                             }
-                            // 写入兼容行，供既有线上版本对比功能从日志反推部署提交
-                            if !rec.commit_oid.is_empty() && mode_val != CicdRunMode::DryRun {
+                            // 仅在真正完成部署（或仅构建模式 / 同组件无下游部署节点）时写入 DeployMetaLine，
+                            // 避免 3 段式里 build/upload 通过但 deploy 失败时误记为已上线。
+                            let has_real_deploy = job.steps.iter().any(|s| {
+                                s.enabled
+                                    && matches!(
+                                        s.kind,
+                                        StepKind::SshExec(_)
+                                            | StepKind::LocalScript(_)
+                                            | StepKind::HttpRequest(_)
+                                    )
+                            });
+                            let has_downstream_deploy =
+                                job.group_key.as_ref().is_some_and(|gk| {
+                                    all_jobs_ref.iter().any(|other| {
+                                        other.id != job.id
+                                            && other.group_key.as_ref() == Some(gk)
+                                            && other.steps.iter().any(|s| {
+                                                s.enabled
+                                                    && matches!(
+                                                        s.kind,
+                                                        StepKind::SshExec(_)
+                                                            | StepKind::LocalScript(_)
+                                                            | StepKind::HttpRequest(_)
+                                                    )
+                                            })
+                                    })
+                                });
+                            let should_write_meta = mode_val == CicdRunMode::BuildOnly
+                                || has_real_deploy
+                                || !has_downstream_deploy;
+                            if should_write_meta
+                                && !rec.commit_oid.is_empty()
+                                && mode_val != CicdRunMode::DryRun
+                            {
                                 let meta = DeployMetaLine {
                                     env: env_ref.id.clone(),
                                     mode: mode_val.key().into(),
-                                    target: rec.id.clone(),
+                                    target: job
+                                        .group_key
+                                        .clone()
+                                        .unwrap_or_else(|| rec.id.clone()),
                                     repo: rec.repo_rel.clone(),
                                     branch: rec.branch.clone(),
                                     commit: rec.commit_oid.clone(),

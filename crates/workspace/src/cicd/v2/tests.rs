@@ -140,18 +140,103 @@ fn migrate_v1_converts_extra_wgt_into_independent_dag_job() {
     });
 
     let v2 = migrate_v1_to_v2(&v1);
+    assert_eq!(v2.runner.deploy_jobs, 4);
     let pipe = &v2.pipelines[0];
-    assert_eq!(pipe.jobs.len(), 3);
-    let wgt = pipe.jobs.iter().find(|j| j.id == "demo-app-wgt");
-    assert!(wgt.is_some());
-    let wgt = wgt.map(|j| {
-        (
+    // 方案 C 标准 4 列矩阵：后端(3) + 移动端H5(3) + 移动端WGT(2) = 8 个细粒度并行节点。
+    assert_eq!(pipe.stages, default_matrix_stages());
+    assert_eq!(pipe.jobs.len(), 8);
+    assert!(pipe.jobs.iter().all(|j| j.resource_group.is_none()));
+    let compiled = compile_effective_jobs(&pipe.stages, &pipe.jobs);
+    let analysis = validate_dag(&compiled);
+    assert!(analysis.is_ok());
+    assert_eq!(analysis.ok().map(|a| a.waves.len()), Some(4));
+
+    let wgt_build = pipe.jobs.iter().find(|j| j.id == "demo-app-wgt-build");
+    let wgt_pub = pipe.jobs.iter().find(|j| j.id == "demo-app-wgt-publish");
+    assert_eq!(
+        wgt_build.map(|j| (
             j.enabled,
             j.steps.len(),
-            j.needs.iter().any(|d| d.job_id == "demo-api"),
-        )
-    });
-    assert_eq!(wgt, Some((true, 9, true)));
+            j.needs.is_empty(),
+            j.stage_id.as_deref()
+        )),
+        Some((true, 5, true, Some("build")))
+    );
+    assert_eq!(
+        wgt_pub.map(|j| (
+            j.enabled,
+            j.steps.len(),
+            j.stage_id.as_deref(),
+            j.needs
+                .iter()
+                .map(|d| d.job_id.as_str())
+                .collect::<Vec<_>>()
+        )),
+        Some((true, 4, Some("deploy-other"), vec!["demo-app-wgt-build"]))
+    );
+    let h5_build = pipe.jobs.iter().find(|j| j.id == "demo-app-build");
+    let h5_upload = pipe.jobs.iter().find(|j| j.id == "demo-app-upload");
+    let h5_deploy = pipe.jobs.iter().find(|j| j.id == "demo-app-deploy");
+    assert!(h5_build.is_some_and(|j| j.needs.is_empty() && j.stage_id.as_deref() == Some("build")));
+    assert!(h5_upload.is_some_and(|j| {
+        j.stage_id.as_deref() == Some("upload")
+            && j.needs
+                .iter()
+                .map(|d| d.job_id.as_str())
+                .collect::<Vec<_>>()
+                == vec!["demo-app-build"]
+    }));
+    assert!(h5_deploy.is_some_and(|j| {
+        j.stage_id.as_deref() == Some("deploy-other")
+            && j.needs
+                .iter()
+                .map(|d| d.job_id.as_str())
+                .collect::<Vec<_>>()
+                == vec!["demo-app-upload"]
+    }));
+
+    // 编译后的等效栅栏 DAG：后端部署等待前两列汇聚点，其他端部署与 WGT 发布等待后端部署。
+    let api_dep_eff: BTreeSet<&str> = compiled
+        .iter()
+        .find(|j| j.id == "demo-api-deploy")
+        .map(|j| j.needs.iter().map(|d| d.job_id.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        api_dep_eff,
+        ["demo-api-upload", "demo-app-upload", "demo-app-wgt-build"]
+            .into_iter()
+            .collect()
+    );
+    let app_dep_eff: BTreeSet<&str> = compiled
+        .iter()
+        .find(|j| j.id == "demo-app-deploy")
+        .map(|j| j.needs.iter().map(|d| d.job_id.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        app_dep_eff,
+        ["demo-app-upload", "demo-api-deploy"].into_iter().collect()
+    );
+    let wgt_pub_eff: BTreeSet<&str> = compiled
+        .iter()
+        .find(|j| j.id == "demo-app-wgt-publish")
+        .map(|j| j.needs.iter().map(|d| d.job_id.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        wgt_pub_eff,
+        ["demo-app-wgt-build", "demo-api-deploy"]
+            .into_iter()
+            .collect()
+    );
+
+    // 显式关闭后端优先时，`deploy-other` 阶段列应自动设为流式。
+    v1.enforce_backend_before_frontend = false;
+    let v2_flow = migrate_v1_to_v2(&v1);
+    assert!(
+        v2_flow.pipelines[0]
+            .stages
+            .iter()
+            .any(|s| s.id == "deploy-other" && !s.barrier)
+    );
 }
 
 #[test]
@@ -162,7 +247,9 @@ fn scheduler_enforces_resource_group_and_fail_fast_and_resume() -> io::Result<()
         id: id.into(),
         name: name.into(),
         enabled: true,
+        stage_id: None,
         lane_id: None,
+        group_key: None,
         ui_pos: None,
         needs: needs
             .iter()
@@ -200,6 +287,7 @@ fn scheduler_enforces_resource_group_and_fail_fast_and_resume() -> io::Result<()
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![
             mk_cmd_job(
                 "a",
@@ -396,6 +484,7 @@ esac
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![wgt_job.clone()],
     };
     let mut sources = BTreeMap::new();
@@ -697,11 +786,14 @@ fn command_cache_hit_restores_to_declared_path_for_downstream_verify() -> io::Re
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![JobSpec {
             id: "build-job".into(),
             name: "构建".into(),
             enabled: true,
+            stage_id: None,
             lane_id: None,
+            group_key: None,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: None,
@@ -825,11 +917,14 @@ fn local_script_respects_dry_run_and_manual_protection() -> io::Result<()> {
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![JobSpec {
             id: "sc-job".into(),
             name: "执行脚本".into(),
             enabled: true,
+            stage_id: None,
             lane_id: None,
+            group_key: None,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: None,
@@ -954,6 +1049,7 @@ fn wgt_9_step_dry_run_succeeds_catches_missing_secret_and_hides_multipart_from_a
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![wgt_job],
     };
     let mut sources = BTreeMap::new();
@@ -1040,11 +1136,14 @@ printf '200'
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![JobSpec {
             id: "up".into(),
             name: "上传".into(),
             enabled: true,
+            stage_id: None,
             lane_id: None,
+            group_key: None,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: None,
@@ -1165,11 +1264,14 @@ fn version_bump_handles_ambiguous_short_code_rejects_traversal_and_pushes_via_gi
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![JobSpec {
             id: "bump-job".into(),
             name: "版本升位".into(),
             enabled: true,
+            stage_id: None,
             lane_id: None,
+            group_key: None,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: Some(RepoBinding {
@@ -1283,11 +1385,14 @@ fn scheduler_enforces_retry_step_timeout_job_artifacts_required_inputs_and_v2_co
             required: true,
         }],
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![JobSpec {
             id: "j1".into(),
             name: "J1".into(),
             enabled: true,
+            stage_id: None,
             lane_id: None,
+            group_key: None,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: None,
@@ -1339,12 +1444,15 @@ fn scheduler_enforces_retry_step_timeout_job_artifacts_required_inputs_and_v2_co
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![
             JobSpec {
                 id: "producer".into(),
                 name: "生产".into(),
                 enabled: true,
+                stage_id: None,
                 lane_id: None,
+                group_key: None,
                 ui_pos: None,
                 needs: Vec::new(),
                 repo_binding: None,
@@ -1387,7 +1495,9 @@ fn scheduler_enforces_retry_step_timeout_job_artifacts_required_inputs_and_v2_co
                 id: "consumer".into(),
                 name: "消费".into(),
                 enabled: true,
+                stage_id: None,
                 lane_id: None,
+                group_key: None,
                 ui_pos: None,
                 needs: vec![JobDependency {
                     job_id: "producer".into(),
@@ -1443,11 +1553,14 @@ fn scheduler_enforces_retry_step_timeout_job_artifacts_required_inputs_and_v2_co
         fail_fast: true,
         inputs: Vec::new(),
         lanes: Vec::new(),
+        stages: Vec::new(),
         jobs: vec![JobSpec {
             id: "slow".into(),
             name: "慢步骤".into(),
             enabled: true,
+            stage_id: None,
             lane_id: None,
+            group_key: None,
             ui_pos: None,
             needs: Vec::new(),
             repo_binding: None,
@@ -1559,5 +1672,924 @@ fn reconcile_v2_config_preserves_custom_positions_and_avoids_overlap() -> io::Re
         .find(|j| j.id != first_id)
         .ok_or_else(|| io::Error::other("new job missing"))?;
     assert_eq!(added.ui_pos, Some(CanvasPos { x: 48.0, y: 384.0 }));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduler_runs_builds_uploads_parallel_then_backend_deploy_then_parallel_frontend_deploys()
+-> io::Result<()> {
+    let dir = tempdir()?;
+    let mk_deploy_script = |name: &str, body: &str| -> io::Result<String> {
+        let p = dir.path().join(name);
+        write_exec_script(&p, &format!("#!/bin/sh\nset -e\n{body}\n"))?;
+        Ok(p.display().to_string())
+    };
+    let be_started = dir.path().join("be_deploy.started");
+    let be_done = dir.path().join("be_deploy.done");
+    let fe1_overlap = dir.path().join("fe1_overlap.ok");
+    let fe1_started = dir.path().join("fe1_deploy.started");
+    let fe2_started = dir.path().join("fe2_deploy.started");
+
+    // 后端部署启动后，等待慢前端 fe1-build 写入 fe1_overlap 屏障，证明“后端部署与前端构建真实并行”。
+    let be_deploy_sc = mk_deploy_script(
+        "be_deploy.sh",
+        &format!(
+            "touch '{}'\ni=0; while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done\ntest -f '{}'\ntouch '{}'",
+            be_started.display(),
+            fe1_overlap.display(),
+            fe1_overlap.display(),
+            be_done.display(),
+        ),
+    )?;
+    // 前端 1/2 部署均断言后端部署已完成，并互等 started 屏障，证明“后端完成后多前端并行部署”。
+    let fe1_deploy_sc = mk_deploy_script(
+        "fe1_deploy.sh",
+        &format!(
+            "test -f '{}'\ntouch '{}'\ni=0; while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done\ntest -f '{}'",
+            be_done.display(),
+            fe1_started.display(),
+            fe2_started.display(),
+            fe2_started.display(),
+        ),
+    )?;
+    let fe2_deploy_sc = mk_deploy_script(
+        "fe2_deploy.sh",
+        &format!(
+            "test -f '{}'\ntouch '{}'\ni=0; while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done\ntest -f '{}'",
+            be_done.display(),
+            fe2_started.display(),
+            fe1_started.display(),
+            fe1_started.display(),
+        ),
+    )?;
+
+    let mk_build_job = |id: &str, group: &str, cmd: &str| JobSpec {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        stage_id: None,
+        lane_id: Some("build".into()),
+        group_key: Some(group.into()),
+        ui_pos: None,
+        needs: Vec::new(),
+        repo_binding: None,
+        resource_group: None,
+        condition: None,
+        timeout_secs: Some(10),
+        retry: RetryPolicy::default(),
+        continue_on_error: false,
+        steps: vec![StepSpec {
+            id: "build".into(),
+            name: "构建".into(),
+            enabled: true,
+            phase: StepPhase::Build,
+            condition: None,
+            continue_on_error: false,
+            timeout_secs: None,
+            kind: StepKind::Command(CommandStep {
+                argv: vec!["/bin/sh".into(), "-c".into(), cmd.into()],
+                ..Default::default()
+            }),
+        }],
+        artifacts: Vec::new(),
+    };
+    let mk_deploy_job = |id: &str, group: &str, script: String, needs: &[&str]| JobSpec {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        stage_id: None,
+        lane_id: Some("deploy-frontend".into()),
+        group_key: Some(group.into()),
+        ui_pos: None,
+        needs: needs
+            .iter()
+            .map(|n| JobDependency {
+                job_id: (*n).into(),
+                trigger: DependencyTrigger::OnSuccess,
+            })
+            .collect(),
+        repo_binding: None,
+        resource_group: None,
+        condition: None,
+        timeout_secs: Some(10),
+        retry: RetryPolicy::default(),
+        continue_on_error: false,
+        steps: vec![StepSpec {
+            id: "deploy".into(),
+            name: "部署".into(),
+            enabled: true,
+            phase: StepPhase::Deploy,
+            condition: None,
+            continue_on_error: false,
+            timeout_secs: None,
+            kind: StepKind::LocalScript(LocalScriptStep {
+                connection_id: None,
+                script_path: Some(script),
+                args: Vec::new(),
+                mise_task: None,
+            }),
+        }],
+        artifacts: Vec::new(),
+    };
+
+    let pipe = PipelineSpec {
+        id: "fine-dag".into(),
+        name: "细粒度并行".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![
+            mk_build_job("be-build", "be", "true"),
+            mk_build_job(
+                "fe1-build",
+                "fe1",
+                &format!(
+                    "i=0; while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; test -f '{}'; touch '{}'",
+                    be_started.display(),
+                    be_started.display(),
+                    fe1_overlap.display()
+                ),
+            ),
+            mk_build_job("fe2-build", "fe2", "true"),
+            mk_deploy_job("be-deploy", "be", be_deploy_sc, &["be-build"]),
+            mk_deploy_job(
+                "fe1-deploy",
+                "fe1",
+                fe1_deploy_sc,
+                &["fe1-build", "be-deploy"],
+            ),
+            mk_deploy_job(
+                "fe2-deploy",
+                "fe2",
+                fe2_deploy_sc,
+                &["fe2-build", "be-deploy"],
+            ),
+        ],
+    };
+    let env = EnvironmentProfile {
+        id: "test".into(),
+        name: "测试环境".into(),
+        production: false,
+        require_approval: false,
+        credentials_file: None,
+        require_0600: false,
+        vars: BTreeMap::new(),
+        connections: Vec::new(),
+    };
+    let mut ctx = make_ctx(dir.path());
+    ctx.runner.build_jobs = 2;
+    ctx.runner.upload_jobs = 2;
+    ctx.runner.deploy_jobs = 4;
+
+    let rec = execute_pipeline_run(
+        ctx,
+        env,
+        pipe,
+        CicdRunMode::BuildAndDeploy,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(rec.passed, "细粒度并行 DAG 应全部通过：{:?}", rec.jobs);
+    assert!(fe1_overlap.exists());
+    assert!(be_done.exists());
+    assert!(fe1_started.exists());
+    assert!(fe2_started.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduler_enforces_independent_build_upload_deploy_semaphores() -> io::Result<()> {
+    let dir = tempdir()?;
+    let build_trace = dir.path().join("builds.log");
+    let d1_flag = dir.path().join("d1.started");
+    let d2_flag = dir.path().join("d2.started");
+
+    let d1_sc = dir.path().join("d1.sh");
+    let d2_sc = dir.path().join("d2.sh");
+    write_exec_script(
+        &d1_sc,
+        &format!(
+            "#!/bin/sh\ntouch '{}'\ni=0; while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done\ntest -f '{}'\n",
+            d1_flag.display(),
+            d2_flag.display(),
+            d2_flag.display()
+        ),
+    )?;
+    write_exec_script(
+        &d2_sc,
+        &format!(
+            "#!/bin/sh\ntouch '{}'\ni=0; while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done\ntest -f '{}'\n",
+            d2_flag.display(),
+            d1_flag.display(),
+            d1_flag.display()
+        ),
+    )?;
+
+    let mk_b = |id: &str| JobSpec {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        stage_id: None,
+        lane_id: None,
+        group_key: None,
+        ui_pos: None,
+        needs: Vec::new(),
+        repo_binding: None,
+        resource_group: None,
+        condition: None,
+        timeout_secs: Some(10),
+        retry: RetryPolicy::default(),
+        continue_on_error: false,
+        steps: vec![StepSpec {
+            id: "b".into(),
+            name: "构建".into(),
+            enabled: true,
+            phase: StepPhase::Build,
+            condition: None,
+            continue_on_error: false,
+            timeout_secs: None,
+            kind: StepKind::Command(CommandStep {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!(
+                        "echo {id}-start >> '{}' && sleep 0.06 && echo {id}-end >> '{}'",
+                        build_trace.display(),
+                        build_trace.display()
+                    ),
+                ],
+                ..Default::default()
+            }),
+        }],
+        artifacts: Vec::new(),
+    };
+    let mk_d = |id: &str, sc: &Path| JobSpec {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        stage_id: None,
+        lane_id: None,
+        group_key: None,
+        ui_pos: None,
+        needs: Vec::new(),
+        repo_binding: None,
+        resource_group: None,
+        condition: None,
+        timeout_secs: Some(10),
+        retry: RetryPolicy::default(),
+        continue_on_error: false,
+        steps: vec![StepSpec {
+            id: "d".into(),
+            name: "部署".into(),
+            enabled: true,
+            phase: StepPhase::Deploy,
+            condition: None,
+            continue_on_error: false,
+            timeout_secs: None,
+            kind: StepKind::LocalScript(LocalScriptStep {
+                connection_id: None,
+                script_path: Some(sc.display().to_string()),
+                args: Vec::new(),
+                mise_task: None,
+            }),
+        }],
+        artifacts: Vec::new(),
+    };
+
+    let pipe = PipelineSpec {
+        id: "pools".into(),
+        name: "三池隔离".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: Vec::new(),
+        jobs: vec![
+            mk_b("b1"),
+            mk_b("b2"),
+            mk_d("d1", &d1_sc),
+            mk_d("d2", &d2_sc),
+        ],
+    };
+    let env = EnvironmentProfile {
+        id: "test".into(),
+        name: "测试环境".into(),
+        production: false,
+        require_approval: false,
+        credentials_file: None,
+        require_0600: false,
+        vars: BTreeMap::new(),
+        connections: Vec::new(),
+    };
+    let mut ctx = make_ctx(dir.path());
+    ctx.runner.build_jobs = 1;
+    ctx.runner.upload_jobs = 2;
+    ctx.runner.deploy_jobs = 2;
+
+    let rec = execute_pipeline_run(
+        ctx,
+        env,
+        pipe,
+        CicdRunMode::BuildAndDeploy,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(rec.passed, "部署池与构建池应彼此独立并发：{:?}", rec.jobs);
+    let trace = fs::read_to_string(&build_trace)?;
+    let lines: Vec<&str> = trace.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(
+        (lines[0] == "b1-start" && lines[1] == "b1-end")
+            || (lines[0] == "b2-start" && lines[1] == "b2-end"),
+        "build_jobs=1 必须严格串行构建步骤：{lines:?}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduler_resume_reuploads_fallback_local_artifact_and_build_only_skips_deploy_jobs()
+-> io::Result<()> {
+    let dir = tempdir()?;
+    let art_file = dir.path().join("app.jar");
+    fs::write(&art_file, "fake-jar-bytes")?;
+
+    let scp_log = dir.path().join("scp.log");
+    let ssh_log = dir.path().join("ssh.log");
+    let scp_stub = dir.path().join("mock-scp.sh");
+    let ssh_stub = dir.path().join("mock-ssh.sh");
+    write_exec_script(
+        &scp_stub,
+        &format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
+            scp_log.display()
+        ),
+    )?;
+    write_exec_script(
+        &ssh_stub,
+        &format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
+            ssh_log.display()
+        ),
+    )?;
+
+    let env = EnvironmentProfile {
+        id: "test".into(),
+        name: "测试环境".into(),
+        production: false,
+        require_approval: false,
+        credentials_file: None,
+        require_0600: false,
+        vars: BTreeMap::new(),
+        connections: vec![ConnectionProfile {
+            id: "ssh-default".into(),
+            name: "测试主机".into(),
+            kind: ConnectionKind::SshHost(SshConnectionSpec {
+                host: "example.invalid".into(),
+                user: "deployer".into(),
+                auth_mode: SshAuthModeV2::Key,
+                remote_app_dir: "/opt/demo".into(),
+                remote_upload_dir: "/tmp".into(),
+                remote_script: "/opt/demo/deploy.sh".into(),
+                remote_script_args: vec!["{target}".into(), "{remote_staged}".into()],
+                ..Default::default()
+            }),
+        }],
+    };
+    let pipe = PipelineSpec {
+        id: "resume-p".into(),
+        name: "续跑补传".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: default_matrix_stages(),
+        jobs: vec![
+            JobSpec {
+                id: "app-build".into(),
+                name: "应用 · 构建".into(),
+                enabled: true,
+                stage_id: Some("build".into()),
+                lane_id: Some("build".into()),
+                group_key: Some("app".into()),
+                ui_pos: None,
+                needs: Vec::new(),
+                repo_binding: None,
+                resource_group: None,
+                condition: None,
+                timeout_secs: None,
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: vec![StepSpec {
+                    id: "build".into(),
+                    name: "构建".into(),
+                    enabled: true,
+                    phase: StepPhase::Build,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::Command(CommandStep {
+                        argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+                        ..Default::default()
+                    }),
+                }],
+                artifacts: vec![ArtifactExportSpec {
+                    name: "primary".into(),
+                    path: art_file.display().to_string(),
+                }],
+            },
+            JobSpec {
+                id: "app-upload".into(),
+                name: "应用 · 上传".into(),
+                enabled: true,
+                stage_id: Some("upload".into()),
+                lane_id: Some("upload".into()),
+                group_key: Some("app".into()),
+                ui_pos: None,
+                needs: vec![JobDependency {
+                    job_id: "app-build".into(),
+                    trigger: DependencyTrigger::OnSuccess,
+                }],
+                repo_binding: None,
+                resource_group: None,
+                condition: None,
+                timeout_secs: None,
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: vec![StepSpec {
+                    id: "upload".into(),
+                    name: "SSH 上传".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::SshUpload(SshUploadStep {
+                        connection_id: "ssh-default".into(),
+                        local_path: "${{ jobs.app-build.artifacts.primary.path }}".into(),
+                        remote_staging_name: None,
+                    }),
+                }],
+                artifacts: Vec::new(),
+            },
+            JobSpec {
+                id: "app-deploy".into(),
+                name: "应用 · 远端部署".into(),
+                enabled: true,
+                stage_id: Some("deploy-backend".into()),
+                lane_id: Some("deploy-backend".into()),
+                group_key: Some("app".into()),
+                ui_pos: None,
+                needs: vec![JobDependency {
+                    job_id: "app-upload".into(),
+                    trigger: DependencyTrigger::OnSuccess,
+                }],
+                repo_binding: None,
+                resource_group: None,
+                condition: None,
+                timeout_secs: None,
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: vec![StepSpec {
+                    id: "deploy".into(),
+                    name: "远端部署".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::SshExec(SshExecStep {
+                        connection_id: "ssh-default".into(),
+                        target_key: "app".into(),
+                        remote_staged_path: "${{ jobs.app-upload.outputs.remote_staged }}".into(),
+                        remote_dest_path: None,
+                        remote_script_override: None,
+                        remote_script_args: Vec::new(),
+                        fallback_local_path: Some(art_file.display().to_string()),
+                        post_deploy_health_url: None,
+                    }),
+                }],
+                artifacts: Vec::new(),
+            },
+        ],
+    };
+
+    // 1. BuildOnly 模式下，3 段式里的上传与纯部署节点均应被跳过且整次运行仍为 passed。
+    let rec_build = execute_pipeline_run(
+        make_ctx(dir.path()),
+        env.clone(),
+        pipe.clone(),
+        CicdRunMode::BuildOnly,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(rec_build.passed, "BuildOnly 应通过：{:?}", rec_build.jobs);
+    assert_eq!(
+        rec_build
+            .jobs
+            .iter()
+            .find(|j| j.id == "app-upload")
+            .map(|j| j.status),
+        Some(JobStatus::Skipped)
+    );
+    assert_eq!(
+        rec_build
+            .jobs
+            .iter()
+            .find(|j| j.id == "app-deploy")
+            .map(|j| j.status),
+        Some(JobStatus::Skipped)
+    );
+
+    // 2. 断点续跑仅执行 app-deploy：检测到历史暂存路径失效后自动补传，并经 2 跳从 app-build 继承元数据。
+    let mut build_out = BTreeMap::new();
+    build_out.insert("git_branch".into(), "develop".into());
+    build_out.insert("git_commit".into(), "deadbeef".into());
+    build_out.insert("repo_rel".into(), "demo-app".into());
+    let mut upload_out = BTreeMap::new();
+    upload_out.insert(
+        "remote_staged".into(),
+        "/tmp/stale-from-prev-run.jar".into(),
+    );
+    let prior = RunRecordV2 {
+        jobs: vec![
+            JobRunRecord {
+                id: "app-build".into(),
+                status: JobStatus::Passed,
+                outputs_public: build_out,
+                artifacts: vec![ArtifactRecord {
+                    name: "primary".into(),
+                    path: art_file.display().to_string(),
+                    bytes: 14,
+                    size_kb: 1,
+                    sha256: None,
+                    md5: None,
+                }],
+                ..Default::default()
+            },
+            JobRunRecord {
+                id: "app-upload".into(),
+                status: JobStatus::Passed,
+                outputs_public: upload_out,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut ctx_resume = make_ctx(dir.path());
+    ctx_resume.only_job_ids = Some(["app-deploy".to_owned()].into_iter().collect());
+    ctx_resume.prior_run = Some(prior.clone());
+    ctx_resume.cd_tools = CdToolOverrides {
+        ssh_bin: Some(ssh_stub.clone()),
+        scp_bin: Some(scp_stub.clone()),
+        ..Default::default()
+    };
+    let rec_resume = execute_pipeline_run(
+        ctx_resume,
+        env.clone(),
+        pipe.clone(),
+        CicdRunMode::BuildAndDeploy,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(
+        rec_resume.passed,
+        "续跑补传并部署应通过：{:?}",
+        rec_resume.jobs[0].error
+    );
+    assert_eq!(rec_resume.jobs[0].branch, "develop");
+    assert_eq!(rec_resume.jobs[0].commit_oid, "deadbeef");
+    let scp_called = fs::read_to_string(&scp_log)?;
+    assert!(scp_called.contains(&art_file.display().to_string()));
+    assert!(scp_called.contains("-reupload.jar"));
+    let ssh_called = fs::read_to_string(&ssh_log)?;
+    assert!(ssh_called.contains("-reupload.jar"));
+    assert!(!ssh_called.contains("stale-from-prev-run.jar"));
+
+    // 3. 无 group_key 的 3 段式引用链（deploy 仅引 upload，upload 引 build）续跑时也能跨 2 跳继承元数据。
+    let mut ungrouped_pipe = pipe;
+    for j in &mut ungrouped_pipe.jobs {
+        j.group_key = None;
+    }
+    let mut ctx_ug = make_ctx(dir.path());
+    ctx_ug.only_job_ids = Some(["app-deploy".to_owned()].into_iter().collect());
+    ctx_ug.prior_run = Some(prior);
+    ctx_ug.cd_tools = CdToolOverrides {
+        ssh_bin: Some(ssh_stub),
+        scp_bin: Some(scp_stub),
+        ..Default::default()
+    };
+    let rec_ug = execute_pipeline_run(
+        ctx_ug,
+        env,
+        ungrouped_pipe,
+        CicdRunMode::BuildAndDeploy,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(
+        rec_ug.passed,
+        "无分组 3 段续跑应通过：{:?}",
+        rec_ug.jobs[0].error
+    );
+    assert_eq!(rec_ug.jobs[0].branch, "develop");
+    assert_eq!(rec_ug.jobs[0].commit_oid, "deadbeef");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduler_enforces_stage_column_barriers_streaming_and_atomic_abort() -> io::Result<()> {
+    let dir = tempdir()?;
+    let env = EnvironmentProfile {
+        id: "test".into(),
+        name: "测试环境".into(),
+        production: false,
+        require_approval: false,
+        credentials_file: None,
+        require_0600: false,
+        vars: BTreeMap::new(),
+        connections: Vec::new(),
+    };
+    let mk_job = |id: &str, stage: &str, group: &str, cmd: String, needs: &[&str]| JobSpec {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        stage_id: Some(stage.into()),
+        lane_id: None,
+        group_key: Some(group.into()),
+        ui_pos: None,
+        needs: needs
+            .iter()
+            .map(|n| JobDependency {
+                job_id: (*n).into(),
+                trigger: DependencyTrigger::OnSuccess,
+            })
+            .collect(),
+        repo_binding: None,
+        resource_group: None,
+        condition: None,
+        timeout_secs: Some(10),
+        retry: RetryPolicy::default(),
+        continue_on_error: false,
+        steps: vec![StepSpec {
+            id: "run".into(),
+            name: "执行".into(),
+            enabled: true,
+            phase: if stage == "build" {
+                StepPhase::Build
+            } else {
+                StepPhase::Deploy
+            },
+            condition: None,
+            continue_on_error: false,
+            timeout_secs: None,
+            kind: StepKind::Command(CommandStep {
+                argv: vec!["/bin/sh".into(), "-c".into(), cmd],
+                ..Default::default()
+            }),
+        }],
+        artifacts: Vec::new(),
+    };
+
+    // 1. 1→2 流式重叠 + 3 列栅栏原子中止（web-build 失败时 java-deploy 绝不执行）。
+    let ju_started = dir.path().join("s1_ju.started");
+    let jd_ran = dir.path().join("s1_jd.ran");
+    let pipe_abort = PipelineSpec {
+        id: "mat-abort".into(),
+        name: "栅栏中止".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: default_matrix_stages(),
+        jobs: vec![
+            mk_job("java-build", "build", "java", "true".into(), &[]),
+            mk_job(
+                "java-upload",
+                "upload",
+                "java",
+                format!("touch '{}'", ju_started.display()),
+                &["java-build"],
+            ),
+            mk_job(
+                "java-deploy",
+                "deploy-backend",
+                "java",
+                format!("touch '{}'", jd_ran.display()),
+                &["java-upload"],
+            ),
+            mk_job(
+                "web-build",
+                "build",
+                "web",
+                format!(
+                    "i=0; while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; test -f '{}'; exit 1",
+                    ju_started.display(),
+                    ju_started.display()
+                ),
+                &[],
+            ),
+            mk_job("web-upload", "upload", "web", "true".into(), &["web-build"]),
+            mk_job(
+                "web-deploy",
+                "deploy-other",
+                "web",
+                "true".into(),
+                &["web-upload"],
+            ),
+        ],
+    };
+    let mut ctx_abort = make_ctx(dir.path());
+    ctx_abort.runner.build_jobs = 2;
+    ctx_abort.runner.upload_jobs = 2;
+    ctx_abort.runner.deploy_jobs = 4;
+    let rec_abort = execute_pipeline_run(
+        ctx_abort,
+        env.clone(),
+        pipe_abort,
+        CicdRunMode::BuildAndDeploy,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(!rec_abort.passed);
+    assert!(
+        ju_started.exists(),
+        "列 1→2 流式推进时 java-upload 应在慢 web-build 期间启动"
+    );
+    assert!(
+        !jd_ran.exists(),
+        "列 3 栅栏在 web-build 失败时必须拦截 java-deploy"
+    );
+    assert_eq!(
+        rec_abort
+            .jobs
+            .iter()
+            .find(|j| j.id == "java-deploy")
+            .map(|j| j.status),
+        Some(JobStatus::Skipped)
+    );
+
+    // 2. 完整 4 列栅栏运行：后端等待全部上传完成，其他端等待后端完成后互等屏障并行。
+    let ju_done = dir.path().join("s2_ju.done");
+    let wu_done = dir.path().join("s2_wu.done");
+    let jd_done = dir.path().join("s2_jd.done");
+    let wd_started = dir.path().join("s2_wd.started");
+    let ad_started = dir.path().join("s2_ad.started");
+    let pipe_full = PipelineSpec {
+        id: "mat-full".into(),
+        name: "栅栏全跑".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: default_matrix_stages(),
+        jobs: vec![
+            mk_job("java-build", "build", "java", "true".into(), &[]),
+            mk_job(
+                "java-upload",
+                "upload",
+                "java",
+                format!("touch '{}'", ju_done.display()),
+                &["java-build"],
+            ),
+            mk_job(
+                "java-deploy",
+                "deploy-backend",
+                "java",
+                format!(
+                    "test -f '{}' && test -f '{}' && touch '{}'",
+                    ju_done.display(),
+                    wu_done.display(),
+                    jd_done.display()
+                ),
+                &["java-upload"],
+            ),
+            mk_job("web-build", "build", "web", "sleep 0.05".into(), &[]),
+            mk_job(
+                "web-upload",
+                "upload",
+                "web",
+                format!("touch '{}'", wu_done.display()),
+                &["web-build"],
+            ),
+            mk_job(
+                "web-deploy",
+                "deploy-other",
+                "web",
+                format!(
+                    "test -f '{}' && touch '{}' && i=0 && while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done && test -f '{}'",
+                    jd_done.display(),
+                    wd_started.display(),
+                    ad_started.display(),
+                    ad_started.display()
+                ),
+                &["web-upload"],
+            ),
+            mk_job("app-build", "build", "app", "true".into(), &[]),
+            mk_job("app-upload", "upload", "app", "true".into(), &["app-build"]),
+            mk_job(
+                "app-deploy",
+                "deploy-other",
+                "app",
+                format!(
+                    "test -f '{}' && touch '{}' && i=0 && while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done && test -f '{}'",
+                    jd_done.display(),
+                    ad_started.display(),
+                    wd_started.display(),
+                    wd_started.display()
+                ),
+                &["app-upload"],
+            ),
+        ],
+    };
+    let mut ctx_full = make_ctx(dir.path());
+    ctx_full.runner.build_jobs = 2;
+    ctx_full.runner.upload_jobs = 2;
+    ctx_full.runner.deploy_jobs = 4;
+    let rec_full = execute_pipeline_run(
+        ctx_full,
+        env.clone(),
+        pipe_full,
+        CicdRunMode::BuildAndDeploy,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(rec_full.passed, "4 列栅栏全跑应通过：{:?}", rec_full.jobs);
+    assert!(jd_done.exists() && wd_started.exists() && ad_started.exists());
+
+    // 3. 将列 3 切换为流式（barrier = false）：java-deploy 可在慢 web-build 期间重叠启动。
+    let jd_early = dir.path().join("s3_jd_early.started");
+    let mut flow_stages = default_matrix_stages();
+    if let Some(st) = flow_stages.iter_mut().find(|s| s.id == "deploy-backend") {
+        st.barrier = false;
+    }
+    let pipe_flow = PipelineSpec {
+        id: "mat-flow".into(),
+        name: "列3流式".into(),
+        description: None,
+        fail_fast: true,
+        inputs: Vec::new(),
+        lanes: Vec::new(),
+        stages: flow_stages,
+        jobs: vec![
+            mk_job("java-build", "build", "java", "true".into(), &[]),
+            mk_job(
+                "java-upload",
+                "upload",
+                "java",
+                "true".into(),
+                &["java-build"],
+            ),
+            mk_job(
+                "java-deploy",
+                "deploy-backend",
+                "java",
+                format!("touch '{}'", jd_early.display()),
+                &["java-upload"],
+            ),
+            mk_job(
+                "web-build",
+                "build",
+                "web",
+                format!(
+                    "i=0; while [ ! -f '{}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; test -f '{}'",
+                    jd_early.display(),
+                    jd_early.display()
+                ),
+                &[],
+            ),
+        ],
+    };
+    let mut ctx_flow = make_ctx(dir.path());
+    ctx_flow.runner.build_jobs = 2;
+    ctx_flow.runner.upload_jobs = 2;
+    ctx_flow.runner.deploy_jobs = 4;
+    let rec_flow = execute_pipeline_run(
+        ctx_flow,
+        env,
+        pipe_flow,
+        CicdRunMode::BuildAndDeploy,
+        BTreeMap::new(),
+        Arc::new(AtomicBool::new(false)),
+        &|_| {},
+    );
+    assert!(
+        rec_flow.passed,
+        "关闭列 3 栅栏后应允许与慢 web-build 并行：{:?}",
+        rec_flow.jobs
+    );
+    assert!(jd_early.exists());
     Ok(())
 }

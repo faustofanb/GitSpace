@@ -69,7 +69,8 @@ impl WorkspacePreview {
                 })
                 .and_then(|run| {
                     let pipe = state.active_pipeline()?;
-                    let set = cicd_v2::compute_resume_set(&pipe.jobs, run);
+                    let set =
+                        cicd_v2::compute_resume_set_with_stages(&pipe.stages, &pipe.jobs, run);
                     (!set.is_empty()).then(|| (run.clone(), set))
                 })
         } else {
@@ -159,7 +160,7 @@ impl WorkspacePreview {
                 Button::new("war-history")
                     .xsmall()
                     .ghost()
-                    .icon(shell::icon("history").size(px(11.)))
+                    .icon(shell::icon("clock").size(px(11.)))
                     .label(format!("历史 ({})", state.runs_v2.len()))
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.emit(WorkspaceEvent::OpenRightDrawer(
@@ -202,37 +203,76 @@ impl WorkspacePreview {
             .or_else(|| state.live_jobs.first());
         let selected_job_id = selected_job.map(|j| j.id.clone());
 
-        // 按 DAG 波次组织实时态势卡片（若无流水线定义则平铺）
-        let wave_groups: Vec<(usize, Vec<&JobRunRecord>)> = if let Some(pipe) =
+        // 优先按方案 C 阶段列展示战情态势（隐藏本次未参与的空列）；无 stages 时回退运行子图波次。
+        let wave_groups: Vec<(String, Option<bool>, Vec<&JobRunRecord>)> = if let Some(pipe) =
             state.active_pipeline()
-            && let Ok(analysis) = cicd_v2::validate_dag(&pipe.jobs)
-            && !analysis.waves.is_empty()
+            && !state.live_jobs.is_empty()
         {
-            let mut placed: BTreeSet<&str> = BTreeSet::new();
-            let mut groups = Vec::new();
-            for (wi, wave) in analysis.waves.iter().enumerate() {
-                let mut cards = Vec::new();
-                for jid in wave {
-                    if let Some(jr) = state.live_jobs.iter().find(|r| &r.id == jid) {
-                        placed.insert(jr.id.as_str());
-                        cards.push(jr);
+            if !pipe.stages.is_empty() {
+                let cols = cicd_v2::ordered_stages(&pipe.stages);
+                let mut placed: BTreeSet<&str> = BTreeSet::new();
+                let mut groups = Vec::new();
+                for col in &cols {
+                    let mut cards = Vec::new();
+                    for jdef in pipe
+                        .jobs
+                        .iter()
+                        .filter(|j| j.stage_id.as_deref() == Some(col.id.as_str()))
+                    {
+                        if let Some(jr) = state.live_jobs.iter().find(|r| r.id == jdef.id) {
+                            placed.insert(jr.id.as_str());
+                            cards.push(jr);
+                        }
+                    }
+                    if !cards.is_empty() {
+                        groups.push((col.name.clone(), Some(col.barrier), cards));
                     }
                 }
-                if !cards.is_empty() {
-                    groups.push((wi, cards));
+                let rest: Vec<&JobRunRecord> = state
+                    .live_jobs
+                    .iter()
+                    .filter(|r| !placed.contains(r.id.as_str()))
+                    .collect();
+                if !rest.is_empty() {
+                    groups.push(("其他节点".into(), None, rest));
+                }
+                groups
+            } else {
+                let live_ids: BTreeSet<String> =
+                    state.live_jobs.iter().map(|r| r.id.clone()).collect();
+                let (pruned, _) = cicd_v2::prune_subgraph(&pipe.jobs, &live_ids);
+                if let Ok(analysis) = cicd_v2::validate_dag(&pruned)
+                    && !analysis.waves.is_empty()
+                {
+                    let mut placed: BTreeSet<&str> = BTreeSet::new();
+                    let mut groups = Vec::new();
+                    for (wi, wave) in analysis.waves.iter().enumerate() {
+                        let mut cards = Vec::new();
+                        for jid in wave {
+                            if let Some(jr) = state.live_jobs.iter().find(|r| &r.id == jid) {
+                                placed.insert(jr.id.as_str());
+                                cards.push(jr);
+                            }
+                        }
+                        if !cards.is_empty() {
+                            groups.push((format!("第 {} 波", wi + 1), None, cards));
+                        }
+                    }
+                    let rest: Vec<&JobRunRecord> = state
+                        .live_jobs
+                        .iter()
+                        .filter(|r| !placed.contains(r.id.as_str()))
+                        .collect();
+                    if !rest.is_empty() {
+                        groups.push((format!("第 {} 波", groups.len() + 1), None, rest));
+                    }
+                    groups
+                } else {
+                    vec![("第 1 波".into(), None, state.live_jobs.iter().collect())]
                 }
             }
-            let rest: Vec<&JobRunRecord> = state
-                .live_jobs
-                .iter()
-                .filter(|r| !placed.contains(r.id.as_str()))
-                .collect();
-            if !rest.is_empty() {
-                groups.push((groups.len(), rest));
-            }
-            groups
         } else if !state.live_jobs.is_empty() {
-            vec![(0, state.live_jobs.iter().collect())]
+            vec![("第 1 波".into(), None, state.live_jobs.iter().collect())]
         } else {
             Vec::new()
         };
@@ -264,188 +304,228 @@ impl WorkspacePreview {
                     .items_start()
                     .overflow_x_scroll()
                     .overflow_y_scroll()
-                    .children(wave_groups.into_iter().map(|(wi, cards)| {
-                        v_flex()
-                            .flex_shrink_0()
-                            .w(px(236.))
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_size(ts.micro)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .font_features(shell::tabular_figures())
-                                    .text_color(t.muted_foreground)
-                                    .child(format!("第 {} 波", wi + 1)),
-                            )
-                            .children(cards.into_iter().map(|jr| {
-                                let is_sel = selected_job_id.as_deref() == Some(jr.id.as_str());
-                                let is_run = jr.status == JobStatus::Running;
-                                let is_fail = jr.status == JobStatus::Failed;
-                                let passed_steps = jr
-                                    .steps
-                                    .iter()
-                                    .filter(|s| s.status == StepStatus::Passed)
-                                    .count();
-                                let total_steps = jr.steps.len();
-                                let art_size = jr.artifacts.first().map(|a| format_bytes(a.bytes));
-                                let jid_click = jr.id.clone();
-                                let jid_card = jr.id.clone();
-                                let jname_click = jr.name.clone();
-                                let focus_log = jr
-                                    .failed_step_id
-                                    .as_deref()
-                                    .and_then(|fsid| {
-                                        jr.steps.iter().find(|s| s.id == fsid).and_then(|s| {
-                                            s.log_path
-                                                .clone()
-                                                .map(|p| (format!("{} · {}", jr.name, s.name), p))
-                                        })
-                                    })
-                                    .or_else(|| {
-                                        jr.log_path.clone().map(|p| (jname_click.clone(), p))
-                                    });
+                    .children(
+                        wave_groups
+                            .into_iter()
+                            .map(|(col_title, barrier_opt, cards)| {
                                 v_flex()
-                                    .id(SharedString::from(format!("war-job-{jid_card}")))
-                                    .w_full()
-                                    .p_2()
-                                    .gap_1()
-                                    .rounded(px(8.))
-                                    .border_1()
-                                    .border_color(if is_fail && is_sel {
-                                        t.danger
-                                    } else if is_sel {
-                                        t.primary
-                                    } else if is_fail {
-                                        t.danger.opacity(0.45)
-                                    } else {
-                                        t.border
-                                    })
-                                    .bg(if is_sel {
-                                        t.background
-                                    } else if is_fail {
-                                        t.danger.opacity(0.05)
-                                    } else {
-                                        t.popover
-                                    })
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(t.primary.opacity(0.55)))
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        if let Some(o) = &mut v.ops {
-                                            o.cicd.war_selected_job_id = Some(jid_click.clone());
-                                            o.cicd.war_selected_step_id = None;
-                                            let lv = o.cicd.log_view.clone();
-                                            if let Some((lbl, path)) = focus_log.clone() {
-                                                lv.update(cx, |log, cx| {
-                                                    log.focus_file_log(lbl, path, cx);
-                                                });
-                                            } else {
-                                                lv.update(cx, |log, cx| log.focus_summary(cx));
-                                            }
-                                            cx.notify();
-                                        }
-                                    }))
+                                    .flex_shrink_0()
+                                    .w(px(236.))
+                                    .gap_1p5()
                                     .child(
                                         h_flex()
                                             .gap_1p5()
                                             .items_center()
-                                            .child(if is_run {
-                                                shell::pulse_dot(
-                                                    SharedString::from(format!(
-                                                        "war-jdot-{jid_card}"
-                                                    )),
-                                                    t.primary,
-                                                )
-                                            } else {
-                                                div()
-                                                    .size(px(6.))
-                                                    .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(match jr.status {
-                                                        JobStatus::Passed => t.success,
-                                                        JobStatus::Failed => t.danger,
-                                                        JobStatus::Skipped
-                                                        | JobStatus::Cancelled
-                                                        | JobStatus::WaitingApproval => t.warning,
-                                                        _ => t.muted_foreground.opacity(0.45),
-                                                    })
-                                                    .into_any_element()
-                                            })
                                             .child(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_xs()
+                                                    .text_size(ts.micro)
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(jr.name.clone()),
-                                            )
-                                            .child(shell::badge(
-                                                jr.status.label(),
-                                                job_status_tone(jr.status),
-                                                cx,
-                                            )),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(ts.micro)
-                                                    .font_family(t.mono_font_family.clone())
-                                                    .text_color(t.muted_foreground)
-                                                    .child(if !jr.branch.is_empty() {
-                                                        jr.branch.clone()
-                                                    } else if !jr.source_label.is_empty() {
-                                                        jr.source_label.clone()
-                                                    } else {
-                                                        jr.id.clone()
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(ts.micro)
-                                                    .font_family(t.mono_font_family.clone())
                                                     .font_features(shell::tabular_figures())
                                                     .text_color(t.muted_foreground)
-                                                    .child(fmt_elapsed(jr.elapsed_ms)),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(shell::badge(
-                                                format!("{passed_steps}/{total_steps} 步"),
-                                                shell::Tone::Neutral,
-                                                cx,
-                                            ))
-                                            .when_some(art_size, |r, sz| {
-                                                r.child(shell::badge(sz, shell::Tone::Success, cx))
-                                            })
-                                            .when(jr.cache_hit, |r| {
+                                                    .child(col_title),
+                                            )
+                                            .when_some(barrier_opt, |r, is_bar| {
                                                 r.child(shell::badge(
-                                                    "缓存命中",
-                                                    shell::Tone::Primary,
+                                                    if is_bar { "栅栏" } else { "流式" },
+                                                    if is_bar {
+                                                        shell::Tone::Warning
+                                                    } else {
+                                                        shell::Tone::Neutral
+                                                    },
                                                     cx,
                                                 ))
                                             }),
                                     )
-                                    .when_some(jr.error.as_ref(), |c, err| {
-                                        c.child(
-                                            div()
-                                                .w_full()
-                                                .truncate()
-                                                .text_size(ts.caption)
-                                                .text_color(t.danger)
-                                                .child(err.clone()),
-                                        )
-                                    })
-                            }))
-                    }))
+                                    .children(cards.into_iter().map(|jr| {
+                                        let is_sel =
+                                            selected_job_id.as_deref() == Some(jr.id.as_str());
+                                        let is_run = jr.status == JobStatus::Running;
+                                        let is_fail = jr.status == JobStatus::Failed;
+                                        let passed_steps = jr
+                                            .steps
+                                            .iter()
+                                            .filter(|s| s.status == StepStatus::Passed)
+                                            .count();
+                                        let total_steps = jr.steps.len();
+                                        let art_size =
+                                            jr.artifacts.first().map(|a| format_bytes(a.bytes));
+                                        let jid_click = jr.id.clone();
+                                        let jid_card = jr.id.clone();
+                                        let jname_click = jr.name.clone();
+                                        let focus_log = jr
+                                            .failed_step_id
+                                            .as_deref()
+                                            .and_then(|fsid| {
+                                                jr.steps.iter().find(|s| s.id == fsid).and_then(
+                                                    |s| {
+                                                        s.log_path.clone().map(|p| {
+                                                            (format!("{} · {}", jr.name, s.name), p)
+                                                        })
+                                                    },
+                                                )
+                                            })
+                                            .or_else(|| {
+                                                jr.log_path
+                                                    .clone()
+                                                    .map(|p| (jname_click.clone(), p))
+                                            });
+                                        v_flex()
+                                            .id(SharedString::from(format!("war-job-{jid_card}")))
+                                            .w_full()
+                                            .p_2()
+                                            .gap_1()
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(if is_fail && is_sel {
+                                                t.danger
+                                            } else if is_sel {
+                                                t.primary
+                                            } else if is_fail {
+                                                t.danger.opacity(0.45)
+                                            } else {
+                                                t.border
+                                            })
+                                            .bg(if is_sel {
+                                                t.background
+                                            } else if is_fail {
+                                                t.danger.opacity(0.05)
+                                            } else {
+                                                t.popover
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(t.primary.opacity(0.55)))
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                if let Some(o) = &mut v.ops {
+                                                    o.cicd.war_selected_job_id =
+                                                        Some(jid_click.clone());
+                                                    o.cicd.war_selected_step_id = None;
+                                                    let lv = o.cicd.log_view.clone();
+                                                    if let Some((lbl, path)) = focus_log.clone() {
+                                                        lv.update(cx, |log, cx| {
+                                                            log.focus_file_log(lbl, path, cx);
+                                                        });
+                                                    } else {
+                                                        lv.update(cx, |log, cx| {
+                                                            log.focus_summary(cx)
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(if is_run {
+                                                        shell::pulse_dot(
+                                                            SharedString::from(format!(
+                                                                "war-jdot-{jid_card}"
+                                                            )),
+                                                            t.primary,
+                                                        )
+                                                    } else {
+                                                        div()
+                                                            .size(px(6.))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(match jr.status {
+                                                                JobStatus::Passed => t.success,
+                                                                JobStatus::Failed => t.danger,
+                                                                JobStatus::Skipped
+                                                                | JobStatus::Cancelled
+                                                                | JobStatus::WaitingApproval => {
+                                                                    t.warning
+                                                                }
+                                                                _ => {
+                                                                    t.muted_foreground.opacity(0.45)
+                                                                }
+                                                            })
+                                                            .into_any_element()
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(jr.name.clone()),
+                                                    )
+                                                    .child(shell::badge(
+                                                        jr.status.label(),
+                                                        job_status_tone(jr.status),
+                                                        cx,
+                                                    )),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(ts.micro)
+                                                            .font_family(t.mono_font_family.clone())
+                                                            .text_color(t.muted_foreground)
+                                                            .child(if !jr.branch.is_empty() {
+                                                                jr.branch.clone()
+                                                            } else if !jr.source_label.is_empty() {
+                                                                jr.source_label.clone()
+                                                            } else {
+                                                                jr.id.clone()
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(ts.micro)
+                                                            .font_family(t.mono_font_family.clone())
+                                                            .font_features(shell::tabular_figures())
+                                                            .text_color(t.muted_foreground)
+                                                            .child(fmt_elapsed(jr.elapsed_ms)),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(shell::badge(
+                                                        format!("{passed_steps}/{total_steps} 步"),
+                                                        shell::Tone::Neutral,
+                                                        cx,
+                                                    ))
+                                                    .when_some(art_size, |r, sz| {
+                                                        r.child(shell::badge(
+                                                            sz,
+                                                            shell::Tone::Success,
+                                                            cx,
+                                                        ))
+                                                    })
+                                                    .when(jr.cache_hit, |r| {
+                                                        r.child(shell::badge(
+                                                            "缓存命中",
+                                                            shell::Tone::Primary,
+                                                            cx,
+                                                        ))
+                                                    }),
+                                            )
+                                            .when_some(jr.error.as_ref(), |c, err| {
+                                                c.child(
+                                                    div()
+                                                        .w_full()
+                                                        .truncate()
+                                                        .text_size(ts.caption)
+                                                        .text_color(t.danger)
+                                                        .child(err.clone()),
+                                                )
+                                            })
+                                    }))
+                            }),
+                    )
                     .into_any_element()
             };
 

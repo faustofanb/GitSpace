@@ -19,7 +19,8 @@ impl WorkspacePreview {
         let pan = state.studio_pan;
         let pipe = state.active_pipeline();
         let jobs = pipe.map(|p| p.jobs.clone()).unwrap_or_default();
-        let dag_validation = cicd_v2::validate_dag(&jobs);
+        let raw_stages = pipe.map(|p| p.stages.clone()).unwrap_or_default();
+        let dag_validation = cicd_v2::validate_pipeline_dag(&raw_stages, &jobs);
         let dag_ok = dag_validation.is_ok();
         let dag_msg = match &dag_validation {
             Ok(a) => format!("DAG 正常 · {} 波", a.waves.len()),
@@ -69,10 +70,54 @@ impl WorkspacePreview {
                 .child(shell::badge(label, tone, cx))
         };
 
+        let owner_layout = cx.weak_entity();
         let owner_add = cx.weak_entity();
         let owner_yaml = cx.weak_entity();
+        let owner_split = cx.weak_entity();
+        let owner_comp = cx.weak_entity();
         let has_groups = !ops.groups.is_empty();
         let inspector_collapsed = state.inspector_collapsed;
+        let smart_link = state.smart_link_select;
+        let split_2_cnt = jobs
+            .iter()
+            .filter(|j| cicd_v2::can_split_job(j, cicd_v2::JobSplitMode::BuildUploadAndDeploy))
+            .count();
+        let split_3_cnt = jobs
+            .iter()
+            .filter(|j| {
+                cicd_v2::can_split_job(j, cicd_v2::JobSplitMode::BuildUploadDeployThreeStage)
+            })
+            .count();
+        let auto_lock_cnt = jobs
+            .iter()
+            .filter(|j| {
+                j.resource_group
+                    .as_deref()
+                    .is_some_and(cicd_v2::is_auto_default_resource_group)
+            })
+            .count();
+        let mut comp_groups: BTreeMap<String, (String, usize, usize)> = BTreeMap::new();
+        for j in &jobs {
+            if let Some(gk) = j
+                .group_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let entry = comp_groups.entry(gk.to_owned()).or_insert_with(|| {
+                    let base = j.name.split(" · ").next().unwrap_or(&j.name).to_owned();
+                    (base, 0, 0)
+                });
+                if j.enabled {
+                    entry.1 += 1;
+                }
+                entry.2 += 1;
+            }
+        }
+        let comp_list: Vec<(String, String, usize, usize)> = comp_groups
+            .into_iter()
+            .map(|(k, (lbl, en, tot))| (k, lbl, en, tot))
+            .collect();
 
         let canvas_toolbar = h_flex()
             .id("studio-canvas-toolbar")
@@ -85,6 +130,11 @@ impl WorkspacePreview {
             .border_b_1()
             .border_color(t.border)
             .bg(t.muted.opacity(0.16))
+            .child(super::matrix::studio_layout_switcher(
+                state.studio_layout,
+                owner_layout,
+            ))
+            .child(shell::divider_v(cx))
             .child(
                 Button::new("studio-add-job")
                     .xsmall()
@@ -125,7 +175,10 @@ impl WorkspacePreview {
                         if let Some(o) = &mut v.ops
                             && let Some(pipe) = o.cicd.active_pipeline_mut()
                         {
-                            cicd_v2::auto_layout_pipeline(&mut pipe.jobs);
+                            cicd_v2::auto_layout_pipeline_with_stages(
+                                &pipe.stages,
+                                &mut pipe.jobs,
+                            );
                             o.cicd.studio_pan = (0.0, 0.0);
                         }
                         v.persist_cicd_config_v2("已自动整理 DAG 节点布局", cx);
@@ -154,6 +207,183 @@ impl WorkspacePreview {
                     .text_color(t.muted_foreground)
                     .child(format!("启用 {enabled_cnt}/{}", jobs.len())),
             )
+            .child(
+                Button::new("studio-split-menu")
+                    .xsmall()
+                    .outline()
+                    .icon(shell::icon("scissors").size(px(11.)))
+                    .label("拆分")
+                    .tooltip("将复合节点拆分为并行构建上传 + 后端优先部署 + 多端并行部署")
+                    .disabled(busy || jobs.is_empty())
+                    .dropdown_menu(move |menu, _, _| {
+                        let (o0, o1, o2, o3) = (
+                            owner_split.clone(),
+                            owner_split.clone(),
+                            owner_split.clone(),
+                            owner_split.clone(),
+                        );
+                        menu.label("细粒度编排工具")
+                            .item(
+                                PopupMenuItem::new(
+                                    "一键升级为 4 列并行矩阵（构建 → 上传 → 后端部署 → 其他端部署）",
+                                )
+                                .on_click(move |_, _, cx| {
+                                    let _ = o0.update(cx, |v, cx| {
+                                        v.run_upgrade_to_matrix_stages(cx);
+                                    });
+                                }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new(format!(
+                                    "一键拆分为 2 段（构建上传 + 远端部署）· {split_2_cnt} 个可拆"
+                                ))
+                                .disabled(split_2_cnt == 0)
+                                .on_click(move |_, _, cx| {
+                                    let _ = o1.update(cx, |v, cx| {
+                                        let mut n = 0usize;
+                                        if let Some(o) = &mut v.ops
+                                            && let Some(pipe) = o.cicd.active_pipeline_mut()
+                                        {
+                                            n = cicd_v2::split_pipeline_coarse_jobs(
+                                                &mut pipe.jobs,
+                                                cicd_v2::JobSplitMode::BuildUploadAndDeploy,
+                                            );
+                                            o.cicd.studio_pan = (0.0, 0.0);
+                                        }
+                                        let msg = if n > 0 {
+                                            format!("已将 {n} 个复合节点拆分为 2 段并行 DAG")
+                                        } else {
+                                            "当前流水线无可拆分的复合节点".into()
+                                        };
+                                        v.persist_cicd_config_v2(&msg, cx);
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(format!(
+                                    "一键拆分为 3 段（构建 → 上传 → 远端部署）· {split_3_cnt} 个可拆"
+                                ))
+                                .disabled(split_3_cnt == 0)
+                                .on_click(move |_, _, cx| {
+                                    let _ = o2.update(cx, |v, cx| {
+                                        let mut n = 0usize;
+                                        if let Some(o) = &mut v.ops
+                                            && let Some(pipe) = o.cicd.active_pipeline_mut()
+                                        {
+                                            n = cicd_v2::split_pipeline_coarse_jobs(
+                                                &mut pipe.jobs,
+                                                cicd_v2::JobSplitMode::BuildUploadDeployThreeStage,
+                                            );
+                                            o.cicd.studio_pan = (0.0, 0.0);
+                                        }
+                                        let msg = if n > 0 {
+                                            format!("已将 {n} 个节点拆分为 3 段细粒度 DAG")
+                                        } else {
+                                            "当前流水线无可进一步 3 段拆分的节点".into()
+                                        };
+                                        v.persist_cicd_config_v2(&msg, cx);
+                                    });
+                                }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new(format!(
+                                    "解除默认主机串行锁 (ssh:*/api:*) · {auto_lock_cnt} 个"
+                                ))
+                                .disabled(auto_lock_cnt == 0)
+                                .on_click(move |_, _, cx| {
+                                    let _ = o3.update(cx, |v, cx| {
+                                        let mut n = 0usize;
+                                        if let Some(o) = &mut v.ops
+                                            && let Some(pipe) = o.cicd.active_pipeline_mut()
+                                        {
+                                            n = cicd_v2::clear_default_resource_groups(
+                                                &mut pipe.jobs,
+                                            );
+                                        }
+                                        v.persist_cicd_config_v2(
+                                            &format!("已解除 {n} 个默认主机串行锁，改由三池并发控制"),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                    }),
+            )
+            .child(
+                Button::new("studio-smart-link")
+                    .xsmall()
+                    .when(smart_link, |b| b.primary())
+                    .when(!smart_link, |b| b.ghost())
+                    .icon(shell::icon("link-2").size(px(11.)))
+                    .label("联动")
+                    .tooltip("智能联动：勾选部署节点自动勾选同组件/引用上游，取消时回收闲置上游")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(o) = &mut v.ops {
+                            o.cicd.smart_link_select = !o.cicd.smart_link_select;
+                            let on = o.cicd.smart_link_select;
+                            v.receipt = Some(if on {
+                                "已开启智能联动勾选".into()
+                            } else {
+                                "已切换为完全独立勾选".into()
+                            });
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(!comp_list.is_empty(), |row| {
+                let items = comp_list.clone();
+                let o_grp = owner_comp.clone();
+                row.child(
+                    Button::new("studio-group-sel")
+                        .xsmall()
+                        .ghost()
+                        .label("按组件")
+                        .tooltip("按组件分组一键勾选或取消其全部构建/上传/部署节点")
+                        .disabled(busy)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            menu = menu.label("按组件切换启用状态");
+                            for (gk, lbl, en, tot) in &items {
+                                let o = o_grp.clone();
+                                let key = gk.clone();
+                                let next_en = *en < *tot;
+                                let label_txt = format!(
+                                    "{} ({en}/{tot}) · {}",
+                                    lbl,
+                                    if next_en { "全部启用" } else { "全部取消" }
+                                );
+                                menu = menu.item(PopupMenuItem::new(label_txt).on_click(
+                                    move |_, _, cx| {
+                                        let _ = o.update(cx, |v, cx| {
+                                            let mut changed = 0usize;
+                                            if let Some(o) = &mut v.ops
+                                                && let Some(pipe) = o.cicd.active_pipeline_mut()
+                                            {
+                                                changed = cicd_v2::set_group_enabled(
+                                                    &mut pipe.jobs,
+                                                    &key,
+                                                    next_en,
+                                                );
+                                            }
+                                            if changed > 0 {
+                                                v.persist_cicd_config_v2(
+                                                    &format!(
+                                                        "已{}组件「{}」下 {changed} 个节点",
+                                                        if next_en { "启用" } else { "禁用" },
+                                                        key
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
+                )
+            })
             .child(
                 Button::new("studio-sel-all")
                     .xsmall()
@@ -335,6 +565,45 @@ impl WorkspacePreview {
                                     cx.notify();
                                 }
                             })),
+                    )
+                    .child(
+                        Button::new("studio-zoom-fit")
+                            .xsmall()
+                            .ghost()
+                            .label("适配")
+                            .tooltip("自适应缩放以完整查看全部 DAG 节点")
+                            .disabled(jobs.is_empty())
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                if let Some(o) = &mut v.ops
+                                    && let Some(pipe) = o.cicd.active_pipeline()
+                                    && !pipe.jobs.is_empty()
+                                {
+                                    let (vw, vh) = o.cicd.canvas_size.get();
+                                    let mut min_x = f32::MAX;
+                                    let mut min_y = f32::MAX;
+                                    let mut max_x = f32::MIN;
+                                    let mut max_y = f32::MIN;
+                                    for (i, j) in pipe.jobs.iter().enumerate() {
+                                        let (x, y) = effective_node_pos(j, i);
+                                        min_x = min_x.min(x);
+                                        min_y = min_y.min(y);
+                                        max_x = max_x.max(x + NODE_W);
+                                        max_y = max_y.max(y + NODE_H);
+                                    }
+                                    let pad = 44.0_f32;
+                                    let content_w = (max_x - min_x + pad * 2.0).max(1.0);
+                                    let content_h = (max_y - min_y + pad * 2.0).max(1.0);
+                                    let zx = (vw.max(320.0) / content_w).min(1.1);
+                                    let zy = (vh.max(240.0) / content_h).min(1.1);
+                                    let z = zx.min(zy).clamp(0.65, 1.5);
+                                    let ox = (vw - (max_x - min_x) * z) * 0.5 - min_x * z;
+                                    let oy = ((vh - (max_y - min_y) * z) * 0.5 - min_y * z)
+                                        .max(28.0 - min_y * z);
+                                    o.cicd.studio_zoom = z;
+                                    o.cicd.studio_pan = (ox, oy);
+                                    cx.notify();
+                                }
+                            })),
                     ),
             )
             .child(
@@ -400,6 +669,7 @@ impl WorkspacePreview {
         });
 
         let origin_cell = state.canvas_origin.clone();
+        let size_cell = state.canvas_size.clone();
         let dot_color = t.border.opacity(0.45);
         let edge_default = t.muted_foreground.opacity(0.55);
         let edge_selected = t.primary;
@@ -407,10 +677,51 @@ impl WorkspacePreview {
         let edge_always = t.warning;
         let edges_for_canvas = edges_draw.clone();
 
-        // 底层 GPUI canvas：记录原点、画点阵背景、画三次贝塞尔依赖连线与方向箭头
+        // 计算拓扑波次列标题位置（直观展示第 1/2/3 波并行结构）。
+        let mut wave_headers = Vec::new();
+        if let Ok(ref analysis) = dag_validation {
+            for (wi, wave) in analysis.waves.iter().enumerate() {
+                let mut sum_x = 0.0_f32;
+                let mut min_y = f32::MAX;
+                let mut cnt = 0usize;
+                for jid in wave {
+                    if let Some(&(x, y)) = pos_map.get(jid) {
+                        sum_x += x;
+                        min_y = min_y.min(y);
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    let avg_x = sum_x / cnt as f32;
+                    let hx = avg_x * zoom + pan.0;
+                    let hy = (min_y - 26.0) * zoom + pan.1;
+                    wave_headers.push(
+                        div()
+                            .id(SharedString::from(format!("studio-wave-hdr-{wi}")))
+                            .absolute()
+                            .left(px(hx))
+                            .top(px(hy.max(6.0)))
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(t.border.opacity(0.6))
+                            .bg(t.background.opacity(0.86))
+                            .text_size(ts.micro)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_features(shell::tabular_figures())
+                            .text_color(t.muted_foreground)
+                            .child(format!("第 {} 波 · {cnt} 节点", wi + 1)),
+                    );
+                }
+            }
+        }
+
+        // 底层 GPUI canvas：记录原点与视口尺寸、画点阵背景、画三次贝塞尔依赖连线与方向箭头
         let vector_layer = canvas(
             move |bounds, _, _| {
                 origin_cell.set((bounds.origin.x.as_f32(), bounds.origin.y.as_f32()));
+                size_cell.set((bounds.size.width.as_f32(), bounds.size.height.as_f32()));
             },
             move |bounds, _, w, _cx| {
                 // 点阵网格
@@ -729,14 +1040,27 @@ impl WorkspacePreview {
                                         .checked(job.enabled)
                                         .disabled(busy)
                                         .on_click(cx.listener(move |v, val: &bool, _, cx| {
-                                            if let Some(o) = &mut v.ops
-                                                && let Some(pipe) = o.cicd.active_pipeline_mut()
-                                                && let Some(j) =
-                                                    pipe.jobs.iter_mut().find(|x| x.id == jid_chk)
-                                            {
-                                                j.enabled = *val;
+                                            let mut linked_cnt = 0usize;
+                                            if let Some(o) = &mut v.ops {
+                                                let smart = o.cicd.smart_link_select;
+                                                if let Some(pipe) = o.cicd.active_pipeline_mut() {
+                                                    linked_cnt = cicd_v2::set_job_enabled_smart(
+                                                        &mut pipe.jobs,
+                                                        &jid_chk,
+                                                        *val,
+                                                        smart,
+                                                    )
+                                                    .len();
+                                                }
                                             }
-                                            v.persist_cicd_config_v2("已更新节点启用状态", cx);
+                                            let msg = if linked_cnt > 0 {
+                                                format!(
+                                                    "已更新节点启用状态（联动调整 {linked_cnt} 个关联节点）"
+                                                )
+                                            } else {
+                                                "已更新节点启用状态".into()
+                                            };
+                                            v.persist_cicd_config_v2(&msg, cx);
                                         })),
                                 ),
                         )
@@ -771,12 +1095,14 @@ impl WorkspacePreview {
                         .child(repo_label),
                 )
                 // 节点底部状态徽章行
-                .child(
+                .child({
+                    let (role_lbl, role_tone) = job_role_badge(job);
                     h_flex()
                         .w_full()
                         .min_w_0()
                         .gap_1()
                         .items_center()
+                        .child(shell::badge(role_lbl, role_tone, cx))
                         .child(shell::badge(
                             format!("{step_cnt}/{total_steps} 步"),
                             shell::Tone::Neutral,
@@ -793,11 +1119,11 @@ impl WorkspacePreview {
                                     .truncate()
                                     .text_size(ts.micro)
                                     .font_family(t.mono_font_family.clone())
-                                    .text_color(t.muted_foreground)
-                                    .child(grp.clone()),
+                                    .text_color(t.warning)
+                                    .child(format!("锁:{grp}")),
                             )
-                        }),
-                );
+                        })
+                });
 
             node_cards.push(card);
         }
@@ -825,6 +1151,7 @@ impl WorkspacePreview {
                 }),
             )
             .child(vector_layer)
+            .children(wave_headers)
             .when(jobs.is_empty(), |el| {
                 el.child(
                     div()

@@ -792,14 +792,14 @@ impl WorkspacePreview {
         };
 
         let res_card = section_card(
-            "资源预算与并发上限",
-            Some("默认面向 16GB 本机保守串行构建，避免多任务并发 OOM。"),
+            "资源预算与三池并发上限",
+            Some("构建、上传与远端部署各自独立限流：慢部署不再占用本机构建名额，16GB 本机建议构建并发 1–2。"),
             None,
             cx,
         )
         .child(setting_row(
-            "并行节点数 (build_jobs)",
-            "同一波次内同时执行的 DAG 节点上限（推荐 1–2）。",
+            "并行构建数 (build_jobs)",
+            "本地重构建/打包步骤（Command / ArchivePack）并发上限（推荐 1–2）。",
             stepper(
                 "run-bj",
                 r.build_jobs.clamp(1, 8),
@@ -815,7 +815,7 @@ impl WorkspacePreview {
         ))
         .child(setting_row(
             "并行上传数 (upload_jobs)",
-            "SSH/SCP 上传并发上限。",
+            "SSH/SCP 独立上传池并发上限（1–6）。",
             stepper(
                 "run-uj",
                 r.upload_jobs.clamp(1, 6),
@@ -824,6 +824,22 @@ impl WorkspacePreview {
                 1,
                 "",
                 |c, v| c.upload_jobs = v,
+                cx,
+            ),
+            false,
+            cx,
+        ))
+        .child(setting_row(
+            "并行部署数 (deploy_jobs)",
+            "远端部署 / HTTP API / 脚本独立并发池上限（1–8，默认 4）。",
+            stepper(
+                "run-dj",
+                r.deploy_jobs.clamp(1, 8),
+                1,
+                8,
+                1,
+                "",
+                |c, v| c.deploy_jobs = v,
                 cx,
             ),
             false,

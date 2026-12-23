@@ -43,8 +43,9 @@ pub use cicd::{
     upsert_conf_entries,
     v2::{
         CicdRunContextV2, JobSourceBinding, JobTemplateKind, build_job_from_template,
-        execute_pipeline_run, extract_v2_from_deploy_dir, migrate_v1_to_v2, project_run_v1_to_v2,
-        project_run_v2_to_v1, project_v2_to_v1, reconcile_v2_config, seed_v2_config,
+        build_wgt_split_steps, execute_pipeline_run, extract_v2_from_deploy_dir, migrate_v1_to_v2,
+        project_run_v1_to_v2, project_run_v2_to_v1, project_v2_to_v1, reconcile_v2_config,
+        seed_v2_config,
     },
     validate_mise_task_name, validate_posix_remote_path, validate_server_ssh_config,
     wait_for_http_health,

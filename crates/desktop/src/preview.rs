@@ -3069,7 +3069,8 @@ impl Render for WorkspacePreview {
                                     }
                                 }
                                 let cyc = found.as_deref().is_some_and(|tid| {
-                                    gitspace_domain::cicd::would_create_cycle(
+                                    gitspace_domain::cicd::would_create_cycle_with_stages(
+                                        &pipe.stages,
                                         &pipe.jobs,
                                         &wire.from_job_id,
                                         tid,

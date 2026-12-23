@@ -6,7 +6,7 @@ use super::super::{
     TargetRunRecord, TargetStage,
     pipeline::{self, DeployStage},
 };
-use super::templates::build_wgt_9_steps;
+use super::templates::build_wgt_split_steps;
 use crate::registry::{LocalRegistry, read_json, require_directory, write_json};
 use gitspace_domain::{WorkspaceKey, cicd::*};
 use std::{
@@ -169,53 +169,50 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
     };
 
     let valid_ids: BTreeSet<&str> = v1.targets.iter().map(|t| t.id.as_str()).collect();
-    let backend_ids: Vec<String> = v1
-        .targets
-        .iter()
-        .filter(|t| pipeline::effective_deploy_stage(t) == DeployStage::Backend)
-        .map(|t| t.id.clone())
-        .collect();
+    let uses_ssh_global =
+        !default_ssh_conn_id.is_empty() || v1.environments.iter().any(|e| e.server.is_some());
+    let mut target_build_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut target_deploy_id: BTreeMap<String, String> = BTreeMap::new();
+    for t in &v1.targets {
+        let is_ssh_split = t.deploy_cmd_override.is_empty() && uses_ssh_global;
+        if is_ssh_split {
+            target_build_id.insert(t.id.clone(), format!("{}-build", t.id));
+            target_deploy_id.insert(t.id.clone(), format!("{}-deploy", t.id));
+        } else {
+            target_build_id.insert(t.id.clone(), t.id.clone());
+            target_deploy_id.insert(t.id.clone(), t.id.clone());
+        }
+    }
+    let mut stages = default_matrix_stages();
+    if !v1.enforce_backend_before_frontend
+        && let Some(other_stage) = stages.iter_mut().find(|s| s.id == "deploy-other")
+    {
+        other_stage.barrier = false;
+    }
 
     let mut jobs = Vec::new();
     for t in &v1.targets {
         let eff_stage = pipeline::effective_deploy_stage(t);
-        let lane_id = match eff_stage {
-            DeployStage::Infra => Some("infra".into()),
-            DeployStage::Backend => Some("backend".into()),
-            DeployStage::Frontend => Some("frontend".into()),
-            DeployStage::Post => Some("post".into()),
-            DeployStage::Auto => None,
+        let is_ssh_split = t.deploy_cmd_override.is_empty() && uses_ssh_global;
+        let repo_binding = Some(RepoBinding {
+            repo_rel: t.repo_rel.clone(),
+            dev_branch: t.dev_branch.clone(),
+            remote_name: t.remote_name.clone(),
+            reusable_deploy_dir: t.reusable_deploy_dir.clone(),
+            pull_before_build: t.pull_before_primary_build,
+            dirty_policy: t.dirty_branch_policy.map(dirty_v1_to_v2),
+        });
+        let primary_exports = if t.artifact_path.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![ArtifactExportSpec {
+                name: "primary".into(),
+                path: t.artifact_path.clone(),
+            }]
         };
 
-        let mut dep_ids = BTreeSet::new();
-        for d in &t.deploy_depends_on {
-            if valid_ids.contains(d.as_str()) && d != &t.id {
-                dep_ids.insert(d.clone());
-            }
-        }
-        for d in &t.build_depends_on {
-            if valid_ids.contains(d.as_str()) && d != &t.id {
-                dep_ids.insert(d.clone());
-            }
-        }
-        // 将旧版隐式“后端先于前端”阶段闸门显式化为可见的 DAG 依赖边，用户可在画布中自由修改。
-        if v1.enforce_backend_before_frontend && eff_stage == DeployStage::Frontend {
-            for be_id in &backend_ids {
-                if be_id != &t.id {
-                    dep_ids.insert(be_id.clone());
-                }
-            }
-        }
-        let needs: Vec<JobDependency> = dep_ids
-            .into_iter()
-            .map(|job_id| JobDependency {
-                job_id,
-                trigger: DependencyTrigger::OnSuccess,
-            })
-            .collect();
-
-        let mut steps = Vec::new();
-        steps.push(StepSpec {
+        let mut build_steps = Vec::new();
+        build_steps.push(StepSpec {
             id: "checkout".into(),
             name: "Git 检出".into(),
             enabled: true,
@@ -229,7 +226,7 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
             }),
         });
         if !t.build_cmd.is_empty() {
-            steps.push(StepSpec {
+            build_steps.push(StepSpec {
                 id: "build".into(),
                 name: "构建".into(),
                 enabled: true,
@@ -253,7 +250,7 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
         }
         let mut verify_art_expr = t.artifact_path.clone();
         if t.package_as_zip && !t.artifact_path.trim().is_empty() {
-            steps.push(StepSpec {
+            build_steps.push(StepSpec {
                 id: "pack".into(),
                 name: "打包 ZIP".into(),
                 enabled: true,
@@ -275,7 +272,7 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
             verify_art_expr = "${{ steps.pack.artifacts.primary.path }}".into();
         }
         if !verify_art_expr.trim().is_empty() {
-            steps.push(StepSpec {
+            build_steps.push(StepSpec {
                 id: "verify".into(),
                 name: "制品校验".into(),
                 enabled: true,
@@ -296,144 +293,287 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
                 }),
             });
         }
-        if !t.deploy_cmd_override.is_empty() {
-            let (prog, args) = t
-                .deploy_cmd_override
-                .split_first()
-                .map(|(p, a)| (Some(p.clone()), a.to_vec()))
-                .unwrap_or((None, Vec::new()));
-            steps.push(StepSpec {
-                id: "deploy".into(),
-                name: "自定义发布命令".into(),
-                enabled: true,
-                phase: StepPhase::Deploy,
+
+        if is_ssh_split {
+            // 默认生成方案 C 4 列矩阵 3 段式节点：构建(流式) → 上传(流式) → 后端部署(栅栏) → 其他端部署(栅栏)。
+            let build_id = format!("{}-build", t.id);
+            let upload_id = format!("{}-upload", t.id);
+            let deploy_id = format!("{}-deploy", t.id);
+            let mut build_dep_ids = BTreeSet::new();
+            for d in &t.build_depends_on {
+                if valid_ids.contains(d.as_str())
+                    && d != &t.id
+                    && let Some(mapped) = target_build_id.get(d)
+                {
+                    build_dep_ids.insert(mapped.clone());
+                }
+            }
+            let build_needs: Vec<JobDependency> = build_dep_ids
+                .into_iter()
+                .map(|job_id| JobDependency {
+                    job_id,
+                    trigger: DependencyTrigger::OnSuccess,
+                })
+                .collect();
+            jobs.push(JobSpec {
+                id: build_id.clone(),
+                name: format!("{} · 构建", t.label),
+                enabled: t.enabled,
+                stage_id: Some("build".into()),
+                lane_id: Some("build".into()),
+                group_key: Some(t.id.clone()),
+                ui_pos: None,
+                needs: build_needs,
+                repo_binding,
+                resource_group: None,
                 condition: None,
-                continue_on_error: false,
                 timeout_secs: None,
-                kind: StepKind::LocalScript(LocalScriptStep {
-                    connection_id: None,
-                    script_path: prog,
-                    args,
-                    mise_task: None,
-                }),
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: build_steps,
+                artifacts: primary_exports,
             });
-        } else if !default_ssh_conn_id.is_empty()
-            || v1.environments.iter().any(|e| e.server.is_some())
-        {
-            steps.push(StepSpec {
-                id: "upload".into(),
-                name: "SSH 上传".into(),
-                enabled: true,
-                phase: StepPhase::Deploy,
+
+            jobs.push(JobSpec {
+                id: upload_id.clone(),
+                name: format!("{} · 上传", t.label),
+                enabled: t.enabled,
+                stage_id: Some("upload".into()),
+                lane_id: Some("upload".into()),
+                group_key: Some(t.id.clone()),
+                ui_pos: None,
+                needs: vec![JobDependency {
+                    job_id: build_id.clone(),
+                    trigger: DependencyTrigger::OnSuccess,
+                }],
+                repo_binding: None,
+                resource_group: None,
                 condition: None,
-                continue_on_error: false,
                 timeout_secs: None,
-                kind: StepKind::SshUpload(SshUploadStep {
-                    connection_id: ssh_conn_ref.clone(),
-                    local_path: "${{ steps.verify.artifacts.primary.path }}".into(),
-                    remote_staging_name: None,
-                }),
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: vec![StepSpec {
+                    id: "upload".into(),
+                    name: "SSH 上传".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::SshUpload(SshUploadStep {
+                        connection_id: ssh_conn_ref.clone(),
+                        local_path: format!("${{{{ jobs.{build_id}.artifacts.primary.path }}}}"),
+                        remote_staging_name: None,
+                    }),
+                }],
+                artifacts: Vec::new(),
             });
-            steps.push(StepSpec {
-                id: "deploy".into(),
-                name: "远端部署".into(),
-                enabled: true,
-                phase: StepPhase::Deploy,
+
+            let mut deploy_dep_ids = BTreeSet::new();
+            deploy_dep_ids.insert(upload_id.clone());
+            for d in &t.deploy_depends_on {
+                if valid_ids.contains(d.as_str())
+                    && d != &t.id
+                    && let Some(mapped) = target_deploy_id.get(d)
+                {
+                    deploy_dep_ids.insert(mapped.clone());
+                }
+            }
+            let deploy_needs: Vec<JobDependency> = deploy_dep_ids
+                .into_iter()
+                .map(|job_id| JobDependency {
+                    job_id,
+                    trigger: DependencyTrigger::OnSuccess,
+                })
+                .collect();
+            let (deploy_stage, deploy_lane) = match eff_stage {
+                DeployStage::Infra => (Some("deploy-backend".into()), Some("deploy-infra".into())),
+                DeployStage::Backend => {
+                    (Some("deploy-backend".into()), Some("deploy-backend".into()))
+                }
+                DeployStage::Frontend => {
+                    (Some("deploy-other".into()), Some("deploy-frontend".into()))
+                }
+                DeployStage::Post => (Some("deploy-other".into()), Some("post".into())),
+                DeployStage::Auto => (Some("deploy-other".into()), Some("deploy-frontend".into())),
+            };
+            let fallback_local_path = (!t.artifact_path.trim().is_empty())
+                .then(|| format!("${{{{ jobs.{build_id}.artifacts.primary.path }}}}"));
+            jobs.push(JobSpec {
+                id: deploy_id,
+                name: format!("{} · 远端部署", t.label),
+                enabled: t.enabled,
+                stage_id: deploy_stage,
+                lane_id: deploy_lane,
+                group_key: Some(t.id.clone()),
+                ui_pos: None,
+                needs: deploy_needs,
+                repo_binding: None,
+                resource_group: None,
                 condition: None,
-                continue_on_error: false,
                 timeout_secs: None,
-                kind: StepKind::SshExec(SshExecStep {
-                    connection_id: ssh_conn_ref.clone(),
-                    target_key: t.deploy_target_key.clone(),
-                    remote_staged_path: "${{ steps.upload.outputs.remote_staged }}".into(),
-                    remote_dest_path: t.remote_dest_path.clone(),
-                    remote_script_override: t.remote_script_override.clone(),
-                    remote_script_args: t.remote_script_args_override.clone(),
-                    post_deploy_health_url: t.post_deploy_health_url.clone(),
-                }),
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: vec![StepSpec {
+                    id: "deploy".into(),
+                    name: "远端部署".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::SshExec(SshExecStep {
+                        connection_id: ssh_conn_ref.clone(),
+                        target_key: t.deploy_target_key.clone(),
+                        remote_staged_path: format!(
+                            "${{{{ jobs.{upload_id}.outputs.remote_staged }}}}"
+                        ),
+                        remote_dest_path: t.remote_dest_path.clone(),
+                        remote_script_override: t.remote_script_override.clone(),
+                        remote_script_args: t.remote_script_args_override.clone(),
+                        fallback_local_path,
+                        post_deploy_health_url: t.post_deploy_health_url.clone(),
+                    }),
+                }],
+                artifacts: Vec::new(),
             });
-        } else if !default_script_conn_id.is_empty() {
-            steps.push(StepSpec {
-                id: "deploy".into(),
-                name: "执行发布脚本".into(),
-                enabled: true,
-                phase: StepPhase::Deploy,
+        } else {
+            let lane_id = match eff_stage {
+                DeployStage::Infra => Some("deploy-infra".into()),
+                DeployStage::Backend => Some("deploy-backend".into()),
+                DeployStage::Frontend => Some("deploy-frontend".into()),
+                DeployStage::Post => Some("post".into()),
+                DeployStage::Auto => None,
+            };
+            let mut dep_ids = BTreeSet::new();
+            for d in &t.deploy_depends_on {
+                if valid_ids.contains(d.as_str())
+                    && d != &t.id
+                    && let Some(mapped) = target_deploy_id.get(d)
+                {
+                    dep_ids.insert(mapped.clone());
+                }
+            }
+            for d in &t.build_depends_on {
+                if valid_ids.contains(d.as_str())
+                    && d != &t.id
+                    && let Some(mapped) = target_build_id.get(d)
+                {
+                    dep_ids.insert(mapped.clone());
+                }
+            }
+            let needs: Vec<JobDependency> = dep_ids
+                .into_iter()
+                .map(|job_id| JobDependency {
+                    job_id,
+                    trigger: DependencyTrigger::OnSuccess,
+                })
+                .collect();
+            let has_local_deploy =
+                !t.deploy_cmd_override.is_empty() || !default_script_conn_id.is_empty();
+            if !t.deploy_cmd_override.is_empty() {
+                let (prog, args) = t
+                    .deploy_cmd_override
+                    .split_first()
+                    .map(|(p, a)| (Some(p.clone()), a.to_vec()))
+                    .unwrap_or((None, Vec::new()));
+                build_steps.push(StepSpec {
+                    id: "deploy".into(),
+                    name: "自定义发布命令".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::LocalScript(LocalScriptStep {
+                        connection_id: None,
+                        script_path: prog,
+                        args,
+                        mise_task: None,
+                    }),
+                });
+            } else if !default_script_conn_id.is_empty() {
+                build_steps.push(StepSpec {
+                    id: "deploy".into(),
+                    name: "执行发布脚本".into(),
+                    enabled: true,
+                    phase: StepPhase::Deploy,
+                    condition: None,
+                    continue_on_error: false,
+                    timeout_secs: None,
+                    kind: StepKind::LocalScript(LocalScriptStep {
+                        connection_id: Some(default_script_conn_id.clone()),
+                        script_path: None,
+                        args: Vec::new(),
+                        mise_task: None,
+                    }),
+                });
+            }
+            let stage_id = if has_local_deploy
+                && matches!(eff_stage, DeployStage::Backend | DeployStage::Infra)
+            {
+                Some("deploy-backend".into())
+            } else if has_local_deploy {
+                Some("deploy-other".into())
+            } else {
+                Some("build".into())
+            };
+            jobs.push(JobSpec {
+                id: t.id.clone(),
+                name: t.label.clone(),
+                enabled: t.enabled,
+                stage_id,
+                lane_id,
+                group_key: Some(t.id.clone()),
+                ui_pos: None,
+                needs,
+                repo_binding,
+                resource_group: None,
                 condition: None,
-                continue_on_error: false,
                 timeout_secs: None,
-                kind: StepKind::LocalScript(LocalScriptStep {
-                    connection_id: Some(default_script_conn_id.clone()),
-                    script_path: None,
-                    args: Vec::new(),
-                    mise_task: None,
-                }),
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: build_steps,
+                artifacts: primary_exports,
             });
         }
 
-        jobs.push(JobSpec {
-            id: t.id.clone(),
-            name: t.label.clone(),
-            enabled: t.enabled,
-            lane_id,
-            ui_pos: None,
-            needs,
-            repo_binding: Some(RepoBinding {
-                repo_rel: t.repo_rel.clone(),
-                dev_branch: t.dev_branch.clone(),
-                remote_name: t.remote_name.clone(),
-                reusable_deploy_dir: t.reusable_deploy_dir.clone(),
-                pull_before_build: t.pull_before_primary_build,
-                dirty_policy: t.dirty_branch_policy.map(dirty_v1_to_v2),
-            }),
-            resource_group: (!default_ssh_conn_id.is_empty())
-                .then(|| format!("ssh:{ssh_conn_ref}")),
-            condition: None,
-            timeout_secs: None,
-            retry: RetryPolicy::default(),
-            continue_on_error: false,
-            steps,
-            artifacts: if t.artifact_path.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![ArtifactExportSpec {
-                    name: "primary".into(),
-                    path: t.artifact_path.clone(),
-                }]
-            },
-        });
-
-        // 旧版附属产物（如移动端 WGT 更新包）迁移为独立的一等 9 步 DAG 节点，杜绝静默忽略。
+        // 旧版附属产物（如移动端 WGT 更新包）迁移为 2 段矩阵节点（1. 构建 打包校验 → 4. 其他端部署 并行发布）。
         if let Some(ref extra_label) = t.extra_label {
-            let mut wgt_needs = Vec::new();
-            for be_id in &backend_ids {
-                if be_id != &t.id {
-                    wgt_needs.push(JobDependency {
-                        job_id: be_id.clone(),
-                        trigger: DependencyTrigger::OnSuccess,
-                    });
-                }
-            }
-            let mut wgt_steps =
-                build_wgt_9_steps(&t.deploy_target_key, &t.label, Some("api-default"));
+            let wgt_group = format!("{}-wgt", t.id);
+            let wgt_build_id = format!("{}-wgt-build", t.id);
+            let wgt_publish_id = format!("{}-wgt-publish", t.id);
+            let (mut wgt_build_steps, wgt_publish_steps) = build_wgt_split_steps(
+                &wgt_build_id,
+                &t.deploy_target_key,
+                &t.label,
+                Some("api-default"),
+            );
             if !t.extra_build_cmd.is_empty()
-                && let Some(build_step) = wgt_steps.iter_mut().find(|s| s.id == "build")
+                && let Some(build_step) = wgt_build_steps.iter_mut().find(|s| s.id == "build")
                 && let StepKind::Command(ref mut cmd) = build_step.kind
             {
                 cmd.argv = t.extra_build_cmd.clone();
             }
             if !t.extra_artifact_path.trim().is_empty()
-                && let Some(pack_step) = wgt_steps.iter_mut().find(|s| s.id == "pack")
+                && let Some(pack_step) = wgt_build_steps.iter_mut().find(|s| s.id == "pack")
                 && let StepKind::ArchivePack(ref mut pk) = pack_step.kind
             {
                 pk.source_path = t.extra_artifact_path.clone();
             }
+            let wgt_pub_needs = vec![JobDependency {
+                job_id: wgt_build_id.clone(),
+                trigger: DependencyTrigger::OnSuccess,
+            }];
             jobs.push(JobSpec {
-                id: format!("{}-wgt", t.id),
-                name: format!("{} · {extra_label}", t.label),
+                id: wgt_build_id,
+                name: format!("{} · {extra_label} · 打包", t.label),
                 enabled: t.extra_enabled,
-                lane_id: Some("mobile-ota".into()),
+                stage_id: Some("build".into()),
+                lane_id: Some("wgt-build".into()),
+                group_key: Some(wgt_group.clone()),
                 ui_pos: None,
-                needs: wgt_needs,
+                needs: Vec::new(),
                 repo_binding: Some(RepoBinding {
                     repo_rel: t.repo_rel.clone(),
                     dev_branch: t.dev_branch.clone(),
@@ -442,47 +582,80 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
                     pull_before_build: t.pull_before_primary_build,
                     dirty_policy: t.dirty_branch_policy.map(dirty_v1_to_v2),
                 }),
-                resource_group: Some("api:api-default".into()),
+                resource_group: None,
                 condition: None,
                 timeout_secs: None,
                 retry: RetryPolicy::default(),
                 continue_on_error: false,
-                steps: wgt_steps,
+                steps: wgt_build_steps,
                 artifacts: vec![ArtifactExportSpec {
                     name: "wgt".into(),
                     path: "${{ env.vars.ARTIFACT_OUT_DIR }}/${{ job.id }}-${{ version.name }}.wgt"
                         .into(),
                 }],
             });
+            jobs.push(JobSpec {
+                id: wgt_publish_id,
+                name: format!("{} · {extra_label} · 发布", t.label),
+                enabled: t.extra_enabled,
+                stage_id: Some("deploy-other".into()),
+                lane_id: Some("wgt-publish".into()),
+                group_key: Some(wgt_group),
+                ui_pos: None,
+                needs: wgt_pub_needs,
+                repo_binding: None,
+                resource_group: None,
+                condition: None,
+                timeout_secs: None,
+                retry: RetryPolicy::default(),
+                continue_on_error: false,
+                steps: wgt_publish_steps,
+                artifacts: Vec::new(),
+            });
         }
     }
 
-    auto_layout_pipeline(&mut jobs);
+    auto_layout_pipeline_with_stages(&stages, &mut jobs);
     let lanes = vec![
         PipelineLane {
-            id: "infra".into(),
-            name: "基础设施".into(),
+            id: "build".into(),
+            name: "并行构建与上传".into(),
             order: 0,
         },
         PipelineLane {
-            id: "backend".into(),
-            name: "后端服务".into(),
+            id: "upload".into(),
+            name: "独立上传".into(),
             order: 1,
         },
         PipelineLane {
-            id: "frontend".into(),
-            name: "前端 / H5".into(),
+            id: "deploy-infra".into(),
+            name: "基础设施部署".into(),
             order: 2,
         },
         PipelineLane {
-            id: "mobile-ota".into(),
-            name: "更新包 (WGT)".into(),
+            id: "deploy-backend".into(),
+            name: "后端优先部署".into(),
             order: 3,
+        },
+        PipelineLane {
+            id: "deploy-frontend".into(),
+            name: "前端并行部署".into(),
+            order: 4,
+        },
+        PipelineLane {
+            id: "wgt-build".into(),
+            name: "更新包打包 (WGT)".into(),
+            order: 5,
+        },
+        PipelineLane {
+            id: "wgt-publish".into(),
+            name: "更新包发布 (WGT)".into(),
+            order: 6,
         },
         PipelineLane {
             id: "post".into(),
             name: "后置任务".into(),
-            order: 4,
+            order: 7,
         },
     ];
 
@@ -491,6 +664,7 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
         runner: RunnerConfig {
             build_jobs: v1.resources.build_jobs,
             upload_jobs: v1.resources.upload_jobs,
+            deploy_jobs: 4,
             build_workers: v1.resources.build_workers,
             node_heap_mb: v1.resources.node_heap_mb,
             jvm_heap_mb: v1.resources.jvm_heap_mb,
@@ -515,6 +689,7 @@ pub fn migrate_v1_to_v2(v1: &CicdWorkspaceConfig) -> CicdWorkspaceConfigV2 {
             fail_fast: v1.fail_fast,
             inputs: Vec::new(),
             lanes,
+            stages,
             jobs,
         }],
         active_pipeline_id: Some("main".into()),
@@ -550,18 +725,49 @@ pub fn project_v2_to_v1(v2: &CicdWorkspaceConfigV2) -> CicdWorkspaceConfig {
 
     let mut targets = Vec::new();
     if let Some(pipe) = v2.active_pipeline() {
+        let mut grouped: BTreeMap<String, Vec<&JobSpec>> = BTreeMap::new();
+        let mut order: Vec<String> = Vec::new();
         for j in &pipe.jobs {
-            if j.id.ends_with("-wgt") {
+            if j.id.ends_with("-wgt")
+                || j.id.contains("-wgt-")
+                || j.group_key.as_deref().is_some_and(|g| g.ends_with("-wgt"))
+            {
                 continue;
             }
-            let Some(ref rb) = j.repo_binding else {
+            let key = j
+                .group_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    j.id.strip_suffix("-build")
+                        .or_else(|| j.id.strip_suffix("-upload"))
+                        .or_else(|| j.id.strip_suffix("-deploy"))
+                        .unwrap_or(&j.id)
+                        .to_owned()
+                });
+            if !grouped.contains_key(&key) {
+                order.push(key.clone());
+            }
+            grouped.entry(key).or_default().push(j);
+        }
+        for key in order {
+            let Some(members) = grouped.get(&key) else {
+                continue;
+            };
+            let Some(primary_job) = members.iter().copied().find(|j| j.repo_binding.is_some())
+            else {
+                continue;
+            };
+            let Some(ref rb) = primary_job.repo_binding else {
                 continue;
             };
             let mut build_cmd = Vec::new();
             let mut pre_build_cmd = Vec::new();
             let mut artifact_path = String::new();
             let mut verify_archive = false;
-            let mut deploy_target_key = j.id.clone();
+            let mut deploy_target_key = key.clone();
             let mut remote_dest_path = None;
             let mut remote_script_override = None;
             let mut remote_script_args_override = Vec::new();
@@ -574,56 +780,86 @@ pub fn project_v2_to_v1(v2: &CicdWorkspaceConfigV2) -> CicdWorkspaceConfig {
             let mut workers_override = None;
             let mut node_heap_override_mb = None;
             let mut background_io_override = None;
-            for st in &j.steps {
-                match &st.kind {
-                    StepKind::Command(c) => {
-                        if build_cmd.is_empty() {
-                            build_cmd = c.argv.clone();
-                            pre_build_cmd = c.pre_cmd.clone();
-                            use_build_cache = c.use_cache;
-                            workers_override = c.workers_override;
-                            node_heap_override_mb = c.node_heap_override_mb;
-                            background_io_override = c.background_io_override;
-                            if artifact_path.is_empty()
-                                && let Some(ref cp) = c.cache_artifact_path
-                            {
-                                artifact_path = cp.clone();
+            let mut deploy_lane: Option<&str> = primary_job.lane_id.as_deref();
+            let mut deploy_deps: Vec<String> = Vec::new();
+            for j in members {
+                if matches!(
+                    j.lane_id.as_deref(),
+                    Some(
+                        "deploy-infra"
+                            | "deploy-backend"
+                            | "deploy-frontend"
+                            | "infra"
+                            | "backend"
+                            | "frontend"
+                            | "post"
+                    )
+                ) {
+                    deploy_lane = j.lane_id.as_deref();
+                }
+                for d in &j.needs {
+                    if !members.iter().any(|m| m.id == d.job_id) {
+                        deploy_deps.push(d.job_id.clone());
+                    }
+                }
+                for st in &j.steps {
+                    match &st.kind {
+                        StepKind::Command(c) => {
+                            if build_cmd.is_empty() {
+                                build_cmd = c.argv.clone();
+                                pre_build_cmd = c.pre_cmd.clone();
+                                use_build_cache = c.use_cache;
+                                workers_override = c.workers_override;
+                                node_heap_override_mb = c.node_heap_override_mb;
+                                background_io_override = c.background_io_override;
+                                if artifact_path.is_empty()
+                                    && let Some(ref cp) = c.cache_artifact_path
+                                {
+                                    artifact_path = cp.clone();
+                                }
                             }
                         }
-                    }
-                    StepKind::ArchivePack(pk) => {
-                        if pk.format == ArchiveFormat::Zip {
-                            package_as_zip = true;
-                            artifact_path = pk.source_path.clone();
-                            forbid_symlinks |= pk.forbid_symlinks;
+                        StepKind::ArchivePack(pk) => {
+                            if pk.format == ArchiveFormat::Zip {
+                                package_as_zip = true;
+                                artifact_path = pk.source_path.clone();
+                                forbid_symlinks |= pk.forbid_symlinks;
+                            }
                         }
-                    }
-                    StepKind::ArtifactVerify(vf) => {
-                        verify_archive = vf.check_archive;
-                        forbid_symlinks |= vf.forbid_symlinks;
-                        verify_required_entry = vf.required_entry.clone();
-                        verify_entry_pattern = vf.entry_pattern.clone();
-                        if artifact_path.is_empty() && !vf.artifact_path.starts_with("${{") {
-                            artifact_path = vf.artifact_path.clone();
+                        StepKind::ArtifactVerify(vf) => {
+                            verify_archive = vf.check_archive;
+                            forbid_symlinks |= vf.forbid_symlinks;
+                            verify_required_entry = vf.required_entry.clone();
+                            verify_entry_pattern = vf.entry_pattern.clone();
+                            if artifact_path.is_empty() && !vf.artifact_path.starts_with("${{") {
+                                artifact_path = vf.artifact_path.clone();
+                            }
                         }
-                    }
-                    StepKind::SshExec(sx) => {
-                        if !sx.target_key.trim().is_empty() {
-                            deploy_target_key = sx.target_key.clone();
+                        StepKind::SshExec(sx) => {
+                            if !sx.target_key.trim().is_empty() {
+                                deploy_target_key = sx.target_key.clone();
+                            }
+                            remote_dest_path = sx.remote_dest_path.clone();
+                            remote_script_override = sx.remote_script_override.clone();
+                            remote_script_args_override = sx.remote_script_args.clone();
+                            post_deploy_health_url = sx.post_deploy_health_url.clone();
                         }
-                        remote_dest_path = sx.remote_dest_path.clone();
-                        remote_script_override = sx.remote_script_override.clone();
-                        remote_script_args_override = sx.remote_script_args.clone();
-                        post_deploy_health_url = sx.post_deploy_health_url.clone();
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            let base_label = primary_job
+                .name
+                .strip_suffix(" · 构建上传")
+                .or_else(|| primary_job.name.strip_suffix(" · 构建"))
+                .unwrap_or(&primary_job.name)
+                .to_owned();
+            let enabled = members.iter().any(|j| j.enabled);
             targets.push(CicdTargetConfig {
-                id: j.id.clone(),
-                label: j.name.clone(),
+                id: key,
+                label: base_label,
                 repo_rel: rb.repo_rel.clone(),
-                enabled: j.enabled,
+                enabled,
                 build_cmd,
                 artifact_path,
                 verify_archive,
@@ -652,15 +888,15 @@ pub fn project_v2_to_v1(v2: &CicdWorkspaceConfigV2) -> CicdWorkspaceConfig {
                 pull_before_primary_build: rb.pull_before_build,
                 pre_build_cmd,
                 dirty_branch_policy: rb.dirty_policy.map(dirty_v2_to_v1),
-                deploy_stage: match j.lane_id.as_deref() {
-                    Some("infra") => DeployStage::Infra,
-                    Some("backend") => DeployStage::Backend,
-                    Some("frontend") => DeployStage::Frontend,
+                deploy_stage: match deploy_lane {
+                    Some("infra") | Some("deploy-infra") => DeployStage::Infra,
+                    Some("backend") | Some("deploy-backend") => DeployStage::Backend,
+                    Some("frontend") | Some("deploy-frontend") => DeployStage::Frontend,
                     Some("post") => DeployStage::Post,
                     _ => DeployStage::Auto,
                 },
                 deploy_order: 0,
-                deploy_depends_on: j.needs.iter().map(|d| d.job_id.clone()).collect(),
+                deploy_depends_on: deploy_deps,
                 build_depends_on: Vec::new(),
             });
         }

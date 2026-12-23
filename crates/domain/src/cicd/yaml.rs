@@ -2,7 +2,7 @@
 //! 导出采用纯 Rust 确定性 JSON-compatible YAML（或缩进 YAML），导入复用锁定版本 `serde-saphyr`
 //! 并立即执行 DAG 合法性与明文凭据静态检查。
 
-use super::{dag::validate_dag, model::PipelineSpec};
+use super::{dag::validate_pipeline_dag, model::PipelineSpec};
 use serde_json::Value;
 
 /// 将 `serde_json::Value` 以确定性可读缩进 YAML 格式渲染。
@@ -287,6 +287,7 @@ pub fn import_pipeline_yaml(yaml_text: &str) -> Result<PipelineSpec, String> {
     if pipeline.id.trim().is_empty() {
         return Err("YAML 流水线缺少有效 id".into());
     }
-    validate_dag(&pipeline.jobs).map_err(|e| format!("YAML 流水线 DAG 校验未通过 · {e}"))?;
+    validate_pipeline_dag(&pipeline.stages, &pipeline.jobs)
+        .map_err(|e| format!("YAML 流水线 DAG 校验未通过 · {e}"))?;
     Ok(pipeline)
 }
