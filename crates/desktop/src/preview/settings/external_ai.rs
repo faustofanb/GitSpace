@@ -411,7 +411,7 @@ impl WorkspacePreview {
     }
 
     /// 快捷键分组卡片速查表。
-    pub(super) fn settings_shortcuts(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn settings_shortcuts(&self, cx: &Context<Self>) -> Div {
         let groups: &[(&str, &[(&str, &str)])] = &[
             (
                 "工作区与窗口",

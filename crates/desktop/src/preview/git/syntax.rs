@@ -94,9 +94,8 @@ struct Palette {
 }
 
 impl Palette {
-    /// 依据当前主题明暗选择降饱和诗词金石词法高亮色。
-    fn for_theme(dark: bool) -> Self {
-        let p = crate::themes::syntax_palette(dark);
+    /// 由主题词法色板构造内部高亮色表。
+    fn from_poetic(p: crate::themes::PoeticSyntaxPalette) -> Self {
         Self {
             keyword: p.keyword,
             string: p.string,
@@ -549,7 +548,9 @@ fn scan_multi_string(
             continue;
         }
         if triple {
-            if bytes[i] == delim && bytes.get(i + 1) == Some(&delim) && bytes.get(i + 2) == Some(&delim)
+            if bytes[i] == delim
+                && bytes.get(i + 1) == Some(&delim)
+                && bytes.get(i + 2) == Some(&delim)
             {
                 return (None, i + 3);
             }
@@ -933,16 +934,16 @@ pub(in crate::preview) fn lex_comparison(
     out
 }
 
-/// 将整行缓存的语义 Token 按软换行分段 `seg` 裁剪平移，并套用当前明暗主题色板。
-pub(in crate::preview) fn slice_tokens(
+/// 将整行缓存的语义 Token 按软换行分段 `seg` 裁剪平移，并套用指定诗词词法色板。
+pub(in crate::preview) fn slice_tokens_with_palette(
     tokens: &[(Range<usize>, TokenKind)],
     seg: Range<usize>,
-    dark: bool,
+    palette: crate::themes::PoeticSyntaxPalette,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     if tokens.is_empty() || seg.start >= seg.end {
         return vec![];
     }
-    let pal = Palette::for_theme(dark);
+    let pal = Palette::from_poetic(palette);
     let mut out = Vec::new();
     let start_idx = tokens.partition_point(|(r, _)| r.end <= seg.start);
     for (r, kind) in &tokens[start_idx..] {
@@ -958,14 +959,33 @@ pub(in crate::preview) fn slice_tokens(
     out
 }
 
+/// 将整行缓存的语义 Token 按软换行分段 `seg` 裁剪平移，并套用当前明暗主题色板（供单测兼容调用）。
+#[cfg(test)]
+pub(in crate::preview) fn slice_tokens(
+    tokens: &[(Range<usize>, TokenKind)],
+    seg: Range<usize>,
+    dark: bool,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    slice_tokens_with_palette(tokens, seg, crate::themes::syntax_palette(dark))
+}
+
+/// 对单行文本生成有序且互不重叠的语法前景色高亮区间（套用指定诗词词法色板）。
+pub(in crate::preview) fn highlight_line_with_palette(
+    lang: Lang,
+    text: &str,
+    palette: crate::themes::PoeticSyntaxPalette,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let (tokens, _) = lex_line(lang, text, LexState::Normal);
+    slice_tokens_with_palette(&tokens, 0..text.len(), palette)
+}
+
 /// 对单行文本生成有序且互不重叠的语法前景色高亮区间（兼容单行调用）。
 pub(in crate::preview) fn highlight_line(
     lang: Lang,
     text: &str,
     dark: bool,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let (tokens, _) = lex_line(lang, text, LexState::Normal);
-    slice_tokens(&tokens, 0..text.len(), dark)
+    highlight_line_with_palette(lang, text, crate::themes::syntax_palette(dark))
 }
 
 /// 将语法前景色、多区间词级 diff 背景标记与文本选区背景叠加合并（背景优先级：`selection > diff_marks`）。
@@ -1070,7 +1090,10 @@ mod tests {
     use super::*;
     use gitspace_domain::review::Comparison;
 
-    fn extract<'a>(text: &'a str, tokens: &[(Range<usize>, TokenKind)]) -> Vec<(&'a str, TokenKind)> {
+    fn extract<'a>(
+        text: &'a str,
+        tokens: &[(Range<usize>, TokenKind)],
+    ) -> Vec<(&'a str, TokenKind)> {
         tokens.iter().map(|(r, k)| (&text[r.clone()], *k)).collect()
     }
 
@@ -1094,7 +1117,10 @@ mod tests {
         let (toks, state) = lex_line(Lang::Rust, line, LexState::Normal);
         assert_eq!(state, LexState::Normal);
         let pairs = extract(line, &toks);
-        assert_eq!(pairs[0], ("/* outer /* inner */ still */", TokenKind::Comment));
+        assert_eq!(
+            pairs[0],
+            ("/* outer /* inner */ still */", TokenKind::Comment)
+        );
         assert!(pairs.contains(&("let", TokenKind::Keyword)));
         assert!(pairs.contains(&("1", TokenKind::Number)));
     }
@@ -1103,7 +1129,10 @@ mod tests {
     fn rust_raw_strings_and_attributes_span_correctly() {
         let attr_line = "#[derive(Debug, Clone)]";
         let (toks, _) = lex_line(Lang::Rust, attr_line, LexState::Normal);
-        assert_eq!(extract(attr_line, &toks), vec![(attr_line, TokenKind::Attr)]);
+        assert_eq!(
+            extract(attr_line, &toks),
+            vec![(attr_line, TokenKind::Attr)]
+        );
 
         let l1 = "let s = r#\"line1";
         let (t1, st1) = lex_line(Lang::Rust, l1, LexState::Normal);
@@ -1138,7 +1167,10 @@ mod tests {
         let yml = "name: \"alpha\" # note";
         let (yt, _) = lex_line(Lang::Yaml, yml, LexState::Normal);
         for pair in yt.windows(2) {
-            assert!(pair[0].0.end <= pair[1].0.start, "overlapping yaml tokens: {yt:?}");
+            assert!(
+                pair[0].0.end <= pair[1].0.start,
+                "overlapping yaml tokens: {yt:?}"
+            );
         }
         assert_eq!(
             extract(yml, &yt),

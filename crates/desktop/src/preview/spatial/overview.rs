@@ -45,16 +45,26 @@ pub(super) fn resolve_overview_branch_label(
         .unwrap_or_else(|| "点击进入 Git".into())
 }
 
-/// 概览页统一高质感 Bento 卡片容器（主题自适应抬升实底、克制描边与多层物理阴影）。
+/// 概览页统一高质感 Bento 卡片容器（随表面材质切换釉面/碑刻/云岚/宣纸底色、角饰与投影）。
 fn overview_card(cx: &App) -> Div {
     let t = cx.theme();
+    let style = crate::themes::active_style(cx);
+    let ornaments = crate::themes::ornaments_enabled(cx);
+    let show_corners = ornaments && style.surface == crate::themes::ThemeSurfaceStyle::Engraved;
+    let show_lacquer_bar =
+        ornaments && style.surface == crate::themes::ThemeSurfaceStyle::Lacquer;
     v_flex()
+        .relative()
         .overflow_hidden()
-        .rounded(t.radius_lg)
+        .rounded(px(10.))
         .border_1()
         .border_color(crate::themes::elevated_border(cx))
-        .bg(shell::card_bg(cx))
+        .bg(shell::card_surface_bg(cx))
         .shadow(shell::card_shadow(cx))
+        .when(show_lacquer_bar, |c| {
+            c.child(div().w_full().h(px(2.)).flex_shrink_0().bg(t.primary))
+        })
+        .when(show_corners, |c| c.child(shell::corner_ornaments(t.primary)))
 }
 
 /// 柔和渐变微底与细描边的图标徽章，用于卡片头部、工作区主标与仓库标识。
@@ -922,7 +932,33 @@ impl WorkspacePreview {
         }
 
         let has_hdr_status = bg_running > 0 || approvals > 0 || latest_run_tone.is_some();
+        let active_preset = crate::themes::active_preset(cx);
+        let active_style = crate::themes::active_style(cx);
+        let show_ornaments = crate::themes::ornaments_enabled(cx);
+        let show_corner_marks = show_ornaments
+            && matches!(
+                active_style.surface,
+                crate::themes::ThemeSurfaceStyle::Engraved
+                    | crate::themes::ThemeSurfaceStyle::Lacquer
+            );
+        let header_seal = if show_ornaments && !active_preset.seal.is_empty() {
+            Some(shell::seal_stamp(
+                &active_preset.seal,
+                link_color,
+                dark,
+                false,
+                cx,
+            ))
+        } else {
+            None
+        };
+        let header_quote = if show_ornaments && !active_preset.quote.is_empty() {
+            Some(active_preset.quote.clone())
+        } else {
+            None
+        };
         let header = h_flex()
+            .relative()
             .w_full()
             .h(px(56.))
             .flex_shrink_0()
@@ -940,6 +976,9 @@ impl WorkspacePreview {
                 ),
                 linear_color_stop(card_bg, 1.0),
             ))
+            .when(show_corner_marks, |el| {
+                el.child(shell::corner_ornaments(link_color))
+            })
             .child(icon_badge(
                 "layout-grid",
                 link_color,
@@ -955,23 +994,47 @@ impl WorkspacePreview {
                     .min_w_0()
                     .gap(px(1.))
                     .child(
-                        div()
+                        h_flex()
                             .w_full()
-                            .truncate()
-                            .text_size(crate::themes::type_scale(cx).heading)
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.foreground)
-                            .child(ws_name),
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(crate::themes::type_scale(cx).heading)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.foreground)
+                                    .child(ws_name),
+                            )
+                            .when_some(header_seal, |r, stamp| r.child(stamp)),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .w_full()
-                            .truncate()
-                            .text_size(crate::themes::type_scale(cx).compact)
-                            .text_color(t.muted_foreground)
-                            .child(format!(
-                                "空间总览 · {repo_count} 仓 · {total_wts} 工作树 · {total_cmds} 命令"
-                            )),
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(crate::themes::type_scale(cx).compact)
+                                    .text_color(t.muted_foreground)
+                                    .child(format!(
+                                        "空间总览 · {repo_count} 仓 · {total_wts} 工作树 · {total_cmds} 命令"
+                                    )),
+                            )
+                            .when_some(header_quote, |r, quote| {
+                                r.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(crate::themes::type_scale(cx).caption)
+                                        .text_color(t.muted_foreground.opacity(0.76))
+                                        .child(format!("· 「{quote}」")),
+                                )
+                            }),
                     ),
             )
             .when(bg_running > 0, |bar| {
@@ -2509,31 +2572,47 @@ impl WorkspacePreview {
             )
         };
 
+        let overview_backdrop = shell::backdrop_layer_for_preset(
+            active_preset,
+            crate::ui::prefs::backdrop_intensity(cx) * 2.25,
+            t.background,
+            0.22,
+            0.0,
+        );
         shell::panel(cx)
             .flex_1()
             .child(header)
             .child(
-                v_flex()
-                    .id("bento-scroll")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .w_full()
+                    .overflow_hidden()
                     .rounded_b(px(11.))
                     .bg(canvas_bg)
-                    .px_5()
-                    .py_4()
-                    .gap_5()
+                    .when_some(overview_backdrop, |wrap, art| wrap.child(art))
                     .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .gap_4()
-                            .items_stretch()
-                            .child(docs_summary)
-                            .child(cicd_summary)
-                            .child(activity_summary),
-                    )
-                    .child(repos_section),
+                        v_flex()
+                            .id("bento-scroll")
+                            .relative()
+                            .size_full()
+                            .overflow_y_scroll()
+                            .px_5()
+                            .py_4()
+                            .gap_5()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap_4()
+                                    .items_stretch()
+                                    .child(docs_summary)
+                                    .child(cicd_summary)
+                                    .child(activity_summary),
+                            )
+                            .child(repos_section),
+                    ),
             )
             .into_any_element()
     }

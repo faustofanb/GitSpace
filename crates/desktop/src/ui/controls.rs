@@ -1,9 +1,11 @@
 //! 基础可复用交互控件：零塌陷弹簧滑块分段器、防竞态复制按钮、列表行、徽标与骨架屏。
 
 use super::{
+    artwork::seal_stamp,
     file_icons::icon,
     tokens::{
-        Tone, drop_shadow_ink, elevated_border, list_active_unfocused, selection_accent,
+        ThemeIndicatorStyle, Tone, active_preset, active_style, drop_shadow_ink, elevated_border,
+        list_active_unfocused, mix_hsla, ornaments_enabled, selection_accent,
         surface_inset_highlight, tabular_figures, type_scale,
     },
 };
@@ -201,30 +203,37 @@ impl SegmentedControl {
 impl RenderOnce for SegmentedControl {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let ts = type_scale(cx);
+        let style = active_style(cx);
+        let indicator = style.indicator;
         let (
             dark,
+            radius,
             spring_policy,
             hover_bg,
             press_bg,
             fg,
             muted_fg,
             popover_bg,
+            primary,
             track_bg,
             track_border,
         ) = {
             let t = cx.theme();
             (
                 t.is_dark(),
+                t.radius,
                 t.motion_tokens().spring_move,
                 t.background.opacity(0.55),
                 t.secondary_active,
                 t.foreground,
                 t.muted_foreground,
                 t.popover,
+                t.primary,
                 t.muted.opacity(0.72),
                 t.border.opacity(0.5),
             )
         };
+        let outer_radius = radius + px(2.);
         let seg_id = self.id;
         let selected = self.selected_index.filter(|&ix| ix < self.options.len());
         let geom = window.use_keyed_state((seg_id.clone(), "seg-geom"), cx, |_, _| {
@@ -264,15 +273,46 @@ impl RenderOnce for SegmentedControl {
         };
 
         let elevated_border_c = elevated_border(cx);
-        let thumb_shadow = vec![
-            BoxShadow::new(px(0.), px(1.), surface_inset_highlight(cx, false)).inset(),
-            BoxShadow::new(
-                px(0.),
-                px(1.),
-                drop_shadow_ink(cx).opacity(if dark { 0.25 } else { 0.05 }),
-            )
-            .blur_radius(px(3.)),
-        ];
+        let (thumb_bg, thumb_border, thumb_shadow) = match indicator {
+            ThemeIndicatorStyle::Bar => {
+                let sh = vec![
+                    BoxShadow::new(px(0.), px(1.), surface_inset_highlight(cx, false)).inset(),
+                    BoxShadow::new(
+                        px(0.),
+                        px(1.),
+                        drop_shadow_ink(cx).opacity(if dark { 0.25 } else { 0.05 }),
+                    )
+                    .blur_radius(px(3.)),
+                ];
+                (popover_bg.into(), elevated_border_c, sh)
+            }
+            ThemeIndicatorStyle::Seal => (
+                primary.opacity(if dark { 0.22 } else { 0.12 }).into(),
+                primary.opacity(if dark { 0.72 } else { 0.62 }),
+                Vec::new(),
+            ),
+            ThemeIndicatorStyle::Glow => {
+                let top = mix_hsla(popover_bg, primary, if dark { 0.28 } else { 0.15 });
+                let bottom = mix_hsla(popover_bg, primary, if dark { 0.12 } else { 0.06 });
+                let bg = linear_gradient(
+                    180.,
+                    linear_color_stop(top, 0.0),
+                    linear_color_stop(bottom, 1.0),
+                );
+                let sh = vec![
+                    BoxShadow::new(
+                        px(0.),
+                        px(0.),
+                        primary.opacity(if dark { 0.34 } else { 0.22 }),
+                    )
+                    .blur_radius(px(8.)),
+                ];
+                (bg, primary.opacity(if dark { 0.48 } else { 0.34 }), sh)
+            }
+            ThemeIndicatorStyle::Underline => {
+                (transparent_black().into(), transparent_black(), Vec::new())
+            }
+        };
 
         let geom_track = geom.clone();
         let mut inner = h_flex()
@@ -291,19 +331,32 @@ impl RenderOnce for SegmentedControl {
             });
 
         if has_thumb {
-            inner = inner.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(cur_x))
-                    .w(px(cur_w))
-                    .rounded(px(6.))
-                    .bg(popover_bg)
-                    .border_1()
-                    .border_color(elevated_border_c)
-                    .shadow(thumb_shadow.clone()),
-            );
+            if indicator == ThemeIndicatorStyle::Underline {
+                inner = inner.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(px(cur_x + 4.0))
+                        .w(px((cur_w - 8.0).max(8.0)))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(primary),
+                );
+            } else {
+                inner = inner.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(cur_x))
+                        .w(px(cur_w))
+                        .rounded(radius)
+                        .bg(thumb_bg)
+                        .border_1()
+                        .border_color(thumb_border)
+                        .shadow(thumb_shadow.clone()),
+                );
+            }
         }
 
         for (i, opt) in self.options.into_iter().enumerate() {
@@ -322,7 +375,7 @@ impl RenderOnce for SegmentedControl {
                 .px_2p5()
                 .gap_1()
                 .items_center()
-                .rounded(px(6.))
+                .rounded(radius)
                 .text_size(ts.compact)
                 .whitespace_nowrap()
                 .on_prepaint(move |bounds, window, cx| {
@@ -350,10 +403,14 @@ impl RenderOnce for SegmentedControl {
                     }
                 })
                 .when(active && !has_thumb, |e| {
-                    e.bg(popover_bg)
-                        .border_1()
-                        .border_color(elevated_border_c)
-                        .shadow(fallback_thumb)
+                    if indicator == ThemeIndicatorStyle::Underline {
+                        e.border_b_2().border_color(primary)
+                    } else {
+                        e.bg(thumb_bg)
+                            .border_1()
+                            .border_color(thumb_border)
+                            .shadow(fallback_thumb)
+                    }
                 })
                 .when(active, |e| e.text_color(fg).font_weight(FontWeight::MEDIUM))
                 .when(!active, |e| {
@@ -390,7 +447,7 @@ impl RenderOnce for SegmentedControl {
             .flex_shrink_0()
             .items_center()
             .p(px(2.))
-            .rounded(px(8.))
+            .rounded(outer_radius)
             .bg(track_bg)
             .border_1()
             .border_color(track_border)
@@ -430,22 +487,24 @@ where
 
 /// 紧凑分段控件外托（仅保留给含折行 `flex_wrap` 或复合计数徽章的极少数场景）。
 pub fn segmented_wrap(cx: &App) -> Div {
+    let t = cx.theme();
     h_flex()
         .flex_shrink_0()
         .items_center()
         .p(px(2.))
         .gap(px(2.))
-        .rounded(px(8.))
-        .bg(cx.theme().muted.opacity(0.72))
+        .rounded(t.radius + px(2.))
+        .bg(t.muted.opacity(0.72))
         .border_1()
-        .border_color(cx.theme().border.opacity(0.5))
+        .border_color(t.border.opacity(0.5))
 }
 
-/// 紧凑分段控件单项（配合 `segmented_wrap` 用于折行或复合徽章场景）。
+/// 紧凑分段控件单项（配合 `segmented_wrap` 用于折行或复合徽章场景，随主题 `indicator` 变形）。
 pub fn segmented_item(id: impl Into<ElementId>, active: bool, cx: &App) -> Stateful<Div> {
     let t = cx.theme();
     let dark = t.is_dark();
     let ts = type_scale(cx);
+    let style = active_style(cx);
     let hover_bg = t.background.opacity(0.55);
     let press_bg = t.secondary_active;
     h_flex()
@@ -455,23 +514,52 @@ pub fn segmented_item(id: impl Into<ElementId>, active: bool, cx: &App) -> State
         .px_2p5()
         .gap_1()
         .items_center()
-        .rounded(px(6.))
+        .rounded(t.radius)
         .text_size(ts.compact)
         .when(active, |e| {
-            e.bg(t.popover)
-                .border_1()
-                .border_color(elevated_border(cx))
-                .shadow(vec![
-                    BoxShadow::new(px(0.), px(1.), surface_inset_highlight(cx, false)).inset(),
-                    BoxShadow::new(
-                        px(0.),
-                        px(1.),
-                        drop_shadow_ink(cx).opacity(if dark { 0.25 } else { 0.05 }),
-                    )
-                    .blur_radius(px(3.)),
-                ])
-                .text_color(t.foreground)
-                .font_weight(FontWeight::MEDIUM)
+            let e = match style.indicator {
+                ThemeIndicatorStyle::Bar => e
+                    .bg(t.popover)
+                    .border_1()
+                    .border_color(elevated_border(cx))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(1.), surface_inset_highlight(cx, false)).inset(),
+                        BoxShadow::new(
+                            px(0.),
+                            px(1.),
+                            drop_shadow_ink(cx).opacity(if dark { 0.25 } else { 0.05 }),
+                        )
+                        .blur_radius(px(3.)),
+                    ]),
+                ThemeIndicatorStyle::Seal => e
+                    .bg(t.primary.opacity(if dark { 0.22 } else { 0.12 }))
+                    .border_1()
+                    .border_color(t.primary.opacity(if dark { 0.72 } else { 0.62 })),
+                ThemeIndicatorStyle::Glow => e
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(
+                            mix_hsla(t.popover, t.primary, if dark { 0.28 } else { 0.15 }),
+                            0.0,
+                        ),
+                        linear_color_stop(
+                            mix_hsla(t.popover, t.primary, if dark { 0.12 } else { 0.06 }),
+                            1.0,
+                        ),
+                    ))
+                    .border_1()
+                    .border_color(t.primary.opacity(if dark { 0.48 } else { 0.34 }))
+                    .shadow(vec![
+                        BoxShadow::new(
+                            px(0.),
+                            px(0.),
+                            t.primary.opacity(if dark { 0.34 } else { 0.22 }),
+                        )
+                        .blur_radius(px(8.)),
+                    ]),
+                ThemeIndicatorStyle::Underline => e.border_b_2().border_color(t.primary),
+            };
+            e.text_color(t.foreground).font_weight(FontWeight::MEDIUM)
         })
         .when(!active, |e| {
             e.cursor_pointer()
@@ -481,7 +569,7 @@ pub fn segmented_item(id: impl Into<ElementId>, active: bool, cx: &App) -> State
         })
 }
 
-/// 现代圆角药丸状态标签（语义柔底 + 细描边 + 可选状态圆点），适用于总览与头部关键状态。
+/// 现代圆角药丸状态标签（语义柔底 + 细描边 + 可选状态圆点）。
 pub fn status_pill(label: impl Into<SharedString>, tone: Tone, with_dot: bool, cx: &App) -> Div {
     let t = cx.theme();
     let dark = t.is_dark();
@@ -524,7 +612,7 @@ pub fn status_pill(label: impl Into<SharedString>, tone: Tone, with_dot: bool, c
         .child(label.into())
 }
 
-/// 紧凑语义徽章。中性态使用柔和底色与细边，其余色调使用低透明语义底托与微描边。
+/// 紧凑语义徽章，统一使用 `6px` 圆角。
 pub fn badge(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
     let t = cx.theme();
     let dark = t.is_dark();
@@ -626,7 +714,7 @@ pub fn kbd_hint(keys: &'static str, caption: &'static str, cx: &App) -> Div {
         })
 }
 
-/// 区分焦点面板激活选中色与失焦静默选中色的树/列表行容器（0ms 瞬时响应键盘导航）。
+/// 区分焦点面板激活选中色与失焦静默选中色的树/列表行容器（随主题 `indicator` 变形，0ms 瞬时响应）。
 pub fn selectable_row_focused(
     id: impl Into<ElementId>,
     selected: bool,
@@ -634,7 +722,9 @@ pub fn selectable_row_focused(
     cx: &App,
 ) -> Stateful<Div> {
     let t = cx.theme();
+    let dark = t.is_dark();
     let accent = selection_accent(cx);
+    let indicator = active_style(cx).indicator;
     let hover_bg = t.list_hover;
     let press_bg = t.secondary_active;
     h_flex()
@@ -644,11 +734,12 @@ pub fn selectable_row_focused(
         .h(px(30.))
         .px_2()
         .gap_1p5()
-        .rounded(px(6.))
+        .rounded(t.radius)
         .border_1()
         .cursor_pointer()
-        .when(selected && panel_focused, |e| {
-            e.bg(t.list_active)
+        .when(selected && panel_focused, |e| match indicator {
+            ThemeIndicatorStyle::Bar => e
+                .bg(t.list_active)
                 .border_color(accent.opacity(0.45))
                 .child(
                     div()
@@ -659,7 +750,30 @@ pub fn selectable_row_focused(
                         .w(px(3.))
                         .rounded_r(px(2.))
                         .bg(accent),
-                )
+                ),
+            ThemeIndicatorStyle::Seal => e
+                .bg(accent.opacity(if dark { 0.18 } else { 0.10 }))
+                .border_color(accent.opacity(if dark { 0.78 } else { 0.68 })),
+            ThemeIndicatorStyle::Glow => e
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(accent.opacity(if dark { 0.24 } else { 0.14 }), 0.0),
+                    linear_color_stop(t.list_active.opacity(0.55), 1.0),
+                ))
+                .border_color(accent.opacity(if dark { 0.42 } else { 0.30 })),
+            ThemeIndicatorStyle::Underline => e
+                .bg(t.list_active.opacity(0.42))
+                .border_color(transparent_black())
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(px(6.))
+                        .right(px(6.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(accent),
+                ),
         })
         .when(selected && !panel_focused, |e| {
             e.bg(list_active_unfocused(cx))
@@ -685,20 +799,46 @@ pub fn selectable_row_focused(
 /// 所有表格共用悬停、按压、激活选中、失焦静默选中和键盘焦点表现。
 pub fn row(id: impl Into<ElementId>, selected: bool, focused: bool, cx: &App) -> Stateful<Div> {
     let t = cx.theme();
+    let dark = t.is_dark();
+    let indicator = active_style(cx).indicator;
     let hover_bg = t.list_hover;
     let press_bg = t.secondary_active;
     h_flex()
         .id(id)
+        .relative()
         .w_full()
         .h(px(34.))
         .px_2()
         .gap_2()
-        .rounded(px(6.))
+        .rounded(t.radius)
         .border_1()
         .border_color(transparent_black())
         .cursor_pointer()
-        .when(selected && focused, |e| {
-            e.bg(t.list_active).border_color(t.ring)
+        .when(selected && focused, |e| match indicator {
+            ThemeIndicatorStyle::Bar => e.bg(t.list_active).border_color(t.ring),
+            ThemeIndicatorStyle::Seal => e
+                .bg(t.primary.opacity(if dark { 0.18 } else { 0.10 }))
+                .border_color(t.primary.opacity(if dark { 0.80 } else { 0.72 })),
+            ThemeIndicatorStyle::Glow => e
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(t.primary.opacity(if dark { 0.22 } else { 0.13 }), 0.0),
+                    linear_color_stop(t.list_active.opacity(0.6), 1.0),
+                ))
+                .border_color(t.ring.opacity(0.65)),
+            ThemeIndicatorStyle::Underline => e
+                .bg(t.list_active.opacity(0.45))
+                .border_color(transparent_black())
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left(px(8.))
+                        .right(px(8.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(t.primary),
+                ),
         })
         .when(selected && !focused, |e| {
             e.bg(list_active_unfocused(cx))
@@ -731,42 +871,86 @@ pub fn pill(id: impl Into<ElementId>, text: String, active: bool) -> Button {
     }
 }
 
-/// 空状态只写事实和下一步，图标包裹在柔和圆徽中以增强层次。
+/// 空状态只写事实和下一步，图标包裹在柔和圆徽中；开启装饰时底部轻柔点缀方印与诗句题款。
 pub fn empty(glyph: &'static str, label: &'static str, note: &'static str, cx: &App) -> Div {
     let ts = type_scale(cx);
+    let t = cx.theme();
+    let preset = active_preset(cx);
+    let show_ornament =
+        ornaments_enabled(cx) && (!preset.seal.is_empty() || !preset.quote.is_empty());
+    let ornament_el = if show_ornament {
+        Some(
+            h_flex()
+                .mt_3()
+                .gap_2()
+                .items_center()
+                .opacity(0.82)
+                .when(!preset.seal.is_empty(), |row| {
+                    row.child(seal_stamp(&preset.seal, t.primary, t.is_dark(), true, cx))
+                })
+                .when(!preset.quote.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .text_size(ts.caption)
+                            .text_color(t.muted_foreground.opacity(0.85))
+                            .child(preset.quote.clone()),
+                    )
+                }),
+        )
+    } else {
+        None
+    };
+    let empty_backdrop = super::artwork::backdrop_layer_for_preset(
+        preset,
+        super::prefs::backdrop_intensity(cx) * 2.0,
+        t.background,
+        0.26,
+        0.0,
+    );
     v_flex()
+        .relative()
+        .overflow_hidden()
         .flex_1()
         .min_h_0()
         .items_center()
         .justify_center()
         .gap_2()
         .px_4()
-        .text_color(cx.theme().muted_foreground)
+        .text_color(t.muted_foreground)
+        .when_some(empty_backdrop, |wrap, art| wrap.child(art))
         .child(
-            div()
-                .flex()
+            v_flex()
+                .relative()
                 .items_center()
                 .justify_center()
-                .size(px(40.))
-                .rounded_full()
-                .bg(cx.theme().muted.opacity(0.65))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.6))
-                .child(icon(glyph).size(px(18.))),
-        )
-        .child(
-            div()
-                .text_size(ts.title)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(cx.theme().foreground)
-                .child(label),
-        )
-        .child(
-            div()
-                .max_w(px(360.))
-                .text_size(ts.compact)
-                .text_center()
-                .child(note),
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(40.))
+                        .rounded_full()
+                        .bg(t.muted.opacity(0.65))
+                        .border_1()
+                        .border_color(t.border.opacity(0.6))
+                        .child(icon(glyph).size(px(18.))),
+                )
+                .child(
+                    div()
+                        .text_size(ts.title)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .max_w(px(360.))
+                        .text_size(ts.compact)
+                        .text_center()
+                        .child(note),
+                )
+                .when_some(ornament_el, |col, el| col.child(el)),
         )
 }
 

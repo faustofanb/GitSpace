@@ -54,8 +54,8 @@ impl WorkspacePreview {
         cx.notify();
     }
 
-    /// 通用与外观设置（原生 Switch + 分段控件 + 分组白底卡片 + 字体与字号定制）。
-    pub(super) fn settings_appearance(&self, cx: &Context<Self>) -> Stateful<Div> {
+    /// 通用与外观设置（原生 Switch + 分段控件 + 分组卡片 + 对称三列画卷主题廊）。
+    pub(super) fn settings_appearance(&self, cx: &Context<Self>) -> Div {
         let cur_view = self.ui_state.default_view.clone();
         let cur_mb = self.ui_state.cache_budget_mb;
         let cur_c = self.ui_state.read_concurrency;
@@ -73,98 +73,263 @@ impl WorkspacePreview {
         let code_font_input = self.settings.as_ref().map(|s| s.inputs.code_font.clone());
         let capsule_hex_input = self.settings.as_ref().map(|s| s.inputs.capsule_hex.clone());
 
-        let active_preset_id = crate::themes::active_preset_id(cx);
+        let active_preset_id = crate::themes::active_preset_id(cx).to_owned();
+        let all_presets = crate::themes::all_presets(cx).to_vec();
+        let diagnostics = crate::themes::theme_diagnostics(cx).to_vec();
+        let custom_count = all_presets.iter().filter(|p| p.source.is_user()).count();
+        let themes_dir_display = crate::themes::themes_dir(cx)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "themes/".to_owned());
+
         let build_theme_group = |mode: ThemeMode, title: String, cx: &Context<Self>| -> Div {
-            let mut grid = h_flex().w_full().flex_wrap().gap_2();
-            for preset in crate::themes::all_presets()
+            let items: Vec<_> = all_presets
                 .iter()
-                .filter(|p| p.mode == mode)
-            {
-                let selected = active_preset_id == preset.id;
-                let preset_id = preset.id.to_owned();
-                let c_theme = app_cfg.clone();
-                let border_c = if selected {
-                    cx.theme().list_active_border
-                } else {
-                    cx.theme().border
-                };
-                grid = grid.child(
-                    v_flex()
-                        .id(SharedString::from(format!("theme-preset-{}", preset.id)))
-                        .w(px(148.))
-                        .p_2()
-                        .gap_1p5()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(border_c)
-                        .bg(if selected {
-                            cx.theme().list_active
-                        } else {
-                            cx.theme().background
-                        })
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(cx.theme().list_active_border.opacity(0.75)))
-                        .on_click(cx.listener(move |v, _, w, cx| {
-                            let mut next = c_theme.clone();
-                            next.theme_preset = preset_id.clone();
-                            v.save_and_apply_appearance(next, false, w, cx);
-                        }))
-                        .child({
-                            let (p_border, p_sidebar, p_bg, p_muted, p_accent) =
-                                crate::themes::preset_preview_colors(preset);
-                            h_flex()
-                                .w_full()
-                                .h(px(28.))
-                                .rounded(px(5.))
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(p_border)
-                                .child(div().w(px(14.)).h_full().bg(p_sidebar))
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .h_full()
-                                        .px_1p5()
-                                        .gap_1()
-                                        .items_center()
-                                        .bg(p_bg)
-                                        .child(div().flex_1().h(px(6.)).rounded_full().bg(p_muted))
-                                        .child(div().size(px(10.)).rounded_full().bg(p_accent)),
-                                )
-                        })
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(cx.theme().foreground)
-                                        .child(preset.name),
-                                )
-                                .when(selected, |r| {
-                                    r.child(
-                                        shell::icon("check")
-                                            .size(px(12.))
+                .filter(|p| crate::themes::preset_mode(p) == mode)
+                .collect();
+            let mut rows_el = v_flex().w_full().gap_2p5();
+            for chunk in items.chunks(3) {
+                let mut row_el = h_flex().w_full().gap_2p5().items_stretch();
+                for preset in chunk {
+                    let selected = active_preset_id == preset.id;
+                    let preset_id = preset.id.clone();
+                    let c_theme = app_cfg.clone();
+                    let border_c = if selected {
+                        cx.theme().list_active_border
+                    } else {
+                        cx.theme().border
+                    };
+                    let tip_text = {
+                        let mut parts = Vec::new();
+                        if !preset.poem.is_empty() {
+                            parts.push(format!("意象出处：{}", preset.poem));
+                        }
+                        if !preset.quote.is_empty() {
+                            parts.push(format!("「{}」", preset.quote));
+                        }
+                        parts.push(format!(
+                            "控件风格：{} · {}",
+                            preset.style.surface.label(),
+                            preset.style.indicator.label()
+                        ));
+                        if !preset.subtitle.is_empty() {
+                            parts.push(preset.subtitle.clone());
+                        }
+                        if let Some(p) = preset.source.path() {
+                            parts.push(format!("配置文件：{}", p.display()));
+                        }
+                        parts.join("\n")
+                    };
+                    let source_tag = if preset.overrides_builtin {
+                        Some(("已覆写", shell::Tone::Warning))
+                    } else if preset.source.is_user() {
+                        Some(("自定义", shell::Tone::Primary))
+                    } else {
+                        None
+                    };
+                    let art_source = shell::preset_backdrop_source(preset);
+                    let p_dark = preset.mode.is_dark();
+                    let p_indicator = preset.style.indicator;
+                    let p_seal = preset.seal.clone();
+                    let p_surface_label = preset.style.surface.label();
+                    row_el = row_el.child(
+                        v_flex()
+                            .id(SharedString::from(format!("theme-preset-{}", preset.id)))
+                            .flex_1()
+                            .min_w_0()
+                            .p_2()
+                            .gap_1p5()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(border_c)
+                            .bg(if selected {
+                                cx.theme().list_active
+                            } else {
+                                cx.theme().background
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(cx.theme().list_active_border.opacity(0.75)))
+                            .when(!tip_text.is_empty(), |el| {
+                                el.tooltip(move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(tip_text.clone())
+                                        .build(w, cx)
+                                })
+                            })
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                let mut next = c_theme.clone();
+                                next.theme_preset = preset_id.clone();
+                                v.save_and_apply_appearance(next, false, w, cx);
+                            }))
+                            .child({
+                                let (p_border, p_sidebar, p_bg, p_muted, p_accent) =
+                                    crate::themes::preset_preview_colors(preset);
+                                h_flex()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(54.))
+                                    .rounded(px(6.))
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(p_border)
+                                    .child(
+                                        v_flex()
+                                            .w(px(20.))
+                                            .h_full()
                                             .flex_shrink_0()
-                                            .text_color(cx.theme().list_active_border),
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(4.))
+                                            .bg(p_sidebar)
+                                            .border_r_1()
+                                            .border_color(p_border.opacity(0.7))
+                                            .child(match p_indicator {
+                                                crate::themes::ThemeIndicatorStyle::Bar => div()
+                                                    .w(px(3.))
+                                                    .h(px(14.))
+                                                    .rounded_full()
+                                                    .bg(p_accent),
+                                                crate::themes::ThemeIndicatorStyle::Seal => div()
+                                                    .size(px(11.))
+                                                    .rounded(px(2.))
+                                                    .border_1()
+                                                    .border_color(p_accent)
+                                                    .bg(p_accent.opacity(0.24)),
+                                                crate::themes::ThemeIndicatorStyle::Glow => div()
+                                                    .size(px(10.))
+                                                    .rounded_full()
+                                                    .bg(p_accent)
+                                                    .shadow(vec![
+                                                        BoxShadow::new(
+                                                            px(0.),
+                                                            px(0.),
+                                                            p_accent.opacity(0.55),
+                                                        )
+                                                        .blur_radius(px(5.)),
+                                                    ]),
+                                                crate::themes::ThemeIndicatorStyle::Underline => {
+                                                    div()
+                                                        .w(px(11.))
+                                                        .h(px(2.5))
+                                                        .rounded_full()
+                                                        .bg(p_accent)
+                                                }
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(9.))
+                                                    .h(px(3.))
+                                                    .rounded_full()
+                                                    .bg(p_muted),
+                                            ),
                                     )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_size(crate::themes::type_scale(cx).caption)
-                                .text_color(cx.theme().muted_foreground)
-                                .child(preset.subtitle),
-                        ),
-                );
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .h_full()
+                                            .overflow_hidden()
+                                            .bg(p_bg)
+                                            .when_some(art_source, |area, src| {
+                                                area.child(
+                                                    img(src)
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                            })
+                                            .child(div().absolute().inset_0().bg(linear_gradient(
+                                                90.,
+                                                linear_color_stop(p_bg.opacity(0.32), 0.0),
+                                                linear_color_stop(p_bg.opacity(0.0), 1.0),
+                                            )))
+                                            .child(
+                                                h_flex()
+                                                    .relative()
+                                                    .size_full()
+                                                    .p(px(6.))
+                                                    .items_end()
+                                                    .justify_between()
+                                                    .child(
+                                                        v_flex()
+                                                            .gap(px(3.))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(46.))
+                                                                    .h(px(4.))
+                                                                    .rounded_full()
+                                                                    .bg(p_muted.opacity(0.92)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w(px(30.))
+                                                                    .h(px(3.))
+                                                                    .rounded_full()
+                                                                    .bg(p_accent.opacity(0.65)),
+                                                            ),
+                                                    )
+                                                    .when(!p_seal.is_empty(), |r| {
+                                                        r.child(shell::seal_stamp(
+                                                            &p_seal, p_accent, p_dark, true, cx,
+                                                        ))
+                                                    }),
+                                            ),
+                                    )
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().foreground)
+                                            .child(preset.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded(px(3.))
+                                            .bg(cx.theme().muted.opacity(0.8))
+                                            .text_size(crate::themes::type_scale(cx).micro)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(p_surface_label),
+                                    )
+                                    .when_some(source_tag, |r, (lbl, tone)| {
+                                        r.child(shell::badge(lbl, tone, cx))
+                                    })
+                                    .when(selected, |r| {
+                                        r.child(
+                                            shell::icon("check")
+                                                .size(px(12.))
+                                                .flex_shrink_0()
+                                                .text_color(cx.theme().list_active_border),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(crate::themes::type_scale(cx).caption)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if !preset.subtitle.is_empty() {
+                                        preset.subtitle.clone()
+                                    } else {
+                                        preset.poem.clone()
+                                    }),
+                            ),
+                    );
+                }
+                for _ in chunk.len()..3 {
+                    row_el = row_el.child(div().flex_1().min_w_0());
+                }
+                rows_el = rows_el.child(row_el);
             }
             v_flex()
                 .w_full()
@@ -176,20 +341,121 @@ impl WorkspacePreview {
                         .text_color(cx.theme().muted_foreground)
                         .child(title),
                 )
-                .child(grid)
+                .child(rows_el)
         };
-        let total_themes = crate::themes::all_presets().len();
-        let light_themes = crate::themes::all_presets()
+        let total_themes = all_presets.len();
+        let light_themes = all_presets
             .iter()
-            .filter(|p| p.mode == ThemeMode::Light)
+            .filter(|p| crate::themes::preset_mode(p) == ThemeMode::Light)
             .count();
         let dark_themes = total_themes.saturating_sub(light_themes);
+        let theme_actions = h_flex()
+            .gap_1()
+            .items_center()
+            .when(custom_count > 0, |row| {
+                row.child(shell::badge(
+                    format!("+{custom_count} 自定义"),
+                    shell::Tone::Primary,
+                    cx,
+                ))
+            })
+            .child(
+                Button::new("theme-reload-cfg")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("refresh-cw").size(px(12.)))
+                    .label("重载配置")
+                    .tooltip("重新扫描 themes/*.json 并立即应用当前主题")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        let (total, custom, errs) = crate::themes::reload_theme_catalog(cx);
+                        Self::reapply_persisted_appearance(Some(w), cx);
+                        if errs > 0 {
+                            v.receipt = Some(format!(
+                                "已重载 {total} 套主题（自定义 {custom} 套，{errs} 处配置错误）"
+                            ));
+                        } else {
+                            v.receipt =
+                                Some(format!("已重载 {total} 套主题（含 {custom} 套自定义）"));
+                        }
+                        v.error = None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("theme-export-tpl")
+                    .xsmall()
+                    .outline()
+                    .icon(shell::icon("file-plus").size(px(12.)))
+                    .label("导出模板")
+                    .tooltip("以当前主题为蓝本导出 JSON 模板，保存即自动热重载")
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        let current = crate::themes::active_preset(cx).clone();
+                        let res = LocalRegistry::for_user()
+                            .and_then(|db| db.export_theme_template(&current));
+                        match res {
+                            Ok(path) => {
+                                crate::themes::reload_theme_catalog(cx);
+                                let _ = gitspace_workspace::open_file_in_text_editor(&path);
+                                v.receipt = Some(format!(
+                                    "已导出主题模板（保存即热重载）：{}",
+                                    path.display()
+                                ));
+                                v.error = None;
+                            }
+                            Err(e) => {
+                                v.error = Some(format!("导出主题模板失败 · {e}"));
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("theme-open-dir")
+                    .xsmall()
+                    .ghost()
+                    .icon(shell::icon("folder-open").size(px(12.)))
+                    .label("打开主题目录")
+                    .tooltip(format!("在访达中打开 {themes_dir_display}"))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        let res = LocalRegistry::for_user().and_then(|db| db.ensure_themes_dir());
+                        match res {
+                            Ok(dir) => {
+                                if let Err(e) = gitspace_workspace::reveal_in_file_manager(&dir) {
+                                    v.error = Some(format!("打开主题目录失败 · {e}"));
+                                } else {
+                                    v.error = None;
+                                }
+                            }
+                            Err(e) => {
+                                v.error = Some(format!("创建主题目录失败 · {e}"));
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        let theme_desc = "九分金石水墨作骨，一分诗词丹青点睛。";
+        let diag_notice = if diagnostics.is_empty() {
+            None
+        } else {
+            let mut lines: Vec<String> = diagnostics
+                .iter()
+                .take(3)
+                .map(|d| format!("{}：{}", d.file_name, d.message))
+                .collect();
+            if diagnostics.len() > 3 {
+                lines.push(format!("另有 {} 项错误未展开", diagnostics.len() - 3));
+            }
+            Some(shell::dialog_notice(
+                "triangle-alert",
+                format!("部分外部主题配置未加载（已跳过）：{}", lines.join("；")),
+                shell::Tone::Warning,
+                cx,
+            ))
+        };
         let theme_card = card(
-            "外观与诗词金石主题",
-            Some(&format!(
-                "九分金石水墨作骨，一分诗词丹青点睛：内置 {total_themes} 套实色高对比预设（「红装素裹 · 晴空」「红装素裹 · 霁红」「幽燕破晓」），全部工作区同步生效。"
-            )),
-            None,
+            "外观与毛泽东诗词主题",
+            Some(theme_desc),
+            Some(theme_actions.into_any_element()),
             cx,
         )
         .child(
@@ -200,6 +466,7 @@ impl WorkspacePreview {
                 .gap_3()
                 .border_b_1()
                 .border_color(cx.theme().border.opacity(0.65))
+                .when_some(diag_notice, |col, notice| col.child(notice))
                 .child(build_theme_group(
                     ThemeMode::Light,
                     format!("浅色主题 ({light_themes})"),
@@ -211,6 +478,47 @@ impl WorkspacePreview {
                     cx,
                 )),
         )
+        .child(card_row(
+            "艺术底图浓度",
+            "调节水墨/青绿山水底图在窗口壳层与总览画布的显现浓淡（工作区正文始终保持高不透明清晰遮罩）。",
+            {
+                let vals = ["off", "subtle", "standard", "vivid"];
+                let labels = ["关闭", "轻雅", "标准", "浓郁"];
+                let sel = vals
+                    .iter()
+                    .position(|v| *v == app_cfg.backdrop_intensity)
+                    .unwrap_or(2);
+                let c = app_cfg.clone();
+                let view = cx.weak_entity();
+                shell::segmented_bar("backdrop-intensity-seg", &labels, sel, move |ix, w, cx| {
+                    if let Some(val) = vals.get(ix) {
+                        let mut next = c.clone();
+                        next.backdrop_intensity = (*val).to_owned();
+                        let _ = view.update(cx, |v, cx| {
+                            v.save_and_apply_appearance(next, false, w, cx);
+                        });
+                    }
+                })
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "诗词印章与装饰",
+            "控制朱文/白文双框方印、名句题款、丹青装裱顶部光丝与金石微角饰显隐。",
+            {
+                let c = app_cfg.clone();
+                Switch::new("sw-theme-ornaments")
+                    .checked(app_cfg.show_theme_ornaments)
+                    .on_change(cx.listener(move |v, on: &bool, w, cx| {
+                        let mut next = c.clone();
+                        next.show_theme_ornaments = *on;
+                        v.save_and_apply_appearance(next, false, w, cx);
+                    }))
+            },
+            false,
+            cx,
+        ))
         .child(card_row(
             "默认首页",
             "打开或恢复工作区时优先进入的一级视图。",
@@ -236,7 +544,7 @@ impl WorkspacePreview {
 
         let capsule_card = card(
             "通知胶囊与动效",
-            Some("全应用所有消息、回执与告警均通过右上角信息胶囊与下拉通知中心呈现，不弹出打断式弹窗。"),
+            Some("右上角胶囊与通知中心承载全部回执与告警，零打断式弹窗。"),
             None,
             cx,
         )
@@ -509,14 +817,15 @@ impl WorkspacePreview {
                     &["2 路", "3 路", "4 路"],
                     cur_idx,
                     move |ix, _, cx| {
-                    let c = [2usize, 3, 4][ix];
-                    let _ = owner.update(cx, |v, cx| {
-                        v.ui_state.read_concurrency = c;
-                        v.limiter.set_max_concurrent(c);
-                        v.persist_ui_state(cx);
-                        cx.notify();
-                    });
-                })
+                        let c = [2usize, 3, 4][ix];
+                        let _ = owner.update(cx, |v, cx| {
+                            v.ui_state.read_concurrency = c;
+                            v.limiter.set_max_concurrent(c);
+                            v.persist_ui_state(cx);
+                            cx.notify();
+                        });
+                    },
+                )
             },
             true,
             cx,
@@ -606,6 +915,8 @@ impl WorkspacePreview {
         let cur_cap_hex = app_cfg.capsule_custom_hex.clone();
         let cur_cap_surface = app_cfg.capsule_surface.clone();
         let cur_cap_dur = app_cfg.capsule_duration_secs;
+        let cur_backdrop_intensity = app_cfg.backdrop_intensity.clone();
+        let cur_show_ornaments = app_cfg.show_theme_ornaments;
         let cfg_ui_dec = app_cfg.clone();
         let cfg_ui_inc = app_cfg.clone();
         let cfg_code_dec = app_cfg.clone();
@@ -652,6 +963,7 @@ impl WorkspacePreview {
                     let cc = cur_cap_color.clone();
                     let ch = cur_cap_hex.clone();
                     let csf = cur_cap_surface.clone();
+                    let bi = cur_backdrop_intensity.clone();
                     row = row.child(
                         Button::new(pid)
                             .xsmall()
@@ -674,6 +986,8 @@ impl WorkspacePreview {
                                     capsule_custom_hex: ch.clone(),
                                     capsule_surface: csf.clone(),
                                     capsule_duration_secs: cur_cap_dur,
+                                    backdrop_intensity: bi.clone(),
+                                    show_theme_ornaments: cur_show_ornaments,
                                 };
                                 v.save_and_apply_appearance(next, true, w, cx);
                             })),

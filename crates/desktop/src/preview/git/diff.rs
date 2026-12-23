@@ -469,7 +469,12 @@ impl Default for Patch {
 }
 
 /// 用等宽字体列数切分长行。双宽字符预留两列，字节区间仍指向原显示行。
-fn segments(lines: &[Line], index: Option<usize>, marks: &[Range<usize>], cols: usize) -> Vec<Cell> {
+fn segments(
+    lines: &[Line],
+    index: Option<usize>,
+    marks: &[Range<usize>],
+    cols: usize,
+) -> Vec<Cell> {
     let Some(index) = index else { return vec![] };
     let text = &lines[index].text;
     let marks_vec = marks.to_vec();
@@ -545,7 +550,11 @@ fn format_hunk_header(lines: &[Line], hunk_id: usize) -> (String, usize, usize) 
     }
     let os = old_min.unwrap_or(0);
     let ns = new_min.unwrap_or(0);
-    (format!("@@ -{os},{old_cnt} +{ns},{new_cnt} @@"), added, removed)
+    (
+        format!("@@ -{os},{old_cnt} +{ns},{new_cnt} @@"),
+        added,
+        removed,
+    )
 }
 
 impl Patch {
@@ -1282,51 +1291,51 @@ impl Patch {
         self.hunks.clear();
         let Some(diff) = &self.diff else { return };
         let lines = &diff.0;
-        let emit_hunk_lines =
-            |rows: &mut Vec<Row>, deleted: &[usize], added: &[usize], split: bool, cols: usize| {
-                if !split {
-                    for (indices, opposite, left) in
-                        [(deleted, added, true), (added, deleted, false)]
-                    {
-                        for (n, &index) in indices.iter().enumerate() {
-                            let marks = opposite
-                                .get(n)
-                                .map(|&opp| {
-                                    let (os, ns) = gitspace_domain::review::inline_diff_spans(
-                                        &lines[if left { index } else { opp }].text,
-                                        &lines[if left { opp } else { index }].text,
-                                    );
-                                    if left { os } else { ns }
-                                })
-                                .unwrap_or_default();
-                            for c in segments(lines, Some(index), &marks, cols) {
-                                rows.push(if left {
-                                    Row::Code(Some(c), None)
-                                } else {
-                                    Row::Code(None, Some(c))
-                                });
-                            }
+        let emit_hunk_lines = |rows: &mut Vec<Row>,
+                               deleted: &[usize],
+                               added: &[usize],
+                               split: bool,
+                               cols: usize| {
+            if !split {
+                for (indices, opposite, left) in [(deleted, added, true), (added, deleted, false)] {
+                    for (n, &index) in indices.iter().enumerate() {
+                        let marks = opposite
+                            .get(n)
+                            .map(|&opp| {
+                                let (os, ns) = gitspace_domain::review::inline_diff_spans(
+                                    &lines[if left { index } else { opp }].text,
+                                    &lines[if left { opp } else { index }].text,
+                                );
+                                if left { os } else { ns }
+                            })
+                            .unwrap_or_default();
+                        for c in segments(lines, Some(index), &marks, cols) {
+                            rows.push(if left {
+                                Row::Code(Some(c), None)
+                            } else {
+                                Row::Code(None, Some(c))
+                            });
                         }
                     }
-                    return;
                 }
-                for n in 0..deleted.len().max(added.len()) {
-                    let a = deleted.get(n).copied();
-                    let b = added.get(n).copied();
-                    let (old_marks, new_marks) = match (a, b) {
-                        (Some(ai), Some(bi)) => gitspace_domain::review::inline_diff_spans(
-                            &lines[ai].text,
-                            &lines[bi].text,
-                        ),
-                        _ => (Vec::new(), Vec::new()),
-                    };
-                    let l = segments(lines, a, &old_marks, cols);
-                    let r = segments(lines, b, &new_marks, cols);
-                    for i in 0..l.len().max(r.len()) {
-                        rows.push(Row::Code(l.get(i).cloned(), r.get(i).cloned()));
+                return;
+            }
+            for n in 0..deleted.len().max(added.len()) {
+                let a = deleted.get(n).copied();
+                let b = added.get(n).copied();
+                let (old_marks, new_marks) = match (a, b) {
+                    (Some(ai), Some(bi)) => {
+                        gitspace_domain::review::inline_diff_spans(&lines[ai].text, &lines[bi].text)
                     }
+                    _ => (Vec::new(), Vec::new()),
+                };
+                let l = segments(lines, a, &old_marks, cols);
+                let r = segments(lines, b, &new_marks, cols);
+                for i in 0..l.len().max(r.len()) {
+                    rows.push(Row::Code(l.get(i).cloned(), r.get(i).cloned()));
                 }
-            };
+            }
+        };
         if self.hunk_only {
             let mut at = 0;
             while at < lines.len() {
@@ -1511,7 +1520,9 @@ impl Patch {
             _ => theme.muted_foreground,
         };
         if is_checked_line {
-            area = area.bg(theme.primary.opacity(if theme.is_dark() { 0.16 } else { 0.11 }));
+            area = area.bg(theme
+                .primary
+                .opacity(if theme.is_dark() { 0.16 } else { 0.11 }));
         } else if sign != ' ' && marker.show_row_bg() {
             area = area.bg(color.opacity(if theme.is_dark() { 0.17 } else { 0.105 }));
         }
@@ -1863,12 +1874,13 @@ impl Patch {
             }
         }
         let syntax_hl = if highlight_syntax && lang != syntax::Lang::Plain {
+            let syn_pal = crate::themes::syntax_palette_for(cx);
             match &self.syntax_cache {
                 Some((cached_lang, all_toks)) if *cached_lang == lang => all_toks
                     .get(c.index)
-                    .map(|toks| syntax::slice_tokens(toks, c.text.clone(), theme.is_dark()))
+                    .map(|toks| syntax::slice_tokens_with_palette(toks, c.text.clone(), syn_pal))
                     .unwrap_or_default(),
-                _ => syntax::highlight_line(lang, slice, theme.is_dark()),
+                _ => syntax::highlight_line_with_palette(lang, slice, syn_pal),
             }
         } else {
             vec![]
@@ -2419,9 +2431,7 @@ impl GitPage {
     ) {
         let tw = tab_width.clamp(2, 8);
         if self.mode == GitMode::Files {
-            if syntax_on
-                && let Some(path) = &self.repo_files.selected
-            {
+            if syntax_on && let Some(path) = &self.repo_files.selected {
                 let lang = syntax::Lang::from_path(path);
                 if lang != syntax::Lang::Plain
                     && self
@@ -2436,22 +2446,16 @@ impl GitPage {
                         .iter()
                         .map(|r| expand_tabs(r, tw as usize))
                         .collect();
-                    self.repo_files.preview_syntax = Some((
-                        lang,
-                        tw,
-                        Arc::new(syntax::lex_lines(lang, &expanded)),
-                    ));
+                    self.repo_files.preview_syntax =
+                        Some((lang, tw, Arc::new(syntax::lex_lines(lang, &expanded))));
                 }
             }
             return;
         }
         self.detail.patch.apply_tab_width(tw);
-        let width = self.layout.diff_width(
-            self.mode == GitMode::Changes,
-            self.annotations.open,
-            w,
-            cx,
-        );
+        let width =
+            self.layout
+                .diff_width(self.mode == GitMode::Changes, self.annotations.open, w, cx);
         let split = self.layout.split.unwrap_or(width >= px(548.));
         let show_chk = self.mode == GitMode::Changes
             && (self.detail.patch.can_hunk || self.detail.patch.can_unstage);
@@ -2471,9 +2475,7 @@ impl GitPage {
             0
         };
         self.detail.patch.project(split, self.layout.full, cols);
-        if syntax_on
-            && let Some(file) = self.detail.row.and_then(|i| self.detail.files.get(i))
-        {
+        if syntax_on && let Some(file) = self.detail.row.and_then(|i| self.detail.files.get(i)) {
             let lang = syntax::Lang::from_path(&file.path);
             self.detail.patch.ensure_syntax_cache(lang);
         }
@@ -3261,8 +3263,7 @@ impl WorkspacePreview {
                 self.find_linked_requirement(&p.snapshot.checkout, &p.snapshot.head)
                     .map(|(id, _, _, _)| (id, false))
             });
-        let show_gutter_check =
-            p.mode == GitMode::Changes && (patch.can_hunk || patch.can_unstage);
+        let show_gutter_check = p.mode == GitMode::Changes && (patch.can_hunk || patch.can_unstage);
         let checked_count = patch.gutter_selected.len();
         let changes_mode_flag = p.mode == GitMode::Changes;
         let current_row_for_reload = p.detail.row;
@@ -3461,9 +3462,15 @@ impl WorkspacePreview {
                             }
                         })),
                 )
-                .when(!p.layout.full && !patch.hunk_only && patch.has_revealed(), |bar| {
-                    bar.child(
-                        shell::tool("collapse-revealed", "fold-vertical", "收起已手动展开的上下文")
+                .when(
+                    !p.layout.full && !patch.hunk_only && patch.has_revealed(),
+                    |bar| {
+                        bar.child(
+                            shell::tool(
+                                "collapse-revealed",
+                                "fold-vertical",
+                                "收起已手动展开的上下文",
+                            )
                             .xsmall()
                             .on_click(cx.listener(|v, _, _, cx| {
                                 if let Some(p) = &mut v.git {
@@ -3471,8 +3478,9 @@ impl WorkspacePreview {
                                     cx.notify();
                                 }
                             })),
-                    )
-                })
+                        )
+                    },
+                )
                 .child(
                     shell::tool(
                         "layout-diff",
@@ -3754,9 +3762,11 @@ impl WorkspacePreview {
             0.
         };
         let chk_w = if show_gutter_check { 18. } else { 0. };
-        let width = px(((patch.widest as f32 * (code_px * 0.64) + 220. + blame_w + chk_w)
-            * if split { 2. } else { 1. })
-        .min(1_000_000.));
+        let width = px(
+            ((patch.widest as f32 * (code_px * 0.64) + 220. + blame_w + chk_w)
+                * if split { 2. } else { 1. })
+            .min(1_000_000.),
+        );
         let total_diff_lines = patch.diff.as_ref().map_or(0, |d| d.0.len());
         let anno_map_list = anno_map.clone();
         let fp_list = cur_file_path.clone();
@@ -3772,23 +3782,25 @@ impl WorkspacePreview {
                 let search_cursor = p.diff_find.cursor;
                 range
                     .filter_map(|i| {
-                        let (prev_visible_oid, has_prev_visible) =
-                            match i.checked_sub(1).and_then(|k| patch.rows.get(k)) {
-                                Some(Row::Code(pl, pr)) => {
-                                    let prev_cell = if split {
-                                        pr.as_ref()
-                                    } else {
-                                        pl.as_ref().or(pr.as_ref())
-                                    };
-                                    let oid = prev_cell
-                                        .and_then(|c| patch.diff.as_ref()?.0.get(c.index))
-                                        .and_then(|l| l.new)
-                                        .and_then(|n| patch.origins.get(n.checked_sub(1)?))
-                                        .map(|o| &o.oid);
-                                    (oid, true)
-                                }
-                                Some(Row::Fold(..) | Row::HunkHeader { .. }) | None => (None, false),
-                            };
+                        let (prev_visible_oid, has_prev_visible) = match i
+                            .checked_sub(1)
+                            .and_then(|k| patch.rows.get(k))
+                        {
+                            Some(Row::Code(pl, pr)) => {
+                                let prev_cell = if split {
+                                    pr.as_ref()
+                                } else {
+                                    pl.as_ref().or(pr.as_ref())
+                                };
+                                let oid = prev_cell
+                                    .and_then(|c| patch.diff.as_ref()?.0.get(c.index))
+                                    .and_then(|l| l.new)
+                                    .and_then(|n| patch.origins.get(n.checked_sub(1)?))
+                                    .map(|o| &o.oid);
+                                (oid, true)
+                            }
+                            Some(Row::Fold(..) | Row::HunkHeader { .. }) | None => (None, false),
+                        };
                         let mut row = h_flex()
                             .h(row_h)
                             .w_full()
@@ -3842,66 +3854,60 @@ impl WorkspacePreview {
                                             )
                                         })
                                         .when_some(hid, |hdr, h| {
-                                            hdr.when(
-                                                changes_mode_flag && patch.can_hunk,
-                                                |hdr| {
-                                                    hdr.child(
-                                                        Button::new(("hk-stage", i))
-                                                            .xsmall()
-                                                            .outline()
-                                                            .label("暂存块")
-                                                            .disabled(busy_now)
-                                                            .on_click(cx.listener(
-                                                                move |v, _, w, cx| {
-                                                                    v.run_partial_index_op(
-                                                                        true,
-                                                                        Selection::Hunk(h),
-                                                                        w,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new(("hk-discard", i))
-                                                            .xsmall()
-                                                            .ghost()
-                                                            .label("丢弃块")
-                                                            .disabled(busy_now)
-                                                            .on_click(cx.listener(
-                                                                move |v, _, w, cx| {
-                                                                    v.confirm_discard_selection(
-                                                                        Selection::Hunk(h),
-                                                                        w,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                },
-                                            )
-                                            .when(
-                                                changes_mode_flag && patch.can_unstage,
-                                                |hdr| {
-                                                    hdr.child(
-                                                        Button::new(("hk-unstage", i))
-                                                            .xsmall()
-                                                            .outline()
-                                                            .label("取消暂存块")
-                                                            .disabled(busy_now)
-                                                            .on_click(cx.listener(
-                                                                move |v, _, w, cx| {
-                                                                    v.run_partial_index_op(
-                                                                        false,
-                                                                        Selection::Hunk(h),
-                                                                        w,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                },
-                                            )
+                                            hdr.when(changes_mode_flag && patch.can_hunk, |hdr| {
+                                                hdr.child(
+                                                    Button::new(("hk-stage", i))
+                                                        .xsmall()
+                                                        .outline()
+                                                        .label("暂存块")
+                                                        .disabled(busy_now)
+                                                        .on_click(cx.listener(
+                                                            move |v, _, w, cx| {
+                                                                v.run_partial_index_op(
+                                                                    true,
+                                                                    Selection::Hunk(h),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("hk-discard", i))
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("丢弃块")
+                                                        .disabled(busy_now)
+                                                        .on_click(cx.listener(
+                                                            move |v, _, w, cx| {
+                                                                v.confirm_discard_selection(
+                                                                    Selection::Hunk(h),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .when(changes_mode_flag && patch.can_unstage, |hdr| {
+                                                hdr.child(
+                                                    Button::new(("hk-unstage", i))
+                                                        .xsmall()
+                                                        .outline()
+                                                        .label("取消暂存块")
+                                                        .disabled(busy_now)
+                                                        .on_click(cx.listener(
+                                                            move |v, _, w, cx| {
+                                                                v.run_partial_index_op(
+                                                                    false,
+                                                                    Selection::Hunk(h),
+                                                                    w,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .child(
                                                 Button::new(("hk-copy", i))
                                                     .xsmall()
@@ -4632,12 +4638,13 @@ mod tests {
         patch.tab_lines = Arc::new(tabs);
         patch.project(true, false, 0);
         assert!(patch.rows.iter().any(|r| matches!(r, Row::Fold(..))));
-        assert!(
-            patch
-                .rows
-                .iter()
-                .any(|r| matches!(r, Row::HunkHeader { hunk_id: Some(1), .. }))
-        );
+        assert!(patch.rows.iter().any(|r| matches!(
+            r,
+            Row::HunkHeader {
+                hunk_id: Some(1),
+                ..
+            }
+        )));
         let row_mid = patch.reveal_and_row_for_side_line(false, 20);
         assert!(row_mid.is_some());
         assert!(patch.has_revealed());

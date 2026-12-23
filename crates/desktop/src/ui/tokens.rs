@@ -1,139 +1,30 @@
-//! 东方诗词山水金石语义主题系统（2 套亮色 + 1 套暗色）、表面辅助与相对字号阶梯。
+//! 东方毛泽东诗词意象语义主题系统（内置 12 套：6 浅 + 6 深 + `themes/*.json` 动态配置）、
+//! 表面辅助与相对字号阶梯。
 //!
 //! 设计原则：「九分金石水墨作骨，一分诗词丹青点睛（Quiet Chrome, Loud Signal）」。
-//! - 亮色主力「红装素裹 · 晴空」（`snow-clear`）：北国素雪宣纸白、松烟浓墨、六盘天青。
-//! - 亮色变体「红装素裹 · 霁红」（`snow-vermilion`）：北国素雪宣纸白、松烟浓墨、印泥朱砂。
-//! - 暗色主力「幽燕破晓」（`youyan-dawn`）：幽燕深海铁灰、昆仑玄岩、昆仑寒玉白、楚天霁青。
+//! 全部内置主题数据与动态加载/校验/导出逻辑统一收敛于 `gitspace_workspace::themes`。
 
 use super::prefs::UiPrefs;
+use gitspace_workspace::LocalRegistry;
+pub use gitspace_workspace::{
+    ThemeCatalog, ThemeControlStyle, ThemeIndicatorStyle, ThemeLoadDiagnostic, ThemeModeKind,
+    ThemeSpec as ThemePreset, ThemeSurfaceStyle,
+};
 use gpui_kit::{
-    App, BoxShadow, FontFeatures, Hsla, Pixels, Rgba, Window,
+    App, Background, BoxShadow, FontFeatures, Hsla, Pixels, Rgba, Window,
     base::motion::Spring,
     component::{ActiveTheme, Theme, ThemeMode},
-    px, rgb,
+    linear_color_stop, linear_gradient, px, rgb,
 };
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
-/// 单个诗词金石主题预设的完整实色配色方案。
-#[derive(Clone, Copy, Debug)]
-pub struct ThemePreset {
-    /// 持久化标识（如 `snow-clear`、`youyan-dawn`）。
-    pub id: &'static str,
-    /// 显示名称。
-    pub name: &'static str,
-    /// 简短诗词意象说明。
-    pub subtitle: &'static str,
-    /// 所属明暗模式（浅色 / 深色）。
-    pub mode: ThemeMode,
-    /// 主工作区画布背景色（`#RRGGBB`）。
-    pub bg: u32,
-    /// 侧栏与顶栏/导轨壳层底色。
-    pub sidebar: u32,
-    /// 次级容器与静音背景色。
-    pub muted: u32,
-    /// 浮层、弹窗与下拉菜单背景色。
-    pub popover: u32,
-    /// 常规分割线与边框色。
-    pub border: u32,
-    /// 主正文前景色。
-    pub fg: u32,
-    /// 次要说明文字色。
-    pub muted_fg: u32,
-    /// 主操作按钮/强强调底色。
-    pub primary: u32,
-    /// 主操作按钮前景色。
-    pub primary_fg: u32,
-    /// 焦点环、链接与激活指示强调色。
-    pub accent: u32,
-    /// 焦点面板内的列表/表格选中行底色。
-    pub list_active: u32,
-    /// 失焦面板内的列表/表格静默选中行底色。
-    pub list_active_unfocused: u32,
-    /// 列表/表格悬停行底色。
-    pub list_hover: u32,
-    /// 信息/数据流语义色（江水碧青）。
-    pub info: u32,
-    /// 成功/就绪/通过语义色（青山苍翠 / 漫江碧透）。
-    pub success: u32,
-    /// 警告/慢查询/断点语义色（秋林琥珀 / 晨曦赭金）。
-    pub warning: u32,
-    /// 错误/异常/破坏性操作语义色（赤焰深绯）。
-    pub danger: u32,
+/// 将工作区层主题明暗枚举映射至 `gpui-component` 的 `ThemeMode`。
+pub fn preset_mode(preset: &ThemePreset) -> ThemeMode {
+    match preset.mode {
+        ThemeModeKind::Dark => ThemeMode::Dark,
+        ThemeModeKind::Light => ThemeMode::Light,
+    }
 }
-
-/// 全部 3 套诗词山水金石主题预设（亮色 2 套、暗色 1 套）。
-pub const PRESETS: &[ThemePreset] = &[
-    ThemePreset {
-        id: "snow-clear",
-        name: "红装素裹 · 晴空",
-        subtitle: "北国素雪宣纸 · 松烟浓墨 · 六盘天青",
-        mode: ThemeMode::Light,
-        bg: 0xf7f9fa,
-        sidebar: 0xf0f4f6,
-        muted: 0xe8eef1,
-        popover: 0xffffff,
-        border: 0xdce4e8,
-        fg: 0x182026,
-        muted_fg: 0x5a6872,
-        primary: 0x2b6cb0,
-        primary_fg: 0xf7f9fa,
-        accent: 0x2b6cb0,
-        list_active: 0xe3eef8,
-        list_active_unfocused: 0xe6ecef,
-        list_hover: 0xebf1f5,
-        info: 0x1f7a8c,
-        success: 0x2a7f62,
-        warning: 0xb86b14,
-        danger: 0xb9382c,
-    },
-    ThemePreset {
-        id: "snow-vermilion",
-        name: "红装素裹 · 霁红",
-        subtitle: "北国素雪宣纸 · 松烟浓墨 · 印泥朱砂",
-        mode: ThemeMode::Light,
-        bg: 0xf8f9fa,
-        sidebar: 0xf1f3f5,
-        muted: 0xe9ecef,
-        popover: 0xffffff,
-        border: 0xdfe4e8,
-        fg: 0x182026,
-        muted_fg: 0x5c6670,
-        primary: 0xb83b2e,
-        primary_fg: 0xfafbfc,
-        accent: 0xb83b2e,
-        list_active: 0xf7eae8,
-        list_active_unfocused: 0xe8ecef,
-        list_hover: 0xedf0f2,
-        info: 0x256d85,
-        success: 0x2a7f62,
-        warning: 0xb86b14,
-        // 冷调深绯（与暖朱砂 primary 拉开清晰色相与明度距离，相对浅底达 WCAG AAA）。
-        danger: 0x8f1d2c,
-    },
-    ThemePreset {
-        id: "youyan-dawn",
-        name: "幽燕破晓",
-        subtitle: "幽燕深海铁灰 · 昆仑玄岩 · 楚天霁青",
-        mode: ThemeMode::Dark,
-        bg: 0x12171c,
-        sidebar: 0x161d23,
-        muted: 0x1e272f,
-        popover: 0x192128,
-        border: 0x2b3640,
-        fg: 0xe2e8ee,
-        muted_fg: 0x8c9aa6,
-        primary: 0x4a90e2,
-        primary_fg: 0x0e141a,
-        accent: 0x4a90e2,
-        list_active: 0x1c2c3d,
-        list_active_unfocused: 0x1c232b,
-        list_hover: 0x1b242c,
-        info: 0x4db6c7,
-        success: 0x4eb891,
-        warning: 0xd99b43,
-        danger: 0xe06058,
-    },
-];
 
 /// 基于当前主题基准字号（`cx.theme().font_size`，默认 `13px`）派生的相对字号阶梯。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -228,19 +119,155 @@ pub fn stable_key(key: &str) -> u64 {
     hasher.finish()
 }
 
-/// 返回窗口壳层（顶栏、左导轨、底部状态栏）实色背景色。
-pub fn chrome_bg(cx: &App) -> Hsla {
+/// 返回窗口壳层最底层纯实色基准底色（防止不透明窗口根部透出系统黑边）。
+pub fn chrome_base_bg(cx: &App) -> Hsla {
     cx.theme().sidebar
 }
 
-/// 返回中部主画布面板实色背景色。
-pub fn panel_bg(cx: &App) -> Hsla {
-    cx.theme().background
+/// 返回当前生效主题的控件风格参数（表面材质、激活指示器、圆角与阴影开关）。
+pub fn active_style(cx: &App) -> ThemeControlStyle {
+    active_preset(cx).style.normalized()
 }
 
-/// 返回主面板内部拆分栏位实色背景色。
+/// 返回当前生效主题在当前底图浓度档位下的实际底图不透明度（`0.0..=0.85`）。
+pub fn effective_backdrop_opacity(cx: &App) -> f32 {
+    let scale = super::prefs::backdrop_intensity(cx);
+    (active_preset(cx).backdrop.opacity_f32() * scale).clamp(0.0, 0.85)
+}
+
+/// 当前主题是否实际激活了可见的艺术底图（含底图来源且浓度大于 0）。
+pub fn backdrop_active(cx: &App) -> bool {
+    active_preset(cx).backdrop.has_art() && effective_backdrop_opacity(cx) > 0.005
+}
+
+/// 当前是否开启东方诗词方印、题句、装裱光丝与金石微角饰。
+pub fn ornaments_enabled(cx: &App) -> bool {
+    super::prefs::show_theme_ornaments(cx)
+}
+
+/// 返回窗口壳层（顶栏、左导轨、底部状态栏）背景色；开启艺术底图时适度半透以贯通画卷。
+pub fn chrome_bg(cx: &App) -> Hsla {
+    let t = cx.theme();
+    if backdrop_active(cx) {
+        t.sidebar.opacity(if t.is_dark() { 0.80 } else { 0.82 })
+    } else {
+        t.sidebar
+    }
+}
+
+/// 返回按 4 种表面材质渲染的窗口壳层大气渐变背景（`opaque = true` 用于根壳层防黑边，`false` 用于顶栏/状态栏透出底图）。
+pub fn chrome_shell_bg(cx: &App, opaque: bool) -> Background {
+    let t = cx.theme();
+    let dark = t.is_dark();
+    let base = if opaque {
+        chrome_base_bg(cx)
+    } else {
+        chrome_bg(cx)
+    };
+    let alpha_if_bar = |c: Hsla| -> Hsla {
+        if !opaque && backdrop_active(cx) {
+            c.opacity(if dark { 0.78 } else { 0.80 })
+        } else {
+            c
+        }
+    };
+    match active_style(cx).surface {
+        ThemeSurfaceStyle::Lacquer => {
+            let start = alpha_if_bar(mix_hsla(base, t.primary, if dark { 0.22 } else { 0.11 }));
+            let end = alpha_if_bar(mix_hsla(base, t.sidebar, if dark { 0.25 } else { 0.15 }));
+            linear_gradient(
+                135.,
+                linear_color_stop(start, 0.0),
+                linear_color_stop(end, 1.0),
+            )
+        }
+        ThemeSurfaceStyle::Mist => {
+            let start = alpha_if_bar(mix_hsla(base, t.info, if dark { 0.16 } else { 0.09 }));
+            let end = alpha_if_bar(mix_hsla(base, t.primary, if dark { 0.14 } else { 0.08 }));
+            linear_gradient(
+                135.,
+                linear_color_stop(start, 0.0),
+                linear_color_stop(end, 1.0),
+            )
+        }
+        ThemeSurfaceStyle::Engraved => {
+            let start = alpha_if_bar(mix_hsla(base, t.foreground, if dark { 0.04 } else { 0.03 }));
+            let end = alpha_if_bar(mix_hsla(base, t.background, if dark { 0.20 } else { 0.16 }));
+            linear_gradient(
+                180.,
+                linear_color_stop(start, 0.0),
+                linear_color_stop(end, 1.0),
+            )
+        }
+        ThemeSurfaceStyle::Paper => {
+            let start = alpha_if_bar(mix_hsla(base, t.primary, if dark { 0.09 } else { 0.045 }));
+            let end = alpha_if_bar(base);
+            linear_gradient(
+                160.,
+                linear_color_stop(start, 0.0),
+                linear_color_stop(end, 1.0),
+            )
+        }
+    }
+}
+
+/// 返回卡片头部按 4 种表面材质渲染的装裱底带（配合 `settings::card` 呈现鲜明质感差异）。
+pub fn card_header_bg(cx: &App) -> Background {
+    let t = cx.theme();
+    let dark = t.is_dark();
+    let base = card_bg(cx);
+    match active_style(cx).surface {
+        ThemeSurfaceStyle::Lacquer => {
+            let start = mix_hsla(base, t.primary, if dark { 0.18 } else { 0.085 });
+            let end = mix_hsla(base, t.primary, if dark { 0.05 } else { 0.02 });
+            linear_gradient(
+                90.,
+                linear_color_stop(start, 0.0),
+                linear_color_stop(end, 1.0),
+            )
+        }
+        ThemeSurfaceStyle::Engraved => {
+            mix_hsla(base, t.sidebar, if dark { 0.55 } else { 0.45 }).into()
+        }
+        ThemeSurfaceStyle::Mist => {
+            let start = mix_hsla(base, t.primary, if dark { 0.12 } else { 0.065 });
+            let end = base.opacity(if backdrop_active(cx) { 0.62 } else { 0.90 });
+            linear_gradient(
+                90.,
+                linear_color_stop(start, 0.0),
+                linear_color_stop(end, 1.0),
+            )
+        }
+        ThemeSurfaceStyle::Paper => {
+            let start = mix_hsla(base, t.primary, if dark { 0.08 } else { 0.035 });
+            let end = base;
+            linear_gradient(
+                90.,
+                linear_color_stop(start, 0.0),
+                linear_color_stop(end, 1.0),
+            )
+        }
+    }
+}
+
+/// 返回中部主画布面板背景色；开启底图时保持高不透明宣纸/墨玉遮罩以确保阅读舒适度。
+pub fn panel_bg(cx: &App) -> Hsla {
+    let t = cx.theme();
+    if backdrop_active(cx) {
+        t.background.opacity(if t.is_dark() { 0.90 } else { 0.92 })
+    } else {
+        t.background
+    }
+}
+
+/// 返回主面板内部拆分栏位背景色；高可读遮罩保障代码 Diff、终端与表格绝对清晰。
 pub fn pane_bg(cx: &App) -> Hsla {
-    cx.theme().background
+    let t = cx.theme();
+    if backdrop_active(cx) {
+        t.background.opacity(if t.is_dark() { 0.93 } else { 0.95 })
+    } else {
+        t.background
+    }
 }
 
 /// 返回卡片、活动标签与分段控件选中态实色背景色。
@@ -258,23 +285,129 @@ pub fn surface_bg(cx: &App) -> Hsla {
     cx.theme().popover
 }
 
-/// 返回主题自适应的卡片表面底色；深色主题自动轻提亮，避免与画布背景融为一体。
+/// 返回主题自适应的卡片表面纯色基底（按 4 种表面材质拉开明暗与色相浸润层次）。
 pub fn card_bg(cx: &App) -> Hsla {
     let t = cx.theme();
-    if t.is_dark() {
-        mix_hsla(t.popover, t.foreground, 0.035)
+    let dark = t.is_dark();
+    let style = active_style(cx);
+    let base = match style.surface {
+        ThemeSurfaceStyle::Paper => {
+            if dark {
+                mix_hsla(t.popover, t.foreground, 0.03)
+            } else {
+                t.popover
+            }
+        }
+        ThemeSurfaceStyle::Engraved => {
+            if dark {
+                mix_hsla(t.background, t.popover, 0.72)
+            } else {
+                mix_hsla(t.popover, t.sidebar, 0.30)
+            }
+        }
+        ThemeSurfaceStyle::Lacquer => {
+            if dark {
+                mix_hsla(t.popover, t.primary, 0.055)
+            } else {
+                mix_hsla(t.popover, t.primary, 0.028)
+            }
+        }
+        ThemeSurfaceStyle::Mist => {
+            if dark {
+                mix_hsla(t.popover, t.foreground, 0.045)
+            } else {
+                mix_hsla(t.popover, t.background, 0.16)
+            }
+        }
+    };
+    if backdrop_active(cx) {
+        let alpha = match style.surface {
+            ThemeSurfaceStyle::Mist => {
+                if dark {
+                    0.80
+                } else {
+                    0.84
+                }
+            }
+            ThemeSurfaceStyle::Paper => {
+                if dark {
+                    0.90
+                } else {
+                    0.92
+                }
+            }
+            ThemeSurfaceStyle::Lacquer => 0.93,
+            ThemeSurfaceStyle::Engraved => 0.95,
+        };
+        base.opacity(alpha)
     } else {
-        t.popover
+        base
     }
 }
 
-/// 返回主题自适应的活动标签与导轨选中态底色，确保暗色主题仍有清晰抬升层次。
+/// 返回按 4 种表面材质生成的卡片背景（`Lacquer` 微渐变釉面、`Mist` 柔和上光、`Paper`/`Engraved` 纯色表面）。
+pub fn card_surface_bg(cx: &App) -> Background {
+    let t = cx.theme();
+    let dark = t.is_dark();
+    let base = card_bg(cx);
+    match active_style(cx).surface {
+        ThemeSurfaceStyle::Lacquer => {
+            let top = mix_hsla(base, t.primary, if dark { 0.14 } else { 0.065 });
+            let bottom = mix_hsla(base, t.sidebar, if dark { 0.22 } else { 0.12 });
+            linear_gradient(
+                180.,
+                linear_color_stop(top, 0.0),
+                linear_color_stop(bottom, 1.0),
+            )
+        }
+        ThemeSurfaceStyle::Mist => {
+            let hi = if dark {
+                mix_hsla(base, t.foreground, 0.055)
+            } else {
+                mix_hsla(base, t.popover, 0.50)
+            };
+            let lo = base.opacity(if backdrop_active(cx) { 0.78 } else { 0.94 });
+            linear_gradient(180., linear_color_stop(hi, 0.0), linear_color_stop(lo, 1.0))
+        }
+        ThemeSurfaceStyle::Paper | ThemeSurfaceStyle::Engraved => base.into(),
+    }
+}
+
+/// 返回主题自适应的活动标签与导轨选中态底色，按表面材质呈现清晰抬升层次。
 pub fn elevated_tab_bg(cx: &App) -> Hsla {
     let t = cx.theme();
-    if t.is_dark() {
-        mix_hsla(t.title_bar, t.foreground, 0.075)
-    } else {
-        t.popover
+    let dark = t.is_dark();
+    match active_style(cx).surface {
+        ThemeSurfaceStyle::Lacquer => mix_hsla(
+            if dark {
+                mix_hsla(t.title_bar, t.foreground, 0.08)
+            } else {
+                t.popover
+            },
+            t.primary,
+            if dark { 0.12 } else { 0.06 },
+        ),
+        ThemeSurfaceStyle::Engraved => {
+            if dark {
+                mix_hsla(t.background, t.foreground, 0.08)
+            } else {
+                mix_hsla(t.background, t.popover, 0.82)
+            }
+        }
+        ThemeSurfaceStyle::Mist => {
+            if dark {
+                mix_hsla(t.popover, t.primary, 0.08).opacity(0.92)
+            } else {
+                t.popover.opacity(0.92)
+            }
+        }
+        ThemeSurfaceStyle::Paper => {
+            if dark {
+                mix_hsla(t.title_bar, t.foreground, 0.075)
+            } else {
+                t.popover
+            }
+        }
     }
 }
 
@@ -329,21 +462,6 @@ pub fn card_hover_shadow(accent: Hsla, cx: &App) -> Vec<BoxShadow> {
 /// 返回树/列表/提交行选中态的主题强调色（随当前内置主题自适应）。
 pub fn selection_accent(cx: &App) -> Hsla {
     cx.theme().list_active_border
-}
-
-/// 判断历史主题 ID 是否属于暗色系（用于无损迁移至「幽燕破晓」）。
-fn is_legacy_dark_preset(id: &str) -> bool {
-    matches!(
-        id,
-        "default-dark"
-            | "github-dark"
-            | "one-dark"
-            | "tokyo-night"
-            | "dracula"
-            | "nord"
-            | "catppuccin-mocha"
-            | "gruvbox-dark"
-    )
 }
 
 /// 诗词词法高亮色板（降饱和，兼顾长时代码阅读舒适度与清晰层次）。
@@ -407,24 +525,44 @@ pub struct CapsuleSolidTokens {
     pub icon_accent: Hsla,
 }
 
-/// 返回全部诗词金石主题预设切片。
-pub fn all_presets() -> &'static [ThemePreset] {
-    PRESETS
+/// 重新从用户数据目录 `themes/*.json` 扫描并加载主题目录，返回 `(总数, 自定义数, 诊断错误数)`。
+pub fn reload_theme_catalog(cx: &mut App) -> (usize, usize, usize) {
+    let catalog = LocalRegistry::for_user()
+        .map(|db| db.load_theme_catalog())
+        .unwrap_or_else(|_| ThemeCatalog::builtin());
+    let summary = (
+        catalog.themes.len(),
+        catalog.custom_count(),
+        catalog.diagnostics.len(),
+    );
+    UiPrefs::update(cx, |prefs| {
+        prefs.theme_catalog = catalog;
+    });
+    summary
 }
 
-/// 按 ID 解析主题预设；历史深色 ID 迁移至「幽燕破晓」，其余回退「红装素裹 · 晴空」。
-pub fn find_preset(id: &str) -> &'static ThemePreset {
-    let trimmed = id.trim();
-    if let Some(found) = PRESETS.iter().find(|p| p.id == trimmed) {
-        return found;
-    }
-    if is_legacy_dark_preset(trimmed) {
-        return PRESETS
-            .iter()
-            .find(|p| p.id == "youyan-dawn")
-            .unwrap_or(&PRESETS[0]);
-    }
-    &PRESETS[0]
+/// 返回全部已加载主题切片（含 12 套内置毛诗词主题与动态配置文件主题）。
+pub fn all_presets(cx: &App) -> &[ThemePreset] {
+    &UiPrefs::global(cx).theme_catalog.themes
+}
+
+/// 返回最近一次加载外部主题配置文件产生的非致命诊断列表。
+pub fn theme_diagnostics(cx: &App) -> &[ThemeLoadDiagnostic] {
+    &UiPrefs::global(cx).theme_catalog.diagnostics
+}
+
+/// 返回当前扫描的用户主题配置目录路径（若可用）。
+pub fn themes_dir(cx: &App) -> Option<PathBuf> {
+    UiPrefs::global(cx)
+        .theme_catalog
+        .themes_dir
+        .clone()
+        .or_else(|| LocalRegistry::for_user().ok().map(|db| db.themes_dir()))
+}
+
+/// 按 ID 解析主题预设；历史深色 ID 迁移至「幽燕破晓」，其余未命中回退「红装素裹 · 晴空」。
+pub fn find_preset<'a>(id: &str, cx: &'a App) -> &'a ThemePreset {
+    UiPrefs::global(cx).theme_catalog.find(id)
 }
 
 /// 返回预设缩略预览所需的 5 个语义色 `(border, sidebar, bg, muted, accent)`。
@@ -465,9 +603,17 @@ pub fn graph_palette(dark: bool) -> [Hsla; 8] {
     }
 }
 
+/// 返回当前生效主题的提交图与页签组 8 色调色板（优先应用主题 JSON 覆写）。
+pub fn graph_palette_for(cx: &App) -> [Hsla; 8] {
+    if let Some(custom) = active_preset(cx).graph {
+        return custom.map(|hex| rgb(hex).into());
+    }
+    graph_palette(cx.theme().is_dark())
+}
+
 /// 返回需求页签组对应的诗词金石强调色。
 pub fn tab_group_accent(index: usize, cx: &App) -> Hsla {
-    let palette = graph_palette(cx.theme().is_dark());
+    let palette = graph_palette_for(cx);
     palette[index % palette.len()]
 }
 
@@ -512,6 +658,21 @@ pub fn syntax_palette(dark: bool) -> PoeticSyntaxPalette {
             attr: rgb(0x2b6cb0).into(),
         }
     }
+}
+
+/// 返回当前生效主题的诗词词法高亮色板（优先应用主题 JSON 覆写）。
+pub fn syntax_palette_for(cx: &App) -> PoeticSyntaxPalette {
+    if let Some(s) = active_preset(cx).syntax {
+        return PoeticSyntaxPalette {
+            keyword: rgb(s.keyword).into(),
+            string: rgb(s.string).into(),
+            comment: rgb(s.comment).into(),
+            number: rgb(s.number).into(),
+            kind: rgb(s.kind).into(),
+            attr: rgb(s.attr).into(),
+        };
+    }
+    syntax_palette(cx.theme().is_dark())
 }
 
 /// 返回与当前主题语义 Token 协调的内置终端配色。
@@ -583,19 +744,30 @@ pub fn surface_inset_highlight(cx: &App, strong: bool) -> Hsla {
     }
 }
 
-/// 返回浮层、激活标签与主画布面板共用的克制描边色（无硬编码白色字面量）。
+/// 返回浮层、激活标签与主画布面板共用的克制描边色（按表面材质差异化强度与主色浸润）。
 pub fn elevated_border(cx: &App) -> Hsla {
     let t = cx.theme();
-    let k = if t.is_dark() { 0.16 } else { 0.06 };
-    let cb = t.border.to_rgb();
-    let cf = t.foreground.to_rgb();
-    Rgba {
-        r: cb.r + (cf.r - cb.r) * k,
-        g: cb.g + (cf.g - cb.g) * k,
-        b: cb.b + (cf.b - cb.b) * k,
-        a: if t.is_dark() { 0.85 } else { 0.88 },
+    let dark = t.is_dark();
+    match active_style(cx).surface {
+        ThemeSurfaceStyle::Engraved => {
+            mix_hsla(t.border, t.foreground, if dark { 0.30 } else { 0.24 }).opacity(if dark {
+                0.96
+            } else {
+                0.95
+            })
+        }
+        ThemeSurfaceStyle::Lacquer => mix_hsla(t.border, t.primary, if dark { 0.34 } else { 0.26 })
+            .opacity(if dark { 0.92 } else { 0.90 }),
+        ThemeSurfaceStyle::Mist => mix_hsla(t.border, t.primary, if dark { 0.16 } else { 0.10 })
+            .opacity(if dark { 0.70 } else { 0.68 }),
+        ThemeSurfaceStyle::Paper => {
+            mix_hsla(t.border, t.foreground, if dark { 0.16 } else { 0.06 }).opacity(if dark {
+                0.85
+            } else {
+                0.88
+            })
+        }
     }
-    .into()
 }
 
 /// 返回模态弹窗全局遮罩层（`theme.overlay`）的半透明遮罩色，禁止使用不透明纯色遮蔽整窗。
@@ -697,23 +869,19 @@ pub fn capsule_solid_tokens(accent: Hsla, popover_open: bool, cx: &App) -> Capsu
 }
 
 /// 返回明暗快速切换对应的配对主题 ID（`⌘⇧L`）。
-pub fn paired_opposite(id: &str) -> &'static str {
-    let cur = find_preset(id);
-    if cur.mode == ThemeMode::Dark {
-        "snow-clear"
-    } else {
-        "youyan-dawn"
-    }
+pub fn paired_opposite<'a>(id: &str, cx: &'a App) -> &'a str {
+    UiPrefs::global(cx).theme_catalog.paired_opposite(id)
 }
 
 /// 返回当前生效的主题预设引用（从 `UiPrefs` 全局状态读取）。
-pub fn active_preset(cx: &App) -> &'static ThemePreset {
-    find_preset(UiPrefs::global(cx).active_preset_id)
+pub fn active_preset(cx: &App) -> &ThemePreset {
+    let prefs = UiPrefs::global(cx);
+    prefs.theme_catalog.find(&prefs.active_preset_id)
 }
 
 /// 返回当前生效的主题预设 ID。
-pub fn active_preset_id(cx: &App) -> &'static str {
-    active_preset(cx).id
+pub fn active_preset_id(cx: &App) -> &str {
+    active_preset(cx).id.as_str()
 }
 
 /// 按比例线性混合两个 `#RRGGBB` 颜色（`t = 0.0` 返回 `a`，`t = 1.0` 返回 `b`）。
@@ -738,13 +906,13 @@ pub fn apply_theme_preset(
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
-    let preset = find_preset(preset_id);
+    let preset = find_preset(preset_id, cx).clone();
     UiPrefs::update(cx, |prefs| {
-        prefs.active_preset_id = preset.id;
+        prefs.active_preset_id = preset.id.clone();
     });
 
     // 必须先按 mode 切换基础与语法高亮主题，再通过 Theme::update 覆盖实色语义令牌。
-    Theme::change(preset.mode, window, cx);
+    Theme::change(preset_mode(&preset), window, cx);
 
     let ui_font = if ui_font_family.trim().is_empty() {
         #[cfg(target_os = "macos")]
@@ -868,7 +1036,9 @@ pub fn apply_theme_preset(
     let scrollbar_thumb: Hsla = muted_fg.opacity(if dark { 0.40 } else { 0.34 });
     let scrollbar_thumb_hover: Hsla = muted_fg.opacity(if dark { 0.66 } else { 0.60 });
 
-    let chart_colors = graph_palette(dark);
+    let chart_colors = preset
+        .graph
+        .map_or_else(|| graph_palette(dark), |arr| arr.map(|hex| rgb(hex).into()));
     let red_light: Hsla = rgb(mix_rgb(preset.danger, preset.bg, 0.72)).into();
     let green_light: Hsla = rgb(mix_rgb(preset.success, preset.bg, 0.72)).into();
     let blue_light: Hsla = rgb(mix_rgb(preset.accent, preset.bg, 0.72)).into();
@@ -887,9 +1057,10 @@ pub fn apply_theme_preset(
         theme.mono_font_family = code_font.into();
         theme.mono_font_size = px(code_font_size as f32);
 
-        // 高密度原生桌面圆角与焦点环契约（外扩焦点环开启）。
+        // 固定高密度原生桌面圆角与阴影契约（避免不同主题圆角伸缩与卡片阴影异常）。
         theme.radius = px(6.);
         theme.radius_lg = px(10.);
+        theme.shadow = true;
         theme.focus_ring = true;
 
         // 精密仪器级动效 Token（无过冲临界阻尼弹簧，高频 0ms 瞬时响应）。
@@ -1055,8 +1226,8 @@ pub fn apply_theme_preset(
 #[cfg(test)]
 mod tests {
     use super::{
-        Hsla, PRESETS, ThemeMode, find_preset, graph_palette, mix_hsla, modal_overlay_color,
-        paired_opposite, px, rgb, syntax_palette, type_scale_for_base,
+        Hsla, ThemeCatalog, ThemeModeKind, graph_palette, mix_hsla, modal_overlay_color, px, rgb,
+        syntax_palette, type_scale_for_base,
     };
 
     /// 计算 sRGB 通道相对亮度（WCAG 2.1）。
@@ -1088,17 +1259,22 @@ mod tests {
 
     #[test]
     fn only_poetic_presets_exist_with_readable_contrast() {
-        assert_eq!(PRESETS.len(), 3);
-        let light_count = PRESETS
+        let catalog = ThemeCatalog::builtin();
+        assert_eq!(catalog.themes.len(), 12);
+        let light_count = catalog
+            .themes
             .iter()
-            .filter(|p| p.mode == ThemeMode::Light)
+            .filter(|p| p.mode == ThemeModeKind::Light)
             .count();
-        let dark_count = PRESETS.iter().filter(|p| p.mode == ThemeMode::Dark).count();
-        assert_eq!(light_count, 2);
-        assert_eq!(dark_count, 1);
+        let dark_count = catalog
+            .themes
+            .iter()
+            .filter(|p| p.mode == ThemeModeKind::Dark)
+            .count();
+        assert_eq!(light_count, 6);
+        assert_eq!(dark_count, 6);
 
-        for p in PRESETS {
-            // 主正文对比度须远超 WCAG AA（4.5:1），主按钮文字与底色须达 AA。
+        for p in &catalog.themes {
             assert!(
                 contrast_ratio(p.fg, p.bg) >= 10.0,
                 "preset {} fg/bg contrast too low",
@@ -1114,18 +1290,17 @@ mod tests {
                 "preset {} muted_fg contrast too low",
                 p.id
             );
-            // 暗色禁止纯黑背景引起眩光。
-            if p.mode == ThemeMode::Dark {
+            if p.mode == ThemeModeKind::Dark {
                 assert_ne!(p.bg, 0x000000);
             }
-            // 失焦选中色须不同于聚焦选中色。
             assert_ne!(p.list_active, p.list_active_unfocused);
         }
     }
 
     #[test]
     fn snow_vermilion_primary_and_danger_are_distinct() {
-        let p = find_preset("snow-vermilion");
+        let catalog = ThemeCatalog::builtin();
+        let p = catalog.find("snow-vermilion");
         assert!(
             rgb_distance(p.primary, p.danger) >= 45.0,
             "snow-vermilion primary and danger are too close: {:06x} vs {:06x}",
@@ -1165,17 +1340,19 @@ mod tests {
 
     #[test]
     fn legacy_presets_migrate_and_toggle_symmetrically() {
-        assert_eq!(find_preset("tokyo-night").id, "youyan-dawn");
-        assert_eq!(find_preset("github-dark").id, "youyan-dawn");
-        assert_eq!(find_preset("default-dark").id, "youyan-dawn");
-        assert_eq!(find_preset("default-light").id, "snow-clear");
-        assert_eq!(find_preset("one-light").id, "snow-clear");
-        assert_eq!(find_preset("unknown").id, "snow-clear");
-        assert_eq!(find_preset("snow-vermilion").id, "snow-vermilion");
+        let catalog = ThemeCatalog::builtin();
+        assert_eq!(catalog.find("tokyo-night").id, "youyan-dawn");
+        assert_eq!(catalog.find("github-dark").id, "youyan-dawn");
+        assert_eq!(catalog.find("default-dark").id, "youyan-dawn");
+        assert_eq!(catalog.find("default-light").id, "snow-clear");
+        assert_eq!(catalog.find("one-light").id, "snow-clear");
+        assert_eq!(catalog.find("unknown").id, "snow-clear");
+        assert_eq!(catalog.find("snow-vermilion").id, "snow-vermilion");
 
-        assert_eq!(paired_opposite("snow-clear"), "youyan-dawn");
-        assert_eq!(paired_opposite("snow-vermilion"), "youyan-dawn");
-        assert_eq!(paired_opposite("youyan-dawn"), "snow-clear");
+        assert_eq!(catalog.paired_opposite("snow-clear"), "youyan-dawn");
+        assert_eq!(catalog.paired_opposite("snow-vermilion"), "jinggang-torch");
+        assert_eq!(catalog.paired_opposite("youyan-dawn"), "snow-clear");
+        assert_eq!(catalog.paired_opposite("changsha-autumn"), "loushan-dusk");
         assert_eq!(graph_palette(true).len(), 8);
         assert_eq!(graph_palette(false).len(), 8);
         assert_ne!(syntax_palette(true).keyword, syntax_palette(false).keyword);

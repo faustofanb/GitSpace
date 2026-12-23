@@ -172,7 +172,7 @@ pub struct AppearanceConfig {
     /// 页面基准字重（`normal` | `medium`，默认 `normal`；外接低分屏可选 `medium` 抗发虚）。
     #[serde(default = "default_ui_font_weight")]
     pub ui_font_weight: String,
-    /// 界面主题预设 ID（内置 3 套诗词金石主题：`snow-clear` / `snow-vermilion` / `youyan-dawn`，默认 `snow-clear`）。
+    /// 界面主题预设 ID（内置 12 套毛泽东诗词意象主题，亦支持 `themes/*.json` 自定义 slug，默认 `snow-clear`）。
     #[serde(default = "default_theme_preset")]
     pub theme_preset: String,
     /// 顶部灵动状态胶囊宽度档位（`compact` | `standard` | `wide`，默认 `standard`）。
@@ -193,6 +193,12 @@ pub struct AppearanceConfig {
     /// 通知在右上角胶囊高亮播报自动收起时长（秒，`0` 表示常驻，有效范围 `3..=15`，默认 `5`）。
     #[serde(default = "default_capsule_duration_secs")]
     pub capsule_duration_secs: u8,
+    /// 主题艺术底图浓度档位（`off` | `subtle` | `standard` | `vivid`，默认 `standard`）。
+    #[serde(default = "default_backdrop_intensity")]
+    pub backdrop_intensity: String,
+    /// 是否显示东方诗词方印、题句、装裱光丝与金石微角饰（默认开启）。
+    #[serde(default = "default_true")]
+    pub show_theme_ornaments: bool,
 }
 
 fn default_appearance_schema() -> u32 {
@@ -239,6 +245,10 @@ fn default_capsule_duration_secs() -> u8 {
     5
 }
 
+fn default_backdrop_intensity() -> String {
+    "standard".to_owned()
+}
+
 /// 校验并规范化可选 `#RRGGBB` 颜色字符串。
 fn normalize_hex_color(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -271,6 +281,8 @@ impl Default for AppearanceConfig {
             capsule_custom_hex: String::new(),
             capsule_surface: default_capsule_surface(),
             capsule_duration_secs: default_capsule_duration_secs(),
+            backdrop_intensity: default_backdrop_intensity(),
+            show_theme_ornaments: true,
         }
     }
 }
@@ -289,15 +301,7 @@ impl AppearanceConfig {
             _ => "normal",
         }
         .to_owned();
-        let theme_preset = match self.theme_preset.trim() {
-            "snow-clear" | "snow-vermilion" | "youyan-dawn" => self.theme_preset.trim(),
-            // 历史深色预设平滑迁移至暗色主力「幽燕破晓」，保留用户深色偏好。
-            "default-dark" | "github-dark" | "one-dark" | "tokyo-night" | "dracula" | "nord"
-            | "catppuccin-mocha" | "gruvbox-dark" => "youyan-dawn",
-            // 历史浅色及未知 ID 统一回退至亮色主力「红装素裹 · 晴空」。
-            _ => "snow-clear",
-        }
-        .to_owned();
+        let theme_preset = crate::themes::normalize_theme_id(&self.theme_preset);
         let island_width = match self.island_width.trim() {
             "compact" => "compact",
             "wide" => "wide",
@@ -332,6 +336,13 @@ impl AppearanceConfig {
         } else {
             self.capsule_duration_secs.clamp(3, 15)
         };
+        let backdrop_intensity = match self.backdrop_intensity.trim() {
+            "off" => "off",
+            "subtle" => "subtle",
+            "vivid" => "vivid",
+            _ => "standard",
+        }
+        .to_owned();
         Self {
             schema_version: 1,
             ui_font_family: self.ui_font_family.trim().to_owned(),
@@ -347,6 +358,8 @@ impl AppearanceConfig {
             capsule_custom_hex,
             capsule_surface,
             capsule_duration_secs,
+            backdrop_intensity,
+            show_theme_ornaments: self.show_theme_ornaments,
         }
     }
 }
@@ -1187,6 +1200,31 @@ impl LocalRegistry {
         }
         let clean = cfg.normalized();
         write_json(&self.appearance_path(), &clean, true)
+    }
+
+    /// 全局自定义主题配置目录路径（`<data_dir>/themes`，不绑定单一客户工作区）。
+    pub fn themes_dir(&self) -> PathBuf {
+        self.directory.join("themes")
+    }
+
+    /// 确保全局自定义主题配置目录存在并返回其路径。
+    pub fn ensure_themes_dir(&self) -> io::Result<PathBuf> {
+        let dir = self.themes_dir();
+        if !dir.exists() {
+            fs::create_dir_all(&dir)?;
+        }
+        Ok(dir)
+    }
+
+    /// 扫描全局自定义主题目录并与 12 套内置毛泽东诗词主题合并。
+    pub fn load_theme_catalog(&self) -> crate::themes::ThemeCatalog {
+        crate::themes::load_theme_catalog_from_dir(&self.themes_dir())
+    }
+
+    /// 将指定主题导出为全局 `themes/` 目录下的自定义单主题 JSON 模板文件。
+    pub fn export_theme_template(&self, spec: &crate::themes::ThemeSpec) -> io::Result<PathBuf> {
+        let dir = self.ensure_themes_dir()?;
+        crate::themes::export_theme_to_dir(&dir, spec)
     }
 
     /// 切换、登记和策略启用共用同一锁。返回文件的生命周期覆盖比较与发布。
@@ -2032,6 +2070,8 @@ mod tests {
             capsule_custom_hex: " #6366F1 ".into(),
             capsule_surface: "solid".into(),
             capsule_duration_secs: 99,
+            backdrop_intensity: "vivid".into(),
+            show_theme_ornaments: false,
         };
         db.save_appearance(&raw)?;
         let loaded = db.load_appearance()?;
@@ -2048,18 +2088,21 @@ mod tests {
         assert_eq!(loaded.capsule_custom_hex, "#6366f1");
         assert_eq!(loaded.capsule_surface, "solid");
         assert_eq!(loaded.capsule_duration_secs, 15);
+        assert_eq!(loaded.backdrop_intensity, "vivid");
+        assert!(!loaded.show_theme_ornaments);
 
-        // 非法清晰度/字重/主题/胶囊宽度/材质/配色回退到默认值。
+        // 非法清晰度/字重/主题 slug/胶囊宽度/材质/配色/底图浓度回退到默认值。
         let invalid = AppearanceConfig {
             text_clarity: "ultra-sharp".into(),
             ui_font_weight: "heavy".into(),
-            theme_preset: "unknown-theme".into(),
+            theme_preset: "bad/theme name".into(),
             island_width: "giant".into(),
             capsule_shape: "triangle".into(),
             capsule_color: "neon".into(),
             capsule_custom_hex: "not-a-hex".into(),
             capsule_surface: "paper".into(),
             capsule_duration_secs: 1,
+            backdrop_intensity: "extreme".into(),
             ..raw
         }
         .normalized();
@@ -2072,6 +2115,7 @@ mod tests {
         assert_eq!(invalid.capsule_custom_hex, "");
         assert_eq!(invalid.capsule_surface, "subtle");
         assert_eq!(invalid.capsule_duration_secs, 3);
+        assert_eq!(invalid.backdrop_intensity, "standard");
 
         // 旧版 JSON（含已移除的毛玻璃字段及 `glass` 材质）向后兼容反序列化并自动回退为 `subtle`。
         let legacy_json = r#"{"schema_version":1,"ui_font_family":"PingFang SC","ui_font_size":14,"code_font_family":"Menlo","code_font_size":13,"window_vibrancy":true,"frosted_content_style":"translucent","capsule_surface":"glass"}"#;
@@ -2086,15 +2130,22 @@ mod tests {
         assert_eq!(legacy.capsule_color, "auto");
         assert_eq!(legacy.capsule_surface, "subtle");
         assert_eq!(legacy.capsule_duration_secs, 5);
+        assert_eq!(legacy.backdrop_intensity, "standard");
+        assert!(legacy.show_theme_ornaments);
 
-        // 三套诗词金石主题预设必须原样保留。
-        for preset_id in ["snow-clear", "snow-vermilion", "youyan-dawn"] {
+        // 全部 12 套内置诗词金石主题预设与合法自定义 slug 必须原样保留。
+        for preset in crate::themes::builtin_themes() {
             let cfg = AppearanceConfig {
-                theme_preset: preset_id.into(),
+                theme_preset: preset.id.clone(),
                 ..loaded.clone()
             };
-            assert_eq!(cfg.normalized().theme_preset, preset_id);
+            assert_eq!(cfg.normalized().theme_preset, preset.id);
         }
+        let custom_cfg = AppearanceConfig {
+            theme_preset: "  My-West_Lake  ".into(),
+            ..loaded.clone()
+        };
+        assert_eq!(custom_cfg.normalized().theme_preset, "my-west_lake");
 
         // 历史深色预设平滑迁移至「幽燕破晓」，保留用户深色偏好。
         for dark_id in [

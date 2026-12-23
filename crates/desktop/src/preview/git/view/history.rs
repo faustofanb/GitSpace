@@ -65,6 +65,7 @@ fn append_commit_meta_cols(
     is_dark: bool,
     cx: &App,
 ) -> Stateful<Div> {
+    let _ = is_dark;
     if cols.show_author {
         let name = c.author.clone();
         let initial = name
@@ -73,33 +74,31 @@ fn append_commit_meta_cols(
             .unwrap_or('?')
             .to_uppercase()
             .to_string();
-        let palette = crate::themes::graph_palette(is_dark);
+        let palette = crate::themes::graph_palette_for(cx);
         let bucket = name
             .bytes()
             .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
             % palette.len();
         let avatar_color = palette[bucket];
-        line = line
-            .child(div().w(px(7.)).flex_shrink_0())
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .w(cols.author_w)
-                    .gap_1()
-                    .child(
-                        div()
-                            .size(px(17.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .text_center()
-                            .text_size(crate::themes::type_scale(cx).micro)
-                            .line_height(px(17.))
-                            .bg(avatar_color.opacity(0.14))
-                            .text_color(avatar_color)
-                            .child(initial),
-                    )
-                    .child(div().truncate().text_xs().child(name)),
-            );
+        line = line.child(div().w(px(7.)).flex_shrink_0()).child(
+            h_flex()
+                .flex_shrink_0()
+                .w(cols.author_w)
+                .gap_1()
+                .child(
+                    div()
+                        .size(px(17.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .text_center()
+                        .text_size(crate::themes::type_scale(cx).micro)
+                        .line_height(px(17.))
+                        .bg(avatar_color.opacity(0.14))
+                        .text_color(avatar_color)
+                        .child(initial),
+                )
+                .child(div().truncate().text_xs().child(name)),
+        );
     }
     if cols.show_date {
         let date_str = if relative_time {
@@ -107,33 +106,29 @@ fn append_commit_meta_cols(
         } else {
             c.time.chars().take(10).collect::<String>()
         };
-        line = line
-            .child(div().w(px(7.)).flex_shrink_0())
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(cols.date_w)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .font_features(shell::tabular_figures())
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(date_str),
-            );
+        line = line.child(div().w(px(7.)).flex_shrink_0()).child(
+            div()
+                .flex_shrink_0()
+                .w(cols.date_w)
+                .font_family(cx.theme().mono_font_family.clone())
+                .font_features(shell::tabular_figures())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(date_str),
+        );
     }
     if cols.show_sha {
-        line = line
-            .child(div().w(px(7.)).flex_shrink_0())
-            .child(
-                div()
-                    .text_size(crate::themes::type_scale(cx).caption)
-                    .w(cols.sha_w)
-                    .flex_shrink_0()
-                    .text_right()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .font_features(shell::tabular_figures())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(c.oid.short().to_owned()),
-            );
+        line = line.child(div().w(px(7.)).flex_shrink_0()).child(
+            div()
+                .text_size(crate::themes::type_scale(cx).caption)
+                .w(cols.sha_w)
+                .flex_shrink_0()
+                .text_right()
+                .font_family(cx.theme().mono_font_family.clone())
+                .font_features(shell::tabular_figures())
+                .text_color(cx.theme().muted_foreground)
+                .child(c.oid.short().to_owned()),
+        );
     }
     line.child(div().w(px(22.)).flex_shrink_0())
 }
@@ -177,8 +172,7 @@ impl WorkspacePreview {
                     };
                     let is_dark = cx.theme().is_dark();
                     let sel_accent = shell::selection_accent(cx);
-                    let list_focused =
-                        p.layout.list_focus.is_focused(w) || v.focus.is_focused(w);
+                    let list_focused = p.layout.list_focus.is_focused(w) || v.focus.is_focused(w);
                     let list_focus_cb = p.layout.list_focus.clone();
                     let sel_bg = if list_focused {
                         cx.theme().list_active
@@ -266,7 +260,13 @@ impl WorkspacePreview {
                                         .h(px(30.))
                                         .flex_shrink_0()
                                         .overflow_hidden()
-                                        .child(filtered_graph(fl, row > 0, px(20.), selected, is_head)),
+                                        .child(filtered_graph(
+                                            fl,
+                                            row > 0,
+                                            px(20.),
+                                            selected,
+                                            is_head,
+                                        )),
                                 );
                             if let Some(ref_list) = names {
                                 let max_badges = if is_head { 1 } else { 2 };
@@ -541,7 +541,13 @@ impl WorkspacePreview {
                                     .h(px(30.))
                                     .flex_shrink_0()
                                     .overflow_hidden()
-                                    .child(filtered_graph(fl, row > 0, graph_width, selected, is_head)),
+                                    .child(filtered_graph(
+                                        fl,
+                                        row > 0,
+                                        graph_width,
+                                        selected,
+                                        is_head,
+                                    )),
                             );
                         }
                         if is_head {
@@ -556,7 +562,11 @@ impl WorkspacePreview {
                                     .bg(color.opacity(0.13))
                                     .text_color(color)
                                     .child(shell::icon("circle-dot").size(px(11.)))
-                                    .child(div().text_size(crate::themes::type_scale(cx).caption).child("当前")),
+                                    .child(
+                                        div()
+                                            .text_size(crate::themes::type_scale(cx).caption)
+                                            .child("当前"),
+                                    ),
                             );
                         }
                         if let Some(ref_list) = names {
@@ -721,136 +731,141 @@ impl WorkspacePreview {
                             let is_untracked = f.side == Side::New;
                             let owner = cx.weak_entity();
                             Some(
-                                shell::selectable_row_focused(("file", i), selected, detail_focused, cx)
-                                    .h(px(28.))
-                                    .pl(px(indent))
-                                    .gap_1p5()
-                                    .text_size(crate::themes::type_scale(cx).compact)
-                                    .child(shell::file_type_icon(&f.path, is_deleted, cx))
-                                    .when(p.mode == GitMode::Changes, |e| {
-                                        e.child(
-                                            div()
-                                                .text_xs()
-                                                .w(px(44.))
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(f.side.label()),
-                                        )
-                                    })
-                                    .child(
+                                shell::selectable_row_focused(
+                                    ("file", i),
+                                    selected,
+                                    detail_focused,
+                                    cx,
+                                )
+                                .h(px(28.))
+                                .pl(px(indent))
+                                .gap_1p5()
+                                .text_size(crate::themes::type_scale(cx).compact)
+                                .child(shell::file_type_icon(&f.path, is_deleted, cx))
+                                .when(p.mode == GitMode::Changes, |e| {
+                                    e.child(
                                         div()
+                                            .text_xs()
+                                            .w(px(44.))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(f.side.label()),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .when(!tree_mode, |e| e.max_w(relative(0.64)))
+                                        .when(tree_mode, |e| e.flex_1())
+                                        .text_color(name_color)
+                                        .when(selected, |e| e.font_weight(FontWeight::SEMIBOLD))
+                                        .when(strike, |e| e.line_through())
+                                        .truncate()
+                                        .child(file),
+                                )
+                                .when(!parent.is_empty(), |e| {
+                                    e.child(
+                                        div()
+                                            .flex_1()
                                             .min_w_0()
-                                            .when(!tree_mode, |e| e.max_w(relative(0.64)))
-                                            .when(tree_mode, |e| e.flex_1())
-                                            .text_color(name_color)
-                                            .when(selected, |e| e.font_weight(FontWeight::SEMIBOLD))
-                                            .when(strike, |e| e.line_through())
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
                                             .truncate()
-                                            .child(file),
+                                            .child(parent),
                                     )
-                                    .when(!parent.is_empty(), |e| {
-                                        e.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .truncate()
-                                                .child(parent),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .w(px(18.))
-                                            .h(px(18.))
-                                            .rounded(px(4.))
-                                            .bg(badge_color.opacity(0.15))
-                                            .border_1()
-                                            .border_color(badge_color.opacity(0.32))
-                                            .text_color(badge_color)
-                                            .text_center()
-                                            .line_height(px(16.))
-                                            .font_family(cx.theme().mono_font_family.clone())
-                                            .text_size(crate::themes::type_scale(cx).micro)
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(f.code.to_string()),
-                                    )
-                                    .tooltip({
-                                        let status_tip = format!(
-                                            "{path}\n状态：{}",
-                                            git_change_status_label(f.code)
-                                        );
-                                        move |w, cx| Tooltip::new(status_tip.clone()).build(w, cx)
-                                    })
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        if let Some(fh) =
-                                            v.git.as_ref().map(|p| p.layout.detail_focus.clone())
-                                        {
-                                            w.focus(&fh, cx);
-                                        }
-                                        v.git_patch(i, w, cx);
-                                    }))
-                                    .context_menu(move |mut menu, w, cx| {
-                                        let _ = &rel_copy;
-                                        let hp = hist_path.clone();
-                                        let o_hist = owner.clone();
-                                        let o_stage = owner.clone();
-                                        if stageable {
-                                            menu = menu
-                                                .item(
-                                                    PopupMenuItem::new(if is_staged {
-                                                        "预览取消暂存"
-                                                    } else {
-                                                        "预览暂存文件"
-                                                    })
-                                                    .icon(shell::icon(if is_staged {
-                                                        "minus"
-                                                    } else {
-                                                        "plus"
-                                                    }))
-                                                    .on_click(move |_, w, cx| {
-                                                        let _ = o_stage.update(cx, |v, cx| {
-                                                            v.stage_file_row(i, w, cx);
-                                                        });
-                                                    }),
-                                                )
-                                                .separator();
-                                        }
-                                        menu = append_open_and_locate_items(
-                                            menu,
-                                            &owner,
-                                            hp.clone(),
-                                            OpenMenuOpts {
-                                                is_dir: false,
-                                                is_deleted,
-                                                allow_repo_files: !is_untracked,
-                                            },
-                                            w,
-                                            cx,
-                                        );
-                                        menu = menu.separator();
-                                        menu = append_copy_path_items(
-                                            menu,
-                                            &owner,
-                                            hp.clone(),
-                                            false,
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(18.))
+                                        .h(px(18.))
+                                        .rounded(px(4.))
+                                        .bg(badge_color.opacity(0.15))
+                                        .border_1()
+                                        .border_color(badge_color.opacity(0.32))
+                                        .text_color(badge_color)
+                                        .text_center()
+                                        .line_height(px(16.))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(crate::themes::type_scale(cx).micro)
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(f.code.to_string()),
+                                )
+                                .tooltip({
+                                    let status_tip = format!(
+                                        "{path}\n状态：{}",
+                                        git_change_status_label(f.code)
+                                    );
+                                    move |w, cx| Tooltip::new(status_tip.clone()).build(w, cx)
+                                })
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    if let Some(fh) =
+                                        v.git.as_ref().map(|p| p.layout.detail_focus.clone())
+                                    {
+                                        w.focus(&fh, cx);
+                                    }
+                                    v.git_patch(i, w, cx);
+                                }))
+                                .context_menu(move |mut menu, w, cx| {
+                                    let _ = &rel_copy;
+                                    let hp = hist_path.clone();
+                                    let o_hist = owner.clone();
+                                    let o_stage = owner.clone();
+                                    if stageable {
+                                        menu = menu
+                                            .item(
+                                                PopupMenuItem::new(if is_staged {
+                                                    "预览取消暂存"
+                                                } else {
+                                                    "预览暂存文件"
+                                                })
+                                                .icon(shell::icon(if is_staged {
+                                                    "minus"
+                                                } else {
+                                                    "plus"
+                                                }))
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = o_stage.update(cx, |v, cx| {
+                                                        v.stage_file_row(i, w, cx);
+                                                    });
+                                                }),
+                                            )
+                                            .separator();
+                                    }
+                                    menu = append_open_and_locate_items(
+                                        menu,
+                                        &owner,
+                                        hp.clone(),
+                                        OpenMenuOpts {
+                                            is_dir: false,
                                             is_deleted,
-                                            Some(i),
+                                            allow_repo_files: !is_untracked,
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                    menu = menu.separator();
+                                    menu = append_copy_path_items(
+                                        menu,
+                                        &owner,
+                                        hp.clone(),
+                                        false,
+                                        is_deleted,
+                                        Some(i),
+                                    );
+                                    if !is_untracked {
+                                        menu = menu.separator().item(
+                                            PopupMenuItem::new("查看此文件历史")
+                                                .icon(shell::menu_icon("file-clock"))
+                                                .on_click(move |_, w, cx| {
+                                                    let _ = o_hist.update(cx, |v, cx| {
+                                                        v.search_file_history(&hp, w, cx);
+                                                    });
+                                                }),
                                         );
-                                        if !is_untracked {
-                                            menu = menu.separator().item(
-                                                PopupMenuItem::new("查看此文件历史")
-                                                    .icon(shell::menu_icon("file-clock"))
-                                                    .on_click(move |_, w, cx| {
-                                                        let _ = o_hist.update(cx, |v, cx| {
-                                                            v.search_file_history(&hp, w, cx);
-                                                        });
-                                                    }),
-                                            );
-                                        }
-                                        menu.scrollable(true).max_h(px(460.))
-                                    })
-                                    .into_any_element(),
+                                    }
+                                    menu.scrollable(true).max_h(px(460.))
+                                })
+                                .into_any_element(),
                             )
                         }
                     })
@@ -1712,66 +1727,55 @@ impl WorkspacePreview {
                         )
                 })
                 .child(
-                    div()
-                        .w(px(22.))
-                        .flex_shrink_0()
-                        .flex()
-                        .justify_end()
-                        .child(
-                            Button::new("commit-columns")
-                                .xsmall()
-                                .ghost()
-                                .icon(shell::icon("columns-3").size(px(12.)))
-                                .tooltip("配置显示列")
-                                .dropdown_menu(move |menu, _, _| {
-                                    let o1 = owner_cols.clone();
-                                    let o2 = owner_cols.clone();
-                                    let o3 = owner_cols.clone();
-                                    menu.label("提交列表列")
-                                        .item(
-                                            PopupMenuItem::new("作者")
-                                                .checked(col_author)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = o1.update(cx, |v, cx| {
-                                                        v.ui_state.git_show_author =
-                                                            !v.ui_state.git_show_author;
-                                                        v.persist_ui_state(cx);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("日期")
-                                                .checked(col_date)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = o2.update(cx, |v, cx| {
-                                                        v.ui_state.git_show_date =
-                                                            !v.ui_state.git_show_date;
-                                                        v.persist_ui_state(cx);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("提交号")
-                                                .checked(col_sha)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = o3.update(cx, |v, cx| {
-                                                        v.ui_state.git_show_sha =
-                                                            !v.ui_state.git_show_sha;
-                                                        v.persist_ui_state(cx);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        )
-                                }),
-                        ),
+                    div().w(px(22.)).flex_shrink_0().flex().justify_end().child(
+                        Button::new("commit-columns")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("columns-3").size(px(12.)))
+                            .tooltip("配置显示列")
+                            .dropdown_menu(move |menu, _, _| {
+                                let o1 = owner_cols.clone();
+                                let o2 = owner_cols.clone();
+                                let o3 = owner_cols.clone();
+                                menu.label("提交列表列")
+                                    .item(PopupMenuItem::new("作者").checked(col_author).on_click(
+                                        move |_, _, cx| {
+                                            let _ = o1.update(cx, |v, cx| {
+                                                v.ui_state.git_show_author =
+                                                    !v.ui_state.git_show_author;
+                                                v.persist_ui_state(cx);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("日期").checked(col_date).on_click(
+                                        move |_, _, cx| {
+                                            let _ = o2.update(cx, |v, cx| {
+                                                v.ui_state.git_show_date =
+                                                    !v.ui_state.git_show_date;
+                                                v.persist_ui_state(cx);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("提交号").checked(col_sha).on_click(
+                                        move |_, _, cx| {
+                                            let _ = o3.update(cx, |v, cx| {
+                                                v.ui_state.git_show_sha = !v.ui_state.git_show_sha;
+                                                v.persist_ui_state(cx);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                            }),
+                    ),
                 ),
         );
         center = center.child(self.history_list(p, room, cx));
         let loading_more = self.is_loading(Lane::GitPageMore);
         let search_active = !p.search.read(cx).value().trim().is_empty();
-        if p.full_search.is_none() && (p.snapshot.has_more || loading_more || p.page_error.is_some())
+        if p.full_search.is_none()
+            && (p.snapshot.has_more || loading_more || p.page_error.is_some())
         {
             let limit = p.snapshot.commits.len() >= 10_000;
             let footer = h_flex()

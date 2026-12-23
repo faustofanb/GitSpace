@@ -1,5 +1,6 @@
 //! 桌面端运行时外观偏好（以 GPUI `Global` 统一托管，替代零散可变全局静态变量）。
 
+use gitspace_workspace::{LocalRegistry, ThemeCatalog};
 use gpui_kit::{App, BorrowAppContext, FontWeight, Global};
 use std::sync::LazyLock;
 
@@ -37,23 +38,32 @@ impl Default for CapsuleStyleConfig {
 /// 桌面端运行时外观偏好（挂载为 GPUI `Global`，确保单源状态与线程安全）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiPrefs {
-    /// 当前生效的诗词主题预设 ID（`snow-clear` / `snow-vermilion` / `youyan-dawn`）。
-    pub active_preset_id: &'static str,
+    /// 当前生效的主题预设 ID（内置 12 套或用户自定义 slug）。
+    pub active_preset_id: String,
+    /// 当前合并后的运行时主题目录（内置 12 套 + `themes/*.json` 动态加载）。
+    pub theme_catalog: ThemeCatalog,
     /// 顶部状态胶囊基准宽度（px）。
     pub island_width_px: f32,
     /// 顶部灵动岛视觉材质与自动收起配置。
     pub capsule_style: CapsuleStyleConfig,
     /// 是否启用 Medium 全局正文字重。
     pub ui_font_medium: bool,
+    /// 主题艺术底图浓度档位（`off` | `subtle` | `standard` | `vivid`）。
+    pub backdrop_intensity: String,
+    /// 是否显示东方诗词方印、题句、装裱光丝与金石微角饰。
+    pub show_theme_ornaments: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
-            active_preset_id: "snow-clear",
+            active_preset_id: "snow-clear".to_owned(),
+            theme_catalog: ThemeCatalog::builtin(),
             island_width_px: 212.0,
             capsule_style: CapsuleStyleConfig::default(),
             ui_font_medium: false,
+            backdrop_intensity: "standard".to_owned(),
+            show_theme_ornaments: true,
         }
     }
 }
@@ -61,10 +71,16 @@ impl Default for UiPrefs {
 impl Global for UiPrefs {}
 
 impl UiPrefs {
-    /// 在应用启动阶段幂等挂载全局外观偏好。
+    /// 在应用启动阶段幂等挂载全局外观偏好，并同步扫描用户 `themes/*.json` 配置目录。
     pub fn init(cx: &mut App) {
         if !cx.has_global::<Self>() {
-            cx.set_global(Self::default());
+            let theme_catalog = LocalRegistry::for_user()
+                .map(|db| db.load_theme_catalog())
+                .unwrap_or_else(|_| ThemeCatalog::builtin());
+            cx.set_global(Self {
+                theme_catalog,
+                ..Self::default()
+            });
         }
     }
 
@@ -164,9 +180,50 @@ pub fn ui_font_weight(cx: &App) -> FontWeight {
     }
 }
 
+/// 将艺术底图浓度档位（`off` | `subtle` | `standard` | `vivid`）映射为不透明度倍率。
+pub fn backdrop_intensity_scale(level: &str) -> f32 {
+    match level.trim() {
+        "off" => 0.0,
+        "subtle" => 0.55,
+        "vivid" => 1.45,
+        _ => 1.0,
+    }
+}
+
+/// 更新主题艺术底图浓度档位。
+pub fn set_backdrop_intensity(level: &str, cx: &mut App) {
+    let normalized = match level.trim() {
+        "off" => "off",
+        "subtle" => "subtle",
+        "vivid" => "vivid",
+        _ => "standard",
+    }
+    .to_owned();
+    UiPrefs::update(cx, |prefs| {
+        prefs.backdrop_intensity = normalized;
+    });
+}
+
+/// 返回当前生效的艺术底图浓度倍率。
+pub fn backdrop_intensity(cx: &App) -> f32 {
+    backdrop_intensity_scale(&UiPrefs::global(cx).backdrop_intensity)
+}
+
+/// 设置是否显示东方诗词方印、题句、顶丝与角饰。
+pub fn set_show_theme_ornaments(show: bool, cx: &mut App) {
+    UiPrefs::update(cx, |prefs| {
+        prefs.show_theme_ornaments = show;
+    });
+}
+
+/// 返回当前是否开启东方诗词装饰。
+pub fn show_theme_ornaments(cx: &App) -> bool {
+    UiPrefs::global(cx).show_theme_ornaments
+}
+
 #[cfg(test)]
 mod tests {
-    use super::island_width_for_preset;
+    use super::{backdrop_intensity_scale, island_width_for_preset};
 
     #[test]
     fn island_width_for_preset_maps_compact_standard_wide() {
@@ -174,5 +231,14 @@ mod tests {
         assert_eq!(island_width_for_preset("wide"), 256.0);
         assert_eq!(island_width_for_preset("standard"), 212.0);
         assert_eq!(island_width_for_preset("unknown"), 212.0);
+    }
+
+    #[test]
+    fn backdrop_intensity_scale_maps_four_levels() {
+        assert_eq!(backdrop_intensity_scale("off"), 0.0);
+        assert!((backdrop_intensity_scale("subtle") - 0.55).abs() < 1e-5);
+        assert!((backdrop_intensity_scale("standard") - 1.0).abs() < 1e-5);
+        assert!((backdrop_intensity_scale("vivid") - 1.45).abs() < 1e-5);
+        assert!((backdrop_intensity_scale("unknown") - 1.0).abs() < 1e-5);
     }
 }
