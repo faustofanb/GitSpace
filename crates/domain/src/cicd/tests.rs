@@ -144,6 +144,47 @@ fn auto_layout_assigns_distinct_layered_positions() {
 }
 
 #[test]
+fn auto_layout_with_stages_separates_stacked_jobs_in_same_cell() {
+    let stages = vec![
+        StageSpec {
+            id: "build".into(),
+            name: "构建".into(),
+            order: 0,
+            barrier: false,
+        },
+        StageSpec {
+            id: "deploy".into(),
+            name: "部署".into(),
+            order: 1,
+            barrier: true,
+        },
+    ];
+    let mut j1 = make_job("svc-a-b1", "服务A构建1", &[]);
+    j1.stage_id = Some("build".into());
+    j1.group_key = Some("svc-a".into());
+    let mut j2 = make_job("svc-a-b2", "服务A构建2", &[]);
+    j2.stage_id = Some("build".into());
+    j2.group_key = Some("svc-a".into());
+    let mut j3 = make_job("svc-b-b1", "服务B构建", &[]);
+    j3.stage_id = Some("build".into());
+    j3.group_key = Some("svc-b".into());
+    let mut jobs = vec![j1, j2, j3];
+
+    auto_layout_pipeline_with_stages(&stages, &mut jobs);
+    let (Some(p1), Some(p2), Some(p3)) = (jobs[0].ui_pos, jobs[1].ui_pos, jobs[2].ui_pos) else {
+        panic!("expected ui_pos to be populated for all jobs");
+    };
+    assert!(
+        (p2.y - p1.y).abs() >= 100.0,
+        "同格节点纵向间距不足: p1={p1:?}, p2={p2:?}"
+    );
+    assert!(
+        p3.y >= p2.y + 100.0,
+        "下一服务行与上一行同格堆叠节点发生重叠: p2={p2:?}, p3={p3:?}"
+    );
+}
+
+#[test]
 fn expr_evaluates_namespaces_tracks_secrets_and_fails_closed() -> Result<(), String> {
     let mut secrets = BTreeMap::new();
     secrets.insert("API_TOKEN".into(), "tok-super-secret".into());

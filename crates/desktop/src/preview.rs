@@ -1878,6 +1878,8 @@ impl WorkspacePreview {
     ) {
         let clean = cfg.normalized();
         crate::ui::prefs::set_ui_font_medium(clean.ui_font_weight == "medium", cx);
+        crate::ui::prefs::set_backdrop_intensity(&clean.backdrop_intensity, cx);
+        crate::ui::prefs::set_show_theme_ornaments(clean.show_theme_ornaments, cx);
         shell::set_island_width(&clean.island_width, cx);
         shell::set_capsule_style(
             &clean.capsule_shape,
@@ -1918,7 +1920,7 @@ impl WorkspacePreview {
             .ok()
             .and_then(|db| db.load_appearance().ok())
             .unwrap_or_default();
-        cfg.theme_preset = crate::themes::find_preset(preset_id).id.to_owned();
+        cfg.theme_preset = crate::themes::find_preset(preset_id, cx).id.clone();
         if let Ok(db) = LocalRegistry::for_user() {
             let _ = db.save_appearance(&cfg);
         }
@@ -1936,8 +1938,9 @@ impl WorkspacePreview {
 
     /// 快速切换当前主题配对的浅色 / 深色主题（`⌘⇧L`），不重建工作区。
     pub(super) fn theme(window: &mut Window, cx: &mut App) {
-        let next_id = crate::themes::paired_opposite(crate::themes::active_preset_id(cx));
-        Self::select_theme_preset(next_id, Some(window), cx);
+        let next_id =
+            crate::themes::paired_opposite(crate::themes::active_preset_id(cx), cx).to_owned();
+        Self::select_theme_preset(&next_id, Some(window), cx);
     }
 
     /// 是否正在执行目录扫描。
@@ -3056,13 +3059,13 @@ impl Render for WorkspacePreview {
                                         continue;
                                     }
                                     let p = j.ui_pos.unwrap_or(gitspace_domain::cicd::CanvasPos {
-                                        x: 48.0 + (jidx % 3) as f32 * 290.0,
-                                        y: 44.0 + (jidx / 3) as f32 * 124.0,
+                                        x: 48.0 + (jidx % 3) as f32 * 316.0,
+                                        y: 64.0 + (jidx / 3) as f32 * 128.0,
                                     });
                                     if cx_pos >= p.x - 16.0
-                                        && cx_pos <= p.x + 244.0
+                                        && cx_pos <= p.x + 248.0
                                         && cy_pos >= p.y - 8.0
-                                        && cy_pos <= p.y + 104.0
+                                        && cy_pos <= p.y + 106.0
                                     {
                                         found = Some(j.id.clone());
                                         break;

@@ -45,6 +45,97 @@ impl Render for DragTabPreview {
     }
 }
 
+/// 按当前主题的 `surface` 与 `indicator` 样式装点激活中的工作区标签页。
+fn style_active_ws_tab(el: Stateful<Div>, cx: &App) -> Stateful<Div> {
+    let t = cx.theme();
+    let dark = t.is_dark();
+    let style = crate::themes::active_style(cx);
+    let tab_bg = shell::elevated_tab_bg(cx);
+    let primary = t.primary;
+    let base = match style.indicator {
+        crate::themes::ThemeIndicatorStyle::Bar => {
+            let bg: Background = if style.surface == crate::themes::ThemeSurfaceStyle::Lacquer {
+                linear_gradient(
+                    180.,
+                    linear_color_stop(
+                        shell::mix_hsla(tab_bg, primary, if dark { 0.14 } else { 0.07 }),
+                        0.0,
+                    ),
+                    linear_color_stop(tab_bg, 1.0),
+                )
+            } else {
+                tab_bg.into()
+            };
+            el.bg(bg)
+                .border_color(crate::themes::elevated_border(cx))
+                .when(
+                    style.shadow && style.surface != crate::themes::ThemeSurfaceStyle::Engraved,
+                    |e| {
+                        e.shadow(vec![
+                            BoxShadow::new(
+                                px(0.),
+                                px(1.),
+                                crate::themes::surface_inset_highlight(cx, false),
+                            )
+                            .inset(),
+                            BoxShadow::new(
+                                px(0.),
+                                px(1.),
+                                crate::themes::drop_shadow_ink(cx).opacity(if dark {
+                                    0.28
+                                } else {
+                                    0.05
+                                }),
+                            )
+                            .blur_radius(px(4.)),
+                        ])
+                    },
+                )
+        }
+        crate::themes::ThemeIndicatorStyle::Seal => el
+            .bg(primary.opacity(if dark { 0.20 } else { 0.11 }))
+            .border_color(primary.opacity(if dark { 0.72 } else { 0.62 })),
+        crate::themes::ThemeIndicatorStyle::Glow => el
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(
+                    shell::mix_hsla(tab_bg, primary, if dark { 0.26 } else { 0.14 }),
+                    0.0,
+                ),
+                linear_color_stop(
+                    shell::mix_hsla(tab_bg, primary, if dark { 0.10 } else { 0.05 }),
+                    1.0,
+                ),
+            ))
+            .border_color(primary.opacity(if dark { 0.48 } else { 0.34 }))
+            .when(style.shadow, |e| {
+                e.shadow(vec![
+                    BoxShadow::new(
+                        px(0.),
+                        px(0.),
+                        primary.opacity(if dark { 0.32 } else { 0.20 }),
+                    )
+                    .blur_radius(px(8.)),
+                ])
+            }),
+        crate::themes::ThemeIndicatorStyle::Underline => el
+            .bg(tab_bg.opacity(0.45))
+            .border_color(transparent_black())
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(px(8.))
+                    .right(px(8.))
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(primary),
+            ),
+    };
+    base.text_color(t.foreground)
+        .font_weight(FontWeight::MEDIUM)
+}
+
 /// 单个工作区标签的加载生命周期。非活动标签启动时保持 `Dormant`，点击时才核验目录与恢复视图。
 enum TabState {
     Dormant,
@@ -99,15 +190,43 @@ pub(crate) struct AppShell {
     prev_focus: Option<FocusHandle>,
     prev_tab_idx: Option<usize>,
     ticket: u64,
+    _themes_watcher: Option<Arc<gitspace_workspace::ThemesDirWatcher>>,
+    _themes_watch_task: Option<Task<()>>,
 }
 
 impl AppShell {
     /// 启动窗口时仅读取全局登记索引和标签顺序，仅对最后活动标签执行按需核验与恢复。
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::themes::reload_theme_catalog(cx);
         WorkspacePreview::reapply_persisted_appearance(Some(window), cx);
         // `gpui_kit::open_window` 在本闭包返回后才挂载 `base::Root`，延迟一帧再次同步透明根背景。
         window.defer(cx, |w, cx| {
             WorkspacePreview::reapply_persisted_appearance(Some(w), cx);
+        });
+        let themes_watcher = LocalRegistry::for_user()
+            .and_then(|db| db.ensure_themes_dir())
+            .and_then(|dir| gitspace_workspace::ThemesDirWatcher::start(&dir))
+            .ok()
+            .map(Arc::new);
+        let themes_watch_task = themes_watcher.clone().map(|watcher| {
+            cx.spawn_in(window, async move |owner, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    if !watcher.take_if_ready(Duration::from_millis(250)) {
+                        continue;
+                    }
+                    let alive = owner.update_in(cx, |_this, window, cx| {
+                        crate::themes::reload_theme_catalog(cx);
+                        WorkspacePreview::reapply_persisted_appearance(Some(window), cx);
+                        cx.notify();
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            })
         });
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -133,6 +252,8 @@ impl AppShell {
             prev_focus: None,
             prev_tab_idx: None,
             ticket: 0,
+            _themes_watcher: themes_watcher,
+            _themes_watch_task: themes_watch_task,
         };
         let owner = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -1358,11 +1479,24 @@ impl AppShell {
             spatial::CommandEntry {
                 group: "快捷操作",
                 label: "切换主题与外观设置".into(),
-                subtitle: format!(
-                    "当前主题：{} · 内置 {} 套诗词金石主题",
-                    crate::themes::active_preset(cx).name,
-                    crate::themes::all_presets().len()
-                ),
+                subtitle: {
+                    let presets = crate::themes::all_presets(cx);
+                    let custom_n = presets.iter().filter(|p| p.source.is_user()).count();
+                    if custom_n > 0 {
+                        format!(
+                            "当前主题：{} · 共 {} 套（含 {} 套自定义）",
+                            crate::themes::active_preset(cx).name,
+                            presets.len(),
+                            custom_n
+                        )
+                    } else {
+                        format!(
+                            "当前主题：{} · 内置 {} 套毛诗词主题",
+                            crate::themes::active_preset(cx).name,
+                            presets.len()
+                        )
+                    }
+                },
                 icon: "palette",
                 shortcut: "⌘,",
                 keywords: "theme palette appearance color preset light dark".into(),
@@ -1679,32 +1813,7 @@ impl AppShell {
                 .border_1()
                 .text_size(crate::themes::type_scale(cx).compact)
                 .cursor_pointer()
-                .when(is_active, |e| {
-                    let t = cx.theme();
-                    let dark = t.is_dark();
-                    e.bg(shell::elevated_tab_bg(cx))
-                        .border_color(crate::themes::elevated_border(cx))
-                        .shadow(vec![
-                            BoxShadow::new(
-                                px(0.),
-                                px(1.),
-                                crate::themes::surface_inset_highlight(cx, false),
-                            )
-                            .inset(),
-                            BoxShadow::new(
-                                px(0.),
-                                px(1.),
-                                crate::themes::drop_shadow_ink(cx).opacity(if dark {
-                                    0.28
-                                } else {
-                                    0.05
-                                }),
-                            )
-                            .blur_radius(px(4.)),
-                        ])
-                        .text_color(t.foreground)
-                        .font_weight(FontWeight::MEDIUM)
-                })
+                .when(is_active, |e| style_active_ws_tab(e, cx))
                 .when(!is_active, |e| {
                     let t = cx.theme();
                     let hover_bg = t.list_hover;
@@ -1978,32 +2087,7 @@ impl AppShell {
                     .border_1()
                     .text_size(crate::themes::type_scale(cx).compact)
                     .cursor_pointer()
-                    .when(is_active, |e| {
-                        let t = cx.theme();
-                        let dark = t.is_dark();
-                        e.bg(shell::elevated_tab_bg(cx))
-                            .border_color(crate::themes::elevated_border(cx))
-                            .shadow(vec![
-                                BoxShadow::new(
-                                    px(0.),
-                                    px(1.),
-                                    crate::themes::surface_inset_highlight(cx, false),
-                                )
-                                .inset(),
-                                BoxShadow::new(
-                                    px(0.),
-                                    px(1.),
-                                    crate::themes::drop_shadow_ink(cx).opacity(if dark {
-                                        0.28
-                                    } else {
-                                        0.05
-                                    }),
-                                )
-                                .blur_radius(px(4.)),
-                            ])
-                            .text_color(t.foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
+                    .when(is_active, |e| style_active_ws_tab(e, cx))
                     .when(!is_active, |e| {
                         let t = cx.theme();
                         let hover_bg = t.list_hover;
@@ -2074,8 +2158,7 @@ impl AppShell {
         let owner_cancel = owner.clone();
         let owner_mcp = owner.clone();
         let owner_dock = owner.clone();
-        let active_theme_id = crate::themes::active_preset_id(cx);
-        let active_theme_name = crate::themes::active_preset(cx).name;
+        let active_theme_name = crate::themes::active_preset(cx).name.clone();
 
         let owner_island = owner.clone();
         let active_banner = self.notifications.active_banner().cloned();
@@ -2099,43 +2182,68 @@ impl AppShell {
             .ghost()
             .icon(shell::icon("palette").size(px(13.)))
             .tooltip(format!("切换主题（当前：{active_theme_name}）"))
-            .dropdown_menu(move |mut menu, _, _| {
+            .dropdown_menu(move |mut menu, _, cx| {
+                let active_theme_id = crate::themes::active_preset_id(cx).to_owned();
+                let presets: Vec<crate::themes::ThemePreset> =
+                    crate::themes::all_presets(cx).to_vec();
                 menu = menu.label("浅色主题");
-                for preset in crate::themes::all_presets()
+                for preset in presets
                     .iter()
-                    .filter(|p| p.mode == ThemeMode::Light)
+                    .filter(|p| crate::themes::preset_mode(p) == ThemeMode::Light)
                 {
-                    let pid = preset.id;
+                    let pid = preset.id.clone();
+                    let label = if preset.overrides_builtin {
+                        format!("{} · 已覆写", preset.name)
+                    } else if preset.source.is_user() {
+                        format!("{} · 自定义", preset.name)
+                    } else {
+                        preset.name.clone()
+                    };
                     menu = menu.item(
-                        PopupMenuItem::new(preset.name)
+                        PopupMenuItem::new(label)
                             .checked(active_theme_id == pid)
                             .on_click(move |_, w, cx| {
-                                WorkspacePreview::select_theme_preset(pid, Some(w), cx);
+                                WorkspacePreview::select_theme_preset(&pid, Some(w), cx);
                             }),
                     );
                 }
                 menu = menu.separator().label("深色主题");
-                for preset in crate::themes::all_presets()
+                for preset in presets
                     .iter()
-                    .filter(|p| p.mode == ThemeMode::Dark)
+                    .filter(|p| crate::themes::preset_mode(p) == ThemeMode::Dark)
                 {
-                    let pid = preset.id;
+                    let pid = preset.id.clone();
+                    let label = if preset.overrides_builtin {
+                        format!("{} · 已覆写", preset.name)
+                    } else if preset.source.is_user() {
+                        format!("{} · 自定义", preset.name)
+                    } else {
+                        preset.name.clone()
+                    };
                     menu = menu.item(
-                        PopupMenuItem::new(preset.name)
+                        PopupMenuItem::new(label)
                             .checked(active_theme_id == pid)
                             .on_click(move |_, w, cx| {
-                                WorkspacePreview::select_theme_preset(pid, Some(w), cx);
+                                WorkspacePreview::select_theme_preset(&pid, Some(w), cx);
                             }),
                     );
                 }
+                menu = menu.separator().item(
+                    PopupMenuItem::new("重新加载主题配置")
+                        .icon(shell::menu_icon("refresh-cw"))
+                        .on_click(|_, w, cx| {
+                            crate::themes::reload_theme_catalog(cx);
+                            WorkspacePreview::reapply_persisted_appearance(Some(w), cx);
+                        }),
+                );
                 menu.scrollable(true).max_h(px(480.))
             });
 
         TitleBar::new()
             .h(px(38.))
             .border_b_1()
-            .border_color(cx.theme().title_bar_border.opacity(0.55))
-            .bg(cx.theme().title_bar)
+            .border_color(crate::themes::elevated_border(cx).opacity(0.75))
+            .bg(shell::chrome_shell_bg(cx, false))
             .child(
                 h_flex()
                     .flex_1()
@@ -2628,16 +2736,24 @@ impl Render for AppShell {
         } else {
             None
         };
+        let root_backdrop = shell::backdrop_layer_for_preset(
+            crate::themes::active_preset(cx),
+            crate::ui::prefs::backdrop_intensity(cx) * 1.45,
+            cx.theme().sidebar,
+            0.22,
+            0.0,
+        );
         v_flex()
             .relative()
             .size_full()
             .key_context("GitSpace")
             .track_focus(&self.focus)
-            .bg(shell::chrome_bg(cx))
+            .bg(shell::chrome_shell_bg(cx, true))
             .text_color(cx.theme().foreground)
             .font_family(cx.theme().font_family.clone())
             .text_size(cx.theme().font_size)
             .font_weight(WorkspacePreview::current_ui_font_weight(cx))
+            .when_some(root_backdrop, |root, art| root.child(art))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape"
                     && !window.has_active_dialog(cx)

@@ -4,7 +4,7 @@ use super::*;
 
 impl WorkspacePreview {
     /// Git 与排版设置（原生 Switch + Checkbox 网格 + 分段控件）。
-    pub(super) fn settings_git_prefs(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn settings_git_prefs(&self, cx: &Context<Self>) -> Div {
         let bottom = self.ui_state.git_detail_bottom;
         let split = self.ui_state.git_split.unwrap_or(true);
         let wrap = self.ui_state.git_wrap.unwrap_or(true);

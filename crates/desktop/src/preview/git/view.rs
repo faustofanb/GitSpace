@@ -205,7 +205,7 @@ fn graph(
             let x = |i: usize| bounds.origin.x + px(7. + i as f32 * 11.);
             let y = |v| bounds.origin.y + px(v);
             let t = cx.theme();
-            let colors = crate::themes::graph_palette(t.is_dark());
+            let colors = crate::themes::graph_palette_for(cx);
             let color = |slot: usize| colors[slot % colors.len()];
             let mut draw = |a, b, from: f32, to: f32, stroke_color: Hsla| {
                 let mut path = PathBuilder::stroke(px(1.8));
@@ -300,7 +300,7 @@ fn filtered_graph(
             let cx_x = bounds.origin.x + px(10.);
             let y = |v| bounds.origin.y + px(v);
             let t = cx.theme();
-            let colors = crate::themes::graph_palette(t.is_dark());
+            let colors = crate::themes::graph_palette_for(cx);
             let stroke = colors[lane.color % colors.len()].opacity(0.78);
             let mut seg = |from: f32, to: f32, c: Hsla| {
                 let mut path = PathBuilder::stroke(px(1.6));
@@ -324,7 +324,17 @@ fn filtered_graph(
                 seg(19., 22.5, stroke.opacity(0.55));
                 seg(25., 29., stroke.opacity(0.55));
             }
-            draw_commit_node(w, cx_x, y(15.), stroke, lane.kind, selected, is_head, false, t);
+            draw_commit_node(
+                w,
+                cx_x,
+                y(15.),
+                stroke,
+                lane.kind,
+                selected,
+                is_head,
+                false,
+                t,
+            );
         },
     )
     .w(width)
@@ -356,7 +366,10 @@ fn draw_commit_node(
     if is_head {
         w.paint_quad(
             fill(
-                Bounds::new(point(cx_x - px(5.6), cy - px(5.6)), size(px(11.2), px(11.2))),
+                Bounds::new(
+                    point(cx_x - px(5.6), cy - px(5.6)),
+                    size(px(11.2), px(11.2)),
+                ),
                 t.success.opacity(0.32),
             )
             .corner_radii(px(5.6)),

@@ -579,51 +579,81 @@ fn section_override_count(page: &SettingsPage, section: SettingsSection) -> usiz
     }
 }
 
-/// macOS / GeeTree 风格白底圆角分组卡片。
+/// 按当前主题 4 种表面材质渲染的圆角分组卡片（`Lacquer` 釉线、`Engraved` 碑标与硬切角饰、`Mist` 呼吸半透）。
 fn card(
     title: impl Into<SharedString>,
     desc: Option<&str>,
     action: Option<AnyElement>,
     cx: &App,
 ) -> Div {
+    let t = cx.theme();
+    let style = crate::themes::active_style(cx);
+    let ornaments = crate::themes::ornaments_enabled(cx);
+    let is_lacquer = style.surface == crate::themes::ThemeSurfaceStyle::Lacquer;
+    let is_engraved = style.surface == crate::themes::ThemeSurfaceStyle::Engraved;
     let mut head = h_flex()
         .px_4()
-        .py_2p5()
-        .gap_2()
+        .py_3()
+        .gap_3()
         .items_center()
         .border_b_1()
-        .border_color(cx.theme().border.opacity(0.65))
+        .border_color(t.border.opacity(if is_engraved { 0.90 } else { 0.65 }))
+        .bg(shell::card_header_bg(cx))
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
+                .gap(px(3.))
                 .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.into()),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .when(is_engraved && ornaments, |row| {
+                            row.child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(14.))
+                                    .flex_shrink_0()
+                                    .rounded(px(1.))
+                                    .bg(t.primary),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.foreground)
+                                .child(title.into()),
+                        ),
                 )
                 .when_some(desc, |v, text| {
                     v.child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .line_height(px(17.))
+                            .text_color(t.muted_foreground)
                             .child(text.to_owned()),
                     )
                 }),
         );
     if let Some(el) = action {
-        head = head.child(el);
+        head = head.child(h_flex().flex_shrink_0().items_center().child(el));
     }
     v_flex()
+        .relative()
         .w_full()
         .flex_shrink_0()
         .overflow_hidden()
         .rounded(px(9.))
         .border_1()
-        .border_color(cx.theme().border)
-        .bg(shell::elevated_bg(cx))
+        .border_color(crate::themes::elevated_border(cx))
+        .bg(shell::card_surface_bg(cx))
+        .when(is_lacquer && ornaments, |c| {
+            c.child(div().w_full().h(px(2.)).flex_shrink_0().bg(t.primary))
+        })
+        .when(is_engraved && ornaments, |c| {
+            c.child(shell::corner_ornaments(t.primary))
+        })
         .child(head)
 }
 
@@ -671,20 +701,36 @@ fn card_row(
         )
 }
 
-/// 构建居中内容容器（内部使用，返回外层滚动槽和内层容器）。
-fn scroll_column(id: &'static str, inner: Vec<AnyElement>, cx: &App) -> Stateful<Div> {
+/// 构建居中内容容器（底层铺设当前主题高通透水墨画卷，上层为透明滚动区）。
+fn scroll_column(id: &'static str, inner: Vec<AnyElement>, cx: &App) -> Div {
+    let t = cx.theme();
     let mut col = v_flex().w_full().max_w(px(780.)).mx_auto().p_5().gap_4();
     for el in inner {
         col = col.child(el);
     }
+    let backdrop = shell::backdrop_layer_for_preset(
+        crate::themes::active_preset(cx),
+        crate::ui::prefs::backdrop_intensity(cx) * 2.15,
+        t.background,
+        0.25,
+        0.0,
+    );
     div()
-        .id(id)
+        .relative()
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .bg(cx.theme().muted.opacity(0.18))
-        .overflow_y_scroll()
-        .child(col)
+        .overflow_hidden()
+        .bg(t.background)
+        .when_some(backdrop, |wrap, art| wrap.child(art))
+        .child(
+            div()
+                .id(id)
+                .relative()
+                .size_full()
+                .overflow_y_scroll()
+                .child(col),
+        )
 }
 
 /// 将规则 Checkbox 网格渲染进容器。
@@ -1349,10 +1395,10 @@ impl WorkspacePreview {
                 let active = page.section == section;
                 let ov_count = section_override_count(page, section);
                 nav_list = nav_list.child(
-                    shell::row(("set-nav", section as usize), active, false, cx)
+                    shell::selectable_row_focused(("set-nav", section as usize), active, true, cx)
                         .h(px(32.))
                         .child(shell::icon(glyph).size(px(14.)).text_color(if active {
-                            cx.theme().foreground
+                            cx.theme().primary
                         } else {
                             cx.theme().muted_foreground
                         }))

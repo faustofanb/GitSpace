@@ -308,10 +308,10 @@ pub fn auto_layout_pipeline(jobs: &mut [JobSpec]) {
 
     // 同一层按上游平均行序（重心）排序，减少连线交叉。
     let mut row_order: BTreeMap<String, f32> = BTreeMap::new();
-    let col_gap = 290.0_f32;
-    let row_gap = 124.0_f32;
+    let col_gap = 316.0_f32;
+    let row_gap = 128.0_f32;
     let start_x = 48.0_f32;
-    let start_y = 44.0_f32;
+    let start_y = 64.0_f32;
 
     for (wave_idx, wave) in analysis.waves.iter().enumerate() {
         let mut sorted = wave.clone();
@@ -1380,12 +1380,11 @@ pub fn auto_layout_pipeline_with_stages(stages: &[StageSpec], jobs: &mut [JobSpe
         .map(|(ri, (k, _, _))| (k, ri))
         .collect();
 
+    // 第一遍统计每个单元格节点数与每条服务行最大垂直槽位，避免同格多节点叠压。
     let mut cell_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let col_gap = 290.0_f32;
-    let row_gap = 124.0_f32;
-    let start_x = 48.0_f32;
-    let start_y = 44.0_f32;
-    for job in jobs.iter_mut() {
+    let mut row_slots = vec![1usize; row_map.len().max(1)];
+    let mut job_coords: Vec<(usize, usize)> = Vec::with_capacity(jobs.len());
+    for job in jobs.iter() {
         let col_idx = job
             .stage_id
             .as_deref()
@@ -1399,12 +1398,31 @@ pub fn auto_layout_pipeline_with_stages(stages: &[StageSpec], jobs: &mut [JobSpe
             .map(str::to_owned)
             .unwrap_or_else(|| job.id.clone());
         let row_idx = row_map.get(&rk).copied().unwrap_or(0);
-        let stack = cell_counts.entry((col_idx, row_idx)).or_insert(0);
-        let offset_y = (*stack as f32) * 18.0;
+        let slot = cell_counts.entry((col_idx, row_idx)).or_insert(0);
+        *slot += 1;
+        if let Some(max_slot) = row_slots.get_mut(row_idx) {
+            *max_slot = (*max_slot).max(*slot);
+        }
+        job_coords.push((col_idx, row_idx));
+    }
+
+    let col_gap = 316.0_f32;
+    let slot_gap = 128.0_f32;
+    let row_extra_gap = 18.0_f32;
+    let start_x = 48.0_f32;
+    let mut row_start_y = vec![64.0_f32; row_map.len().max(1)];
+    for r in 1..row_start_y.len() {
+        row_start_y[r] = row_start_y[r - 1] + row_slots[r - 1] as f32 * slot_gap + row_extra_gap;
+    }
+
+    let mut cell_placed: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for (job, (col_idx, row_idx)) in jobs.iter_mut().zip(job_coords) {
+        let stack = cell_placed.entry((col_idx, row_idx)).or_insert(0);
+        let y = row_start_y.get(row_idx).copied().unwrap_or(64.0) + (*stack as f32) * slot_gap;
         *stack += 1;
         job.ui_pos = Some(CanvasPos {
             x: start_x + col_idx as f32 * col_gap,
-            y: start_y + row_idx as f32 * row_gap + offset_y,
+            y,
         });
     }
 }

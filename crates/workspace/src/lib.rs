@@ -8,6 +8,7 @@ mod history;
 pub mod presets;
 mod registry;
 pub mod repo_ops;
+pub mod themes;
 pub mod watcher;
 pub use ai_agent::{
     AiAgentKind, AiAgentProfile, AiAgentsConfig, CommitPromptOptions, CommitTemplate,
@@ -101,6 +102,12 @@ use serde::Deserialize;
 use std::{
     fs, io,
     path::{Path, PathBuf},
+};
+pub use themes::{
+    MAX_THEME_IMAGE_BYTES, ThemeBackdropSpec, ThemeCatalog, ThemeControlStyle, ThemeIndicatorStyle,
+    ThemeLoadDiagnostic, ThemeModeKind, ThemeSource, ThemeSpec, ThemeSurfaceStyle,
+    ThemeSyntaxColors, ThemesDirWatcher, builtin_themes, export_theme_to_dir, is_valid_theme_id,
+    load_theme_catalog_from_dir, normalize_theme_id,
 };
 pub use watcher::{DirtySignals, WorkspaceAnchorWatcher};
 

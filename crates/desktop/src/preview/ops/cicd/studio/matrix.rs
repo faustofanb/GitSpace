@@ -7,8 +7,9 @@
 
 use super::*;
 
-const ROW_HDR_W: f32 = 212.0;
-const STAGE_COL_W: f32 = 228.0;
+const ROW_HDR_W: f32 = 184.0;
+const STAGE_MIN_W: f32 = 164.0;
+const CONN_W: f32 = 20.0;
 
 /// 矩阵内跨阶段列拖拽载荷。
 #[derive(Clone, Debug)]
@@ -141,53 +142,8 @@ pub(super) fn studio_layout_switcher(
     )
 }
 
-/// 构建共享的环境就绪状态胶囊（点击跳转配置中心）。
-pub(super) fn render_env_ready_pill(
-    state: &CicdState,
-    cx: &mut Context<WorkspacePreview>,
-) -> impl IntoElement + use<> {
-    let env_v2 = state.current_env_v2();
-    let ssh_ok = env_v2
-        .and_then(|e| e.first_ssh())
-        .is_some_and(|(_, s)| !s.host.trim().is_empty());
-    let api_ok = env_v2
-        .and_then(|e| e.first_http_api())
-        .is_some_and(|(_, a)| !a.base_url.trim().is_empty());
-    let conf_ok = state
-        .current_env_preview()
-        .is_some_and(|p| p.conf_exists && p.conf_is_0600);
-    let label = match (ssh_ok, api_ok) {
-        (true, true) => format!("SSH+API 就绪{}", if conf_ok { " · 0600" } else { "" }),
-        (true, false) => format!(
-            "SSH 就绪 · API 未配{}",
-            if conf_ok { " · 0600" } else { "" }
-        ),
-        (false, true) => "API 就绪 · SSH 未配".to_owned(),
-        (false, false) => "未配置连接档案".to_owned(),
-    };
-    let tone = if ssh_ok || api_ok {
-        shell::Tone::Success
-    } else {
-        shell::Tone::Warning
-    };
-    div()
-        .id("studio-env-ready-pill")
-        .flex_shrink_0()
-        .cursor_pointer()
-        .tooltip(|w, cx| Tooltip::new("点击打开统一配置中心 → 环境与连接").build(w, cx))
-        .on_click(cx.listener(|v, _, _, cx| {
-            if let Some(o) = &mut v.ops {
-                o.cicd.view_mode = CicdViewMode::Config;
-                o.cicd.config_section = CicdConfigSection::Environments;
-                o.cicd.config_env_idx = o.cicd.active_env;
-                cx.notify();
-            }
-        }))
-        .child(shell::badge(label, tone, cx))
-}
-
 impl WorkspacePreview {
-    /// 渲染方案 C「服务泳道 × 阶段列」二维矩阵画布。
+    /// 渲染方案 C「服务泳道 × 阶段列」弹性响应式矩阵画布（固定列头 + 阶段流向箭标 + 上下游依赖高亮）。
     pub(super) fn render_matrix_canvas(
         &self,
         ops: &Ops,
@@ -196,9 +152,6 @@ impl WorkspacePreview {
     ) -> Div {
         let state = &ops.cicd;
         let busy = state.running;
-        let env_ready_pill = render_env_ready_pill(state, cx);
-        let t = cx.theme();
-        let ts = crate::themes::type_scale(cx);
         let pipe = state.active_pipeline();
         let jobs = pipe.map(|p| p.jobs.clone()).unwrap_or_default();
         let raw_stages = pipe.map(|p| p.stages.clone()).unwrap_or_default();
@@ -206,14 +159,24 @@ impl WorkspacePreview {
         let dag_validation = cicd_v2::validate_pipeline_dag(&raw_stages, &jobs);
         let dag_ok = dag_validation.is_ok();
         let has_stages = !stages.is_empty();
-        let dag_msg = match &dag_validation {
-            Ok(a) if has_stages => {
-                format!("DAG 正常 · {} 阶段 / {} 波", stages.len(), a.waves.len())
-            }
-            Ok(a) => format!("DAG 正常 · {} 波", a.waves.len()),
-            Err(e) => format!("DAG 异常 · {}", e.message),
+        let (dag_badge_label, dag_tooltip) = match &dag_validation {
+            Ok(a) if has_stages => (
+                format!("{} 阶段 · {} 波", stages.len(), a.waves.len()),
+                format!(
+                    "DAG 校验通过：{} 个阶段列，共 {} 个拓扑波次",
+                    stages.len(),
+                    a.waves.len()
+                ),
+            ),
+            Ok(a) => (
+                format!("{} 波", a.waves.len()),
+                format!("DAG 校验通过：共 {} 个拓扑波次", a.waves.len()),
+            ),
+            Err(e) => (
+                "DAG 异常".to_owned(),
+                format!("DAG 校验失败：{}", e.message),
+            ),
         };
-        let enabled_cnt = jobs.iter().filter(|j| j.enabled).count();
         let split_2_cnt = jobs
             .iter()
             .filter(|j| cicd_v2::can_split_job(j, cicd_v2::JobSplitMode::BuildUploadAndDeploy))
@@ -224,345 +187,28 @@ impl WorkspacePreview {
                 cicd_v2::can_split_job(j, cicd_v2::JobSplitMode::BuildUploadDeployThreeStage)
             })
             .count();
-        let auto_lock_cnt = jobs
-            .iter()
-            .filter(|j| {
-                j.resource_group
-                    .as_deref()
-                    .is_some_and(cicd_v2::is_auto_default_resource_group)
-            })
-            .count();
-        let smart_link = state.smart_link_select;
-        let inspector_collapsed = state.inspector_collapsed;
-        let has_groups = !ops.groups.is_empty();
         let needs_matrix_upgrade =
             !jobs.is_empty() && (!has_stages || split_2_cnt > 0 || split_3_cnt > 0);
 
-        let owner_layout = cx.weak_entity();
-        let owner_add = cx.weak_entity();
-        let owner_upgrade = cx.weak_entity();
-        let owner_yaml = cx.weak_entity();
+        let toolbar = self.render_studio_toolbar(ops, dag_ok, dag_badge_label, dag_tooltip, cx);
+        let t = cx.theme();
+        let ts = crate::themes::type_scale(cx);
 
-        let toolbar = h_flex()
-            .id("matrix-canvas-toolbar")
-            .flex_shrink_0()
-            .h(px(38.))
-            .px_3()
-            .gap_1p5()
-            .items_center()
-            .overflow_x_scroll()
-            .border_b_1()
-            .border_color(t.border)
-            .bg(t.muted.opacity(0.16))
-            .child(studio_layout_switcher(state.studio_layout, owner_layout))
-            .child(shell::divider_v(cx))
-            .child(
-                Button::new("matrix-add-job")
-                    .xsmall()
-                    .primary()
-                    .icon(shell::icon("plus").size(px(12.)))
-                    .label("添加节点")
-                    .disabled(busy)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        menu = menu.label("选择通用节点模板");
-                        for tpl in JobTemplateKind::ALL {
-                            let o = owner_add.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(format!(
-                                    "{} — {}",
-                                    tpl.label(),
-                                    tpl.description()
-                                ))
-                                .icon(shell::menu_icon("plus"))
-                                .on_click(move |_, _, cx| {
-                                    let _ = o.update(cx, |v, cx| {
-                                        v.add_dag_job_from_template(tpl, cx);
-                                    });
-                                }),
-                            );
-                        }
-                        menu
-                    }),
-            )
-            .child(
-                Button::new("matrix-add-stage")
-                    .xsmall()
-                    .outline()
-                    .icon(shell::icon("columns-3").size(px(11.)))
-                    .label("添加阶段")
-                    .tooltip("新增一个可配置同步栅栏的矩阵阶段列")
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, w, cx| v.open_add_stage_dialog(w, cx))),
-            )
-            .child(
-                Button::new("matrix-upgrade-menu")
-                    .xsmall()
-                    .outline()
-                    .icon(shell::icon("scissors").size(px(11.)))
-                    .label("编排升级")
-                    .disabled(busy || jobs.is_empty())
-                    .dropdown_menu(move |menu, _, _| {
-                        let (o1, o2, o3) = (
-                            owner_upgrade.clone(),
-                            owner_upgrade.clone(),
-                            owner_upgrade.clone(),
-                        );
-                        menu.label("矩阵与细粒度升级")
-                            .item(
-                                PopupMenuItem::new(
-                                    "一键升级为 4 列并行矩阵（构建 → 上传 → 后端部署 → 其他端部署）",
-                                )
-                                .on_click(move |_, _, cx| {
-                                    let _ = o1.update(cx, |v, cx| {
-                                        v.run_upgrade_to_matrix_stages(cx);
-                                    });
-                                }),
-                            )
-                            .item(
-                                PopupMenuItem::new(format!(
-                                    "一键拆分为 2 段（构建上传 + 远端部署）· {split_2_cnt} 个可拆"
-                                ))
-                                .disabled(split_2_cnt == 0)
-                                .on_click(move |_, _, cx| {
-                                    let _ = o2.update(cx, |v, cx| {
-                                        let mut n = 0usize;
-                                        if let Some(o) = &mut v.ops
-                                            && let Some(p) = o.cicd.active_pipeline_mut()
-                                        {
-                                            n = cicd_v2::split_pipeline_coarse_jobs(
-                                                &mut p.jobs,
-                                                cicd_v2::JobSplitMode::BuildUploadAndDeploy,
-                                            );
-                                        }
-                                        v.persist_cicd_config_v2(
-                                            &format!("已将 {n} 个复合节点拆分为 2 段并行 DAG"),
-                                            cx,
-                                        );
-                                    });
-                                }),
-                            )
-                            .separator()
-                            .item(
-                                PopupMenuItem::new(format!(
-                                    "解除默认主机串行锁 (ssh:*/api:*) · {auto_lock_cnt} 个"
-                                ))
-                                .disabled(auto_lock_cnt == 0)
-                                .on_click(move |_, _, cx| {
-                                    let _ = o3.update(cx, |v, cx| {
-                                        let mut n = 0usize;
-                                        if let Some(o) = &mut v.ops
-                                            && let Some(p) = o.cicd.active_pipeline_mut()
-                                        {
-                                            n = cicd_v2::clear_default_resource_groups(&mut p.jobs);
-                                        }
-                                        v.persist_cicd_config_v2(
-                                            &format!("已解除 {n} 个默认主机串行锁"),
-                                            cx,
-                                        );
-                                    });
-                                }),
-                            )
-                    }),
-            )
-            .child(
-                Button::new("matrix-smart-link")
-                    .xsmall()
-                    .when(smart_link, |b| b.primary())
-                    .when(!smart_link, |b| b.ghost())
-                    .icon(shell::icon("link-2").size(px(11.)))
-                    .label("联动")
-                    .tooltip("智能联动：勾选下游节点自动启用同组件上游，取消时回收闲置上游")
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(o) = &mut v.ops {
-                            o.cicd.smart_link_select = !o.cicd.smart_link_select;
-                            let on = o.cicd.smart_link_select;
-                            v.receipt = Some(if on {
-                                "已开启智能联动勾选".into()
-                            } else {
-                                "已切换为完全独立勾选".into()
-                            });
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_xs()
-                    .font_features(shell::tabular_figures())
-                    .text_color(t.muted_foreground)
-                    .child(format!("启用 {enabled_cnt}/{}", jobs.len())),
-            )
-            .child(
-                Button::new("matrix-sel-all")
-                    .xsmall()
-                    .ghost()
-                    .label("全选")
-                    .disabled(busy || jobs.is_empty())
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(o) = &mut v.ops
-                            && let Some(pipe) = o.cicd.active_pipeline_mut()
-                        {
-                            for j in &mut pipe.jobs {
-                                j.enabled = true;
-                            }
-                        }
-                        v.persist_cicd_config_v2("已勾选全部节点", cx);
-                    })),
-            )
-            .child(
-                Button::new("matrix-sel-none")
-                    .xsmall()
-                    .ghost()
-                    .label("清选")
-                    .disabled(busy || jobs.is_empty())
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(o) = &mut v.ops
-                            && let Some(pipe) = o.cicd.active_pipeline_mut()
-                        {
-                            for j in &mut pipe.jobs {
-                                j.enabled = false;
-                            }
-                        }
-                        v.persist_cicd_config_v2("已清空节点勾选", cx);
-                    })),
-            )
-            .child(
-                Button::new("matrix-src-primary")
-                    .xsmall()
-                    .ghost()
-                    .label("全部主检出")
-                    .disabled(busy)
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(o) = &mut v.ops {
-                            for (rel, ch) in &o.cicd.choices.clone() {
-                                if let Some(first) = ch.checkouts.first() {
-                                    o.cicd.sources.insert(
-                                        rel.clone(),
-                                        CicdSource::CurrentCheckout {
-                                            path: first.path.clone(),
-                                            label: first.label.clone(),
-                                        },
-                                    );
-                                }
-                            }
-                            cx.notify();
-                        }
-                    })),
-            )
-            .when(has_groups, |b| {
-                b.child(
-                    Button::new("matrix-src-req")
-                        .xsmall()
-                        .ghost()
-                        .label("对齐需求树")
-                        .disabled(busy)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            if let Some(o) = &mut v.ops
-                                && let Some(g) = o.groups.get(o.current)
-                            {
-                                for (repo, root) in &g.board.roots {
-                                    let rel = o
-                                        .cicd
-                                        .choices
-                                        .iter()
-                                        .find(|(k, ch)| {
-                                            *k == repo
-                                                || ch.repo_root.file_name().and_then(|n| n.to_str())
-                                                    == Some(repo.as_str())
-                                        })
-                                        .map(|(k, _)| k.clone())
-                                        .unwrap_or_else(|| repo.clone());
-                                    o.cicd.sources.insert(
-                                        rel,
-                                        CicdSource::CurrentCheckout {
-                                            path: root.cwd.clone(),
-                                            label: format!("需求树 · {}", root.binding.branch),
-                                        },
-                                    );
-                                }
-                                cx.notify();
-                            }
-                        })),
-                )
-            })
-            .child(
-                Button::new("matrix-yaml-menu")
-                    .xsmall()
-                    .ghost()
-                    .icon(shell::icon("file-code").size(px(12.)))
-                    .label("YAML")
-                    .tooltip("无明文凭据导出或导入 .gitspace/pipelines/*.yaml")
-                    .dropdown_menu(move |menu, _, _| {
-                        let (o1, o2, o3) =
-                            (owner_yaml.clone(), owner_yaml.clone(), owner_yaml.clone());
-                        menu.item(
-                            PopupMenuItem::new("导出到 .gitspace/pipelines/*.yaml")
-                                .icon(shell::menu_icon("download"))
-                                .on_click(move |_, _, cx| {
-                                    let _ =
-                                        o1.update(cx, |v, cx| v.export_active_pipeline_yaml(cx));
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new("复制流水线 YAML 到剪贴板")
-                                .icon(shell::menu_icon("copy"))
-                                .on_click(move |_, _, cx| {
-                                    let _ = o2.update(cx, |v, cx| {
-                                        if let Some(o) = &v.ops
-                                            && let Some(p) = o.cicd.active_pipeline()
-                                        {
-                                            let y = cicd_v2::export_pipeline_yaml(p);
-                                            cx.write_to_clipboard(ClipboardItem::new_string(y));
-                                            v.receipt = Some("已复制无凭据流水线 YAML".into());
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new("从 YAML 文件导入流水线…")
-                                .icon(shell::menu_icon("upload"))
-                                .on_click(move |_, w, cx| {
-                                    let _ =
-                                        o3.update(cx, |v, cx| v.import_pipeline_yaml_file(w, cx));
-                                }),
-                        )
-                    }),
-            )
-            .child(div().flex_1().min_w_0())
-            .child(
-                div().id("matrix-dag-check").flex_shrink_0().child(shell::badge(
-                    dag_msg,
-                    if dag_ok {
-                        shell::Tone::Success
-                    } else {
-                        shell::Tone::Danger
-                    },
-                    cx,
-                )),
-            )
-            .child(env_ready_pill)
-            .child(
-                Button::new("matrix-toggle-inspector")
-                    .xsmall()
-                    .ghost()
-                    .icon(
-                        shell::icon(if inspector_collapsed {
-                            "panel-right-open"
-                        } else {
-                            "panel-right-close"
-                        })
-                        .size(px(12.)),
-                    )
-                    .tooltip("收起/展开右侧节点配置栏")
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        if let Some(o) = &mut v.ops {
-                            o.cicd.inspector_collapsed = !o.cicd.inspector_collapsed;
-                            cx.notify();
-                        }
-                    })),
-            );
+        // 预计算选中节点的直接上游/下游依赖集合，用于矩阵联动高亮。
+        let selected_id = state.selected_job_id.as_deref();
+        let mut upstream_ids: BTreeSet<String> = BTreeSet::new();
+        let mut downstream_ids: BTreeSet<String> = BTreeSet::new();
+        if let Some(sel) = selected_id {
+            for j in &jobs {
+                if j.id == sel {
+                    for dep in &j.needs {
+                        upstream_ids.insert(dep.job_id.clone());
+                    }
+                } else if j.needs.iter().any(|d| d.job_id == sel) {
+                    downstream_ids.insert(j.id.clone());
+                }
+            }
+        }
 
         // 若未配置阶段列或仍存在复合节点，顶部呈现柔和引导升级条。
         let upgrade_banner = needs_matrix_upgrade.then(|| {
@@ -716,294 +362,371 @@ impl WorkspacePreview {
         let mut rows: Vec<SwimRow> = row_map.into_values().collect();
         rows.sort_by_key(|r| (r.priority, r.first_idx, r.key.clone()));
 
-        let content_min_w = ROW_HDR_W + display_cols.len() as f32 * (STAGE_COL_W + 16.0) + 40.0;
+        let content_min_w = ROW_HDR_W
+            + display_cols.len() as f32 * STAGE_MIN_W
+            + display_cols.len().saturating_sub(1) as f32 * CONN_W
+            + 32.0;
+        let barrier_flags: Vec<bool> = display_cols
+            .iter()
+            .map(|c| has_stages && c.id != "__unassigned" && c.barrier)
+            .collect();
 
-        // 矩阵列头行（方案 C：每列独立展示并可一键切换「栅栏 / 流式」）。
+        // 矩阵列头行（弹性等宽分布 + 阶段序号 + 阶段间流向箭标/栅栏标线）。
         let total_real_stages = stages.len();
-        let header_row = h_flex()
-            .w_full()
-            .min_w(px(content_min_w))
-            .gap_2()
-            .items_stretch()
-            .child(
-                v_flex()
-                    .w(px(ROW_HDR_W))
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .justify_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.popover)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("服务泳道"),
-                    )
-                    .child(
-                        div()
-                            .text_size(ts.micro)
-                            .text_color(t.muted_foreground)
-                            .child(format!("{} 行 · 勾选启停整条服务线", rows.len())),
-                    ),
-            )
-            .children(display_cols.iter().enumerate().map(|(ci, col)| {
-                let is_real_col = has_stages && col.id != "__unassigned";
-                let col_job_cnt = jobs
-                    .iter()
-                    .filter(|j| {
-                        if !has_stages {
-                            wave_of_job.get(&j.id).copied().unwrap_or(0) == ci
-                        } else if col.id == "__unassigned" {
-                            j.stage_id
-                                .as_deref()
-                                .is_none_or(|sid| !stage_id_set.contains(sid))
-                        } else {
-                            j.stage_id.as_deref() == Some(col.id.as_str())
-                        }
-                    })
-                    .count();
-                let is_first_real = is_real_col && ci == 0;
-                let is_last_real = is_real_col && ci + 1 >= total_real_stages;
-                let col_id_tog = col.id.clone();
-                let col_id_drop = col.id.clone();
-                let col_id_menu = col.id.clone();
-                let col_name_menu = col.name.clone();
-                let barrier_on = col.barrier;
-                let owner_col = cx.weak_entity();
-                let accent = if barrier_on { t.warning } else { t.primary };
-                v_flex()
-                    .id(SharedString::from(format!("matrix-col-hdr-{}", col.id)))
-                    .w(px(STAGE_COL_W))
-                    .flex_shrink_0()
-                    .px_2p5()
-                    .py_2()
-                    .gap_1p5()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if barrier_on {
-                        t.warning.opacity(0.45)
+        let mut header_row = h_flex().w_full().items_stretch().child(
+            v_flex()
+                .w(px(ROW_HDR_W))
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .justify_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.popover)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("服务泳道"),
+                )
+                .child(
+                    div()
+                        .text_size(ts.micro)
+                        .text_color(t.muted_foreground)
+                        .child(format!("{} 行 · 勾选启停整行", rows.len())),
+                ),
+        );
+        for (ci, col) in display_cols.iter().enumerate() {
+            let is_real_col = has_stages && col.id != "__unassigned";
+            let is_barrier = barrier_flags.get(ci).copied().unwrap_or(false);
+            let col_job_cnt = jobs
+                .iter()
+                .filter(|j| {
+                    if !has_stages {
+                        wave_of_job.get(&j.id).copied().unwrap_or(0) == ci
+                    } else if col.id == "__unassigned" {
+                        j.stage_id
+                            .as_deref()
+                            .is_none_or(|sid| !stage_id_set.contains(sid))
                     } else {
-                        t.border
-                    })
-                    .bg(if barrier_on {
-                        t.warning.opacity(0.06)
-                    } else {
-                        t.popover
-                    })
-                    .when(is_real_col && !busy, |el| {
-                        let d_sid = col_id_drop.clone();
-                        el.drag_over::<DraggedMatrixJob>(|style, _, _, cx| {
-                            style
-                                .border_1()
-                                .border_color(cx.theme().primary)
-                                .bg(cx.theme().primary.opacity(0.1))
+                        j.stage_id.as_deref() == Some(col.id.as_str())
+                    }
+                })
+                .count();
+            let is_first_real = is_real_col && ci == 0;
+            let is_last_real = is_real_col && ci + 1 >= total_real_stages;
+            let col_id_tog = col.id.clone();
+            let col_id_drop = col.id.clone();
+            let col_id_menu = col.id.clone();
+            let col_name_menu = col.name.clone();
+            let barrier_on = col.barrier;
+            let owner_col = cx.weak_entity();
+            let accent = if is_barrier { t.warning } else { t.primary };
+            if ci > 0 {
+                header_row = header_row.child(
+                    div()
+                        .id(SharedString::from(format!("matrix-col-conn-{ci}")))
+                        .w(px(CONN_W))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(is_barrier, |el| {
+                            el.tooltip(|w, cx| {
+                                Tooltip::new("同步栅栏：须等待前序阶段全部成功").build(w, cx)
+                            })
+                            .child(
+                                h_flex()
+                                    .gap(px(1.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(2.))
+                                            .h(px(24.))
+                                            .rounded_full()
+                                            .bg(t.warning.opacity(0.75)),
+                                    )
+                                    .child(
+                                        shell::icon("chevron-right")
+                                            .size(px(11.))
+                                            .text_color(t.warning.opacity(0.85)),
+                                    ),
+                            )
                         })
-                        .on_drop(cx.listener(move |v, drag: &DraggedMatrixJob, _, cx| {
-                            let mut err_msg = None;
-                            let mut unchanged = false;
-                            if let Some(o) = &mut v.ops
-                                && let Some(p) = o.cicd.active_pipeline_mut()
-                            {
-                                if p.jobs.iter().any(|j| {
-                                    j.id == drag.job_id
-                                        && j.stage_id.as_deref() == Some(d_sid.as_str())
-                                }) {
-                                    unchanged = true;
-                                } else if let Err(e) = cicd_v2::move_job_to_stage(
-                                    &p.stages,
-                                    &mut p.jobs,
-                                    &drag.job_id,
-                                    Some(d_sid.clone()),
-                                    None,
-                                ) {
-                                    err_msg = Some(format!("无法移动节点到该阶段：{}", e.message));
-                                }
-                            }
-                            if unchanged {
-                                return;
-                            }
-                            if let Some(msg) = err_msg {
-                                v.error = Some(msg);
-                                cx.notify();
-                            } else {
-                                v.persist_cicd_config_v2("已移动节点阶段列并刷新矩阵", cx);
-                            }
-                        }))
+                        .when(!is_barrier, |el| {
+                            el.child(
+                                shell::icon("chevron-right")
+                                    .size(px(13.))
+                                    .text_color(t.muted_foreground.opacity(0.55)),
+                            )
+                        }),
+                );
+            } else {
+                header_row = header_row.child(div().w(px(10.)).flex_shrink_0());
+            }
+            let hdr_card = v_flex()
+                .id(SharedString::from(format!("matrix-col-hdr-{}", col.id)))
+                .flex_1()
+                .min_w(px(STAGE_MIN_W))
+                .overflow_hidden()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if is_barrier {
+                    t.warning.opacity(0.55)
+                } else {
+                    t.border
+                })
+                .bg(if is_barrier {
+                    t.warning.opacity(0.06)
+                } else {
+                    t.popover
+                })
+                .when(is_barrier, |el| {
+                    el.child(div().w_full().h(px(2.)).flex_shrink_0().bg(t.warning))
+                })
+                .when(is_real_col && !busy, |el| {
+                    let d_sid = col_id_drop.clone();
+                    el.drag_over::<DraggedMatrixJob>(|style, _, _, cx| {
+                        style
+                            .border_1()
+                            .border_color(cx.theme().primary)
+                            .bg(cx.theme().primary.opacity(0.1))
                     })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(accent),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(col.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(ts.micro)
-                                    .font_family(t.mono_font_family.clone())
-                                    .font_features(shell::tabular_figures())
-                                    .text_color(t.muted_foreground)
-                                    .child(format!("{col_job_cnt}")),
-                            )
-                            .when(is_real_col, |r| {
-                                r.child(
-                                    Button::new(SharedString::from(format!(
-                                        "matrix-col-more-{}",
-                                        col.id
-                                    )))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(shell::icon("ellipsis").size(px(12.)))
-                                    .disabled(busy)
-                                    .dropdown_menu(move |menu, _, _| {
-                                        let (o_rn, o_l, o_r, o_del) = (
-                                            owner_col.clone(),
-                                            owner_col.clone(),
-                                            owner_col.clone(),
-                                            owner_col.clone(),
-                                        );
-                                        let (s_rn, s_l, s_r, s_del) = (
-                                            col_id_menu.clone(),
-                                            col_id_menu.clone(),
-                                            col_id_menu.clone(),
-                                            col_id_menu.clone(),
-                                        );
-                                        let nm = col_name_menu.clone();
-                                        menu.item(
-                                            PopupMenuItem::new("重命名阶段…").on_click(
-                                                move |_, w, cx| {
-                                                    let _ = o_rn.update(cx, |v, cx| {
-                                                        v.open_rename_stage_dialog(
-                                                            s_rn.clone(),
-                                                            nm.clone(),
-                                                            w,
-                                                            cx,
-                                                        );
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("向左移动一列")
-                                                .disabled(is_first_real)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = o_l.update(cx, |v, cx| {
-                                                        v.move_stage_column(&s_l, -1, cx);
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("向右移动一列")
-                                                .disabled(is_last_real)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = o_r.update(cx, |v, cx| {
-                                                        v.move_stage_column(&s_r, 1, cx);
-                                                    });
-                                                }),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new("删除阶段列（需先清空节点）")
-                                                .disabled(col_job_cnt > 0)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = o_del.update(cx, |v, cx| {
-                                                        v.delete_empty_stage_column(&s_del, cx);
-                                                    });
-                                                }),
-                                        )
-                                    }),
+                    .on_drop(cx.listener(move |v, drag: &DraggedMatrixJob, _, cx| {
+                        let mut err_msg = None;
+                        let mut unchanged = false;
+                        if let Some(o) = &mut v.ops
+                            && let Some(p) = o.cicd.active_pipeline_mut()
+                        {
+                            if p.jobs.iter().any(|j| {
+                                j.id == drag.job_id
+                                    && j.stage_id.as_deref() == Some(d_sid.as_str())
+                            }) {
+                                unchanged = true;
+                            } else if let Err(e) = cicd_v2::move_job_to_stage(
+                                &p.stages,
+                                &mut p.jobs,
+                                &drag.job_id,
+                                Some(d_sid.clone()),
+                                None,
+                            ) {
+                                err_msg = Some(format!("无法移动节点到该阶段：{}", e.message));
+                            }
+                        }
+                        if unchanged {
+                            return;
+                        }
+                        if let Some(msg) = err_msg {
+                            v.error = Some(msg);
+                            cx.notify();
+                        } else {
+                            v.persist_cicd_config_v2("已移动节点阶段列并刷新矩阵", cx);
+                        }
+                    }))
+                })
+                .child(
+                    v_flex()
+                        .w_full()
+                        .px_2p5()
+                        .py_2()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(18.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(accent.opacity(0.16))
+                                        .text_color(accent)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(ts.micro)
+                                        .font_weight(FontWeight::BOLD)
+                                        .font_features(shell::tabular_figures())
+                                        .child(format!("{}", ci + 1)),
                                 )
-                            }),
-                    )
-                    .when(is_real_col && ci > 0, |v| {
-                        v.child(
-                            div()
-                                .id(SharedString::from(format!("matrix-barrier-tog-{}", col.id)))
-                                .cursor_pointer()
-                                .tooltip(move |w, cx| {
-                                    Tooltip::new(if barrier_on {
-                                        "当前为「栅栏」：须等待前面全部列成功才执行。点击切换为「流式」"
-                                    } else {
-                                        "当前为「流式」：各行仅按自身依赖推进。点击切换为「栅栏」"
-                                    })
-                                    .build(w, cx)
-                                })
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    if v.ops.as_ref().is_some_and(|o| o.cicd.running) {
-                                        return;
-                                    }
-                                    let mut err_msg = None;
-                                    let mut new_state = false;
-                                    if let Some(o) = &mut v.ops
-                                        && let Some(p) = o.cicd.active_pipeline_mut()
-                                        && let Some(idx) =
-                                            p.stages.iter().position(|s| s.id == col_id_tog)
-                                    {
-                                        let cand_on = !p.stages[idx].barrier;
-                                        let mut cand_stages = p.stages.clone();
-                                        cand_stages[idx].barrier = cand_on;
-                                        if let Err(e) =
-                                            cicd_v2::validate_pipeline_dag(&cand_stages, &p.jobs)
-                                        {
-                                            err_msg = Some(format!(
-                                                "无法切换该列栅栏：{}",
-                                                e.message
-                                            ));
-                                        } else {
-                                            p.stages[idx].barrier = cand_on;
-                                            new_state = cand_on;
-                                        }
-                                    }
-                                    if let Some(msg) = err_msg {
-                                        v.error = Some(msg);
-                                        cx.notify();
-                                    } else {
-                                        v.persist_cicd_config_v2(
-                                            if new_state {
-                                                "已开启该阶段同步栅栏"
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(col.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(ts.micro)
+                                        .font_family(t.mono_font_family.clone())
+                                        .font_features(shell::tabular_figures())
+                                        .text_color(t.muted_foreground)
+                                        .child(format!("{col_job_cnt}")),
+                                )
+                                .when(is_real_col, |r| {
+                                    r.child(
+                                        Button::new(SharedString::from(format!(
+                                            "matrix-col-more-{}",
+                                            col.id
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(shell::icon("ellipsis").size(px(12.)))
+                                        .disabled(busy)
+                                        .dropdown_menu(move |menu, _, _| {
+                                            let (o_rn, o_l, o_r, o_del) = (
+                                                owner_col.clone(),
+                                                owner_col.clone(),
+                                                owner_col.clone(),
+                                                owner_col.clone(),
+                                            );
+                                            let (s_rn, s_l, s_r, s_del) = (
+                                                col_id_menu.clone(),
+                                                col_id_menu.clone(),
+                                                col_id_menu.clone(),
+                                                col_id_menu.clone(),
+                                            );
+                                            let nm = col_name_menu.clone();
+                                            menu.item(
+                                                PopupMenuItem::new("重命名阶段…").on_click(
+                                                    move |_, w, cx| {
+                                                        let _ = o_rn.update(cx, |v, cx| {
+                                                            v.open_rename_stage_dialog(
+                                                                s_rn.clone(),
+                                                                nm.clone(),
+                                                                w,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("向左移动一列")
+                                                    .disabled(is_first_real)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = o_l.update(cx, |v, cx| {
+                                                            v.move_stage_column(&s_l, -1, cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("向右移动一列")
+                                                    .disabled(is_last_real)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = o_r.update(cx, |v, cx| {
+                                                            v.move_stage_column(&s_r, 1, cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new("删除阶段列（需先清空节点）")
+                                                    .disabled(col_job_cnt > 0)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = o_del.update(cx, |v, cx| {
+                                                            v.delete_empty_stage_column(
+                                                                &s_del, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                        }),
+                                    )
+                                }),
+                        )
+                        .when(is_real_col && ci > 0, |v| {
+                            v.child(
+                                h_flex().w_full().child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "matrix-barrier-tog-{}",
+                                            col.id
+                                        )))
+                                        .cursor_pointer()
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(if barrier_on {
+                                                "当前为「栅栏」：须等待前面全部列成功才执行。点击切换为「流式」"
                                             } else {
-                                                "已切换该阶段为流式推进"
+                                                "当前为「流式」：各行仅按自身依赖推进。点击切换为「栅栏」"
+                                            })
+                                            .build(w, cx)
+                                        })
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if v.ops.as_ref().is_some_and(|o| o.cicd.running) {
+                                                return;
+                                            }
+                                            let mut err_msg = None;
+                                            let mut new_state = false;
+                                            if let Some(o) = &mut v.ops
+                                                && let Some(p) = o.cicd.active_pipeline_mut()
+                                                && let Some(idx) = p
+                                                    .stages
+                                                    .iter()
+                                                    .position(|s| s.id == col_id_tog)
+                                            {
+                                                let cand_on = !p.stages[idx].barrier;
+                                                let mut cand_stages = p.stages.clone();
+                                                cand_stages[idx].barrier = cand_on;
+                                                if let Err(e) = cicd_v2::validate_pipeline_dag(
+                                                    &cand_stages,
+                                                    &p.jobs,
+                                                ) {
+                                                    err_msg = Some(format!(
+                                                        "无法切换该列栅栏：{}",
+                                                        e.message
+                                                    ));
+                                                } else {
+                                                    p.stages[idx].barrier = cand_on;
+                                                    new_state = cand_on;
+                                                }
+                                            }
+                                            if let Some(msg) = err_msg {
+                                                v.error = Some(msg);
+                                                cx.notify();
+                                            } else {
+                                                v.persist_cicd_config_v2(
+                                                    if new_state {
+                                                        "已开启该阶段同步栅栏"
+                                                    } else {
+                                                        "已切换该阶段为流式推进"
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(shell::badge(
+                                            if barrier_on {
+                                                "栅栏 · 等前置"
+                                            } else {
+                                                "流式推进"
+                                            },
+                                            if barrier_on {
+                                                shell::Tone::Warning
+                                            } else {
+                                                shell::Tone::Neutral
                                             },
                                             cx,
-                                        );
-                                    }
-                                }))
-                                .child(shell::badge(
-                                    if barrier_on {
-                                        "栅栏 · 等前置"
-                                    } else {
-                                        "流式 · 独立推进"
-                                    },
-                                    if barrier_on {
-                                        shell::Tone::Warning
-                                    } else {
-                                        shell::Tone::Neutral
-                                    },
-                                    cx,
-                                )),
-                        )
-                    })
-                    .when(is_real_col && ci == 0, |v| {
-                        v.child(shell::badge("起点 · 并行启动", shell::Tone::Success, cx))
-                    })
-            }));
+                                        )),
+                                ),
+                            )
+                        })
+                        .when(is_real_col && ci == 0, |v| {
+                            v.child(
+                                h_flex()
+                                    .w_full()
+                                    .child(shell::badge("起点 · 并行", shell::Tone::Success, cx)),
+                            )
+                        }),
+                );
+            header_row = header_row.child(hdr_card);
+        }
 
         // 横向服务泳道行列表（每个服务一条圆角水平条带）。
         let mut swimlane_rows = Vec::new();
@@ -1109,18 +832,46 @@ impl WorkspacePreview {
                         ),
                 )
                 .when_some(row.source_hint.as_ref(), |v, hint| {
+                    let full_hint = hint.clone();
                     v.child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_size(ts.micro)
-                            .font_family(t.mono_font_family.clone())
-                            .text_color(t.muted_foreground)
-                            .child(hint.clone()),
+                        h_flex().w_full().min_w_0().child(
+                            div()
+                                .id(SharedString::from(format!("matrix-row-src-{row_key_id}")))
+                                .max_w_full()
+                                .truncate()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(t.muted.opacity(0.45))
+                                .text_size(ts.micro)
+                                .font_family(t.mono_font_family.clone())
+                                .text_color(t.muted_foreground)
+                                .tooltip(move |w, cx| Tooltip::new(full_hint.clone()).build(w, cx))
+                                .child(hint.clone()),
+                        ),
                     )
                 });
 
-            let mut cells = Vec::new();
+            let col_has_enabled: Vec<bool> = display_cols
+                .iter()
+                .enumerate()
+                .map(|(ci, col)| {
+                    row.jobs.iter().any(|j| {
+                        j.enabled
+                            && if !has_stages {
+                                wave_of_job.get(&j.id).copied().unwrap_or(0) == ci
+                            } else if col.id == "__unassigned" {
+                                j.stage_id
+                                    .as_deref()
+                                    .is_none_or(|sid| !stage_id_set.contains(sid))
+                            } else {
+                                j.stage_id.as_deref() == Some(col.id.as_str())
+                            }
+                    })
+                })
+                .collect();
+
+            let mut cells: Vec<AnyElement> = Vec::new();
             for (ci, col) in display_cols.iter().enumerate() {
                 let cell_jobs: Vec<&JobSpec> = row
                     .jobs
@@ -1138,23 +889,68 @@ impl WorkspacePreview {
                     })
                     .collect();
                 let is_drop_stage = has_stages && col.id != "__unassigned";
+                let is_barrier = barrier_flags.get(ci).copied().unwrap_or(false);
                 let drop_stage_id = col.id.clone();
                 let cell_id = SharedString::from(format!("matrix-cell-{}-{}", row.key, col.id));
 
+                // 阶段间横向流程连接器（前后列均有启用节点时高亮）。
+                if ci > 0 {
+                    let prev_en = col_has_enabled.get(ci - 1).copied().unwrap_or(false);
+                    let cur_en = col_has_enabled.get(ci).copied().unwrap_or(false);
+                    let conn_col = if prev_en && cur_en {
+                        t.primary.opacity(0.75)
+                    } else {
+                        t.border.opacity(0.45)
+                    };
+                    cells.push(
+                        div()
+                            .relative()
+                            .w(px(CONN_W))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(is_barrier, |c| {
+                                c.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(px(CONN_W * 0.5 - 0.75))
+                                        .w(px(1.5))
+                                        .bg(t.warning.opacity(0.5)),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .relative()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().flex_1().h(px(1.5)).bg(conn_col))
+                                    .child(
+                                        shell::icon("chevron-right")
+                                            .size(px(10.))
+                                            .flex_shrink_0()
+                                            .text_color(conn_col),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                } else {
+                    cells.push(div().w(px(10.)).flex_shrink_0().into_any_element());
+                }
+
                 let mut cell_box = v_flex()
                     .id(cell_id)
-                    .w(px(STAGE_COL_W))
-                    .flex_shrink_0()
-                    .min_h(px(78.))
-                    .p_1p5()
+                    .flex_1()
+                    .min_w(px(STAGE_MIN_W))
+                    .min_h(px(72.))
+                    .py_2()
+                    .px_1()
                     .gap_1p5()
                     .justify_center()
-                    .rounded(px(8.))
-                    .when(col.barrier && is_drop_stage, |b| {
-                        b.bg(t.warning.opacity(0.03))
-                            .border_l_2()
-                            .border_color(t.warning.opacity(0.45))
-                    })
+                    .rounded(px(6.))
                     .when(is_drop_stage && !busy, |b| {
                         let d_sid = drop_stage_id.clone();
                         b.drag_over::<DraggedMatrixJob>(|style, _, _, cx| {
@@ -1235,14 +1031,14 @@ impl WorkspacePreview {
                                 row.key, col.id
                             )))
                             .w_full()
-                            .min_h(px(64.))
+                            .min_h(px(56.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(7.))
+                            .rounded(px(6.))
                             .border_1()
                             .border_dashed()
-                            .border_color(t.border.opacity(0.45))
+                            .border_color(t.border.opacity(0.24))
                             .when(can_quick_add, |d| {
                                 d.cursor_pointer()
                                     .hover(|s| {
@@ -1268,19 +1064,23 @@ impl WorkspacePreview {
                                     }))
                                     .child(
                                         shell::icon("plus")
-                                            .size(px(13.))
-                                            .text_color(t.muted_foreground.opacity(0.5)),
+                                            .size(px(12.))
+                                            .text_color(t.muted_foreground.opacity(0.28)),
                                     )
                             }),
                     );
                 } else {
                     for job in cell_jobs {
-                        let is_sel = state.selected_job_id.as_deref() == Some(job.id.as_str());
+                        let is_sel = selected_id == Some(job.id.as_str());
+                        let is_up = upstream_ids.contains(&job.id);
+                        let is_down = downstream_ids.contains(&job.id);
                         let jid_sel = job.id.clone();
                         let jid_chk = job.id.clone();
                         let step_cnt = job.steps.iter().filter(|s| s.enabled).count();
                         let tot_steps = job.steps.len();
                         let (role_lbl, role_tone) = job_role_badge(job);
+                        let role_accent = job_role_accent(role_tone, cx);
+                        let display_name = compact_job_display_name(&job.name, &row.label);
                         let has_bump_push = job.steps.iter().any(|s| {
                             s.enabled
                                 && matches!(&s.kind, StepKind::VersionBump(v) if v.auto_commit_push)
@@ -1290,34 +1090,50 @@ impl WorkspacePreview {
                             .iter()
                             .filter(|d| !row.jobs.iter().any(|rj| rj.id == d.job_id))
                             .count();
+                        let tip_text = {
+                            let mut parts = vec![
+                                format!("{} ({})", job.name, job.id),
+                                format!("阶段角色：{role_lbl} · 启用步骤 {step_cnt}/{tot_steps}"),
+                            ];
+                            if !job.needs.is_empty() {
+                                let deps: Vec<&str> =
+                                    job.needs.iter().map(|d| d.job_id.as_str()).collect();
+                                parts.push(format!("显式依赖：{}", deps.join("、")));
+                            }
+                            if let Some(ref grp) = job.resource_group {
+                                parts.push(format!("互斥锁：{grp}"));
+                            }
+                            parts.join("\n")
+                        };
                         let drag_payload = DraggedMatrixJob {
                             job_id: job.id.clone(),
                         };
                         let drag_name = job.name.clone();
                         cell_box = cell_box.child(
-                            v_flex()
+                            h_flex()
                                 .id(SharedString::from(format!("matrix-job-{}", job.id)))
                                 .w_full()
-                                .p_2()
-                                .gap_1p5()
+                                .overflow_hidden()
                                 .rounded(px(7.))
                                 .border_1()
                                 .border_color(if is_sel {
                                     t.primary
+                                } else if is_up || is_down {
+                                    t.info.opacity(0.75)
                                 } else {
-                                    t.border
+                                    t.border.opacity(0.85)
                                 })
                                 .bg(if !job.enabled {
                                     t.muted.opacity(0.4)
                                 } else if is_sel {
-                                    t.background
+                                    t.list_active
                                 } else {
                                     t.popover
                                 })
-                                .when(is_sel, |el| el.shadow_sm())
-                                .when(!job.enabled, |el| el.opacity(0.72))
+                                .when(!job.enabled, |el| el.opacity(0.7))
                                 .cursor_pointer()
-                                .hover(|s| s.border_color(t.primary.opacity(0.6)))
+                                .hover(|s| s.border_color(t.primary.opacity(0.65)))
+                                .tooltip(move |w, cx| Tooltip::new(tip_text.clone()).build(w, cx))
                                 .when(is_drop_stage && !busy, |el| {
                                     el.on_drag(drag_payload, move |_, _, _, cx| {
                                         let nm = drag_name.clone();
@@ -1335,121 +1151,215 @@ impl WorkspacePreview {
                                         cx.notify();
                                     }
                                 }))
+                                .child(div().w(px(3.)).flex_shrink_0().h_full().bg(role_accent))
                                 .child(
-                                    h_flex()
-                                        .w_full()
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_2()
+                                        .py_1p5()
                                         .gap_1p5()
-                                        .items_center()
                                         .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
+                                            h_flex()
+                                                .w_full()
+                                                .gap_1p5()
+                                                .items_center()
                                                 .child(
-                                                    Checkbox::new(SharedString::from(format!(
-                                                        "matrix-en-{}",
-                                                        job.id
-                                                    )))
-                                                    .checked(job.enabled)
-                                                    .disabled(busy)
-                                                    .on_click(cx.listener(
-                                                        move |v, val: &bool, _, cx| {
-                                                            let mut linked = 0usize;
-                                                            if let Some(o) = &mut v.ops {
-                                                                let smart = o.cicd.smart_link_select;
-                                                                if let Some(p) =
-                                                                    o.cicd.active_pipeline_mut()
-                                                                {
-                                                                    linked = cicd_v2::set_job_enabled_smart(
-                                                                        &mut p.jobs,
-                                                                        &jid_chk,
-                                                                        *val,
-                                                                        smart,
-                                                                    )
-                                                                    .len();
-                                                                }
-                                                            }
-                                                            let msg = if linked > 0 {
-                                                                format!(
-                                                                    "已更新节点启用状态（联动 {linked} 个关联节点）"
-                                                                )
-                                                            } else {
-                                                                "已更新节点启用状态".into()
-                                                            };
-                                                            v.persist_cicd_config_v2(&msg, cx);
-                                                        },
-                                                    )),
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .child(
+                                                            Checkbox::new(SharedString::from(
+                                                                format!("matrix-en-{}", job.id),
+                                                            ))
+                                                            .checked(job.enabled)
+                                                            .disabled(busy)
+                                                            .on_click(cx.listener(
+                                                                move |v, val: &bool, _, cx| {
+                                                                    let mut linked = 0usize;
+                                                                    if let Some(o) = &mut v.ops {
+                                                                        let smart = o
+                                                                            .cicd
+                                                                            .smart_link_select;
+                                                                        if let Some(p) = o
+                                                                            .cicd
+                                                                            .active_pipeline_mut()
+                                                                        {
+                                                                            linked = cicd_v2::set_job_enabled_smart(
+                                                                                &mut p.jobs,
+                                                                                &jid_chk,
+                                                                                *val,
+                                                                                smart,
+                                                                            )
+                                                                            .len();
+                                                                        }
+                                                                    }
+                                                                    let msg = if linked > 0 {
+                                                                        format!(
+                                                                            "已更新节点启用状态（联动 {linked} 个关联节点）"
+                                                                        )
+                                                                    } else {
+                                                                        "已更新节点启用状态".into()
+                                                                    };
+                                                                    v.persist_cicd_config_v2(
+                                                                        &msg, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(display_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(ts.micro)
+                                                        .font_family(t.mono_font_family.clone())
+                                                        .font_features(shell::tabular_figures())
+                                                        .text_color(t.muted_foreground)
+                                                        .child(format!("{step_cnt}/{tot_steps} 步")),
                                                 ),
                                         )
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(job.name.clone()),
+                                            h_flex()
+                                                .w_full()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(shell::badge(role_lbl, role_tone, cx))
+                                                .when(is_up, |r| {
+                                                    r.child(shell::badge(
+                                                        "上游",
+                                                        shell::Tone::Primary,
+                                                        cx,
+                                                    ))
+                                                })
+                                                .when(is_down, |r| {
+                                                    r.child(shell::badge(
+                                                        "下游",
+                                                        shell::Tone::Primary,
+                                                        cx,
+                                                    ))
+                                                })
+                                                .when(extra_dep_cnt > 0, |r| {
+                                                    r.child(shell::badge(
+                                                        format!("+{extra_dep_cnt} 跨行"),
+                                                        shell::Tone::Neutral,
+                                                        cx,
+                                                    ))
+                                                })
+                                                .when(has_bump_push, |r| {
+                                                    r.child(shell::badge(
+                                                        "含推送",
+                                                        shell::Tone::Warning,
+                                                        cx,
+                                                    ))
+                                                })
+                                                .when_some(job.resource_group.as_ref(), |r, grp| {
+                                                    r.child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(ts.micro)
+                                                            .font_family(t.mono_font_family.clone())
+                                                            .text_color(t.warning)
+                                                            .child(format!("锁:{grp}")),
+                                                    )
+                                                }),
                                         ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_1()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .child(shell::badge(role_lbl, role_tone, cx))
-                                        .child(shell::badge(
-                                            format!("{step_cnt}/{tot_steps} 步"),
-                                            shell::Tone::Neutral,
-                                            cx,
-                                        ))
-                                        .when(extra_dep_cnt > 0, |r| {
-                                            r.child(shell::badge(
-                                                format!("+{extra_dep_cnt} 依赖"),
-                                                shell::Tone::Neutral,
-                                                cx,
-                                            ))
-                                        })
-                                        .when(has_bump_push, |r| {
-                                            r.child(shell::badge("含推送", shell::Tone::Warning, cx))
-                                        })
-                                        .when_some(job.resource_group.as_ref(), |r, grp| {
-                                            r.child(shell::badge(
-                                                format!("锁:{grp}"),
-                                                shell::Tone::Warning,
-                                                cx,
-                                            ))
-                                        }),
                                 ),
                         );
                     }
                 }
-                cells.push(cell_box);
+                cells.push(cell_box.into_any_element());
             }
 
+            let lane_accent = if row_en_cnt > 0 {
+                t.primary
+            } else {
+                t.border.opacity(0.5)
+            };
             swimlane_rows.push(
                 h_flex()
                     .w_full()
-                    .min_w(px(content_min_w))
-                    .gap_2()
+                    .pr_2()
                     .items_stretch()
-                    .rounded(px(10.))
+                    .overflow_hidden()
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(if row_en_cnt > 0 {
                         t.border
                     } else {
-                        t.border.opacity(0.6)
+                        t.border.opacity(0.55)
                     })
                     .bg(if row_en_cnt > 0 {
                         t.background.opacity(0.92)
                     } else {
                         t.muted.opacity(0.22)
                     })
+                    .hover(|s| s.border_color(t.primary.opacity(0.35)))
+                    .child(div().w(px(3.)).flex_shrink_0().bg(lane_accent))
                     .child(row_hdr)
                     .children(cells),
             );
         }
+
+        let legend_dot = |color: Hsla, label: &'static str| -> Div {
+            h_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .child(div().size(px(7.)).rounded_full().bg(color))
+                .child(
+                    div()
+                        .text_size(ts.caption)
+                        .text_color(t.muted_foreground)
+                        .child(label),
+                )
+        };
+        let legend_bar = h_flex()
+            .flex_shrink_0()
+            .px_3()
+            .py_1p5()
+            .gap_3()
+            .items_center()
+            .border_t_1()
+            .border_color(t.border.opacity(0.6))
+            .bg(t.background.opacity(0.72))
+            .child(legend_dot(t.primary, "构建 / 上传"))
+            .child(legend_dot(t.success, "部署 / 发布"))
+            .child(legend_dot(t.warning, "审批 / 复合"))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .items_center()
+                    .child(div().w(px(2.)).h(px(10.)).rounded_full().bg(t.warning))
+                    .child(
+                        div()
+                            .text_size(ts.caption)
+                            .text_color(t.muted_foreground)
+                            .child("同步栅栏"),
+                    ),
+            )
+            .child(div().flex_1().min_w_0())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_size(ts.caption)
+                    .text_color(t.muted_foreground)
+                    .child("拖拽卡片跨列 · 点击选节点查看上下游依赖"),
+            );
 
         let matrix_body: AnyElement = if jobs.is_empty() {
             div()
@@ -1466,24 +1376,33 @@ impl WorkspacePreview {
                 ))
                 .into_any_element()
         } else {
-            v_flex()
-                .id("matrix-scroll-surface")
+            div()
+                .id("matrix-x-scroll")
+                .flex()
+                .flex_col()
                 .flex_1()
                 .w_full()
                 .min_h_0()
                 .overflow_x_scroll()
-                .overflow_y_scroll()
-                .p_3()
-                .gap_2p5()
-                .bg(t.muted.opacity(0.08))
-                .child(header_row)
-                .children(swimlane_rows)
+                .bg(t.muted.opacity(0.06))
                 .child(
-                    div()
-                        .pt_1()
-                        .text_size(ts.caption)
-                        .text_color(t.muted_foreground)
-                        .child("提示：拖动卡片到其他阶段列可调整执行时机（自动校验防环）；点击列头「栅栏 / 流式」胶囊可随时切换阶段同步策略；需要自定义连线时可切换至「图谱」视图。"),
+                    v_flex()
+                        .flex_1()
+                        .w_full()
+                        .min_w(px(content_min_w))
+                        .min_h_0()
+                        .child(div().flex_shrink_0().px_3().pt_3().pb_2().child(header_row))
+                        .child(
+                            v_flex()
+                                .id("matrix-y-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .px_3()
+                                .pb_3()
+                                .gap_2()
+                                .children(swimlane_rows),
+                        ),
                 )
                 .into_any_element()
         };
@@ -1495,6 +1414,7 @@ impl WorkspacePreview {
             .child(toolbar)
             .when_some(upgrade_banner, |v, b| v.child(b))
             .child(matrix_body)
+            .when(!jobs.is_empty(), |v| v.child(legend_bar))
     }
 
     /// 执行一键升级当前流水线为方案 C 4 列并行矩阵并持久化。

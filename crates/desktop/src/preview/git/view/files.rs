@@ -113,71 +113,69 @@ impl WorkspacePreview {
                                         list_focused,
                                         cx,
                                     )
-                                        .h(px(26.))
-                                        .pl(px(indent))
-                                        .gap_1p5()
-                                        .text_size(crate::themes::type_scale(cx).compact)
-                                        .child(shell::file_type_icon(&path, false, cx))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .when(selected, |e| {
-                                                    e.font_weight(FontWeight::SEMIBOLD)
-                                                })
-                                                .truncate()
-                                                .child(label),
-                                        )
-                                        .tooltip(move |w, cx| {
-                                            Tooltip::new(display.clone()).build(w, cx)
-                                        })
-                                        .on_click(cx.listener(move |v, _, w, cx| {
-                                            if let Some(fh) =
-                                                v.git.as_ref().map(|p| p.layout.list_focus.clone())
-                                            {
-                                                w.focus(&fh, cx);
-                                            }
-                                            v.load_repo_file_preview(path.clone(), w, cx);
-                                        }))
-                                        .context_menu(move |menu, w, cx| {
-                                            let _ = &copy;
-                                            let hp = hist_path.clone();
-                                            let o = owner.clone();
-                                            let menu = append_open_and_locate_items(
-                                                menu,
-                                                &o,
-                                                hp.clone(),
-                                                OpenMenuOpts {
-                                                    is_dir: false,
-                                                    is_deleted: false,
-                                                    allow_repo_files: false,
-                                                },
-                                                w,
-                                                cx,
-                                            );
-                                            let menu = menu.separator();
-                                            let menu = append_copy_path_items(
-                                                menu,
-                                                &o,
-                                                hp.clone(),
-                                                false,
-                                                false,
-                                                None,
-                                            );
-                                            menu.separator()
-                                                .item(
-                                                    PopupMenuItem::new("查看此文件历史")
-                                                        .icon(shell::icon("file-clock"))
-                                                        .on_click(move |_, w, cx| {
-                                                            let _ = o.update(cx, |v, cx| {
-                                                                v.search_file_history(&hp, w, cx);
-                                                            });
-                                                        }),
-                                                )
-                                                .scrollable(true)
-                                                .max_h(px(460.))
-                                        })
-                                        .into_any_element(),
+                                    .h(px(26.))
+                                    .pl(px(indent))
+                                    .gap_1p5()
+                                    .text_size(crate::themes::type_scale(cx).compact)
+                                    .child(shell::file_type_icon(&path, false, cx))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .when(selected, |e| e.font_weight(FontWeight::SEMIBOLD))
+                                            .truncate()
+                                            .child(label),
+                                    )
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(display.clone()).build(w, cx)
+                                    })
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        if let Some(fh) =
+                                            v.git.as_ref().map(|p| p.layout.list_focus.clone())
+                                        {
+                                            w.focus(&fh, cx);
+                                        }
+                                        v.load_repo_file_preview(path.clone(), w, cx);
+                                    }))
+                                    .context_menu(move |menu, w, cx| {
+                                        let _ = &copy;
+                                        let hp = hist_path.clone();
+                                        let o = owner.clone();
+                                        let menu = append_open_and_locate_items(
+                                            menu,
+                                            &o,
+                                            hp.clone(),
+                                            OpenMenuOpts {
+                                                is_dir: false,
+                                                is_deleted: false,
+                                                allow_repo_files: false,
+                                            },
+                                            w,
+                                            cx,
+                                        );
+                                        let menu = menu.separator();
+                                        let menu = append_copy_path_items(
+                                            menu,
+                                            &o,
+                                            hp.clone(),
+                                            false,
+                                            false,
+                                            None,
+                                        );
+                                        menu.separator()
+                                            .item(
+                                                PopupMenuItem::new("查看此文件历史")
+                                                    .icon(shell::icon("file-clock"))
+                                                    .on_click(move |_, w, cx| {
+                                                        let _ = o.update(cx, |v, cx| {
+                                                            v.search_file_history(&hp, w, cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .scrollable(true)
+                                            .max_h(px(460.))
+                                    })
+                                    .into_any_element(),
                                 )
                             }
                         })
@@ -227,19 +225,26 @@ impl WorkspacePreview {
     }
 
     /// 复制「仓库文件」预览面板中当前选中的文本（保留原始 `\t`）。
-    pub(in crate::preview::git) fn copy_repo_file_selection(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(in crate::preview::git) fn copy_repo_file_selection(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let extracted = self.git.as_ref().and_then(|p| {
             if !p.repo_files.selection.has_selection() {
                 return None;
             }
             let raw_lines: Vec<String> = p
-                .repo_files.preview
+                .repo_files
+                .preview
                 .as_ref()
                 .filter(|prev| !prev.binary)
                 .and_then(|prev| prev.text.as_deref())
                 .map(|t| t.lines().map(str::to_owned).collect())?;
             let tab_width = self.ui_state.git_tab_width.clamp(2, 8) as usize;
-            let text = p.repo_files.selection.selected_text(&raw_lines, tab_width)?;
+            let text = p
+                .repo_files
+                .selection
+                .selected_text(&raw_lines, tab_width)?;
             let count = p.repo_files.selection.selected_line_count(raw_lines.len());
             Some((text, count))
         });
@@ -308,18 +313,22 @@ impl WorkspacePreview {
         let ed_rel_path = path.clone();
         let reveal_rel_path = path.clone();
         let copy_all_text = p
-            .repo_files.preview
+            .repo_files
+            .preview
             .as_ref()
             .filter(|prev| !prev.binary)
             .and_then(|prev| prev.text.clone());
         let copy_all_name = file_name.clone();
         let rf_has_sel = p.repo_files.selection.has_selection();
         let rf_sel_lines = p
-            .repo_files.preview
+            .repo_files
+            .preview
             .as_ref()
             .and_then(|prev| prev.text.as_deref())
             .map_or(0, |t| {
-                p.repo_files.selection.selected_line_count(t.lines().count())
+                p.repo_files
+                    .selection
+                    .selected_line_count(t.lines().count())
             });
         let header = shell::toolbar(cx)
             .px_2()
@@ -518,7 +527,7 @@ impl WorkspacePreview {
                 line_count,
                 cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
                     let Some(p) = &v.git else { return vec![] };
-                    let dark = cx.theme().is_dark();
+                    let syn_pal = crate::themes::syntax_palette_for(cx);
                     let theme = cx.theme();
                     let sel = &p.repo_files.selection;
                     let raw_for_list_outer = raw_for_list.clone();
@@ -532,10 +541,16 @@ impl WorkspacePreview {
                             let syntax_hl = match &tokens_outer {
                                 Some(all) => all
                                     .get(i)
-                                    .map(|toks| syntax::slice_tokens(toks, 0..disp.len(), dark))
+                                    .map(|toks| {
+                                        syntax::slice_tokens_with_palette(
+                                            toks,
+                                            0..disp.len(),
+                                            syn_pal,
+                                        )
+                                    })
                                     .unwrap_or_default(),
                                 None if syntax_on && lang != syntax::Lang::Plain => {
-                                    syntax::highlight_line(lang, &disp, dark)
+                                    syntax::highlight_line_with_palette(lang, &disp, syn_pal)
                                 }
                                 None => vec![],
                             };
