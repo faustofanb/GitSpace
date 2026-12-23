@@ -372,13 +372,51 @@ impl WorkspaceWatchState {
     }
 }
 
-/// 按检出 `git_dir` 聚合的后台 AI 提交说明任务与提交框草稿缓存。
+/// 按检出 `git_dir` 聚合的后台 AI 提交说明任务、风险自检任务与提交框草稿缓存。
 #[derive(Default)]
 struct CommitJobHub {
+    /// 单调递增任务编号，防止旧异步结果覆盖或误删新任务状态。
+    next_job_id: u64,
+    /// 当前会话选择的临时 Agent ID（为空则使用全局默认 Agent）。
+    selected_agent_id: Option<String>,
+    /// 当前会话选择的提交说明模板。
+    commit_template: gitspace_workspace::CommitTemplate,
     /// 正在运行或待回填的 AI 提交说明后台任务。
     jobs: BTreeMap<PathBuf, git::AiCommitJobState>,
+    /// 决策 4A：按需触发的提交前已暂存 Diff 风险自检任务状态。
+    risk_jobs: BTreeMap<PathBuf, git::RiskCheckJobState>,
     /// 提交说明草稿缓存 `(正文, 是否 amend)`，切换仓库或视图不丢失。
     drafts: BTreeMap<PathBuf, (String, bool)>,
+}
+
+impl CommitJobHub {
+    /// 分配新的任务 ID。
+    fn alloc_job_id(&mut self) -> u64 {
+        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+        self.next_job_id
+    }
+
+    /// 取消并清空所有在途 AI 生成与自检任务（切工作区/销毁会话时调用）。
+    fn cancel_all(&mut self) {
+        for job in self.jobs.values() {
+            if let git::AiCommitJobState::Running { cancel, .. } = job {
+                cancel.cancel();
+            }
+        }
+        for job in self.risk_jobs.values() {
+            if let git::RiskCheckJobState::Running { cancel, .. } = job {
+                cancel.cancel();
+            }
+        }
+        self.jobs.clear();
+        self.risk_jobs.clear();
+    }
+}
+
+impl Drop for CommitJobHub {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
 }
 
 /// 单工作区独占的业务状态实体。跨工作区绝不共享可变缓存、搜索词、选区或审批队列。
@@ -396,6 +434,8 @@ pub(super) struct WorkspacePreview {
     git_cache: GitCache,
     ui_state: WorkspaceUiState,
     board: Option<work::Board>,
+    board_rev: u64,
+    pending_restored_tabs: Vec<gitspace_domain::CheckoutIdentity>,
     pending_work_jump: Option<WorkJump>,
     pending_work_triage: bool,
     pending_doc_id: Option<String>,
@@ -432,6 +472,7 @@ pub(super) struct WorkspacePreview {
     pub(super) gen_guard: runtime::GenerationGuard,
     watch: WorkspaceWatchState,
     commit_hub: CommitJobHub,
+    pending_initial_mode: Option<(gitspace_domain::CheckoutIdentity, git::GitMode)>,
     ticket: u64,
     loaded: bool,
 }
@@ -549,6 +590,9 @@ impl WorkspacePreview {
         let ops_panes = cx.new(|_| ResizableState::default());
         let mcp_panes = cx.new(|_| ResizableState::default());
         let git_term_split = cx.new(|_| ResizableState::default());
+        limiter.set_max_concurrent(ui_state.read_concurrency);
+        let mut git_cache = GitCache::default();
+        git_cache.set_budget_mb(ui_state.cache_budget_mb);
         let mut view = Self {
             registry: Ok(registry),
             global_catalog: catalog,
@@ -563,10 +607,12 @@ impl WorkspacePreview {
             limiter,
             tasks: TaskHub::default(),
             scan_handle: None,
-            git_cache: GitCache::default(),
+            git_cache,
             pinned: ui_state.pinned,
             ui_state,
             board: None,
+            board_rev: 0,
+            pending_restored_tabs: vec![],
             pending_work_jump: None,
             pending_work_triage: false,
             pending_doc_id: None,
@@ -599,6 +645,7 @@ impl WorkspacePreview {
             gen_guard: runtime::GenerationGuard::default(),
             watch: WorkspaceWatchState::new(last_refresh_seq),
             commit_hub: CommitJobHub::default(),
+            pending_initial_mode: None,
             ticket: 0,
             loaded: true,
         };
@@ -651,6 +698,8 @@ impl WorkspacePreview {
             git_cache: GitCache::default(),
             ui_state: WorkspaceUiState::default(),
             board: None,
+            board_rev: 0,
+            pending_restored_tabs: vec![],
             pending_work_jump: None,
             pending_work_triage: false,
             pending_doc_id: None,
@@ -684,6 +733,7 @@ impl WorkspacePreview {
             gen_guard: runtime::GenerationGuard::default(),
             watch: WorkspaceWatchState::new(0),
             commit_hub: CommitJobHub::default(),
+            pending_initial_mode: None,
             ticket: 0,
             loaded: true,
         };
@@ -748,7 +798,9 @@ impl WorkspacePreview {
                 let show_sign =
                     git::diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style)
                         .show_sign();
-                page.reflow(show_sign, window, cx);
+                let syntax_on = self.ui_state.git_syntax_highlight;
+                let tab_width = self.ui_state.git_tab_width;
+                page.reflow(show_sign, syntax_on, tab_width, window, cx);
             }
         } else {
             // 休眠标签页释放文件监听与轮询任务，避免后台空转占用 FSEvents 句柄。
@@ -1009,17 +1061,28 @@ impl WorkspacePreview {
             .first()
             .map(|c| (Some(c.oid.short().to_owned()), Some(c.subject.clone())))
             .unwrap_or((None, None));
-        let wt_count = self
+        let ops_wt_count = self
             .ops
             .as_ref()
             .and_then(|o| o.cicd.choices.get(&repo_rel).map(|c| c.checkouts.len()))
             .unwrap_or(1);
+        let wt_count = snapshot.occupied.len().saturating_add(1).max(ops_wt_count);
+        let (ahead, behind) = snapshot
+            .status
+            .ahead_behind
+            .map(|(a, b)| {
+                (
+                    usize::try_from(a).unwrap_or(usize::MAX),
+                    usize::try_from(b).unwrap_or(usize::MAX),
+                )
+            })
+            .unwrap_or((0, 0));
         self.runtime.sync_repo_snapshot(
             repo_rel.clone(),
             branch,
             dirty_count,
-            0,
-            0,
+            ahead,
+            behind,
             last_short,
             last_subject,
             wt_count,
@@ -1331,6 +1394,56 @@ impl WorkspacePreview {
         .detach();
     }
 
+    /// 按物理仓库（`common_dir`）启动串行写操作：同仓互斥，不同仓库可并发执行。
+    fn run_repo_write(
+        &mut self,
+        checkout: &gitspace_domain::CheckoutIdentity,
+        message: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(LocalRegistry) -> io::Result<Outcome> + Send + 'static,
+    ) {
+        let db = match self.workspace_db() {
+            Ok(db) => db,
+            Err(err) => {
+                self.error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let expected = self.workspace_ref().cloned();
+        let common_dir = checkout.repo.common.path.clone();
+        let Some(id) = self.tasks.begin_repo_write(common_dir.clone(), message) else {
+            return;
+        };
+        self.ticket += 1;
+        self.error = None;
+        self.receipt = None;
+        cx.emit(WorkspaceEvent::ChromeChanged);
+        cx.notify();
+        let task = cx.background_spawn(async move { work(db) });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    if !view.tasks.finish_repo_write(&common_dir, id) {
+                        return;
+                    }
+                    if !view.tasks.is_writing() {
+                        view.verification = None;
+                    }
+                    if view.workspace_ref() != expected.as_ref() {
+                        return;
+                    }
+                    view.apply_outcome(message, result, window, cx);
+                    cx.emit(WorkspaceEvent::ChromeChanged);
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
     /// 兼容各业务子模块既有的写操作调度入口，自动路由至当前工作区受限句柄。
     fn run(
         &mut self,
@@ -1364,6 +1477,8 @@ impl WorkspacePreview {
             Ok(Outcome::Active(session)) => {
                 // 登记确认后同步通知窗口壳层更新全局目录、推广标签并刷新其他标签。
                 self.tasks.cancel_all_reads();
+                self.commit_hub.cancel_all();
+                self.pending_initial_mode = None;
                 self.git_cache.clear_all();
                 self.loaded = true;
                 self.onboarding = false;
@@ -1471,7 +1586,6 @@ impl WorkspacePreview {
             PrimaryView::Git => {
                 if let Some(page) = &self.git {
                     let query = page.query.for_refresh();
-                    self.git_cache.clear_checkout(&query.checkout);
                     self.open_git(query, window, cx);
                 } else {
                     self.restore_or_pick_git(window, cx);
@@ -1862,6 +1976,16 @@ impl WorkspacePreview {
     /// 仅在存在串行写操作或扫描时返回忙碌，避免普通只读查询锁死整个窗口交互。
     pub(super) fn busy(&self) -> bool {
         self.tasks.is_writing()
+    }
+
+    /// 仅在全局写入或当前激活 Git 检出所属物理仓存在写操作时返回忙碌，避免慢仓阻塞他仓。
+    pub(super) fn git_busy(&self) -> bool {
+        match &self.git {
+            Some(p) => self
+                .tasks
+                .is_writing_repo(&p.query.checkout.repo.common.path),
+            None => self.tasks.is_writing_global(),
+        }
     }
 
     /// 供命令面板和全局快捷键定位当前页面的搜索框（变更视图下 `⌘F` 打开差异内查找）。
@@ -2649,7 +2773,9 @@ impl Render for WorkspacePreview {
             let show_sign =
                 git::diff::DiffMarkerStyle::from_key(&self.ui_state.git_diff_marker_style)
                     .show_sign();
-            p.reflow(show_sign, window, cx);
+            let syntax_on = self.ui_state.git_syntax_highlight;
+            let tab_width = self.ui_state.git_tab_width;
+            p.reflow(show_sign, syntax_on, tab_width, window, cx);
         }
         if self.active_view == PrimaryView::Documents
             && let Some(desk) = &mut self.desk

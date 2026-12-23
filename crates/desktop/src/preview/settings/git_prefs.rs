@@ -140,6 +140,9 @@ impl WorkspacePreview {
                             let n = vals[ix];
                             let _ = owner.update(cx, |v, cx| {
                                 v.ui_state.git_tab_width = n;
+                                if let Some(p) = &mut v.git {
+                                    p.apply_tab_width(n);
+                                }
                                 v.persist_ui_state(cx);
                                 cx.notify();
                             });
@@ -279,13 +282,13 @@ impl WorkspacePreview {
                     .small()
                     .checked(visible)
                     .label(*label)
-                    .on_change(cx.listener(move |v, on: &bool, w, cx| {
+                    .on_change(cx.listener(move |v, on: &bool, _, cx| {
                         v.ui_state.git_ref_hidden.retain(|x| x != &k);
                         if !*on {
                             v.ui_state.git_ref_hidden.push(k.clone());
                         }
                         v.persist_ui_state(cx);
-                        v.rebuild_ref_tree(w, cx);
+                        v.rebuild_ref_tree(cx);
                         cx.notify();
                     }))
                     .into_any_element()
@@ -300,13 +303,13 @@ impl WorkspacePreview {
                     .xsmall()
                     .ghost()
                     .label("恢复默认")
-                    .on_click(cx.listener(|v, _, w, cx| {
+                    .on_click(cx.listener(|v, _, _, cx| {
                         v.ui_state.git_ref_order.clear();
                         v.ui_state.git_ref_hidden.clear();
                         v.ui_state.git_ref_sort.clear();
                         v.ui_state.git_worktree_wrap = true;
                         v.persist_ui_state(cx);
-                        v.rebuild_ref_tree(w, cx);
+                        v.rebuild_ref_tree(cx);
                         cx.notify();
                     }))
                     .into_any_element(),
@@ -344,7 +347,7 @@ impl WorkspacePreview {
         ))
         .child(card_row(
             "主仓/工作树切换复用已有页签",
-            "开启时切回主仓或打开工作树优先跳转已打开的标签页；关闭则总是新开。",
+            "开启时切回主仓或打开工作树优先跳转并保留原页签状态；关闭则重置筛选与滚动重新打开。",
             Switch::new("sw-git-reuse-tab")
                 .checked(self.ui_state.git_reuse_tab)
                 .on_change(cx.listener(|v, on: &bool, _, cx| {
@@ -369,7 +372,7 @@ impl WorkspacePreview {
                     "set-ref-sort-seg",
                     &["名称升序", "当前置顶", "名称降序"],
                     cur_idx,
-                    move |ix, w, cx| {
+                    move |ix, _w, cx| {
                         let next = match ix {
                             1 => "current_first",
                             2 => "name_desc",
@@ -378,7 +381,7 @@ impl WorkspacePreview {
                         let _ = owner.update(cx, |v, cx| {
                             v.ui_state.git_ref_sort = next.into();
                             v.persist_ui_state(cx);
-                            v.rebuild_ref_tree(w, cx);
+                            v.rebuild_ref_tree(cx);
                             cx.notify();
                         });
                     },

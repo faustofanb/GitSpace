@@ -2020,6 +2020,7 @@ impl WorkspacePreview {
             Response::Prior(page) => self.prior_detail(&page, window, cx),
             Response::NoVault => {
                 self.board = None;
+                self.board_rev = self.board_rev.wrapping_add(1);
                 if self.pending_work_jump.take().is_some() {
                     self.receipt =
                         Some("本区尚未初始化需求文档库，可在需求页新建或初始化。".into());
@@ -2105,6 +2106,7 @@ impl WorkspacePreview {
                 self.runtime
                     .sync_work_projection(triage, drafts, idle, active);
                 self.board = Some(b);
+                self.board_rev = self.board_rev.wrapping_add(1);
                 if new {
                     self.pending_work_triage = false;
                     self.edit_proposal(Proposal::new(workspace), window, cx)
@@ -2191,6 +2193,7 @@ impl WorkspacePreview {
             }
             Response::Published(id, warning) => {
                 self.board = None;
+                self.board_rev = self.board_rev.wrapping_add(1);
                 self.focus_if_active(window, cx);
                 self.read_work(false, window, cx);
                 let message = warning.map_or_else(

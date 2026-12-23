@@ -1,25 +1,89 @@
 //! 本人单仓动作。批准时重新取得与预览完全一致的快照，并持有登记和物理仓锁。
-use super::{delivery::settings, review::work_stamp, write_json};
+use super::{delivery::settings, read_json, review::work_stamp, write_json};
 use crate::LocalWorkspace;
 use gitspace_application::{
     Registry,
     history::{GitPreview, HistoryReader, preview_git_tips},
     policy::{Fingerprint, PolicyStore, Source},
+    review::ReviewPort,
     trees::TreePort,
 };
 use gitspace_domain::{
-    Head,
-    history::{Change, FetchScope, GitAction::*, History, Intent, Oid, PullStrategy, Side},
+    CheckoutIdentity, Head,
+    history::{
+        Change, FetchScope, GitAction::*, History, Intent, NO_TRACKED_STASH_REASON, Oid,
+        PullStrategy, PushOptions, Side, StashOptions,
+    },
     review::{Comparison, Selection, stage_allowed},
 };
 use gitspace_git::{actions, delivery, review};
 use serde::{Deserialize, Serialize};
 use std::{
-    io,
-    path::Path,
-    time::{Duration, Instant, SystemTime},
+    collections::{BTreeMap, BTreeSet},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+/// 单个检出由 GitSpace 发起的进行中操作归属登记（存放在应用数据目录，绝不写入仓库或 `.git`）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct OpProvenanceEntry {
+    operation: String,
+    started_at: u64,
+}
+
+/// 工作区级 Git 进行中操作归属文件。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct OpProvenanceFile {
+    schema_version: u32,
+    #[serde(default)]
+    entries: BTreeMap<PathBuf, OpProvenanceEntry>,
+}
+
+/// 规范化 `git_dir` 路径作为归属登记键。
+pub(in crate::registry) fn canonical_git_dir(git_dir: &Path) -> PathBuf {
+    git_dir
+        .canonicalize()
+        .unwrap_or_else(|_| git_dir.to_path_buf())
+}
+
+/// 判断 GitSpace 登记的操作动作与当前 `.git` 中观测到的进行中状态是否兼容。
+fn compatible_provenance(recorded: &str, active_op: &str) -> bool {
+    match recorded {
+        "拉取" => matches!(active_op, "变基" | "变基或应用补丁" | "合并"),
+        "变基" | "删除提交" => matches!(active_op, "变基" | "变基或应用补丁"),
+        "合并" => active_op == "合并",
+        "优选" => matches!(active_op, "优选" | "序列操作"),
+        "反做" => matches!(active_op, "反做" | "序列操作"),
+        other => other == active_op,
+    }
+}
+
+/// 将 `Status::operation` 映射为用于策略白名单校验的 `GitAction`。
+fn operation_to_git_action(git_dir: &Path, op: &str) -> gitspace_domain::history::GitAction {
+    match op {
+        "变基" | "变基或应用补丁" => Rebase,
+        "合并" => Merge,
+        "反做" => Revert,
+        "优选" => Pick,
+        "序列操作" => {
+            let todo = git_dir.join("sequencer/todo");
+            let is_revert = std::fs::read_to_string(&todo)
+                .ok()
+                .and_then(|txt| {
+                    txt.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with('#'))
+                        .map(|l| l == "revert" || l.starts_with("revert "))
+                })
+                .unwrap_or(false);
+            if is_revert { Revert } else { Pick }
+        }
+        "二分定位" => Switch,
+        _ => Rebase,
+    }
+}
 
 /// 局部暂存绑定展示时的两侧内容。审批不接受 UI 提供的替换字节。
 #[derive(Clone)]
@@ -37,6 +101,9 @@ pub struct ActionPlan {
     address: Option<String>,
     fetch_scope: FetchScope,
     pull_strategy: PullStrategy,
+    push_options: PushOptions,
+    stash_options: StashOptions,
+    rebase_messages: BTreeMap<Oid, String>,
     order: Vec<Oid>,
     detail: Vec<String>,
     worktree_dirty: Vec<Change>,
@@ -72,6 +139,50 @@ impl ActionPlan {
     pub fn pull_strategy(&self) -> PullStrategy {
         self.pull_strategy
     }
+    /// 推送操作绑定的附加选项（`-u` / `--force-with-lease`）。
+    pub fn push_options(&self) -> PushOptions {
+        self.push_options
+    }
+    /// 储藏操作绑定的附加选项（`-m` / `-u` / `--keep-index`）。
+    pub fn stash_options(&self) -> &StashOptions {
+        &self.stash_options
+    }
+    /// 交互式变基绑定的逐提交自定义说明覆盖表。
+    pub fn rebase_messages(&self) -> &BTreeMap<Oid, String> {
+        &self.rebase_messages
+    }
+}
+
+/// 三方冲突工作台所需的只读阶段快照（Base / Ours / Theirs 与工作区文本）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictThreeWay {
+    /// 工作区当前 UTF-8 文本；删除/修改冲突中文件不存在时为 `None`。
+    pub working: Option<String>,
+    /// 共同基线（阶段 1）UTF-8 文本。
+    pub base: Option<String>,
+    /// 当前侧（阶段 2）UTF-8 文本。
+    pub ours: Option<String>,
+    /// 对方侧（阶段 3）UTF-8 文本。
+    pub theirs: Option<String>,
+    /// 索引中是否存在阶段 1（用于区分已删除与二进制/超限）。
+    pub has_base: bool,
+    /// 索引中是否存在阶段 2。
+    pub has_ours: bool,
+    /// 索引中是否存在阶段 3。
+    pub has_theirs: bool,
+    /// 任一现存阶段或工作区文件为二进制、非 UTF-8 或超过 2 MiB。
+    pub binary_or_oversize: bool,
+}
+
+/// 主检出未提交变更迁移至新隔离工作树的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrateWorktreeResult {
+    /// 新建工作树的检出身份。
+    pub checkout: CheckoutIdentity,
+    /// 储藏是否在新工作树无冲突弹出。
+    pub popped_cleanly: bool,
+    /// 面向界面的中文结果摘要。
+    pub message: String,
 }
 
 /// 引用、索引与工作文件分开审计。绝不保存仓文件正文或远端地址。
@@ -95,6 +206,30 @@ impl Stamp {
             dirty: h.status.changes.len(),
             conflict: h.status.operation.is_some()
                 || h.status
+                    .changes
+                    .iter()
+                    .any(|c| c.side == gitspace_domain::history::Side::Conflict),
+        })
+    }
+
+    /// 供快速批量索引/丢弃记录审计前后态的轻量快照（不触发 `history_tips`）。
+    fn capture_quick(
+        root: &Path,
+        _git_dir: &Path,
+        status: &gitspace_domain::history::Status,
+    ) -> io::Result<Self> {
+        let head = gitspace_git::head_status(root)
+            .ok()
+            .and_then(|(_, oid, _)| oid)
+            .and_then(|s| Oid::parse(&s));
+        Ok(Self {
+            head,
+            refs: Fingerprint::bytes(b"quick_index"),
+            index: Fingerprint::bytes(&review::entries(root, None)?),
+            work: work_stamp(root, &status.changes)?,
+            dirty: status.changes.len(),
+            conflict: status.operation.is_some()
+                || status
                     .changes
                     .iter()
                     .any(|c| c.side == gitspace_domain::history::Side::Conflict),
@@ -136,6 +271,33 @@ pub enum QuickIndexOp {
     DeleteUntrackedPaths(Vec<std::path::PathBuf>),
     /// 将指定相对路径追加至仓库 `.gitignore` 并刷新工作区状态。
     IgnorePath(std::path::PathBuf),
+    /// 局部暂存指定变更块或行（非破坏性快速路径，带证据指纹校验）。
+    StageSelection {
+        /// 目标工作区变更项。
+        change: Change,
+        /// 选中的变更块或行集合。
+        selection: Selection,
+        /// 查看差异时捕获的两侧与行划分指纹。
+        evidence: Fingerprint,
+    },
+    /// 局部取消暂存指定变更块或行（非破坏性快速路径，带证据指纹校验）。
+    UnstageSelection {
+        /// 目标已暂存变更项。
+        change: Change,
+        /// 选中的变更块或行集合。
+        selection: Selection,
+        /// 查看差异时捕获的两侧与行划分指纹。
+        evidence: Fingerprint,
+    },
+    /// 局部丢弃指定工作区变更块或行（破坏性操作，写审计收据且必须经确认弹窗）。
+    DiscardSelection {
+        /// 目标工作区变更项。
+        change: Change,
+        /// 选中的变更块或行集合。
+        selection: Selection,
+        /// 查看差异时捕获的两侧与行划分指纹。
+        evidence: Fingerprint,
+    },
 }
 
 /// 快速索引操作完成后返回的最新工作区状态与提示文案。
@@ -257,6 +419,9 @@ impl LocalWorkspace {
             None,
             FetchScope::CurrentBranch,
             PullStrategy::default(),
+            PushOptions::default(),
+            StashOptions::default(),
+            BTreeMap::new(),
         )
     }
 
@@ -289,7 +454,45 @@ impl LocalWorkspace {
         fetch_scope: FetchScope,
         pull_strategy: PullStrategy,
     ) -> io::Result<ActionPlan> {
-        self.build_plan(shown, tips, limit, intent, None, fetch_scope, pull_strategy)
+        self.prepare_action_with_all_options(
+            shown,
+            tips,
+            limit,
+            intent,
+            fetch_scope,
+            pull_strategy,
+            PushOptions::default(),
+            StashOptions::default(),
+            BTreeMap::new(),
+        )
+    }
+
+    /// 完整参数的动作预检入口，支持推送选项、储藏选项与交互式变基逐笔说明覆盖。
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_action_with_all_options(
+        &self,
+        shown: std::sync::Arc<History>,
+        tips: Vec<Oid>,
+        limit: usize,
+        intent: Intent,
+        fetch_scope: FetchScope,
+        pull_strategy: PullStrategy,
+        push_options: PushOptions,
+        stash_options: StashOptions,
+        rebase_messages: BTreeMap<Oid, String>,
+    ) -> io::Result<ActionPlan> {
+        self.build_plan(
+            shown,
+            tips,
+            limit,
+            intent,
+            None,
+            fetch_scope,
+            pull_strategy,
+            push_options,
+            stash_options,
+            rebase_messages,
+        )
     }
 
     /// 从当前变更行发起，按已加载的两侧指纹重算候选内容，不信任陈旧的行号。
@@ -326,6 +529,9 @@ impl LocalWorkspace {
             Some((selection, displayed)),
             FetchScope::CurrentBranch,
             PullStrategy::default(),
+            PushOptions::default(),
+            StashOptions::default(),
+            BTreeMap::new(),
         )
     }
 
@@ -340,6 +546,9 @@ impl LocalWorkspace {
         request: Option<(Selection, Fingerprint)>,
         fetch_scope: FetchScope,
         pull_strategy: PullStrategy,
+        push_options: PushOptions,
+        stash_options: StashOptions,
+        rebase_messages: BTreeMap<Oid, String>,
     ) -> io::Result<ActionPlan> {
         let co = &shown.checkout;
         let root = self.checkout_root(co)?;
@@ -353,6 +562,20 @@ impl LocalWorkspace {
             intent,
         )?;
         let action = preview.intent.action;
+        if action == SaveStash && stash_options.include_untracked {
+            let has_untracked = shown.status.changes.iter().any(|c| c.side == Side::New);
+            if has_untracked {
+                preview.reasons.retain(|r| r != NO_TRACKED_STASH_REASON);
+            }
+        }
+        if action == SaveStash {
+            let msg = stash_options.message.trim();
+            if msg.len() > 200 || msg.chars().any(char::is_control) {
+                preview
+                    .reasons
+                    .push("储藏说明不能包含控制字符且最多 200 字节".into());
+            }
+        }
         let primary_co = self
             .catalog
             .find(co.repo.workspace)
@@ -583,10 +806,31 @@ impl LocalWorkspace {
                     shown.status.changes.len()
                 ));
             }
-        } else if action == ResetHard && delivery::has_ignored(&root)? {
-            preview
-                .reasons
-                .push("主目录含忽略文件，未授权覆盖，请先保护本地材料".into());
+        } else if action == ResetHard
+            && let Some(target_oid) = preview.target.as_ref()
+        {
+            let collisions = delivery::reset_collides_with_ignored(&root, target_oid)?;
+            if !collisions.is_empty() {
+                let sample = collisions
+                    .iter()
+                    .take(5)
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let more = if collisions.len() > 5 {
+                    format!(" 等 {} 项", collisions.len())
+                } else {
+                    String::new()
+                };
+                preview.reasons.push(format!(
+                    "目标提交改动路径与本地忽略文件冲突：{sample}{more}，请先备份后再硬重置"
+                ));
+            } else {
+                detail.push(
+                    "未发现与本地忽略文件的路径碰撞，无关忽略目录（如 target/node_modules）将原样保留"
+                        .into(),
+                );
+            }
         }
         if preview.reasons.is_empty() && matches!(action, Fetch | Pull | Push) {
             let url = actions::endpoint(&root, &preview.intent.parameter, action == Push)?;
@@ -613,6 +857,18 @@ impl LocalWorkspace {
             } else {
                 let branch = actions::remote_branch(&shown, &preview.intent)?;
                 detail.push(format!("{url} · refs/heads/{branch}"));
+                if push_options.set_upstream {
+                    detail.push(format!(
+                        "推送成功后将绑定上游跟踪分支 {}/{}",
+                        preview.intent.parameter, branch
+                    ));
+                }
+                if push_options.force_with_lease {
+                    detail.push(
+                        "高危提示：将启用 --force-with-lease 覆盖远端历史（若远端出现未获取的新提交将自动拒绝）"
+                            .into(),
+                    );
+                }
             }
             if let Some((ahead, behind)) = shown.status.ahead_behind {
                 if action == Pull && ahead > 0 && behind > 0 {
@@ -677,8 +933,25 @@ impl LocalWorkspace {
                 }
             }
         }
+        if action == SaveStash {
+            let mut flags = Vec::new();
+            if stash_options.include_untracked {
+                flags.push("含未跟踪文件 (-u)");
+            }
+            if stash_options.keep_index {
+                flags.push("保留暂存区 (--keep-index)");
+            } else {
+                flags.push("一并储藏暂存区");
+            }
+            let msg = stash_options.message.trim();
+            if msg.is_empty() {
+                detail.push(format!("储藏选项：{}", flags.join(" · ")));
+            } else {
+                detail.push(format!("储藏选项：{} · 说明「{msg}」", flags.join(" · ")));
+            }
+        }
         if preview.reasons.is_empty() && action == Rebase {
-            let old = || io::Error::other("请选取当前分支 2–32 笔本地线性提交之前的基线");
+            let old = || io::Error::other("请选取当前分支 1–32 笔本地线性提交之前的基线");
             let base = preview.target.as_ref().ok_or_else(old)?;
             let head = shown.oid.as_ref().ok_or_else(old)?;
             let mut ids = vec![];
@@ -704,11 +977,27 @@ impl LocalWorkspace {
             ));
             match actions::parse_rebase_plan(&preview.intent.parameter, &ids) {
                 Ok(plan) => {
+                    for (oid, msg) in &rebase_messages {
+                        if !ids.contains(oid) {
+                            preview
+                                .reasons
+                                .push(format!("自定义说明引用了范围外提交 {}", oid.short()));
+                        } else if msg.trim().is_empty()
+                            || msg.len() > 4096
+                            || msg.chars().any(|c| c.is_control() && c != '\n')
+                        {
+                            preview.reasons.push(format!(
+                                "提交 {} 的自定义说明无效（须非空、最多 4096 字节且无控制字符）",
+                                oid.short()
+                            ));
+                        }
+                    }
                     let summary = plan
                         .iter()
                         .map(|(op, id)| {
                             let label = match op.as_str() {
                                 "pick" => "保留",
+                                "reword" => "改说明",
                                 "squash" => "合并",
                                 "fixup" => "压缩",
                                 "drop" => "丢弃",
@@ -740,6 +1029,9 @@ impl LocalWorkspace {
             &worktree_dirty,
             fetch_scope,
             pull_strategy,
+            push_options,
+            &stash_options,
+            &rebase_messages,
         ))?;
         Ok(ActionPlan {
             index,
@@ -751,6 +1043,9 @@ impl LocalWorkspace {
             address,
             fetch_scope,
             pull_strategy,
+            push_options,
+            stash_options,
+            rebase_messages,
             tips,
             limit,
             shown,
@@ -773,6 +1068,9 @@ impl LocalWorkspace {
             plan.index.as_ref().map(|i| i.request.clone()),
             plan.fetch_scope,
             plan.pull_strategy,
+            plan.push_options,
+            plan.stash_options.clone(),
+            plan.rebase_messages.clone(),
         )?;
         if plan.issued.elapsed() >= Duration::from_secs(300) {
             return Err(io::Error::other(
@@ -814,6 +1112,13 @@ impl LocalWorkspace {
             state: "started".into(),
         };
         write_json(&file, &receipt, false)?;
+        let tracks_provenance = matches!(
+            old.intent.action,
+            Merge | Pull | Pick | Revert | Rebase | DropCommit
+        );
+        if tracks_provenance {
+            self.record_op_provenance(co, old.intent.action.label())?;
+        }
         let outcome = if let Some(i) = &fresh.index {
             let restore = (old.intent.action == Unstage).then_some(plan.shown.oid.as_ref());
             self.publish_index(co, &i.change, i.partial.as_deref(), restore, || {
@@ -852,7 +1157,7 @@ impl LocalWorkspace {
                 &[],
                 Some(&root),
             );
-            actions::execute_with_pull_options(
+            actions::execute_with_all_options(
                 &root,
                 &plan.shown,
                 &old.intent,
@@ -862,6 +1167,9 @@ impl LocalWorkspace {
                 !fresh.worktree_dirty.is_empty(),
                 fresh.fetch_scope,
                 fresh.pull_strategy,
+                fresh.push_options,
+                &fresh.stash_options,
+                &fresh.rebase_messages,
             )
         };
         let is_index_action = matches!(old.intent.action, Stage | Unstage | StageAll | UnstageAll);
@@ -872,13 +1180,19 @@ impl LocalWorkspace {
             updated.head = inspected.head;
             updated.oid = inspected.oid.as_deref().and_then(Oid::parse);
             updated.status = gitspace_git::history::read_status(&root, &co.git_dir)?;
+            self.annotate_operation_ownership(co, &mut updated.status);
             updated
         } else {
             self.history(co, None, 64)?
         };
+        if tracks_provenance && h.status.operation.is_none() {
+            self.clear_op_provenance(co);
+        }
         let after = Stamp::capture(&root, &h)?;
         let verified = outcome.is_ok()
-            && (old.intent.action != SaveStash || after.index == plan.stamp.index)
+            && (old.intent.action != SaveStash
+                || !plan.stash_options.keep_index
+                || after.index == plan.stamp.index)
             && (!matches!(old.intent.action, Stage | Unstage | StageAll | UnstageAll)
                 || after.index != plan.stamp.index)
             && !after.conflict
@@ -1087,13 +1401,151 @@ fn verify_after(
 }
 
 impl LocalWorkspace {
+    /// 操作归属登记文件路径（按检出分片存于应用数据目录，避免多仓并发覆盖，绝不写入仓库或 `.git`）。
+    fn provenance_path(&self, co: &CheckoutIdentity) -> PathBuf {
+        let key = Fingerprint::of(&canonical_git_dir(&co.git_dir))
+            .map(|fp| fp.0)
+            .unwrap_or_else(|_| "default".to_owned());
+        self.registry
+            .folder(co.repo.workspace)
+            .join(format!("git-op-provenance-{key}.json"))
+    }
+
+    /// 登记本检出由 GitSpace 发起的进行中操作归属。
+    fn record_op_provenance(&self, co: &CheckoutIdentity, action_label: &str) -> io::Result<()> {
+        let path = self.provenance_path(co);
+        let mut file = match read_json::<OpProvenanceFile>(&path) {
+            Ok(v) if v.schema_version == 1 => v,
+            Ok(_) | Err(_) => OpProvenanceFile {
+                schema_version: 1,
+                entries: BTreeMap::new(),
+            },
+        };
+        let started_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        file.entries.insert(
+            canonical_git_dir(&co.git_dir),
+            OpProvenanceEntry {
+                operation: action_label.to_owned(),
+                started_at,
+            },
+        );
+        write_json(&path, &file, true)
+    }
+
+    /// 清理本检出已结束的进行中操作归属登记（静默容错）。
+    fn clear_op_provenance(&self, co: &CheckoutIdentity) {
+        let path = self.provenance_path(co);
+        let Ok(mut file) = read_json::<OpProvenanceFile>(&path) else {
+            return;
+        };
+        if file.schema_version != 1 {
+            return;
+        }
+        let key = canonical_git_dir(&co.git_dir);
+        if file.entries.remove(&key).is_some() {
+            let _ = write_json(&path, &file, true);
+        }
+    }
+
+    /// 核对当前检测到的进行中操作是否确由 GitSpace 发起（`index.lock` 恒视为外部占用）。
+    pub(crate) fn is_op_owned_by_gitspace(&self, co: &CheckoutIdentity, active_op: &str) -> bool {
+        if active_op == "索引被锁定" {
+            return false;
+        }
+        let path = self.provenance_path(co);
+        let Ok(file) = read_json::<OpProvenanceFile>(&path) else {
+            return false;
+        };
+        if file.schema_version != 1 {
+            return false;
+        }
+        let key = canonical_git_dir(&co.git_dir);
+        file.entries
+            .get(&key)
+            .is_some_and(|entry| compatible_provenance(&entry.operation, active_op))
+    }
+
+    /// 按归属记录为 `Status` 标注 `operation_external`（无进行中操作时顺手清理过期记录）。
+    pub(crate) fn annotate_operation_ownership(
+        &self,
+        co: &CheckoutIdentity,
+        status: &mut gitspace_domain::history::Status,
+    ) {
+        match status.operation.as_deref() {
+            None => {
+                self.clear_op_provenance(co);
+                status.operation_external = false;
+            }
+            Some(op) => {
+                status.operation_external = !self.is_op_owned_by_gitspace(co, op);
+            }
+        }
+    }
+
+    /// 解析当前检出所属物理仓主登记的相对路径名与活动策略。
+    fn checkout_policy_context(
+        &self,
+        co: &CheckoutIdentity,
+    ) -> io::Result<(String, gitspace_domain::policy::Policy)> {
+        let entry = self.catalog.find(co.repo.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let primary_co = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == co.repo)
+            .ok_or_else(|| io::Error::other("所选仓尚未在本区登记"))?;
+        let primary_name = primary_co
+            .relative_path
+            .to_str()
+            .ok_or_else(|| io::Error::other("仓名无法表示"))?
+            .to_owned();
+        let active_policy = self
+            .registry
+            .inputs(co.repo.workspace, Source::Active)?
+            .active;
+        Ok((primary_name, active_policy))
+    }
+
+    /// 冲突写入锁前安全守卫：活动区、人工验收保护与 `git.actions` 策略校验。
+    fn check_conflict_write_policy(&self, co: &CheckoutIdentity) -> io::Result<()> {
+        if Some(co.repo.workspace) != self.catalog.active {
+            return Err(io::Error::other("当前工作区与目标仓库不符"));
+        }
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other(
+                "当前工作区处于人工验收保护期，已阻止改写冲突文件",
+            ));
+        }
+        let (primary_name, active_policy) = self.checkout_policy_context(co)?;
+        active_policy
+            .allows_git_action(&primary_name, Stage)
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    /// 冲突写入锁内归属守卫：必须在持有 `repo_lock` 后核对外部进行中操作归属。
+    fn check_conflict_op_ownership(&self, co: &CheckoutIdentity) -> io::Result<()> {
+        if let Some(op) = gitspace_git::history::active_operation(&co.git_dir)?
+            && !self.is_op_owned_by_gitspace(co, &op)
+        {
+            return Err(io::Error::other(format!(
+                "检测到归属不明的外部进行中 Git 操作（{op}），已阻止改写冲突文件"
+            )));
+        }
+        Ok(())
+    }
+
     /// 读取指定检出目录的最新工作区状态（仅执行轻量 `status`，不重载提交历史）。
     pub fn read_checkout_status(
         &self,
         co: &gitspace_domain::CheckoutIdentity,
     ) -> io::Result<gitspace_domain::history::Status> {
         let root = self.checkout_root(co)?;
-        gitspace_git::history::read_status(&root, &co.git_dir)
+        let mut status = gitspace_git::history::read_status(&root, &co.git_dir)?;
+        self.annotate_operation_ownership(co, &mut status);
+        Ok(status)
     }
 
     /// 轻量快速路径执行整文件或全量暂存/取消暂存，仅核对权限/保护/锁并返回最新 `status`。
@@ -1122,13 +1574,17 @@ impl LocalWorkspace {
             .to_str()
             .ok_or_else(|| io::Error::other("仓名无法表示"))?;
         let policy_action = match &op {
-            QuickIndexOp::StageFile(_) | QuickIndexOp::StagePaths(_) => Stage,
-            QuickIndexOp::UnstageFile(_) | QuickIndexOp::UnstagePaths(_) => Unstage,
+            QuickIndexOp::StageFile(_)
+            | QuickIndexOp::StagePaths(_)
+            | QuickIndexOp::StageSelection { .. } => Stage,
+            QuickIndexOp::UnstageFile(_)
+            | QuickIndexOp::UnstagePaths(_)
+            | QuickIndexOp::UnstageSelection { .. } => Unstage,
             QuickIndexOp::StageAll => StageAll,
             QuickIndexOp::UnstageAll => UnstageAll,
-            QuickIndexOp::DiscardTrackedPaths(_) | QuickIndexOp::DeleteUntrackedPaths(_) => {
-                DiscardFile
-            }
+            QuickIndexOp::DiscardTrackedPaths(_)
+            | QuickIndexOp::DeleteUntrackedPaths(_)
+            | QuickIndexOp::DiscardSelection { .. } => DiscardFile,
             QuickIndexOp::IgnorePath(_) => Stage,
         };
         let active_policy = self
@@ -1148,45 +1604,335 @@ impl LocalWorkspace {
                 "当前或目标分支存在进行中任务或绑定，请核对后再操作",
             ));
         }
+        // 受管需求任务树下，已纳入审阅确认锁定的文件不得经快速索引路径被绕过改写。
+        let co_git_canon = canonical_git_dir(&co.git_dir);
+        if let Some(binding) = journal
+            .bindings
+            .iter()
+            .find(|b| canonical_git_dir(&b.checkout.git_dir) == co_git_canon)
+            && let Some(task) = &binding.owner
+        {
+            let book = <Self as ReviewPort>::book(self, task)?;
+            if !book.accepted.is_empty() {
+                let mut protected_paths: BTreeSet<&Path> = BTreeSet::new();
+                for c in &book.accepted {
+                    protected_paths.insert(c.path.as_path());
+                    if let Some(prev) = &c.previous {
+                        protected_paths.insert(prev.as_path());
+                    }
+                }
+                let blocked = match &op {
+                    QuickIndexOp::StageAll | QuickIndexOp::UnstageAll => {
+                        !protected_paths.is_empty()
+                    }
+                    QuickIndexOp::StageFile(c)
+                    | QuickIndexOp::UnstageFile(c)
+                    | QuickIndexOp::StageSelection { change: c, .. }
+                    | QuickIndexOp::UnstageSelection { change: c, .. }
+                    | QuickIndexOp::DiscardSelection { change: c, .. } => {
+                        protected_paths.contains(c.path.as_path())
+                            || c.previous
+                                .as_deref()
+                                .is_some_and(|p| protected_paths.contains(p))
+                    }
+                    QuickIndexOp::StagePaths(ps)
+                    | QuickIndexOp::UnstagePaths(ps)
+                    | QuickIndexOp::DiscardTrackedPaths(ps)
+                    | QuickIndexOp::DeleteUntrackedPaths(ps) => {
+                        ps.iter().any(|p| protected_paths.contains(p.as_path()))
+                    }
+                    QuickIndexOp::IgnorePath(_) => false,
+                };
+                if blocked {
+                    return Err(io::Error::other(
+                        "目标文件已纳入需求审阅锁定，请在需求审阅视图中核对变更",
+                    ));
+                }
+            }
+        }
         let _repo = self.repo_lock(co)?;
-        let (status, message) = match &op {
-            QuickIndexOp::StageFile(c) => (
+        let active_op = gitspace_git::history::active_operation(&co.git_dir)?;
+        if let Some(op_name) = active_op.as_deref()
+            && !self.is_op_owned_by_gitspace(co, op_name)
+        {
+            return Err(io::Error::other(format!(
+                "检测到归属不明的外部进行中 Git 操作（{op_name}），已阻止执行索引变更"
+            )));
+        }
+        let is_partial = matches!(
+            &op,
+            QuickIndexOp::StageSelection { .. }
+                | QuickIndexOp::UnstageSelection { .. }
+                | QuickIndexOp::DiscardSelection { .. }
+        );
+        if is_partial {
+            if let Some(op_name) = active_op.as_deref() {
+                return Err(io::Error::other(format!(
+                    "仓库正处于 {op_name} 中，暂不支持局部暂存、取消暂存或丢弃"
+                )));
+            }
+            let target_change = match &op {
+                QuickIndexOp::StageSelection { change, .. }
+                | QuickIndexOp::UnstageSelection { change, .. }
+                | QuickIndexOp::DiscardSelection { change, .. } => Some(change),
+                _ => None,
+            };
+            if target_change.is_some_and(|c| c.side == Side::Conflict) {
+                return Err(io::Error::other(
+                    "存在未解决的代码冲突，请先使用冲突解决工具处理并标记已解决",
+                ));
+            }
+        }
+        let is_destructive = matches!(
+            &op,
+            QuickIndexOp::DiscardTrackedPaths(_)
+                | QuickIndexOp::DeleteUntrackedPaths(_)
+                | QuickIndexOp::DiscardSelection { .. }
+        );
+        let audit_info = if is_destructive {
+            let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
+            let before_stamp = Stamp::capture_quick(&root, &co.git_dir, &status_before)?;
+            let operation = Uuid::new_v4();
+            let co_fp = Fingerprint::of(co)?;
+            let file = self
+                .registry
+                .folder(co.repo.workspace)
+                .join(format!("action-{}-{operation}.json", co_fp.0));
+            let plan_fp = match &op {
+                QuickIndexOp::DiscardTrackedPaths(ps) | QuickIndexOp::DeleteUntrackedPaths(ps) => {
+                    Fingerprint::of(&(DiscardFile.key(), ps.as_slice()))?
+                }
+                QuickIndexOp::DiscardSelection {
+                    change, selection, ..
+                } => Fingerprint::of(&(DiscardFile.key(), &change.path, selection))?,
+                _ => Fingerprint::of(&DiscardFile.key())?,
+            };
+            let receipt = Receipt {
+                checkout: co_fp,
+                operation,
+                action: DiscardFile.key().into(),
+                before: before_stamp,
+                after: None,
+                plan: plan_fp,
+                target: None,
+                started: SystemTime::now(),
+                state: "started".into(),
+            };
+            write_json(&file, &receipt, false)?;
+            Some((file, receipt))
+        } else {
+            None
+        };
+        let op_result: io::Result<(gitspace_domain::history::Status, String)> = (|| match &op {
+            QuickIndexOp::StageFile(c) => Ok((
                 actions::quick_index(&root, &co.git_dir, has_head, Stage, Some(c))?,
                 format!("已暂存 {}", c.path.display()),
-            ),
-            QuickIndexOp::UnstageFile(c) => (
+            )),
+            QuickIndexOp::UnstageFile(c) => Ok((
                 actions::quick_index(&root, &co.git_dir, has_head, Unstage, Some(c))?,
                 format!("已取消暂存 {}", c.path.display()),
-            ),
-            QuickIndexOp::StageAll => (
+            )),
+            QuickIndexOp::StageAll => Ok((
                 actions::quick_index(&root, &co.git_dir, has_head, StageAll, None)?,
                 "已全部暂存".to_owned(),
-            ),
-            QuickIndexOp::UnstageAll => (
+            )),
+            QuickIndexOp::UnstageAll => Ok((
                 actions::quick_index(&root, &co.git_dir, has_head, UnstageAll, None)?,
                 "已全部取消暂存".to_owned(),
-            ),
-            QuickIndexOp::StagePaths(paths) => (
+            )),
+            QuickIndexOp::StagePaths(paths) => Ok((
                 actions::quick_index_paths(&root, &co.git_dir, has_head, Stage, paths)?,
                 format!("已暂存 {} 个文件", paths.len()),
-            ),
-            QuickIndexOp::UnstagePaths(paths) => (
+            )),
+            QuickIndexOp::UnstagePaths(paths) => Ok((
                 actions::quick_index_paths(&root, &co.git_dir, has_head, Unstage, paths)?,
                 format!("已取消暂存 {} 个文件", paths.len()),
-            ),
-            QuickIndexOp::DiscardTrackedPaths(paths) => (
+            )),
+            QuickIndexOp::DiscardTrackedPaths(paths) => Ok((
                 actions::quick_index_paths(&root, &co.git_dir, has_head, DiscardFile, paths)?,
                 format!("已丢弃 {} 个文件的修改", paths.len()),
-            ),
-            QuickIndexOp::DeleteUntrackedPaths(paths) => (
+            )),
+            QuickIndexOp::DeleteUntrackedPaths(paths) => Ok((
                 actions::delete_untracked_paths(&root, &co.git_dir, paths)?,
                 format!("已删除 {} 个未跟踪文件", paths.len()),
-            ),
-            QuickIndexOp::IgnorePath(path) => (
+            )),
+            QuickIndexOp::IgnorePath(path) => Ok((
                 actions::append_gitignore(&root, &co.git_dir, path)?,
                 format!("已添加到 .gitignore · {}", path.display()),
-            ),
+            )),
+            QuickIndexOp::StageSelection {
+                change,
+                selection,
+                evidence,
+            } => {
+                let sides = self.checkout_sides(co, None, change)?;
+                if !gitspace_domain::review::can_stage_parts(change, sides.ordinary) {
+                    return Err(io::Error::other("此变更仅允许整文件暂存"));
+                }
+                let cmp = Comparison::text(&sides.left, &sides.right)
+                    .ok_or_else(|| io::Error::other("无法安全切分该文件的文本差异"))?;
+                if sides.identity(Some(&cmp))? != *evidence {
+                    return Err(io::Error::other("文件在查看后已变化，请刷新后再试"));
+                }
+                let bytes = cmp.stage(selection).map_err(io::Error::other)?;
+                if bytes == sides.left {
+                    return Err(io::Error::other("选区未形成有效暂存变化"));
+                }
+                self.publish_index(co, change, Some(&bytes), None, || {
+                    if gitspace_git::history::active_operation(&co.git_dir)?.as_deref()
+                        != Some("索引被锁定")
+                    {
+                        return Err(io::Error::other("索引锁已失效或存在未结束的 Git 操作"));
+                    }
+                    let cur_sides = self.checkout_sides(co, None, change)?;
+                    let cur_cmp = Comparison::text(&cur_sides.left, &cur_sides.right)
+                        .ok_or_else(|| io::Error::other("锁内无法安全切分该文件的文本差异"))?;
+                    if cur_sides.identity(Some(&cur_cmp))? != *evidence {
+                        return Err(io::Error::other("锁内核对发现文件已变化，原索引保留，请刷新后再试"));
+                    }
+                    Ok(())
+                })?;
+                let next = gitspace_git::history::read_status(&root, &co.git_dir)?;
+                let msg = match selection {
+                    Selection::Hunk(id) => format!("已暂存 {} · 块 {id}", change.path.display()),
+                    Selection::Lines(rows) => {
+                        format!("已暂存 {} · {} 行", change.path.display(), rows.len())
+                    }
+                    Selection::File => format!("已暂存 {}", change.path.display()),
+                };
+                Ok((next, msg))
+            }
+            QuickIndexOp::UnstageSelection {
+                change,
+                selection,
+                evidence,
+            } => {
+                let head_oid = gitspace_git::head_status(&root)?
+                    .1
+                    .and_then(|s| Oid::parse(&s));
+                let sides = self.checkout_sides(co, head_oid.as_ref(), change)?;
+                if !gitspace_domain::review::can_unstage_parts(change, sides.ordinary) {
+                    return Err(io::Error::other("此变更仅允许整文件取消暂存"));
+                }
+                let cmp = Comparison::text(&sides.left, &sides.right)
+                    .ok_or_else(|| io::Error::other("无法安全切分该文件的文本差异"))?;
+                if sides.identity(Some(&cmp))? != *evidence {
+                    return Err(io::Error::other("文件在查看后已变化，请刷新后再试"));
+                }
+                let bytes = cmp.unstage(selection).map_err(io::Error::other)?;
+                if bytes == sides.right {
+                    return Err(io::Error::other("选区未形成有效取消暂存变化"));
+                }
+                self.publish_index_unstage_partial(co, change, &bytes, || {
+                    if gitspace_git::history::active_operation(&co.git_dir)?.as_deref()
+                        != Some("索引被锁定")
+                    {
+                        return Err(io::Error::other("索引锁已失效或存在未结束的 Git 操作"));
+                    }
+                    let cur_head = gitspace_git::head_status(&root)?
+                        .1
+                        .and_then(|s| Oid::parse(&s));
+                    if cur_head != head_oid {
+                        return Err(io::Error::other("锁内核对发现 HEAD 已变化，原索引保留，请刷新后再试"));
+                    }
+                    let cur_sides = self.checkout_sides(co, cur_head.as_ref(), change)?;
+                    let cur_cmp = Comparison::text(&cur_sides.left, &cur_sides.right)
+                        .ok_or_else(|| io::Error::other("锁内无法安全切分该文件的文本差异"))?;
+                    if cur_sides.identity(Some(&cur_cmp))? != *evidence {
+                        return Err(io::Error::other("锁内核对发现文件已变化，原索引保留，请刷新后再试"));
+                    }
+                    Ok(())
+                })?;
+                let next = gitspace_git::history::read_status(&root, &co.git_dir)?;
+                let msg = match selection {
+                    Selection::Hunk(id) => {
+                        format!("已取消暂存 {} · 块 {id}", change.path.display())
+                    }
+                    Selection::Lines(rows) => {
+                        format!("已取消暂存 {} · {} 行", change.path.display(), rows.len())
+                    }
+                    Selection::File => format!("已取消暂存 {}", change.path.display()),
+                };
+                Ok((next, msg))
+            }
+            QuickIndexOp::DiscardSelection {
+                change,
+                selection,
+                evidence,
+            } => {
+                if !gitspace_domain::history::work_path(&change.path) {
+                    return Err(io::Error::other("文件路径越过工作树"));
+                }
+                let sides = self.checkout_sides(co, None, change)?;
+                if !gitspace_domain::review::can_discard_parts(change, sides.ordinary) {
+                    return Err(io::Error::other("此变更仅允许整文件丢弃"));
+                }
+                let cmp = Comparison::text(&sides.left, &sides.right)
+                    .ok_or_else(|| io::Error::other("无法安全切分该文件的文本差异"))?;
+                if sides.identity(Some(&cmp))? != *evidence {
+                    return Err(io::Error::other("文件在查看后已变化，请刷新后再试"));
+                }
+                let bytes = cmp.discard(selection).map_err(io::Error::other)?;
+                if bytes == sides.right {
+                    return Err(io::Error::other("选区未形成有效丢弃变化"));
+                }
+                let full = root.join(&change.path);
+                let meta = std::fs::symlink_metadata(&full)?;
+                if !meta.is_file() || full.canonicalize()? != full {
+                    return Err(io::Error::other("目标不是安全的工作区普通文件"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 {
+                        return Err(io::Error::other("拒绝覆盖存在硬链接的文件"));
+                    }
+                }
+                let perms = meta.permissions();
+                let parent = full
+                    .parent()
+                    .ok_or_else(|| io::Error::other("缺少目标父目录"))?;
+                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                tmp.write_all(&bytes)?;
+                tmp.as_file().set_permissions(perms)?;
+                tmp.as_file().sync_all()?;
+                if super::review::working(&root, &change.path)?.0 != sides.right {
+                    return Err(io::Error::other("写盘前文件已被外部修改，已放弃丢弃"));
+                }
+                tmp.persist(&full).map_err(|e| e.error)?;
+                #[cfg(unix)]
+                std::fs::File::open(parent)?.sync_all()?;
+                let next = gitspace_git::history::read_status(&root, &co.git_dir)?;
+                let msg = match selection {
+                    Selection::Hunk(id) => format!("已丢弃 {} · 块 {id}", change.path.display()),
+                    Selection::Lines(rows) => {
+                        format!("已丢弃 {} · {} 行", change.path.display(), rows.len())
+                    }
+                    Selection::File => format!("已丢弃 {}", change.path.display()),
+                };
+                Ok((next, msg))
+            }
+        })();
+        let (mut status, message) = match op_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some((file, mut receipt)) = audit_info {
+                    receipt.after = gitspace_git::history::read_status(&root, &co.git_dir)
+                        .ok()
+                        .and_then(|st| Stamp::capture_quick(&root, &co.git_dir, &st).ok());
+                    receipt.state = "failed".into();
+                    let _ = write_json(&file, &receipt, true);
+                }
+                return Err(err);
+            }
         };
+        if let Some((file, mut receipt)) = audit_info {
+            let after_stamp = Stamp::capture_quick(&root, &co.git_dir, &status)?;
+            receipt.after = Some(after_stamp);
+            receipt.state = "verified".into();
+            write_json(&file, &receipt, true)?;
+        }
+        self.annotate_operation_ownership(co, &mut status);
         Ok(QuickIndexResult { status, message })
     }
 
@@ -1208,7 +1954,98 @@ impl LocalWorkspace {
         std::fs::read_to_string(&full)
     }
 
-    /// 写入手工编辑后的冲突文件，并可选校验无残留冲突标记后暂存标记为已解决。
+    /// 读取未合并文件的三阶段快照（Base / Ours / Theirs）与工作区文本，区分缺失（已删除）与二进制/超限。
+    pub fn read_conflict_three_way(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        rel_path: &Path,
+    ) -> io::Result<ConflictThreeWay> {
+        if !gitspace_domain::history::work_path(rel_path) {
+            return Err(io::Error::other("冲突文件路径越界"));
+        }
+        let root = self.checkout_root(co)?;
+        let stages = review::unmerged(&root, rel_path)?;
+        let has_base = stages[0].is_some();
+        let has_ours = stages[1].is_some();
+        let has_theirs = stages[2].is_some();
+        let mut oids = Vec::new();
+        for b in stages.iter().flatten() {
+            oids.push(&b.oid);
+        }
+        let max_bytes = 2 * 1024 * 1024;
+        let fetched = if oids.is_empty() {
+            Vec::new()
+        } else {
+            review::read_blobs_batch(&root, &oids, max_bytes, None)?
+        };
+        let mut iter = fetched.into_iter();
+        let mut binary_or_oversize = false;
+        let decode_stage = |present: bool, next: Option<Option<Vec<u8>>>, bin: &mut bool| {
+            if !present {
+                return None;
+            }
+            match next.flatten() {
+                None => {
+                    *bin = true;
+                    None
+                }
+                Some(bytes) => {
+                    if bytes.contains(&0) {
+                        *bin = true;
+                        return None;
+                    }
+                    match String::from_utf8(bytes) {
+                        Ok(text) => Some(text),
+                        Err(_) => {
+                            *bin = true;
+                            None
+                        }
+                    }
+                }
+            }
+        };
+        let base = decode_stage(has_base, has_base.then(|| iter.next()).flatten(), &mut binary_or_oversize);
+        let ours = decode_stage(has_ours, has_ours.then(|| iter.next()).flatten(), &mut binary_or_oversize);
+        let theirs = decode_stage(has_theirs, has_theirs.then(|| iter.next()).flatten(), &mut binary_or_oversize);
+
+        let full = root.join(rel_path);
+        let working = match std::fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+            Ok(meta) => {
+                if !meta.is_file() || meta.len() > max_bytes {
+                    binary_or_oversize = true;
+                    None
+                } else {
+                    let bytes = std::fs::read(&full)?;
+                    if bytes.contains(&0) {
+                        binary_or_oversize = true;
+                        None
+                    } else {
+                        match String::from_utf8(bytes) {
+                            Ok(text) => Some(text),
+                            Err(_) => {
+                                binary_or_oversize = true;
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        Ok(ConflictThreeWay {
+            working,
+            base,
+            ours,
+            theirs,
+            has_base,
+            has_ours,
+            has_theirs,
+            binary_or_oversize,
+        })
+    }
+
+    /// 写入手工编辑后的冲突文件（原子替换并校验策略/保护/归属），并可选校验无残留冲突标记后暂存标记为已解决。
     pub fn save_conflict_file(
         &self,
         co: &gitspace_domain::CheckoutIdentity,
@@ -1222,21 +2059,124 @@ impl LocalWorkspace {
         if content.len() > 2 * 1024 * 1024 {
             return Err(io::Error::other("内容超过 2 MiB 上限"));
         }
+        self.check_conflict_write_policy(co)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
-        let full = root.join(rel_path);
-        let meta = std::fs::symlink_metadata(&full)?;
-        if !meta.is_file() {
-            return Err(io::Error::other("目标不是普通文件"));
+        self.check_conflict_op_ownership(co)?;
+        let stages = review::unmerged(&root, rel_path)?;
+        if !stages.iter().any(Option::is_some) {
+            return Err(io::Error::other("目标文件当前不是未合并冲突条目"));
         }
-        std::fs::write(&full, content.as_bytes())?;
+        let root_canon = root.canonicalize()?;
+        let full = root.join(rel_path);
+        let (target_path, perms) = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    return Err(io::Error::other("目标不是普通文件"));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 {
+                        return Err(io::Error::other("拒绝覆盖存在硬链接的冲突文件"));
+                    }
+                }
+                let canon = full.canonicalize()?;
+                if !canon.starts_with(&root_canon) {
+                    return Err(io::Error::other("冲突文件路径逃逸出仓库边界"));
+                }
+                (canon, Some(meta.permissions()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let parent = full
+                    .parent()
+                    .ok_or_else(|| io::Error::other("无法定位冲突文件父目录"))?;
+                let mut cur = Some(parent);
+                while let Some(dir) = cur {
+                    if !dir.starts_with(&root) {
+                        return Err(io::Error::other("冲突文件路径逃逸出仓库边界"));
+                    }
+                    if dir == root {
+                        break;
+                    }
+                    match std::fs::symlink_metadata(dir) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(io::Error::other("冲突文件父目录包含符号链接"));
+                            }
+                            let canon = dir.canonicalize()?;
+                            if !canon.starts_with(&root_canon) {
+                                return Err(io::Error::other("冲突文件路径逃逸出仓库边界"));
+                            }
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            cur = dir.parent();
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                std::fs::create_dir_all(parent)?;
+                let parent_canon = parent.canonicalize()?;
+                if !parent_canon.starts_with(&root_canon) {
+                    return Err(io::Error::other("冲突文件路径逃逸出仓库边界"));
+                }
+                let name = full
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("冲突文件名为空"))?;
+                #[cfg(unix)]
+                let new_perms = {
+                    use std::os::unix::fs::PermissionsExt;
+                    let stage_mode = stages[1]
+                        .as_ref()
+                        .or(stages[2].as_ref())
+                        .map(|b| b.mode.as_str());
+                    let mode = if stage_mode == Some("100755") {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    Some(std::fs::Permissions::from_mode(mode))
+                };
+                #[cfg(not(unix))]
+                let new_perms = None;
+                (parent_canon.join(name), new_perms)
+            }
+            Err(e) => return Err(e),
+        };
+        let parent = target_path
+            .parent()
+            .ok_or_else(|| io::Error::other("无法定位冲突文件父目录"))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(content.as_bytes())?;
+        if let Some(p) = perms {
+            tmp.as_file().set_permissions(p)?;
+        }
+        tmp.as_file().sync_all()?;
+        tmp.persist(&target_path).map_err(|e| e.error)?;
         if mark_resolved {
             actions::resolve_conflict(&root, rel_path, "mark")?;
         }
         Ok(())
     }
 
-    /// 采用冲突文件的当前侧或对方侧并暂存标记已解决。
+    /// 删除/修改冲突中一键删除文件并标记已解决（含策略/保护/归属守卫）。
+    pub fn resolve_conflict_delete(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        rel_path: &Path,
+    ) -> io::Result<()> {
+        if !gitspace_domain::history::work_path(rel_path) {
+            return Err(io::Error::other("冲突文件路径越界"));
+        }
+        self.check_conflict_write_policy(co)?;
+        let root = self.checkout_root(co)?;
+        let _repo = self.repo_lock(co)?;
+        self.check_conflict_op_ownership(co)?;
+        actions::resolve_conflict(&root, rel_path, "delete")
+    }
+
+    /// 采用冲突文件的当前侧或对方侧并暂存标记已解决（含策略/保护/归属守卫）。
     pub fn resolve_conflict_side(
         &self,
         co: &gitspace_domain::CheckoutIdentity,
@@ -1246,12 +2186,14 @@ impl LocalWorkspace {
         if !gitspace_domain::history::work_path(rel_path) {
             return Err(io::Error::other("冲突文件路径越界"));
         }
+        self.check_conflict_write_policy(co)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
+        self.check_conflict_op_ownership(co)?;
         actions::resolve_conflict(&root, rel_path, side)
     }
 
-    /// 受控执行进行中 Git 操作的继续、跳过、中止或仅清理状态标记。
+    /// 受控执行进行中 Git 操作的继续、跳过、中止或仅清理状态标记（强制归属校验与策略白名单）。
     pub fn control_git_operation(
         &self,
         co: &gitspace_domain::CheckoutIdentity,
@@ -1266,8 +2208,27 @@ impl LocalWorkspace {
                 "当前工作区处于人工验收保护期，已阻止变更仓库操作状态",
             ));
         }
+        let (primary_name, active_policy) = self.checkout_policy_context(co)?;
         let root = self.checkout_root(co)?;
         let _repo = self.repo_lock(co)?;
+        let Some(op) = gitspace_git::history::active_operation(&co.git_dir)? else {
+            self.clear_op_provenance(co);
+            return Ok("当前仓库已无进行中的 Git 操作".into());
+        };
+        if op == "索引被锁定" || !self.is_op_owned_by_gitspace(co, &op) {
+            return Err(io::Error::other(format!(
+                "检测到归属不明的外部进行中 Git 操作（{op}），已仅提示占用而不擅自接管，请在原外部工具中处理"
+            )));
+        }
+        if matches!(
+            action,
+            actions::OperationAction::Continue | actions::OperationAction::Skip
+        ) {
+            let mapped = operation_to_git_action(&co.git_dir, &op);
+            active_policy
+                .allows_git_action(&primary_name, mapped)
+                .map_err(io::Error::other)?;
+        }
         let extra_path = if matches!(
             action,
             actions::OperationAction::Continue | actions::OperationAction::Skip
@@ -1279,7 +2240,11 @@ impl LocalWorkspace {
         } else {
             None
         };
-        actions::control_operation(&root, &co.git_dir, action, extra_path.as_deref())
+        let msg = actions::control_operation(&root, &co.git_dir, action, extra_path.as_deref())?;
+        if gitspace_git::history::active_operation(&co.git_dir)?.is_none() {
+            self.clear_op_provenance(co);
+        }
+        Ok(msg)
     }
 
     /// 先安全丢弃全部未提交变更（保留 `.gitignore` 忽略目录），再复用完整审计链路执行拉取。
@@ -1386,7 +2351,7 @@ impl LocalWorkspace {
         if !other_reasons.is_empty() {
             return Err(io::Error::other(other_reasons.join("；")));
         }
-        if !gitspace_git::inspect(&root)?
+        if !gitspace_git::inspect_checkout(&root, co.git_dir == co.repo.common.path)?
             .remotes
             .iter()
             .any(|r| r == remote)
@@ -1443,6 +2408,385 @@ impl LocalWorkspace {
         Ok(format!(
             "已丢弃 {discarded_count} 项未提交变更并完成拉取 · {pull_msg}"
         ))
+    }
+
+    /// 自动储藏当前工作区（含未跟踪文件），执行审计拉取，并在成功后尝试弹出储藏（冲突时安全保留储藏）。
+    pub fn auto_stash_and_pull_with_options(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        remote: &str,
+        tips: &[Oid],
+        limit: usize,
+        fetch_scope: FetchScope,
+        pull_strategy: PullStrategy,
+    ) -> io::Result<String> {
+        if Some(co.repo.workspace) != self.catalog.active {
+            return Err(io::Error::other("当前工作区与目标仓库不符"));
+        }
+        let root = self.checkout_root(co)?;
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other(
+                "当前工作区处于人工验收保护期，已阻止自动储藏并拉取",
+            ));
+        }
+        let (primary_name, active_policy) = self.checkout_policy_context(co)?;
+        active_policy
+            .allows_git_action(&primary_name, SaveStash)
+            .map_err(|e| io::Error::other(format!("策略不允许创建储藏：{e}")))?;
+        active_policy
+            .allows_git_action(&primary_name, PopStash)
+            .map_err(|e| io::Error::other(format!("策略不允许弹出储藏：{e}")))?;
+        active_policy
+            .allows_git_action(&primary_name, Pull)
+            .map_err(|e| io::Error::other(format!("策略不允许拉取：{e}")))?;
+        let entry = self.catalog.find(co.repo.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let primary_co = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == co.repo)
+            .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+        let journal = self.journal(&primary_co)?;
+        if journal
+            .steps
+            .iter()
+            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+        {
+            return Err(io::Error::other(
+                "当前仓库存在进行中的任务步骤，请先核对后再自动储藏并拉取",
+            ));
+        }
+        let pre_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
+        let pre_plan = self.prepare_action_tips_with_options(
+            pre_history,
+            tips.to_vec(),
+            limit,
+            Intent {
+                action: Pull,
+                parameter: remote.to_owned(),
+                commit: None,
+            },
+            fetch_scope,
+            pull_strategy,
+        )?;
+        let other_reasons: Vec<String> = pre_plan
+            .preview()
+            .reasons
+            .iter()
+            .filter(|r| r.as_str() != gitspace_domain::history::DIRTY_WORKTREE_REASON)
+            .cloned()
+            .collect();
+        if !other_reasons.is_empty() {
+            return Err(io::Error::other(other_reasons.join("；")));
+        }
+        let stash_oid = {
+            let _lock = self.registry.lock_registry()?;
+            let _repo = self.repo_lock(co)?;
+            let status_before = gitspace_git::history::read_status(&root, &co.git_dir)?;
+            if let Some(op) = &status_before.operation {
+                return Err(io::Error::other(format!(
+                    "仓库正处于 {op} 中，拒绝自动储藏拉取"
+                )));
+            }
+            if status_before
+                .changes
+                .iter()
+                .any(|c| c.side == Side::Conflict)
+            {
+                return Err(io::Error::other(
+                    "仓库存在未解决冲突，请先前往「工作区变更」解决冲突",
+                ));
+            }
+            let created = actions::stash_push_with_oid(&root, "gitspace-autostash", true, false)?;
+            let after = gitspace_git::history::read_status(&root, &co.git_dir)?;
+            if !after.changes.is_empty() {
+                return Err(io::Error::other(format!(
+                    "自动储藏后仍有 {} 项未提交变更，已取消拉取",
+                    after.changes.len()
+                )));
+            }
+            created
+        };
+        let fresh_history = std::sync::Arc::new(self.history_tips(co, tips, limit)?);
+        let plan = self.prepare_action_tips_with_options(
+            fresh_history,
+            tips.to_vec(),
+            limit,
+            Intent {
+                action: Pull,
+                parameter: remote.to_owned(),
+                commit: None,
+            },
+            fetch_scope,
+            pull_strategy,
+        )?;
+        let pull_msg = match self.execute_action(&plan) {
+            Ok(msg) => msg,
+            Err(err) => {
+                let keep_hint = match &stash_oid {
+                    Some(oid) => format!("（原改动已安全保留在储藏 {} 中）", oid.short()),
+                    None => String::new(),
+                };
+                return Err(io::Error::other(format!("{err}{keep_hint}")));
+            }
+        };
+        if let Some(oid) = stash_oid {
+            let _repo = self.repo_lock(co)?;
+            match actions::stash_pop_by_oid(&root, &oid) {
+                Ok(()) => Ok(format!("已自动储藏、完成拉取并恢复本地改动 · {pull_msg}")),
+                Err(e) => Ok(format!(
+                    "拉取已完成，但恢复储藏 {} 时发生冲突或异常（储藏已安全保留）：{e}",
+                    oid.short()
+                )),
+            }
+        } else {
+            Ok(pull_msg)
+        }
+    }
+
+    /// 按严格线性单父链列出 `base..HEAD` 可用于交互式变基编排的提交（从旧到新，附是否已共享标记）。
+    pub fn first_parent_rebase_commits(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        base: &Oid,
+    ) -> io::Result<Vec<(Oid, String, bool)>> {
+        let root = self.checkout_root(co)?;
+        let head = gitspace_git::head_status(&root)?
+            .1
+            .and_then(|s| Oid::parse(&s))
+            .ok_or_else(|| io::Error::other("当前分支尚无提交记录"))?;
+        let mut out = Vec::new();
+        let mut parent = base.clone();
+        for c in delivery::candidates(&root, base, &head)? {
+            if c.parent.as_ref() != Some(&parent) || c.paths.is_empty() {
+                return Err(io::Error::other(
+                    "所选范围包含合并提交、空提交或非严格线性历史，无法用于交互式变基编排",
+                ));
+            }
+            if out.len() >= 32 {
+                return Err(io::Error::other("线性提交超过 32 笔，请缩小变基基线范围"));
+            }
+            let shared = delivery::known_shared(&root, &c.oid)?;
+            let subject = c.message.lines().next().unwrap_or("").trim().to_owned();
+            parent = c.oid.clone();
+            out.push((c.oid, subject, shared));
+        }
+        Ok(out)
+    }
+
+    /// 读取已暂存索引版本中指定文件的 1-based 目标行及其前后相邻行（供 AI 风险条目转批注锚定使用）。
+    #[allow(clippy::type_complexity)]
+    pub fn read_staged_line_context(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        rel_path: &Path,
+        line_1based: usize,
+    ) -> io::Result<Option<(String, Option<String>, Option<String>)>> {
+        if line_1based == 0 || !gitspace_domain::history::work_path(rel_path) {
+            return Ok(None);
+        }
+        let root = self.checkout_root(co)?;
+        let Some(blob) = review::blob(&root, rel_path, None)? else {
+            return Ok(None);
+        };
+        let fetched = review::read_blobs_batch(&root, &[&blob.oid], 2 * 1024 * 1024, None)?;
+        let Some(bytes) = fetched.into_iter().next().flatten() else {
+            return Ok(None);
+        };
+        if bytes.contains(&0) {
+            return Ok(None);
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Ok(None);
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let idx = line_1based - 1;
+        let Some(target) = lines.get(idx) else {
+            return Ok(None);
+        };
+        let before = idx
+            .checked_sub(1)
+            .and_then(|i| lines.get(i))
+            .map(|s| (*s).to_owned());
+        let after = lines.get(idx + 1).map(|s| (*s).to_owned());
+        Ok(Some(((*target).to_owned(), before, after)))
+    }
+
+    /// 只读预览指定储藏（`stash@{N}`）包含的文件变更列表。
+    pub fn preview_stash(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        selector: &str,
+    ) -> io::Result<Vec<Change>> {
+        let root = self.checkout_root(co)?;
+        gitspace_git::history::stash_show_stat(&root, selector)
+    }
+
+    /// 将主检出的未提交变更一键迁移至新隔离工作树（Stash → Worktree Add → Pop，失败安全回滚）。
+    pub fn migrate_dirty_to_worktree(
+        &self,
+        co: &gitspace_domain::CheckoutIdentity,
+        branch: &str,
+        target_rel: &Path,
+    ) -> io::Result<MigrateWorktreeResult> {
+        if Some(co.repo.workspace) != self.catalog.active {
+            return Err(io::Error::other("当前工作区与目标仓库不符"));
+        }
+        if co.git_dir != co.repo.common.path {
+            return Err(io::Error::other("当前已位于工作树中，仅支持从主检出迁移变更"));
+        }
+        let branch = branch.trim();
+        if !gitspace_domain::policy::branch_name(branch) {
+            return Err(io::Error::other("新分支名称无效"));
+        }
+        let raw_rel = target_rel.to_string_lossy();
+        if raw_rel.ends_with('/')
+            || raw_rel.ends_with("/.")
+            || !gitspace_domain::history::work_path(target_rel)
+        {
+            return Err(io::Error::other("工作树目标相对路径无效或越界"));
+        }
+        let target_clean: PathBuf = target_rel.components().collect();
+        if !gitspace_domain::history::work_path(&target_clean) {
+            return Err(io::Error::other("工作树目标相对路径无效或越界"));
+        }
+        if self.registry.manual(co.repo.workspace)? {
+            return Err(io::Error::other(
+                "当前工作区处于人工验收保护期，已阻止迁移未提交变更",
+            ));
+        }
+        let (primary_name, active_policy) = self.checkout_policy_context(co)?;
+        active_policy
+            .allows_git_action(&primary_name, SaveStash)
+            .map_err(|e| io::Error::other(format!("策略不允许创建储藏：{e}")))?;
+        active_policy
+            .allows_git_action(&primary_name, PopStash)
+            .map_err(|e| io::Error::other(format!("策略不允许弹出储藏：{e}")))?;
+        active_policy
+            .allows_git_action(&primary_name, WorktreeAdd)
+            .map_err(|e| io::Error::other(format!("策略不允许创建工作树：{e}")))?;
+        let entry = self.catalog.find(co.repo.workspace)?;
+        let profile = self.registry.read(entry)?;
+        let primary_co = profile
+            .repositories
+            .into_iter()
+            .find(|r| r.repo == co.repo)
+            .ok_or_else(|| io::Error::other("目标仓库尚未在当前工作区登记"))?;
+        let journal = self.journal(&primary_co)?;
+        if journal
+            .steps
+            .iter()
+            .any(|s| s.state == gitspace_application::trees::ResultState::Started)
+        {
+            return Err(io::Error::other(
+                "当前仓库存在进行中的任务步骤，请先核对后再迁移变更",
+            ));
+        }
+        let ws_root = entry.root.path.clone();
+        let target_abs = ws_root.join(&target_clean);
+        let parent = target_abs
+            .parent()
+            .ok_or_else(|| io::Error::other("无法定位工作树父目录"))?;
+        let root = self.checkout_root(co)?;
+        let _lock = self.registry.lock_registry()?;
+        let _repo = self.repo_lock(co)?;
+        let inspected = gitspace_git::inspect_checkout(&root, true)?;
+        if inspected.oid.is_none() {
+            return Err(io::Error::other("主检出尚无初始提交，无法创建关联工作树"));
+        }
+        let status = gitspace_git::history::read_status(&root, &co.git_dir)?;
+        if let Some(op) = &status.operation {
+            return Err(io::Error::other(format!(
+                "仓库正处于 {op} 中，请先处理后再迁移变更"
+            )));
+        }
+        if status.changes.iter().any(|c| c.side == Side::Conflict) {
+            return Err(io::Error::other("存在未解决冲突，请先解决后再迁移变更"));
+        }
+        if status.changes.is_empty() {
+            return Err(io::Error::other("主检出当前没有需要迁移的未提交变更"));
+        }
+        let refs = gitspace_git::history::current_ref_oids(&root, &co.git_dir)?;
+        if refs.contains_key(&format!("refs/heads/{branch}")) {
+            return Err(io::Error::other(format!("本地分支 {branch} 已存在，请更换分支名")));
+        }
+        if target_abs.exists() || std::fs::symlink_metadata(&target_abs).is_ok() {
+            return Err(io::Error::other(format!(
+                "目标工作树目录已存在：{}",
+                target_rel.display()
+            )));
+        }
+        let ws_canon = ws_root.canonicalize()?;
+        let mut cur = Some(parent);
+        while let Some(dir) = cur {
+            if !dir.starts_with(&ws_root) {
+                return Err(io::Error::other("目标工作树路径超出当前工作区根目录"));
+            }
+            if dir == ws_root {
+                break;
+            }
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(io::Error::other("目标工作树父目录包含符号链接，已拒绝迁移"));
+                    }
+                    let canon = dir.canonicalize()?;
+                    if !canon.starts_with(&ws_canon) {
+                        return Err(io::Error::other("目标工作树路径超出当前工作区根目录"));
+                    }
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    cur = dir.parent();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        std::fs::create_dir_all(parent)?;
+        let parent_canon = parent.canonicalize()?;
+        if !parent_canon.starts_with(&ws_canon) {
+            return Err(io::Error::other("目标工作树路径超出当前工作区根目录"));
+        }
+        let raw_stash_msg = format!("gitspace-migrate:{branch}");
+        let mut msg_end = raw_stash_msg.len().min(200);
+        while !raw_stash_msg.is_char_boundary(msg_end) {
+            msg_end -= 1;
+        }
+        let stash_msg = &raw_stash_msg[..msg_end];
+        let stash_oid = actions::stash_push_with_oid(&root, stash_msg, true, false)?
+            .ok_or_else(|| io::Error::other("未生成待迁移的储藏快照，请刷新后重试"))?;
+        if let Err(err) = actions::worktree_add_abs(&root, branch, &target_abs) {
+            let _ = actions::stash_pop_by_oid(&root, &stash_oid);
+            return Err(io::Error::other(format!("创建新工作树失败（已尝试恢复原改动）：{err}")));
+        }
+        let wt_git_dir = actions::resolve_git_dir(&target_abs)?;
+        let new_co = CheckoutIdentity {
+            repo: co.repo.clone(),
+            relative_path: target_clean.clone(),
+            git_dir: wt_git_dir,
+        };
+        let (popped_cleanly, message) = match actions::stash_pop_by_oid(&target_abs, &stash_oid) {
+            Ok(()) => (
+                true,
+                format!(
+                    "已将未提交变更迁移至新工作树 {}（分支 {branch}）",
+                    target_clean.display()
+                ),
+            ),
+            Err(e) => (
+                false,
+                format!(
+                    "已创建新工作树 {}（分支 {branch}），但恢复储藏 {} 时有冲突或异常（储藏已保留）：{e}",
+                    target_clean.display(),
+                    stash_oid.short()
+                ),
+            ),
+        };
+        Ok(MigrateWorktreeResult {
+            checkout: new_co,
+            popped_cleanly,
+            message,
+        })
     }
 }
 
@@ -1863,6 +3207,456 @@ mod tests {
             plan_merge.preview(),
             PullStrategy::Merge
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_dirty_pull_provenance_conflict_guards_and_destructive_receipt() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let run_git = |cwd: &Path, args: &[&str]| -> io::Result<(bool, String)> {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()?;
+            Ok((
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            ))
+        };
+        let ws_root = temp.path().join("ws");
+        let repo = ws_root.join("app");
+        let wt = ws_root.join("app-wt");
+        std::fs::create_dir_all(&repo)?;
+        assert!(run_git(&repo, &["init", "-b", "main"])?.0);
+        std::fs::write(repo.join("shared.txt"), "base\n")?;
+        assert!(run_git(&repo, &["add", "."])?.0);
+        assert!(run_git(&repo, &["commit", "-m", "base"])?.0);
+        assert!(
+            run_git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "wt-branch",
+                    &wt.display().to_string(),
+                    "main",
+                ],
+            )?
+            .0
+        );
+        // 在 main 上制造远端与工作树分支冲突提交
+        assert!(run_git(&repo, &["checkout", "-b", "conflict-src"])?.0);
+        std::fs::write(repo.join("shared.txt"), "from-src\n")?;
+        assert!(run_git(&repo, &["add", "shared.txt"])?.0);
+        assert!(run_git(&repo, &["commit", "-m", "src"])?.0);
+        let src_oid = Oid::parse(&run_git(&repo, &["rev-parse", "HEAD"])?.1)
+            .ok_or_else(|| io::Error::other("bad src oid"))?;
+        assert!(run_git(&repo, &["checkout", "main"])?.0);
+        std::fs::write(repo.join("shared.txt"), "from-main\n")?;
+        assert!(run_git(&repo, &["add", "shared.txt"])?.0);
+        assert!(run_git(&repo, &["commit", "-m", "main change"])?.0);
+
+        use crate::LocalRegistry;
+        use gitspace_application::{Catalog, Registration, WorkspaceRef};
+        use gitspace_domain::{CheckoutIdentity, RepoKey};
+        let db = LocalRegistry::at(temp.path().join("native"));
+        db.initialize()?;
+        let ws_id = crate::identity(&ws_root)?;
+        let common_id = crate::identity(&repo.join(".git"))?;
+        let ws_key = gitspace_domain::WorkspaceKey(Uuid::new_v4());
+        let primary_co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common_id.clone(),
+            },
+            relative_path: PathBuf::from("app"),
+            git_dir: common_id.path.clone(),
+        };
+        let profile = Registration {
+            workspace: WorkspaceRef {
+                key: ws_key,
+                root: ws_id,
+                version: Uuid::new_v4(),
+            },
+            repositories: vec![primary_co.clone()],
+        };
+        let catalog = Catalog {
+            active: Some(ws_key),
+            workspaces: vec![profile.workspace.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        let lw = LocalWorkspace::new(db.clone(), catalog.clone());
+
+        // 1. 关联工作树上调用 discard_all_and_pull_with_options 不应报「非主检出位置」
+        let wt_co = lw.resolve_worktree(&primary_co, &wt)?;
+        let wt_err = lw
+            .discard_all_and_pull_with_options(
+                &wt_co,
+                "missing-remote",
+                &[],
+                50,
+                FetchScope::CurrentBranch,
+                PullStrategy::Rebase,
+            )
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            !wt_err.contains("非主检出位置"),
+            "linked worktree must not fail with primary_only: {wt_err}"
+        );
+
+        // 2. 破坏性批量丢弃生成审计 Receipt
+        std::fs::write(repo.join("shared.txt"), "dirty-for-receipt\n")?;
+        let _ = lw.quick_index_action(
+            &primary_co,
+            true,
+            QuickIndexOp::DiscardTrackedPaths(vec![PathBuf::from("shared.txt")]),
+        )?;
+        let records = lw.action_records(&primary_co)?;
+        assert!(
+            records.iter().any(|r| r.title.contains("丢弃")),
+            "expected discard receipt in action_records"
+        );
+
+        // 3. 外部未登记 MERGE_HEAD 应标记 operation_external=true 并被 control_git_operation 拒绝
+        assert!(!run_git(&repo, &["merge", "--no-edit", src_oid.as_str()])?.0);
+        let st_ext = lw.read_checkout_status(&primary_co)?;
+        assert_eq!(st_ext.operation.as_deref(), Some("合并"));
+        assert!(st_ext.operation_external);
+        let ext_err = lw
+            .control_git_operation(&primary_co, actions::OperationAction::Abort, None)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(ext_err.contains("归属不明"), "unexpected: {ext_err}");
+
+        // 4. manual() 保护应拦截 save_conflict_file 与 resolve_conflict_side
+        db.protect_acceptance(ws_key, false)?;
+        let man_save = lw.save_conflict_file(&primary_co, Path::new("shared.txt"), "x\n", false);
+        let man_side = lw.resolve_conflict_side(&primary_co, Path::new("shared.txt"), "ours");
+        assert!(man_save.is_err() && man_side.is_err());
+        db.protect_acceptance(ws_key, true)?;
+
+        // 5. 策略禁止 Stage 时应拦截冲突写入
+        let deny_raw = r#"{"schema_version":1,"workspace":{"git.actions":{"set":["fetch"]}}}"#;
+        std::fs::write(db.policy_path(ws_key), deny_raw)?;
+        let preview = gitspace_application::policy::preview_policy(&db, &lw, &catalog, Source::Draft)?;
+        gitspace_application::policy::confirm_policy(&db, &lw, preview)?;
+        assert!(lw.save_conflict_file(&primary_co, Path::new("shared.txt"), "x\n", false).is_err());
+        assert!(lw.resolve_conflict_side(&primary_co, Path::new("shared.txt"), "ours").is_err());
+        // 恢复默认策略
+        let allow_raw = r#"{"schema_version":1}"#;
+        std::fs::write(db.policy_path(ws_key), allow_raw)?;
+        let preview2 = gitspace_application::policy::preview_policy(&db, &lw, &catalog, Source::Draft)?;
+        gitspace_application::policy::confirm_policy(&db, &lw, preview2)?;
+
+        // 6. 模拟 GitSpace 登记归属后，Abort 可正常执行并清理归属记录
+        lw.record_op_provenance(&primary_co, "合并")?;
+        let st_owned = lw.read_checkout_status(&primary_co)?;
+        assert!(!st_owned.operation_external);
+        let abort_msg = lw.control_git_operation(&primary_co, actions::OperationAction::Abort, None)?;
+        assert!(abort_msg.contains("已中止"));
+        assert!(lw.read_checkout_status(&primary_co)?.operation.is_none());
+
+        // 7. index.lock 恒视为外部占用并被拒绝
+        std::fs::write(primary_co.git_dir.join("index.lock"), b"lock")?;
+        let st_lock = lw.read_checkout_status(&primary_co)?;
+        assert!(st_lock.operation_external);
+        assert!(
+            lw.control_git_operation(&primary_co, actions::OperationAction::Abort, None)
+                .is_err()
+        );
+        let _ = std::fs::remove_file(primary_co.git_dir.join("index.lock"));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_stage_unstage_discard_and_stale_evidence_guard() -> io::Result<()> {
+        use crate::LocalRegistry;
+        use gitspace_application::{Catalog, Registration, WorkspaceRef};
+        use gitspace_domain::{CheckoutIdentity, RepoKey, WorkspaceKey};
+        let run_git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        };
+        let dir = tempfile::tempdir()?;
+        let ws_root = dir.path().join("ws");
+        let repo = ws_root.join("app");
+        std::fs::create_dir_all(&repo)?;
+        let _ = run_git(&repo, &["init", "-b", "main"])?;
+        let _ = run_git(&repo, &["config", "user.name", "Tester"])?;
+        let _ = run_git(&repo, &["config", "user.email", "tester@example.invalid"])?;
+        let base = "head\nold1\n1\n2\n3\n4\n5\n6\nold2\n";
+        std::fs::write(repo.join("doc.txt"), base)?;
+        let _ = run_git(&repo, &["add", "doc.txt"])?;
+        let _ = run_git(&repo, &["commit", "-m", "init"])?;
+
+        let db = LocalRegistry::at(dir.path().join("data"));
+        db.initialize()?;
+        let ws_id = crate::identity(&ws_root)?;
+        let common_id = crate::identity(&repo.join(".git"))?;
+        let git_dir = common_id.path.clone();
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let primary_co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common_id,
+            },
+            relative_path: PathBuf::from("app"),
+            git_dir,
+        };
+        let profile = Registration {
+            workspace: WorkspaceRef {
+                key: ws_key,
+                root: ws_id,
+                version: Uuid::new_v4(),
+            },
+            repositories: vec![primary_co.clone()],
+        };
+        let catalog = Catalog {
+            active: Some(ws_key),
+            workspaces: vec![profile.workspace.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        let lw = LocalWorkspace::new(db, catalog);
+
+        let working_edit = "head\nnew1\n1\n2\n3\n4\n5\n6\nnew2\n";
+        std::fs::write(repo.join("doc.txt"), working_edit)?;
+        let w_change = Change {
+            side: Side::Working,
+            code: 'M',
+            path: PathBuf::from("doc.txt"),
+            previous: None,
+        };
+        let sides_w = lw.checkout_sides(&primary_co, None, &w_change)?;
+        let cmp_w = Comparison::text(&sides_w.left, &sides_w.right)
+            .ok_or_else(|| io::Error::other("missing cmp_w"))?;
+        let ev_w = sides_w.identity(Some(&cmp_w))?;
+
+        // 1. 局部暂存 Hunk 1（保留 Hunk 2 未暂存）
+        let _ = lw.quick_index_action(
+            &primary_co,
+            true,
+            QuickIndexOp::StageSelection {
+                change: w_change.clone(),
+                selection: Selection::Hunk(1),
+                evidence: ev_w.clone(),
+            },
+        )?;
+        let staged_1 = run_git(&repo, &["show", ":doc.txt"])?;
+        assert!(staged_1.contains("new1") && staged_1.contains("old2"));
+
+        // 2. 过期 evidence 必须被拒绝
+        let stale_res = lw.quick_index_action(
+            &primary_co,
+            true,
+            QuickIndexOp::StageSelection {
+                change: w_change.clone(),
+                selection: Selection::Hunk(2),
+                evidence: ev_w,
+            },
+        );
+        assert!(stale_res.is_err());
+
+        // 3. 局部丢弃剩余工作区 Hunk 2，并确认写入审计收据
+        let sides_w2 = lw.checkout_sides(&primary_co, None, &w_change)?;
+        let cmp_w2 = Comparison::text(&sides_w2.left, &sides_w2.right)
+            .ok_or_else(|| io::Error::other("missing cmp_w2"))?;
+        let ev_w2 = sides_w2.identity(Some(&cmp_w2))?;
+        let _ = lw.quick_index_action(
+            &primary_co,
+            true,
+            QuickIndexOp::DiscardSelection {
+                change: w_change,
+                selection: Selection::Hunk(1),
+                evidence: ev_w2,
+            },
+        )?;
+        assert_eq!(std::fs::read_to_string(repo.join("doc.txt"))?, staged_1);
+        assert!(
+            lw.action_records(&primary_co)?
+                .iter()
+                .any(|r| r.title.contains("丢弃"))
+        );
+
+        // 4. 再暂存 Hunk 2 后执行局部取消暂存 Lines
+        let working_edit2 = "head\nnew1\n1\n2\n3\n4\n5\n6\nnew2\n";
+        std::fs::write(repo.join("doc.txt"), working_edit2)?;
+        let _ = run_git(&repo, &["add", "doc.txt"])?;
+        let i_change = Change {
+            side: Side::Index,
+            code: 'M',
+            path: PathBuf::from("doc.txt"),
+            previous: None,
+        };
+        let head_oid = gitspace_git::head_status(&repo)?
+            .1
+            .and_then(|s| Oid::parse(&s));
+        let sides_i = lw.checkout_sides(&primary_co, head_oid.as_ref(), &i_change)?;
+        assert!(sides_i.ordinary);
+        let cmp_i = Comparison::text(&sides_i.left, &sides_i.right)
+            .ok_or_else(|| io::Error::other("missing cmp_i"))?;
+        let ev_i = sides_i.identity(Some(&cmp_i))?;
+        let _ = lw.quick_index_action(
+            &primary_co,
+            true,
+            QuickIndexOp::UnstageSelection {
+                change: i_change,
+                selection: Selection::Hunk(1),
+                evidence: ev_i,
+            },
+        )?;
+        let staged_after_unstage = run_git(&repo, &["show", ":doc.txt"])?;
+        assert!(
+            staged_after_unstage.contains("old1") && staged_after_unstage.contains("new2"),
+            "unexpected index after partial unstage: {staged_after_unstage}"
+        );
+        Ok(())
+    }
+
+    /// 验证主检出脏变更迁移至新工作树、含未跟踪文件自定义说明储藏以及三阶段冲突读取。
+    #[test]
+    fn migrate_dirty_to_worktree_stash_options_and_conflict_three_way() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let run_git = |cwd: &Path, args: &[&str]| -> io::Result<String> {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!(
+                    "git {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let ws_root = temp.path().join("ws");
+        let repo = ws_root.join("app");
+        std::fs::create_dir_all(&repo)?;
+        let _ = run_git(&repo, &["init", "-b", "main"])?;
+        std::fs::write(repo.join("f.txt"), "base\n")?;
+        let _ = run_git(&repo, &["add", "."])?;
+        let _ = run_git(&repo, &["commit", "-m", "base"])?;
+
+        use crate::LocalRegistry;
+        use gitspace_application::{Catalog, Registration, WorkspaceRef};
+        use gitspace_domain::{CheckoutIdentity, RepoKey};
+        let db = LocalRegistry::at(temp.path().join("native"));
+        db.initialize()?;
+        let ws_id = crate::identity(&ws_root)?;
+        let common_id = crate::identity(&repo.join(".git"))?;
+        let ws_key = gitspace_domain::WorkspaceKey(Uuid::new_v4());
+        let primary_co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common: common_id.clone(),
+            },
+            relative_path: PathBuf::from("app"),
+            git_dir: common_id.path,
+        };
+        let profile = Registration {
+            workspace: WorkspaceRef {
+                key: ws_key,
+                root: ws_id,
+                version: Uuid::new_v4(),
+            },
+            repositories: vec![primary_co.clone()],
+        };
+        let catalog = Catalog {
+            active: Some(ws_key),
+            workspaces: vec![profile.workspace.clone()],
+        };
+        db.publish(&Catalog::default(), &catalog, Some(&profile))?;
+        let lw = LocalWorkspace::new(db, catalog);
+
+        // 1. 仅存在未跟踪文件时，StashOptions(include_untracked = true, message = "wip") 须放行并写入自定义说明。
+        std::fs::write(repo.join("only-new.txt"), "draft\n")?;
+        let h_new = std::sync::Arc::new(lw.history(&primary_co, None, 32)?);
+        let plan_stash = lw.prepare_action_with_all_options(
+            h_new,
+            vec![],
+            32,
+            Intent {
+                action: SaveStash,
+                parameter: String::new(),
+                commit: None,
+            },
+            FetchScope::CurrentBranch,
+            PullStrategy::Rebase,
+            PushOptions::default(),
+            StashOptions {
+                message: "wip-untracked".into(),
+                include_untracked: true,
+                keep_index: true,
+            },
+            BTreeMap::new(),
+        )?;
+        assert!(plan_stash.preview().reasons.is_empty(), "{:?}", plan_stash.preview().reasons);
+        let _ = lw.execute_action(&plan_stash)?;
+        assert!(!repo.join("only-new.txt").exists());
+        assert!(run_git(&repo, &["stash", "list"])?.contains("wip-untracked"));
+
+        // 2. 主检出脏变更（含已修改与未跟踪）一键迁移至新工作树，主检出恢复干净。
+        std::fs::write(repo.join("f.txt"), "edited-in-primary\n")?;
+        std::fs::write(repo.join("extra.txt"), "untracked-migrated\n")?;
+        let migrated = lw.migrate_dirty_to_worktree(
+            &primary_co,
+            "feat/migrated",
+            Path::new(".worktrees/migrated"),
+        )?;
+        assert!(migrated.popped_cleanly);
+        assert_eq!(std::fs::read_to_string(repo.join("f.txt"))?, "base\n");
+        assert!(!repo.join("extra.txt").exists());
+        let wt_dir = ws_root.join(".worktrees/migrated");
+        assert_eq!(
+            std::fs::read_to_string(wt_dir.join("f.txt"))?,
+            "edited-in-primary\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_dir.join("extra.txt"))?,
+            "untracked-migrated\n"
+        );
+
+        // 3. 在主检出制造文本冲突并验证 read_conflict_three_way 返回完整 base/ours/theirs/working。
+        let _ = run_git(&repo, &["checkout", "-b", "theirs"])?;
+        std::fs::write(repo.join("f.txt"), "theirs\n")?;
+        let _ = run_git(&repo, &["add", "f.txt"])?;
+        let _ = run_git(&repo, &["commit", "-m", "theirs"])?;
+        let _ = run_git(&repo, &["checkout", "main"])?;
+        std::fs::write(repo.join("f.txt"), "ours\n")?;
+        let _ = run_git(&repo, &["add", "f.txt"])?;
+        let _ = run_git(&repo, &["commit", "-m", "ours"])?;
+        let _ = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["merge", "--no-edit", "theirs"])
+            .output()?;
+        let three_way = lw.read_conflict_three_way(&primary_co, Path::new("f.txt"))?;
+        assert!(three_way.has_base && three_way.has_ours && three_way.has_theirs);
+        assert!(!three_way.binary_or_oversize);
+        assert_eq!(three_way.base.as_deref(), Some("base\n"));
+        assert_eq!(three_way.ours.as_deref(), Some("ours\n"));
+        assert_eq!(three_way.theirs.as_deref(), Some("theirs\n"));
+        assert!(three_way.working.as_deref().is_some_and(|w| w.contains("<<<<<<<")));
         Ok(())
     }
 }

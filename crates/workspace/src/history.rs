@@ -238,7 +238,7 @@ impl LocalWorkspace {
             return Ok(Vec::new());
         }
         self.with_checkout(co, |root| {
-            let map = history::current_ref_oids(root, &co.git_dir)?;
+            let map = history::current_ref_oids_cancellable(root, &co.git_dir, Some(&self.cancel))?;
             let mut out = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
             for name in names {
@@ -260,7 +260,7 @@ impl LocalWorkspace {
         excluded: &std::collections::BTreeSet<String>,
     ) -> io::Result<(Vec<(String, Oid)>, bool)> {
         self.with_checkout(co, |root| {
-            let map = history::current_ref_oids(root, &co.git_dir)?;
+            let map = history::current_ref_oids_cancellable(root, &co.git_dir, Some(&self.cancel))?;
             let mut kept = Vec::new();
             let mut actually_excluded = false;
             for (name, oid) in map {
@@ -297,6 +297,20 @@ impl LocalWorkspace {
                 )?);
             }
             Ok(matches)
+        })
+    }
+
+    /// 在当前检出全仓范围内按条件只读检索历史提交（突破已加载分页窗口，支持取消与超时）。
+    pub fn search_full_history(
+        &self,
+        co: &CheckoutIdentity,
+        tips: &[Oid],
+        mode: gitspace_domain::history::FullHistorySearch,
+        term: &str,
+        limit: usize,
+    ) -> io::Result<(Vec<Commit>, bool)> {
+        self.with_checkout(co, |root| {
+            history::search_full_cancellable(root, tips, mode, term, limit, Some(&self.cancel))
         })
     }
 
@@ -376,7 +390,8 @@ impl LocalWorkspace {
         let root = root_candidate
             .canonicalize()
             .map_err(|_| io::Error::other("工作树目录不存在或已离线"))?;
-        let (common_dir, git_dir) = gitspace_git::inspect_linked(&root)?;
+        let (common_dir, git_dir) =
+            gitspace_git::inspect_linked_cancellable(&root, Some(&self.cancel))?;
         if identity(&common_dir)? != primary.repo.common || git_dir != checkout.git_dir {
             return Err(io::Error::other("工作树身份与原物理仓不符"));
         }
@@ -398,7 +413,8 @@ impl LocalWorkspace {
         let root = worktree_path
             .canonicalize()
             .map_err(|_| io::Error::other("工作树目录不存在或已离线"))?;
-        let (common_dir, git_dir) = gitspace_git::inspect_linked(&root)?;
+        let (common_dir, git_dir) =
+            gitspace_git::inspect_linked_cancellable(&root, Some(&self.cancel))?;
         if identity(&common_dir)? != primary.repo.common {
             return Err(io::Error::other("该工作树不属于当前物理仓库"));
         }
@@ -484,15 +500,16 @@ impl LocalWorkspace {
         })
     }
 
-    /// 磁盘或登记在读取期间切换时不返回旧快照。
+    /// 磁盘或登记在读取期间切换时不返回旧快照（尾部改用零子进程文件系统身份复核）。
     fn with_checkout<T>(
         &self,
         checkout: &CheckoutIdentity,
         read: impl FnOnce(&Path) -> io::Result<T>,
     ) -> io::Result<T> {
         let root = self.checkout_root(checkout)?;
+        let before_git_dir = identity(&checkout.git_dir)?;
         let value = read(&root)?;
-        if self.checkout_root(checkout)? != root {
+        if root.canonicalize()? != root || identity(&checkout.git_dir)? != before_git_dir {
             return Err(io::Error::other("仓库位置已变化"));
         }
         Ok(value)
@@ -509,16 +526,18 @@ impl HistoryReader for LocalWorkspace {
     ) -> io::Result<History> {
         self.history_tips(checkout, start.map_or(&[], std::slice::from_ref), limit)
     }
-    /// 沿用登记身份和目录前后复验，一次读取所有可见分支。
+    /// 沿用登记身份和目录前后复验，一次读取所有可见分支，并标注进行中操作归属。
     fn history_tips(
         &self,
         checkout: &CheckoutIdentity,
         tips: &[Oid],
         limit: usize,
     ) -> io::Result<History> {
-        self.with_checkout(checkout, |root| {
+        let mut history = self.with_checkout(checkout, |root| {
             history::read_tips_cancellable(root, checkout, tips, limit, Some(&self.cancel))
-        })
+        })?;
+        self.annotate_operation_ownership(checkout, &mut history.status);
+        Ok(history)
     }
     /// 比较所选提交与其真实父节点。
     fn changed(

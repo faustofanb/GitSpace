@@ -85,11 +85,26 @@ pub struct GitLineAnnotation {
     pub line_no: usize,
     /// 创建时的代码行摘要。
     pub snippet: String,
+    /// 锚定行原始全文（去换行，用于防漂移定位）。
+    #[serde(default)]
+    pub line_text: String,
+    /// 锚定行上一行原始文本（用于行内容改写后的上下文重定位）。
+    #[serde(default)]
+    pub context_before: Option<String>,
+    /// 锚定行下一行原始文本（用于行内容改写后的上下文重定位）。
+    #[serde(default)]
+    pub context_after: Option<String>,
     /// 批注正文。
     pub body: String,
     /// 是否已标记解决。
     #[serde(default)]
     pub resolved: bool,
+    /// 可选关联需求编号（需求工作树内自动绑定）。
+    #[serde(default)]
+    pub linked_req_id: Option<String>,
+    /// 可选关联的需求审阅文档 `review-notes.md` 批注唯一标识。
+    #[serde(default)]
+    pub linked_note_id: Option<uuid::Uuid>,
     /// 创建时间（可读本地时间戳）。
     pub created_at: String,
 }
@@ -846,7 +861,7 @@ impl LocalRegistry {
         let dir = self.folder(key);
         require_directory(&dir)?;
         match read_json::<GitAnnotationsFile>(&dir.join("git-annotations.json")) {
-            Ok(file) if file.schema_version == 1 => Ok(file.items),
+            Ok(file) if file.schema_version == 1 || file.schema_version == 2 => Ok(file.items),
             Ok(_) => Err(io::Error::other("不支持的批注文件版本")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -866,7 +881,7 @@ impl LocalRegistry {
         let dir = self.folder(key);
         require_directory(&dir)?;
         let file = GitAnnotationsFile {
-            schema_version: 1,
+            schema_version: 2,
             items: items.to_vec(),
         };
         write_json(&dir.join("git-annotations.json"), &file, true)
@@ -1848,8 +1863,13 @@ mod tests {
             left: false,
             line_no: 42,
             snippet: "let x = 1;".into(),
+            line_text: "let x = 1;".into(),
+            context_before: None,
+            context_after: None,
             body: "请补充边界说明".into(),
             resolved: false,
+            linked_req_id: None,
+            linked_note_id: None,
             created_at: "2026-12-21 10:55".into(),
         };
         db.save_git_annotations(a.workspace.key, std::slice::from_ref(&note))?;
@@ -2167,6 +2187,54 @@ mod tests {
         db.save_ui_state(key, &state)?;
         let loaded = db.load_ui_state(key)?;
         assert_eq!(loaded.git_pull_strategy, PullStrategy::Merge);
+        Ok(())
+    }
+
+    #[test]
+    fn git_annotations_v1_migrates_seamlessly_to_v2() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = LocalRegistry::at(dir.path().to_path_buf());
+        let key = WorkspaceKey::fresh();
+        fs::create_dir_all(db.folder(key))?;
+        let id = uuid::Uuid::new_v4();
+        let v1_json = serde_json::json!({
+            "schema_version": 1,
+            "items": [{
+                "id": id,
+                "checkout_rel": "app",
+                "file_path": "src/main.rs",
+                "side_key": "working",
+                "left": false,
+                "line_no": 12,
+                "snippet": "let x = 1;",
+                "body": "检查此处边界",
+                "resolved": false,
+                "created_at": "2026-12-22 10:00"
+            }]
+        });
+        fs::write(
+            db.folder(key).join("git-annotations.json"),
+            serde_json::to_vec(&v1_json)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        )?;
+        let loaded = db.load_git_annotations(key)?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, id);
+        assert!(loaded[0].line_text.is_empty());
+        assert!(loaded[0].context_before.is_none());
+        assert!(loaded[0].linked_req_id.is_none());
+        assert!(loaded[0].linked_note_id.is_none());
+
+        let mut updated = loaded;
+        updated[0].line_text = "    let x = 1;".into();
+        updated[0].context_before = Some("fn main() {".into());
+        updated[0].context_after = Some("}".into());
+        updated[0].linked_req_id = Some("REQ-20261222-012".into());
+        db.save_git_annotations(key, &updated)?;
+        let raw_v2: serde_json::Value = read_json(&db.folder(key).join("git-annotations.json"))?;
+        assert_eq!(raw_v2["schema_version"], 2);
+        let reloaded = db.load_git_annotations(key)?;
+        assert_eq!(reloaded, updated);
         Ok(())
     }
 }

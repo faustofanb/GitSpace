@@ -33,27 +33,7 @@ impl WorkspacePreview {
                 ))
                 .into_any_element();
         }
-        let entries: Vec<FileEntry> = {
-            let synthetic: Vec<Change> = p
-                .repo_files.filtered
-                .iter()
-                .map(|path| Change {
-                    side: Side::Working,
-                    code: ' ',
-                    path: path.clone(),
-                    previous: None,
-                })
-                .collect();
-            let searching = !p.repo_files.search.read(cx).value().trim().is_empty();
-            if p.file_tree_mode && !searching {
-                build_file_tree(&synthetic, &p.repo_files.folded)
-            } else {
-                (0..synthetic.len())
-                    .map(|index| FileEntry::File { index, depth: 0 })
-                    .collect()
-            }
-        };
-        let entries = Rc::new(entries);
+        let entries = p.repo_files.entries(p.file_tree_mode, cx);
         let count = entries.len();
         container = container.child(
             uniform_list(
@@ -101,9 +81,7 @@ impl WorkspacePreview {
                                         .child(shell::count_badge(*count, cx))
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             if let Some(p) = &mut v.git {
-                                                if !p.repo_files.folded.remove(&toggle_key) {
-                                                    p.repo_files.folded.insert(toggle_key.clone());
-                                                }
+                                                p.repo_files.toggle_dir(toggle_key.clone());
                                                 cx.notify();
                                             }
                                         }))
@@ -154,6 +132,11 @@ impl WorkspacePreview {
                                             Tooltip::new(display.clone()).build(w, cx)
                                         })
                                         .on_click(cx.listener(move |v, _, w, cx| {
+                                            if let Some(fh) =
+                                                v.git.as_ref().map(|p| p.layout.list_focus.clone())
+                                            {
+                                                w.focus(&fh, cx);
+                                            }
                                             v.load_repo_file_preview(path.clone(), w, cx);
                                         }))
                                         .context_menu(move |menu, w, cx| {
@@ -255,7 +238,8 @@ impl WorkspacePreview {
                 .filter(|prev| !prev.binary)
                 .and_then(|prev| prev.text.as_deref())
                 .map(|t| t.lines().map(str::to_owned).collect())?;
-            let text = p.repo_files.selection.selected_text(&raw_lines)?;
+            let tab_width = self.ui_state.git_tab_width.clamp(2, 8) as usize;
+            let text = p.repo_files.selection.selected_text(&raw_lines, tab_width)?;
             let count = p.repo_files.selection.selected_line_count(raw_lines.len());
             Some((text, count))
         });
@@ -430,7 +414,7 @@ impl WorkspacePreview {
                     .icon(shell::icon("user-round-search").size(px(13.)))
                     .label("Blame")
                     .tooltip("显示或隐藏逐行提交信息（Blame），悬停看详情、点击跳提交")
-                    .disabled(self.busy())
+                    .disabled(self.git_busy())
                     .on_click(cx.listener(|v, _, w, cx| {
                         v.toggle_repo_file_origins(w, cx);
                     })),
@@ -491,18 +475,20 @@ impl WorkspacePreview {
                 cx,
             ));
         }
-        let raw_lines: Arc<Vec<String>> = Arc::new(
-            preview
-                .text
-                .as_deref()
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_owned)
-                .collect(),
-        );
+        let raw_lines = p.repo_files.preview_lines.clone();
         let line_count = raw_lines.len();
         let lang = syntax::Lang::from_path(path);
         let syntax_on = self.ui_state.git_syntax_highlight;
+        let tab_width = self.ui_state.git_tab_width.clamp(2, 8) as usize;
+        let cached_tokens = if syntax_on && lang != syntax::Lang::Plain {
+            p.repo_files
+                .preview_syntax
+                .as_ref()
+                .filter(|(l, tw, _)| *l == lang && usize::from(*tw) == tab_width)
+                .map(|(_, _, toks)| toks.clone())
+        } else {
+            None
+        };
         let code_size = cx.theme().mono_font_size;
         let code_px = f32::from(code_size).clamp(10.0, 20.0);
         let row_h = px((code_px * 1.65).round().max(18.0));
@@ -536,22 +522,24 @@ impl WorkspacePreview {
                     let theme = cx.theme();
                     let sel = &p.repo_files.selection;
                     let raw_for_list_outer = raw_for_list.clone();
+                    let tokens_outer = cached_tokens.clone();
                     range
                         .filter_map(|i| {
                             let raw = raw_for_list_outer.get(i)?;
-                            let disp = if raw.contains('\t') {
-                                raw.replace('\t', "    ")
-                            } else {
-                                raw.clone()
-                            };
+                            let disp = super::super::diff_selection::expand_tabs(raw, tab_width);
                             let (sel_range, empty_sel_bg) = sel.selection_range_for_line(i, &disp);
                             let sel_mark = sel_range.map(|r| (r, theme.selection));
-                            let syntax_hl = if syntax_on && lang != syntax::Lang::Plain {
-                                syntax::highlight_line(lang, &disp, dark)
-                            } else {
-                                vec![]
+                            let syntax_hl = match &tokens_outer {
+                                Some(all) => all
+                                    .get(i)
+                                    .map(|toks| syntax::slice_tokens(toks, 0..disp.len(), dark))
+                                    .unwrap_or_default(),
+                                None if syntax_on && lang != syntax::Lang::Plain => {
+                                    syntax::highlight_line(lang, &disp, dark)
+                                }
+                                None => vec![],
                             };
-                            let merged = syntax::merge_highlights(syntax_hl, None, sel_mark);
+                            let merged = syntax::merge_highlights(syntax_hl, &[], sel_mark);
                             let styled = StyledText::new(disp.clone()).with_highlights(merged);
                             let layout_down = styled.layout().clone();
                             let layout_move = styled.layout().clone();
@@ -676,7 +664,10 @@ impl WorkspacePreview {
                                                                 let al = raw_all_ln
                                                                     .get(a.line_idx)
                                                                     .map_or(0, |s| {
-                                                                        s.replace('\t', "    ").len()
+                                                                        super::super::diff_selection::expand_tabs(
+                                                                            s, tab_width,
+                                                                        )
+                                                                        .len()
                                                                     });
                                                                 (
                                                                     al,
@@ -826,8 +817,10 @@ impl WorkspacePreview {
                                                                     raw_all_code
                                                                         .get(a.line_idx)
                                                                         .map_or(0, |s| {
-                                                                            s.replace('\t', "    ")
-                                                                                .len()
+                                                                            super::super::diff_selection::expand_tabs(
+                                                                                s, tab_width,
+                                                                            )
+                                                                            .len()
                                                                         })
                                                                 };
                                                                 if a.byte_offset != new_ao
@@ -905,7 +898,9 @@ impl WorkspacePreview {
                                                 .on_click(move |_, _, cx| {
                                                     let _ = o_sa.update(cx, |v, cx| {
                                                         if let Some(p) = &mut v.git
-                                                            && p.repo_files.selection.select_all(&all_ref2)
+                                                            && p.repo_files
+                                                                .selection
+                                                                .select_all(&all_ref2, tab_width)
                                                         {
                                                             cx.notify();
                                                         }

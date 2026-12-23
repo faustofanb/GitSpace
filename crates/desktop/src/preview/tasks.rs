@@ -5,6 +5,7 @@ use gpui_kit::Task;
 use std::{
     collections::BTreeMap,
     io,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
@@ -20,6 +21,8 @@ pub(super) enum Lane {
     GitRepo,
     /// 提交历史增量分页。
     GitPageMore,
+    /// 引用或工作树最新提交定位、页签恢复与检出选择器解析。
+    GitLocate,
     /// 提交变更文件列表读取。
     GitCommit,
     /// 单文件差异与冲突侧读取。
@@ -32,6 +35,8 @@ pub(super) enum Lane {
     GitTree,
     /// 仓库单文件只读预览。
     GitFile,
+    /// 后台读取差异或文件内容写入剪贴板。
+    GitCopy,
     /// 运维任务与进程视图读取。
     Ops,
     /// MCP 授权分工与审计读取。
@@ -43,15 +48,14 @@ pub(super) enum Lane {
 }
 
 /// 并发限制器内部状态。活动工作区优先获取槽位，后台任务在有高优等待者时让步。
-#[derive(Default)]
 struct LimiterState {
     active: usize,
     waiting_high: usize,
+    max_concurrent: usize,
 }
 
 /// 全局共享的只读并发门禁，约束同时执行的 Git 与磁盘读取数量以匹配 16 GB 本机内存预算。
 pub(super) struct ReadLimiter {
-    max_concurrent: usize,
     state: Arc<(Mutex<LimiterState>, Condvar)>,
 }
 
@@ -88,12 +92,28 @@ impl Drop for ReadPermit {
 }
 
 impl ReadLimiter {
-    /// 创建带并发上限的只读门禁。下限固定为 1。
+    /// 创建带并发上限的只读门禁。下限固定为 1，上限为 8。
     pub(super) fn new(max_concurrent: usize) -> Self {
         Self {
-            max_concurrent: max_concurrent.max(1),
-            state: Arc::default(),
+            state: Arc::new((
+                Mutex::new(LimiterState {
+                    active: 0,
+                    waiting_high: 0,
+                    max_concurrent: max_concurrent.clamp(1, 8),
+                }),
+                Condvar::new(),
+            )),
         }
+    }
+
+    /// 动态更新最大并发读取槽位数并唤醒等待队列。
+    pub(super) fn set_max_concurrent(&self, limit: usize) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.max_concurrent = limit.clamp(1, 8);
+        cvar.notify_all();
     }
 
     /// 阻塞等待可用槽位；若等待期间收到取消令牌则立即退出。
@@ -106,7 +126,7 @@ impl ReadLimiter {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let blocked_by_high = !high_priority && guard.waiting_high > 0;
-            if guard.active < self.max_concurrent && !blocked_by_high {
+            if guard.active < guard.max_concurrent && !blocked_by_high {
                 guard.active += 1;
                 return Ok(ReadPermit {
                     state: self.state.clone(),
@@ -126,7 +146,7 @@ impl ReadLimiter {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "已取消查询"));
             }
             let blocked_by_high = !high_priority && guard.waiting_high > 0;
-            if guard.active < self.max_concurrent && !blocked_by_high {
+            if guard.active < guard.max_concurrent && !blocked_by_high {
                 guard.active += 1;
                 return Ok(ReadPermit {
                     state: self.state.clone(),
@@ -155,23 +175,37 @@ struct WriteOp {
     label: &'static str,
 }
 
-/// 单工作区独占的异步任务管理器。
+/// 单工作区独占的异步任务管理器。支持全局串行写与按物理仓（`common_dir`）隔离的并发 Git 写。
 #[derive(Default)]
 pub(super) struct TaskHub {
     reads: BTreeMap<Lane, ReadSlot>,
     next_gen: u64,
     write: Option<WriteOp>,
+    repo_writes: BTreeMap<PathBuf, WriteOp>,
 }
 
 impl TaskHub {
-    /// 判断本工作区是否正在执行串行写操作。
-    pub(super) fn is_writing(&self) -> bool {
+    /// 判断是否存在全局工作区写操作。
+    pub(super) fn is_writing_global(&self) -> bool {
         self.write.is_some()
+    }
+
+    /// 判断指定物理仓是否被全局写入或本仓写入占用。
+    pub(super) fn is_writing_repo(&self, common_dir: &Path) -> bool {
+        self.write.is_some() || self.repo_writes.contains_key(common_dir)
+    }
+
+    /// 判断本工作区是否存在任意在途写操作（全局或任一物理仓）。
+    pub(super) fn is_writing(&self) -> bool {
+        self.write.is_some() || !self.repo_writes.is_empty()
     }
 
     /// 返回当前写操作的可读提示文案。
     pub(super) fn write_label(&self) -> Option<&'static str> {
-        self.write.as_ref().map(|w| w.label)
+        self.write
+            .as_ref()
+            .map(|w| w.label)
+            .or_else(|| self.repo_writes.values().next().map(|w| w.label))
     }
 
     /// 判断指定读取通道是否仍在执行。
@@ -255,9 +289,9 @@ impl TaskHub {
         }
     }
 
-    /// 启动串行写操作；已有写入在途时拒绝并发启动。
+    /// 启动串行写操作；已有全局写入或任意按仓写入在途时拒绝并发启动。
     pub(super) fn begin_write(&mut self, label: &'static str) -> Option<u64> {
-        if self.write.is_some() {
+        if self.write.is_some() || !self.repo_writes.is_empty() {
             return None;
         }
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
@@ -270,6 +304,34 @@ impl TaskHub {
     pub(super) fn finish_write(&mut self, id: u64) -> bool {
         if self.write.as_ref().is_some_and(|w| w.id == id) {
             self.write = None;
+            return true;
+        }
+        false
+    }
+
+    /// 为指定物理仓启动写操作；若存在全局写入或同仓写入在途则拒绝并发启动。
+    pub(super) fn begin_repo_write(
+        &mut self,
+        common_dir: PathBuf,
+        label: &'static str,
+    ) -> Option<u64> {
+        if self.write.is_some() || self.repo_writes.contains_key(&common_dir) {
+            return None;
+        }
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let id = self.next_gen;
+        self.repo_writes.insert(common_dir, WriteOp { id, label });
+        Some(id)
+    }
+
+    /// 结束指定物理仓的写操作并返回是否匹配。
+    pub(super) fn finish_repo_write(&mut self, common_dir: &Path, id: u64) -> bool {
+        if self
+            .repo_writes
+            .get(common_dir)
+            .is_some_and(|w| w.id == id)
+        {
+            self.repo_writes.remove(common_dir);
             return true;
         }
         false
@@ -335,6 +397,62 @@ mod tests {
         assert!(!hub.any_loading());
         assert!(hub.is_writing());
         if let Some(id) = write_id {
+            assert!(hub.finish_write(id));
+        }
+        assert!(!hub.is_writing());
+    }
+
+    /// 验证提高并发上限会立即唤醒阻塞中的等待任务。
+    #[test]
+    fn limiter_set_max_concurrent_wakes_waiters() {
+        let limiter = Arc::new(ReadLimiter::new(1));
+        let token = CancelToken::new();
+        let permit = limiter.acquire(true, &token);
+        assert!(permit.is_ok());
+
+        let waiter_limiter = limiter.clone();
+        let waiter_token = token.clone();
+        let handle = std::thread::spawn(move || waiter_limiter.acquire(false, &waiter_token));
+        std::thread::sleep(Duration::from_millis(10));
+        limiter.set_max_concurrent(2);
+        assert!(handle.join().is_ok_and(|res| res.is_ok()));
+        drop(permit);
+    }
+
+    /// 验证不同物理仓可并发写入、同仓互斥、全局写入阻断新仓写入且取消读取不影响仓写锁。
+    #[test]
+    fn task_hub_scopes_repo_writes_per_common_dir() {
+        let mut hub = TaskHub::default();
+        let repo_a = PathBuf::from("/ws/a/.git");
+        let repo_b = PathBuf::from("/ws/b/.git");
+        let a1 = hub.begin_repo_write(repo_a.clone(), "fetch a");
+        assert!(a1.is_some());
+        assert!(hub.begin_repo_write(repo_a.clone(), "push a").is_none());
+        let b1 = hub.begin_repo_write(repo_b.clone(), "stage b");
+        assert!(b1.is_some());
+        assert!(hub.is_writing_repo(&repo_a));
+        assert!(hub.is_writing_repo(&repo_b));
+        assert!(!hub.is_writing_global());
+
+        hub.cancel_all_reads();
+        assert!(hub.is_writing_repo(&repo_a));
+        assert!(hub.is_writing_repo(&repo_b));
+
+        if let Some(id) = a1 {
+            assert!(hub.finish_repo_write(&repo_a, id));
+        }
+        assert!(!hub.is_writing_repo(&repo_a));
+        assert!(hub.is_writing_repo(&repo_b));
+
+        let g = hub.begin_write("policy");
+        assert!(g.is_none());
+        if let Some(id) = b1 {
+            assert!(hub.finish_repo_write(&repo_b, id));
+        }
+        let g = hub.begin_write("policy");
+        assert!(g.is_some());
+        assert!(hub.begin_repo_write(repo_a, "commit a").is_none());
+        if let Some(id) = g {
             assert!(hub.finish_write(id));
         }
         assert!(!hub.is_writing());

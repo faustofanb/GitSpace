@@ -152,10 +152,32 @@ impl WorkspacePreview {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
+        self.start_background_run_inner(title, display_cmd, checkout, cwd, argv_or_shell, None, w, cx)
+    }
+
+    /// 内部后台命令启动实现；`skip_dedup_id` 用于重启时排除正在终止中的旧会话，避免去重竞态吞掉新进程。
+    #[allow(clippy::too_many_arguments)]
+    fn start_background_run_inner(
+        &mut self,
+        title: Option<String>,
+        display_cmd: String,
+        checkout: CheckoutIdentity,
+        cwd: PathBuf,
+        argv_or_shell: Result<Vec<String>, String>,
+        skip_dedup_id: Option<u64>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         if let Some(existing_id) = self
             .bg_runs
             .iter()
-            .find(|r| r.is_running() && !r.is_shell && r.cwd == cwd && r.display_cmd == display_cmd)
+            .find(|r| {
+                Some(r.id) != skip_dedup_id
+                    && r.is_running()
+                    && !r.is_shell
+                    && r.cwd == cwd
+                    && r.display_cmd == display_cmd
+            })
             .map(|r| r.id)
         {
             self.receipt = Some("相同命令已在后台运行，已切至实时终端".into());
@@ -239,7 +261,16 @@ impl WorkspacePreview {
                 Some(argv) => Ok(argv),
                 None => Err(display_cmd.clone()),
             };
-            self.start_background_run(Some(title), display_cmd, checkout, cwd, arg, w, cx)
+            self.start_background_run_inner(
+                Some(title),
+                display_cmd,
+                checkout,
+                cwd,
+                arg,
+                Some(id),
+                w,
+                cx,
+            )
         };
         if let Some(p) = &mut self.git {
             p.term.active_bg_run = Some(new_id);

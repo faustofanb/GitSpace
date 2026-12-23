@@ -1012,9 +1012,9 @@ fn save_pasted_image_blocks_frozen_compat_primary_requirement() -> io::Result<()
     )
     .map_err(failed)?;
     let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
-    let err = vault
-        .save_pasted_image(&sub.path, "截图.png", png)
-        .expect_err("冻结兼容主文档需求目录必须拒绝写入图片");
+    let Err(err) = vault.save_pasted_image(&sub.path, "截图.png", png) else {
+        return Err(io::Error::other("冻结兼容主文档需求目录必须拒绝写入图片"));
+    };
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     Ok(())
 }

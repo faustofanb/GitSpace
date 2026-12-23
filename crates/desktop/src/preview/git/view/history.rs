@@ -2,9 +2,337 @@
 
 use super::*;
 
+/// 提交历史表头与每一行共享的列布局参数，确保拖拽列宽后严格像素对齐。
+#[derive(Clone, Copy)]
+struct CommitCols {
+    show_author: bool,
+    show_date: bool,
+    show_sha: bool,
+    author_w: Pixels,
+    date_w: Pixels,
+    sha_w: Pixels,
+}
+
+impl CommitCols {
+    fn from_state(ui: &WorkspaceUiState, room: Pixels) -> Self {
+        Self {
+            show_author: ui.git_show_author && room >= px(455.),
+            show_date: ui.git_show_date && room >= px(560.),
+            show_sha: ui.git_show_sha,
+            author_w: px(ui.git_col_author_w as f32),
+            date_w: px(ui.git_col_date_w as f32),
+            sha_w: px(ui.git_col_sha_w as f32),
+        }
+    }
+}
+
+/// 按引用类别渲染结构化徽标（当前分支、工作树、本地分支、标签、远端）。
+fn render_ref_badge_chip(badge: &RefBadge, max_w: Pixels, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let (icon, color, bg, bold) = match badge.kind {
+        RefBadgeKind::CurrentBranch => ("git-branch", t.success, t.success.opacity(0.14), true),
+        RefBadgeKind::WorktreeBranch => ("folder-git-2", t.warning, t.warning.opacity(0.14), false),
+        RefBadgeKind::LocalBranch => ("git-branch", t.link, t.link.opacity(0.11), false),
+        RefBadgeKind::Tag => ("tag", t.warning, t.warning.opacity(0.10), false),
+        RefBadgeKind::RemoteBranch => ("cloud", t.muted_foreground, t.muted.opacity(0.75), false),
+    };
+    h_flex()
+        .max_w(max_w)
+        .min_w_0()
+        .gap_1()
+        .rounded(px(4.))
+        .px_1()
+        .h(px(18.))
+        .bg(bg)
+        .text_color(color)
+        .child(shell::icon(icon).size(px(11.)))
+        .child(
+            div()
+                .text_size(crate::themes::type_scale(cx).caption)
+                .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .truncate()
+                .child(badge.label.clone()),
+        )
+        .into_any_element()
+}
+
+/// 渲染提交行的作者、日期、提交号列，精确镜像表头的 7px 拖拽把手与右侧 22px 列配置按钮占位。
+fn append_commit_meta_cols(
+    mut line: Stateful<Div>,
+    c: &Commit,
+    cols: CommitCols,
+    relative_time: bool,
+    is_dark: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    if cols.show_author {
+        let name = c.author.clone();
+        let initial = name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
+        let palette = crate::themes::graph_palette(is_dark);
+        let bucket = name
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
+            % palette.len();
+        let avatar_color = palette[bucket];
+        line = line
+            .child(div().w(px(7.)).flex_shrink_0())
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .w(cols.author_w)
+                    .gap_1()
+                    .child(
+                        div()
+                            .size(px(17.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .text_center()
+                            .text_size(crate::themes::type_scale(cx).micro)
+                            .line_height(px(17.))
+                            .bg(avatar_color.opacity(0.14))
+                            .text_color(avatar_color)
+                            .child(initial),
+                    )
+                    .child(div().truncate().text_xs().child(name)),
+            );
+    }
+    if cols.show_date {
+        let date_str = if relative_time {
+            format_relative_date(&c.time)
+        } else {
+            c.time.chars().take(10).collect::<String>()
+        };
+        line = line
+            .child(div().w(px(7.)).flex_shrink_0())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(cols.date_w)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_features(shell::tabular_figures())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(date_str),
+            );
+    }
+    if cols.show_sha {
+        line = line
+            .child(div().w(px(7.)).flex_shrink_0())
+            .child(
+                div()
+                    .text_size(crate::themes::type_scale(cx).caption)
+                    .w(cols.sha_w)
+                    .flex_shrink_0()
+                    .text_right()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_features(shell::tabular_figures())
+                    .text_color(cx.theme().muted_foreground)
+                    .child(c.oid.short().to_owned()),
+            );
+    }
+    line.child(div().w(px(22.)).flex_shrink_0())
+}
+
 impl WorkspacePreview {
-    /// 提交行显示实际引用、作者、短号与日期；靠近列表底部时自动预取下一页。
+    /// 提交行显示实际引用、作者、短号与日期；未过滤时靠近底部自动预取下一页，也支持全仓检索结果视图。
     pub(super) fn history_list(&self, p: &GitPage, room: Pixels, cx: &Context<Self>) -> AnyElement {
+        if let Some(fs) = &p.full_search {
+            if fs.commits.is_empty() {
+                return v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(shell::empty(
+                        "search-x",
+                        "全仓未找到匹配提交",
+                        "尝试调整关键词或切换检索前缀（path: / diff: / author:）。",
+                        cx,
+                    ))
+                    .child(
+                        Button::new("fs-empty-back")
+                            .xsmall()
+                            .outline()
+                            .label("返回拓扑历史")
+                            .on_click(cx.listener(|v, _, _, cx| v.clear_full_search(cx))),
+                    )
+                    .into_any_element();
+            }
+            let count = fs.commits.len();
+            let cols = CommitCols::from_state(&self.ui_state, room);
+            let rel_time = self.ui_state.git_relative_time;
+            return uniform_list(
+                "full-search-commits",
+                count,
+                cx.processor(move |v, range: std::ops::Range<usize>, w, cx| {
+                    let Some(p) = &v.git else { return vec![] };
+                    let Some(fs) = &p.full_search else {
+                        return vec![];
+                    };
+                    let is_dark = cx.theme().is_dark();
+                    let sel_accent = shell::selection_accent(cx);
+                    let list_focused =
+                        p.layout.list_focus.is_focused(w) || v.focus.is_focused(w);
+                    let list_focus_cb = p.layout.list_focus.clone();
+                    let sel_bg = if list_focused {
+                        cx.theme().list_active
+                    } else {
+                        crate::themes::list_active_unfocused(cx)
+                    };
+                    range
+                        .filter_map(|row| {
+                            let c = fs.commits.get(row)?;
+                            let selected = fs.selected == Some(row);
+                            let is_head = p.snapshot.oid.as_ref() == Some(&c.oid);
+                            let names = p.badges.get(&c.oid);
+                            let labels = names
+                                .map(|list| {
+                                    list.iter()
+                                        .map(|b| b.label.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            let hint = format!(
+                                "{}\n{}   {}\n{}  {}",
+                                c.subject,
+                                c.author,
+                                c.time,
+                                c.oid.as_str(),
+                                labels
+                            );
+                            let fl = gitspace_domain::history::FilteredLane {
+                                node: 0,
+                                color: row % 8,
+                                up_dashed: row > 0,
+                                down_dashed: row + 1 < fs.commits.len(),
+                                down_direct: false,
+                                kind: if c.parents.is_empty() {
+                                    gitspace_domain::history::NodeKind::Root
+                                } else if c.parents.len() > 1 {
+                                    gitspace_domain::history::NodeKind::Merge
+                                } else {
+                                    gitspace_domain::history::NodeKind::Regular
+                                },
+                            };
+                            let mut line = h_flex()
+                                .id(("fs-commit", row))
+                                .relative()
+                                .h(px(30.))
+                                .w_full()
+                                .pl(px(8.))
+                                .pr(px(8.))
+                                .gap(px(4.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .text_size(crate::themes::type_scale(cx).compact)
+                                .cursor_pointer()
+                                .when(selected, |e| {
+                                    e.bg(sel_bg)
+                                        .when(list_focused, |e| {
+                                            e.border_color(sel_accent.opacity(if is_dark {
+                                                0.40
+                                            } else {
+                                                0.32
+                                            }))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .top(px(5.))
+                                                    .bottom(px(5.))
+                                                    .w(px(3.))
+                                                    .rounded_r(px(2.))
+                                                    .bg(sel_accent),
+                                            )
+                                        })
+                                        .when(!list_focused, |e| {
+                                            e.border_color(transparent_black())
+                                        })
+                                })
+                                .when(!selected, |e| {
+                                    e.border_color(transparent_black())
+                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                })
+                                .child(
+                                    div()
+                                        .w(px(20.))
+                                        .h(px(30.))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .child(filtered_graph(fl, row > 0, px(20.), selected, is_head)),
+                                );
+                            if let Some(ref_list) = names {
+                                let max_badges = if is_head { 1 } else { 2 };
+                                let max_w = (room * 0.19).min(px(128.));
+                                for badge in ref_list.iter().take(max_badges) {
+                                    line = line.child(render_ref_badge_chip(badge, max_w, cx));
+                                }
+                                if ref_list.len() > max_badges {
+                                    let extra = ref_list.len() - max_badges;
+                                    line = line.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .rounded(px(4.))
+                                            .px_1()
+                                            .h(px(18.))
+                                            .line_height(px(18.))
+                                            .bg(cx.theme().muted)
+                                            .text_size(crate::themes::type_scale(cx).micro)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!("+{extra}")),
+                                    );
+                                }
+                            }
+                            line = line.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
+                                    .child(first_line(&c.subject).to_owned()),
+                            );
+                            let id = c.oid.clone();
+                            let owner = cx.weak_entity();
+                            let ticket = v.ticket;
+                            Some(
+                                append_commit_meta_cols(line, c, cols, rel_time, is_dark, cx)
+                                    .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                                    .on_click(cx.listener({
+                                        let list_focus_row = list_focus_cb.clone();
+                                        move |v, _, w, cx| {
+                                            w.focus(&list_focus_row, cx);
+                                            v.select_full_search_commit(row, w, cx);
+                                        }
+                                    }))
+                                    .context_menu(move |menu, _, cx| {
+                                        super::commands::object_menu(
+                                            menu,
+                                            owner.clone(),
+                                            ticket,
+                                            id.clone(),
+                                            None,
+                                            cx,
+                                        )
+                                    }),
+                            )
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&p.scroll)
+            .flex_1()
+            .min_h_0()
+            .mx_1()
+            .into_any_element();
+        }
+        let search_text_non_empty = !p.search.read(cx).value().trim().is_empty();
         if let Some((mode, term)) = p.search_request(cx)
             && p.found.is_none()
         {
@@ -36,33 +364,74 @@ impl WorkspacePreview {
             let info = if term.is_empty() {
                 "在前缀后输入搜索文字，回车查询。"
             } else {
-                "按回车搜索已载入的提交，范围变更后请重新查询。"
+                "按回车搜索已载入提交，或直接检索全仓历史。"
             };
-            return shell::empty("search-code", kind, info, cx).into_any_element();
+            return v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(shell::empty("search-code", kind, info, cx))
+                .when(!term.is_empty(), |el| {
+                    el.child(
+                        Button::new("search-full-pending")
+                            .xsmall()
+                            .outline()
+                            .icon(shell::icon("search").size(px(12.)))
+                            .label("搜索全仓历史")
+                            .on_click(cx.listener(|v, _, w, cx| v.search_full_history(w, cx))),
+                    )
+                })
+                .into_any_element();
         }
         if p.visible.is_empty() {
-            return shell::empty(
-                "git-commit-horizontal",
-                "没有匹配的提交",
-                "调整引用范围或清空筛选。",
-                cx,
-            )
-            .into_any_element();
+            return v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(shell::empty(
+                    "git-commit-horizontal",
+                    "没有匹配的提交",
+                    "调整引用范围、清空筛选，或突破当前分页搜索全仓。",
+                    cx,
+                ))
+                .when(search_text_non_empty, |el| {
+                    el.child(
+                        Button::new("search-full-empty")
+                            .xsmall()
+                            .outline()
+                            .icon(shell::icon("search").size(px(12.)))
+                            .label("搜索全仓历史")
+                            .on_click(cx.listener(|v, _, w, cx| v.search_full_history(w, cx))),
+                    )
+                })
+                .into_any_element();
         }
         let columns = p.max_lane.min(if room < px(490.) { 4 } else { 9 });
         let complete = p.visible.len() == p.snapshot.commits.len() && !p.graph.is_empty();
         let graph_width = if complete {
             px(12. + 11. * columns as f32)
         } else {
-            px(0.)
+            px(20.)
         };
+        let cols = CommitCols::from_state(&self.ui_state, room);
+        let rel_time = self.ui_state.git_relative_time;
+        let filtered_arc = p.filtered_graph.clone();
         uniform_list(
             "commits",
             p.visible.len(),
             cx.processor(move |v, range: std::ops::Range<usize>, w, cx| {
                 let Some(p) = &v.git else { return vec![] };
-                // 接近底部时触发单页增量预取，避免一次性拉取超大历史。
-                if range.end + 30 >= p.visible.len()
+                // 仅在未过滤的完整拓扑视图靠近底部时自动预取，避免过滤命中 <30 条时无限连环拉取至 10,000 条。
+                let unfiltered = p.visible.len() == p.snapshot.commits.len()
+                    && p.full_search.is_none()
+                    && p.author.is_none()
+                    && p.search.read(cx).value().trim().is_empty();
+                if unfiltered
+                    && range.end + 30 >= p.visible.len()
                     && p.snapshot.has_more
                     && p.snapshot.commits.len() < 10_000
                     && p.page_error.is_none()
@@ -80,7 +449,14 @@ impl WorkspacePreview {
                         let selected = Some(i) == p.detail.commit;
                         let is_head = p.snapshot.oid.as_ref() == Some(&c.oid);
                         let names = p.badges.get(&c.oid);
-                        let labels = names.map(|v| v.join(", ")).unwrap_or_default();
+                        let labels = names
+                            .map(|list| {
+                                list.iter()
+                                    .map(|b| b.label.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
                         let hint = format!(
                             "{}\n{}   {}\n{}  {}",
                             c.subject,
@@ -99,9 +475,9 @@ impl WorkspacePreview {
                             .relative()
                             .h(px(30.))
                             .w_full()
-                            .pl(px(6.))
-                            .pr_1()
-                            .gap_1()
+                            .pl(px(8.))
+                            .pr(px(8.))
+                            .gap(px(4.))
                             .rounded(px(5.))
                             .border_1()
                             .text_size(crate::themes::type_scale(cx).compact)
@@ -149,12 +525,23 @@ impl WorkspacePreview {
                                     .h(px(30.))
                                     .flex_shrink_0()
                                     .overflow_hidden()
-                                    .when(lane.node < columns, |e| {
-                                        e.child(graph(lane.clone(), graph_width, selected))
-                                    })
-                                    .when(lane.node >= columns, |e| {
-                                        e.child(shell::icon("git-commit-horizontal").size(px(14.)))
-                                    }),
+                                    .child(graph(
+                                        lane.clone(),
+                                        columns,
+                                        graph_width,
+                                        selected,
+                                        is_head,
+                                        false,
+                                    )),
+                            );
+                        } else if !complete && let Some(&fl) = filtered_arc.get(row) {
+                            line = line.child(
+                                div()
+                                    .w(graph_width)
+                                    .h(px(30.))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .child(filtered_graph(fl, row > 0, graph_width, selected, is_head)),
                             );
                         }
                         if is_head {
@@ -174,23 +561,9 @@ impl WorkspacePreview {
                         }
                         if let Some(ref_list) = names {
                             let max_badges = if is_head { 1 } else { 2 };
-                            for tag in ref_list.iter().take(max_badges) {
-                                let color = cx.theme().link;
-                                line = line.child(
-                                    h_flex()
-                                        .max_w((room * 0.19).min(px(128.)))
-                                        .min_w_0()
-                                        .gap_1()
-                                        .rounded(px(4.))
-                                        .px_1()
-                                        .h(px(18.))
-                                        .bg(color.opacity(0.11))
-                                        .text_color(color)
-                                        .child(shell::icon("git-branch").size(px(11.)))
-                                        .child(
-                                            div().text_size(crate::themes::type_scale(cx).caption).truncate().child(tag.clone()),
-                                        ),
-                                );
+                            let max_w = (room * 0.19).min(px(128.));
+                            for badge in ref_list.iter().take(max_badges) {
+                                line = line.child(render_ref_badge_chip(badge, max_w, cx));
                             }
                             if ref_list.len() > max_badges {
                                 let extra = ref_list.len() - max_badges;
@@ -216,95 +589,26 @@ impl WorkspacePreview {
                                 .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
                                 .child(first_line(&c.subject).to_owned()),
                         );
-                        let show_author = v.ui_state.git_show_author && room >= px(455.);
-                        let show_date = v.ui_state.git_show_date && room >= px(560.);
-                        let show_sha = v.ui_state.git_show_sha;
-                        let author_w = px(v.ui_state.git_col_author_w as f32);
-                        let date_w = px(v.ui_state.git_col_date_w as f32);
-                        let sha_w = px(v.ui_state.git_col_sha_w as f32);
-                        if show_author {
-                            let name = c.author.clone();
-                            let initial = name
-                                .chars()
-                                .next()
-                                .unwrap_or('?')
-                                .to_uppercase()
-                                .to_string();
-                            let palette = crate::themes::graph_palette(is_dark);
-                            let bucket = name
-                                .bytes()
-                                .fold(0usize, |acc, b| acc.wrapping_add(b as usize))
-                                % palette.len();
-                            let avatar_color = palette[bucket];
-                            line = line.child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .w(author_w)
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .size(px(17.))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .text_center()
-                                            .text_size(crate::themes::type_scale(cx).micro)
-                                            .line_height(px(17.))
-                                            .bg(avatar_color.opacity(0.14))
-                                            .text_color(avatar_color)
-                                            .child(initial),
-                                    )
-                                    .child(div().truncate().text_xs().child(name)),
-                            );
-                        }
-                        if show_date {
-                            let date_str = if v.ui_state.git_relative_time {
-                                format_relative_date(&c.time)
-                            } else {
-                                c.time.chars().take(10).collect::<String>()
-                            };
-                            line = line.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .w(date_w)
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .font_features(shell::tabular_figures())
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(date_str),
-                            );
-                        }
                         let id = c.oid.clone();
                         let owner = cx.weak_entity();
                         let ticket = v.ticket;
                         Some(
-                            line.when(show_sha, |e| {
-                                e.child(
-                                    div()
-                                        .text_size(crate::themes::type_scale(cx).caption)
-                                        .w(sha_w)
-                                        .flex_shrink_0()
-                                        .text_right()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .font_features(shell::tabular_figures())
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(c.oid.as_str()[..8].to_string()),
-                                )
-                            })
-                            .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                            .on_click(cx.listener(move |v, _, w, cx| {
-                                w.focus(&list_focus_cb, cx);
-                                v.git_detail(Some(i), 0, w, cx);
-                            }))
-                            .context_menu(move |menu, _, cx| {
-                                super::commands::object_menu(
-                                    menu,
-                                    owner.clone(),
-                                    ticket,
-                                    id.clone(),
-                                    None,
-                                    cx,
-                                )
-                            }),
+                            append_commit_meta_cols(line, c, cols, rel_time, is_dark, cx)
+                                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    w.focus(&list_focus_cb, cx);
+                                    v.git_detail(Some(i), 0, w, cx);
+                                }))
+                                .context_menu(move |menu, _, cx| {
+                                    super::commands::object_menu(
+                                        menu,
+                                        owner.clone(),
+                                        ticket,
+                                        id.clone(),
+                                        None,
+                                        cx,
+                                    )
+                                }),
                         )
                     })
                     .collect()
@@ -478,7 +782,14 @@ impl WorkspacePreview {
                                         );
                                         move |w, cx| Tooltip::new(status_tip.clone()).build(w, cx)
                                     })
-                                    .on_click(cx.listener(move |v, _, w, cx| v.git_patch(i, w, cx)))
+                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                        if let Some(fh) =
+                                            v.git.as_ref().map(|p| p.layout.detail_focus.clone())
+                                        {
+                                            w.focus(&fh, cx);
+                                        }
+                                        v.git_patch(i, w, cx);
+                                    }))
                                     .context_menu(move |mut menu, w, cx| {
                                         let _ = &rel_copy;
                                         let hp = hist_path.clone();
@@ -569,13 +880,12 @@ impl WorkspacePreview {
                 ))
                 .child(
                     shell::tool("reverse-compare", "arrow-left-right", "交换比较方向")
-                        .disabled(self.busy())
+                        .disabled(self.git_busy())
                         .on_click(cx.listener(move |v, _, w, cx| {
                             v.compare_git(b.clone(), a.clone(), w, cx)
                         })),
                 );
-        } else if let Some(i) = p.detail.commit {
-            let c = &p.snapshot.commits[i];
+        } else if let Some(c) = p.active_commit() {
             let id = c.oid.clone();
             let hc_sha = id.as_str().to_owned();
             let hc_author = c.author.clone();
@@ -646,14 +956,16 @@ impl WorkspacePreview {
                         format!("{}  ·  {}", c.author, first_line(&c.subject)),
                     ));
             let parent = p.detail.parent;
-            if c.parents.len() > 1 {
+            if c.parents.len() > 1
+                && let Some(commit_idx) = p.detail.commit
+            {
                 let list = c.parents.clone();
                 let owner = cx.weak_entity();
                 header = header.child(
                     Button::new("parents")
                         .xsmall()
                         .ghost()
-                        .disabled(self.busy())
+                        .disabled(self.git_busy())
                         .label(format!("父 {}", parent + 1))
                         .child(shell::icon("chevron-down"))
                         .dropdown_menu(move |mut menu, _, _| {
@@ -664,7 +976,7 @@ impl WorkspacePreview {
                                         .checked(n == parent)
                                         .on_click(move |_, w, cx| {
                                             let _ = view.update(cx, |v, cx| {
-                                                v.git_detail(Some(i), n, w, cx)
+                                                v.git_detail(Some(commit_idx), n, w, cx)
                                             });
                                         }),
                                 );
@@ -984,10 +1296,12 @@ impl WorkspacePreview {
         list_focused: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let busy = self.busy();
+        let busy = self.git_busy();
         let mut bar = shell::toolbar(cx).px_2().gap_1().flex_shrink_0();
         bar = bar.child(shell::title(if p.mode == GitMode::Files {
             format!("仓库文件 · {}", p.repo_files.filtered.len())
+        } else if let Some(fs) = &p.full_search {
+            format!("全仓检索 · {}", fs.commits.len())
         } else {
             format!("提交历史 · {}", p.visible.len())
         }));
@@ -996,7 +1310,7 @@ impl WorkspacePreview {
             reset_q.anchors.clear();
             reset_q.pending_anchor_names.clear();
             reset_q.excluded_ref_names.clear();
-            reset_q.limit = 200;
+            reset_q.limit = self.default_page_size();
             let scope = if !p.query.excluded_ref_names.is_empty() {
                 format!("已隐藏 {} 个引用", p.query.excluded_ref_names.len())
             } else {
@@ -1159,7 +1473,7 @@ impl WorkspacePreview {
                             .on_click(cx.listener(|v, _, _, cx| {
                                 if let Some(p) = &mut v.git {
                                     p.file_history = None;
-                                    p.detail.files.clear();
+                                    p.detail.clear_files();
                                     p.detail.row = None;
                                     p.detail.patch = Patch::default();
                                     cx.notify();
@@ -1291,6 +1605,52 @@ impl WorkspacePreview {
                     ),
             );
         }
+        if let Some(fs) = &p.full_search {
+            let mode_label = match fs.mode {
+                gitspace_domain::history::FullHistorySearch::Message => "说明",
+                gitspace_domain::history::FullHistorySearch::Author => "作者",
+                gitspace_domain::history::FullHistorySearch::Path => "路径",
+                gitspace_domain::history::FullHistorySearch::Delta => "内容",
+            };
+            let banner = if fs.truncated {
+                format!(
+                    "全仓{mode_label}检索「{}」· 命中 {} 条（已达上限 500）",
+                    fs.term,
+                    fs.commits.len()
+                )
+            } else {
+                format!(
+                    "全仓{mode_label}检索「{}」· 命中 {} 条",
+                    fs.term,
+                    fs.commits.len()
+                )
+            };
+            center = center.child(
+                h_flex()
+                    .px_2()
+                    .h(px(28.))
+                    .gap_2()
+                    .flex_shrink_0()
+                    .items_center()
+                    .bg(cx.theme().primary.opacity(0.08))
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        shell::icon("search")
+                            .size(px(13.))
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().text_xs().child(banner))
+                    .child(
+                        Button::new("clear-full-search")
+                            .xsmall()
+                            .ghost()
+                            .label("返回拓扑历史")
+                            .on_click(cx.listener(|v, _, _, cx| v.clear_full_search(cx))),
+                    ),
+            );
+        }
+        let cols = CommitCols::from_state(&self.ui_state, room);
         let col_author = self.ui_state.git_show_author;
         let col_date = self.ui_state.git_show_date;
         let col_sha = self.ui_state.git_show_sha;
@@ -1321,8 +1681,9 @@ impl WorkspacePreview {
         center = center.child(
             h_flex()
                 .h(px(24.))
-                .px_2()
-                .gap_1()
+                .pl(px(8.))
+                .pr(px(8.))
+                .gap(px(4.))
                 .flex_shrink_0()
                 .items_center()
                 .border_b_1()
@@ -1332,69 +1693,86 @@ impl WorkspacePreview {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().muted_foreground)
                 .child(div().flex_1().min_w_0().child("提交"))
-                .when(col_author && room >= px(455.), |bar| {
+                .when(cols.show_author, |bar| {
                     bar.child(make_col_grip("col-grip-author", 0, author_w_u, cx))
-                        .child(div().w(px(author_w_u as f32)).flex_shrink_0().child("作者"))
+                        .child(div().w(cols.author_w).flex_shrink_0().child("作者"))
                 })
-                .when(col_date && room >= px(560.), |bar| {
+                .when(cols.show_date, |bar| {
                     bar.child(make_col_grip("col-grip-date", 1, date_w_u, cx))
-                        .child(div().w(px(date_w_u as f32)).flex_shrink_0().child("日期"))
+                        .child(div().w(cols.date_w).flex_shrink_0().child("日期"))
                 })
-                .when(col_sha, |bar| {
+                .when(cols.show_sha, |bar| {
                     bar.child(make_col_grip("col-grip-sha", 2, sha_w_u, cx))
                         .child(
                             div()
-                                .w(px(sha_w_u as f32))
+                                .w(cols.sha_w)
                                 .flex_shrink_0()
                                 .text_right()
                                 .child("提交号"),
                         )
                 })
                 .child(
-                    Button::new("commit-columns")
-                        .xsmall()
-                        .ghost()
-                        .icon(shell::icon("columns-3").size(px(12.)))
-                        .tooltip("配置显示列")
-                        .dropdown_menu(move |menu, _, _| {
-                            let o1 = owner_cols.clone();
-                            let o2 = owner_cols.clone();
-                            let o3 = owner_cols.clone();
-                            menu.label("提交列表列")
-                                .item(PopupMenuItem::new("作者").checked(col_author).on_click(
-                                    move |_, _, cx| {
-                                        let _ = o1.update(cx, |v, cx| {
-                                            v.ui_state.git_show_author =
-                                                !v.ui_state.git_show_author;
-                                            v.persist_ui_state(cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .item(PopupMenuItem::new("日期").checked(col_date).on_click(
-                                    move |_, _, cx| {
-                                        let _ = o2.update(cx, |v, cx| {
-                                            v.ui_state.git_show_date = !v.ui_state.git_show_date;
-                                            v.persist_ui_state(cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .item(PopupMenuItem::new("提交号").checked(col_sha).on_click(
-                                    move |_, _, cx| {
-                                        let _ = o3.update(cx, |v, cx| {
-                                            v.ui_state.git_show_sha = !v.ui_state.git_show_sha;
-                                            v.persist_ui_state(cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                        }),
+                    div()
+                        .w(px(22.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            Button::new("commit-columns")
+                                .xsmall()
+                                .ghost()
+                                .icon(shell::icon("columns-3").size(px(12.)))
+                                .tooltip("配置显示列")
+                                .dropdown_menu(move |menu, _, _| {
+                                    let o1 = owner_cols.clone();
+                                    let o2 = owner_cols.clone();
+                                    let o3 = owner_cols.clone();
+                                    menu.label("提交列表列")
+                                        .item(
+                                            PopupMenuItem::new("作者")
+                                                .checked(col_author)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = o1.update(cx, |v, cx| {
+                                                        v.ui_state.git_show_author =
+                                                            !v.ui_state.git_show_author;
+                                                        v.persist_ui_state(cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("日期")
+                                                .checked(col_date)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = o2.update(cx, |v, cx| {
+                                                        v.ui_state.git_show_date =
+                                                            !v.ui_state.git_show_date;
+                                                        v.persist_ui_state(cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("提交号")
+                                                .checked(col_sha)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = o3.update(cx, |v, cx| {
+                                                        v.ui_state.git_show_sha =
+                                                            !v.ui_state.git_show_sha;
+                                                        v.persist_ui_state(cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                }),
+                        ),
                 ),
         );
         center = center.child(self.history_list(p, room, cx));
         let loading_more = self.is_loading(Lane::GitPageMore);
-        if p.snapshot.has_more || loading_more || p.page_error.is_some() {
+        let search_active = !p.search.read(cx).value().trim().is_empty();
+        if p.full_search.is_none() && (p.snapshot.has_more || loading_more || p.page_error.is_some())
+        {
             let limit = p.snapshot.commits.len() >= 10_000;
             let footer = h_flex()
                 .h(px(30.))
@@ -1430,18 +1808,29 @@ impl WorkspacePreview {
                             .on_click(cx.listener(|v, _, w, cx| v.load_more_commits(w, cx))),
                     )
             } else {
-                footer.child(
-                    Button::new("more")
-                        .small()
-                        .ghost()
-                        .disabled(limit)
-                        .label(if limit {
-                            "已达一万条，请选择引用".into()
-                        } else {
-                            format!("再载入 {} 条", self.ui_state.git_page_size.clamp(50, 1000))
-                        })
-                        .on_click(cx.listener(|v, _, w, cx| v.load_more_commits(w, cx))),
-                )
+                footer
+                    .child(
+                        Button::new("more")
+                            .small()
+                            .ghost()
+                            .disabled(limit)
+                            .label(if limit {
+                                "已达一万条，请选择引用".into()
+                            } else {
+                                format!("再载入 {} 条", self.default_page_size())
+                            })
+                            .on_click(cx.listener(|v, _, w, cx| v.load_more_commits(w, cx))),
+                    )
+                    .when(search_active && p.snapshot.has_more, |f| {
+                        f.child(
+                            Button::new("search-full-footer")
+                                .xsmall()
+                                .outline()
+                                .icon(shell::icon("search").size(px(12.)))
+                                .label("搜索全仓历史")
+                                .on_click(cx.listener(|v, _, w, cx| v.search_full_history(w, cx))),
+                        )
+                    })
             };
             center = center.child(footer);
         }

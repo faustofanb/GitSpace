@@ -488,6 +488,7 @@ impl WorkspacePreview {
                         let mb = [8usize, 12, 24, 48][ix];
                         let _ = owner.update(cx, |v, cx| {
                             v.ui_state.cache_budget_mb = mb;
+                            v.git_cache.set_budget_mb(mb);
                             v.persist_ui_state(cx);
                             cx.notify();
                         });
@@ -511,6 +512,7 @@ impl WorkspacePreview {
                     let c = [2usize, 3, 4][ix];
                     let _ = owner.update(cx, |v, cx| {
                         v.ui_state.read_concurrency = c;
+                        v.limiter.set_max_concurrent(c);
                         v.persist_ui_state(cx);
                         cx.notify();
                     });

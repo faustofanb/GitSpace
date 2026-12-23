@@ -181,6 +181,62 @@ pub fn commit_collides_with_ignored(root: &Path, oid: &Oid) -> io::Result<Vec<Pa
     Ok(collisions)
 }
 
+/// 精确检查执行 `reset --hard <target>` 时目标树是否与本地未跟踪且被忽略的现有路径发生碰撞（不误报无关忽略目录）。
+pub fn reset_collides_with_ignored(root: &Path, target: &Oid) -> io::Result<Vec<PathBuf>> {
+    let has_head = query(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?
+        .status
+        .success();
+    let changed_raw = if has_head {
+        run(
+            root,
+            &["diff", "--name-only", "-z", "HEAD", target.as_str(), "--"],
+            &[],
+            false,
+        )?
+    } else {
+        run(
+            root,
+            &["ls-tree", "-r", "--name-only", "-z", target.as_str()],
+            &[],
+            false,
+        )?
+    };
+    let mut changed = Vec::new();
+    for item in changed_raw.split(|b| *b == 0).filter(|v| !v.is_empty()) {
+        if let Ok(p) = super::decode_path(item)
+            && work_path(&p)
+        {
+            changed.push(p);
+        }
+    }
+    if changed.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut collisions = Vec::new();
+    for chunk in changed.chunks(200) {
+        let refs: Vec<&Path> = chunk.iter().map(PathBuf::as_path).collect();
+        let raw = run(
+            root,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ],
+            &refs,
+            false,
+        )?;
+        for item in raw.split(|b| *b == 0).filter(|v| !v.is_empty()) {
+            if let Ok(p) = super::decode_path(item) {
+                collisions.push(p);
+            }
+        }
+    }
+    Ok(collisions)
+}
+
 /// 冲突三方保留真实对象名。缺失、非文本和超长内容区分展示。
 fn triple(root: &Path, path: &Path) -> io::Result<Triple> {
     let bytes = run(
@@ -672,4 +728,66 @@ pub fn remove(primary: &Path, root: &Path, branch: &str, head: &Oid) -> io::Resu
         return Err(io::Error::other("无法证实已删树并保留原分支，未强制清理"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_collides_with_ignored_ignores_unrelated_and_catches_overlap() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "gitspace-reset-ignored-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<String> {
+                let out = std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "Tester")
+                    .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "Tester")
+                    .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                    .output()?;
+                if !out.status.success() {
+                    return Err(io::Error::other(format!("git {args:?} failed")));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            };
+            let _ = run_git(&["init", "-b", "main"])?;
+            std::fs::write(root.join(".gitignore"), "target/\nsecret.cfg\n")?;
+            std::fs::write(root.join("app.txt"), "v1\n")?;
+            let _ = run_git(&["add", "."])?;
+            let _ = run_git(&["commit", "-m", "v1"])?;
+            let v1 = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad v1 oid"))?;
+
+            std::fs::write(root.join("secret.cfg"), "tracked-in-target\n")?;
+            let _ = run_git(&["add", "-f", "secret.cfg"])?;
+            let _ = run_git(&["commit", "-m", "track secret"])?;
+            let v_collide = Oid::parse(&run_git(&["rev-parse", "HEAD"])?)
+                .ok_or_else(|| io::Error::other("bad v_collide oid"))?;
+
+            // 回到 v1 并在工作区留下无关 target/ 和与 v_collide 冲突的 secret.cfg
+            let _ = run_git(&["reset", "--hard", v1.as_str()])?;
+            std::fs::create_dir_all(root.join("target"))?;
+            std::fs::write(root.join("target/build.log"), "ok\n")?;
+            std::fs::write(root.join("secret.cfg"), "local-secret\n")?;
+
+            // 仅 target/ 存在时重置回 v1 无碰撞
+            assert!(reset_collides_with_ignored(&root, &v1)?.is_empty());
+            // 重置到追踪了 secret.cfg 的 v_collide 时必须精准拦截
+            let collisions = reset_collides_with_ignored(&root, &v_collide)?;
+            assert_eq!(collisions, vec![PathBuf::from("secret.cfg")]);
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
+    }
 }

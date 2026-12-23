@@ -1161,6 +1161,119 @@ use std::{
         assert!(super::helpers::parse_args::<Sample>(&json!({"limit": "bad"})).is_err());
     }
 
+    #[test]
+    fn mcp_worktree_status_diff_summary_and_create_guards() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("data");
+        let ws_dir = temp.path().join("GuardWS");
+        fs::create_dir_all(&ws_dir)?;
+        let ws_canon = ws_dir.canonicalize()?;
+        run_git(&ws_canon, &["init", "-b", "main"])?;
+        fs::write(ws_canon.join("app.txt"), "one\n")?;
+        run_git(&ws_canon, &["add", "app.txt"])?;
+        run_git(&ws_canon, &["commit", "-m", "init"])?;
+
+        let wt_dir = ws_canon.join(".worktrees").join("REQ-20261222-888__wt");
+        fs::create_dir_all(wt_dir.parent().unwrap_or(&ws_canon))?;
+        run_git(
+            &ws_canon,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/REQ-20261222-888__wt",
+                &wt_dir.display().to_string(),
+                "main",
+            ],
+        )?;
+        fs::write(wt_dir.join("app.txt"), "one\ntwo\n")?;
+        fs::write(ws_canon.join("app.txt"), "one\nthree\nfour\n")?;
+
+        let db = LocalRegistry::at(data_dir);
+        let ws_key = WorkspaceKey(Uuid::new_v4());
+        let common = identity(&ws_canon.join(".git"))?;
+        let co = CheckoutIdentity {
+            repo: RepoKey {
+                workspace: ws_key,
+                common,
+            },
+            git_dir: ws_canon.join(".git"),
+            relative_path: PathBuf::from("."),
+        };
+        let entry = WorkspaceRef {
+            key: ws_key,
+            root: identity(&ws_canon)?,
+            version: Uuid::new_v4(),
+        };
+        let profile = Registration {
+            workspace: entry.clone(),
+            repositories: vec![co],
+        };
+        let before = db.load()?;
+        let mut next = before.clone();
+        next.active = Some(ws_key);
+        next.workspaces.push(entry.clone());
+        db.publish(&before, &next, Some(&profile))?;
+
+        let replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"repo_status","arguments":{"workspace":"GuardWS","worktree_path":wt_dir.display().to_string()}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"git_diff_summary","arguments":{"workspace":"GuardWS","repo":".","staged":false}}}),
+            ],
+        )?;
+        let wt_st = call_payload(&replies[1]).map_err(io::Error::other)?;
+        assert_eq!(wt_st["branch"], "task/REQ-20261222-888__wt");
+        assert_eq!(wt_st["change_count"], 1);
+
+        let diff_sum = call_payload(&replies[2]).map_err(io::Error::other)?;
+        assert_eq!(diff_sum["total_files"], 1);
+        assert_eq!(diff_sum["files"][0]["path"], "app.txt");
+        assert_eq!(diff_sum["files"][0]["added"], 2);
+
+        // 开启 manual() 应阻止 worktree_create
+        db.protect_acceptance(ws_key, false)?;
+        let manual_replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"workspace":"GuardWS","req_id":"REQ-20261222-889","slug":"blocked"}}}),
+            ],
+        )?;
+        assert_eq!(manual_replies[1]["result"]["isError"], true);
+        db.protect_acceptance(ws_key, true)?;
+
+        // 策略移除 mount 权限应阻止 worktree_create
+        let mut pol = Policy::default();
+        pol.workspace.insert(
+            "permissions".into(),
+            Override::Set(vec!["git_write".into()]),
+        );
+        let raw_pol = LocalRegistry::format_policy(&pol);
+        fs::write(db.policy_path(ws_key), raw_pol)?;
+        let catalog = db.load()?;
+        let lw = crate::LocalWorkspace::new(db.clone(), catalog.clone());
+        let preview =
+            gitspace_application::policy::preview_policy(&db, &lw, &catalog, Source::Draft)?;
+        gitspace_application::policy::confirm_policy(&db, &lw, preview)?;
+        let policy_replies = send(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"workspace":"GuardWS","req_id":"REQ-20261222-890","slug":"no-mount"}}}),
+            ],
+        )?;
+        assert_eq!(policy_replies[1]["result"]["isError"], true);
+        assert!(
+            policy_replies[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mount")
+        );
+        Ok(())
+    }
+
 /// 验证：MCP `worktree_create` 在未立项时写 `linked_observed`，在已立项研发需求下写受管 `Journal`；
 /// 观测树可经两阶段显式认领转为 `claimed: true` 并通过 `preview_tree`；
 /// 清理预检拒绝脏树与受管树，仅对干净观测树安全删目录并保留分支；
@@ -1364,6 +1477,53 @@ fn mcp_managed_bridge_claim_cleanup_and_enriched_queries() -> io::Result<()> {
         };
     let page_b = adopt_req("REQ-20261222-302")?;
     let page_c = adopt_req("REQ-20261222-303")?;
+
+    // 受管需求分支同样必须遵守 manual() 人工验收保护与 Operation::Mount 策略拦截。
+    db.protect_acceptance(ws_key, false)?;
+    let managed_manual_replies = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-303","repo":"api","slug":"blocked_manual"}}}),
+        ],
+    )?;
+    assert_eq!(managed_manual_replies[1]["result"]["isError"], true);
+    db.protect_acceptance(ws_key, true)?;
+
+    let saved_policy = fs::read_to_string(db.policy_path(ws_key)).ok();
+    let mut no_mount_pol = Policy::default();
+    no_mount_pol.workspace.insert(
+        "permissions".into(),
+        Override::Set(vec!["git_write".into()]),
+    );
+    fs::write(db.policy_path(ws_key), LocalRegistry::format_policy(&no_mount_pol))?;
+    let cat_nomount = db.load()?;
+    let lw_nomount = LocalWorkspace::new(db.clone(), cat_nomount.clone());
+    let prev_nomount =
+        gitspace_application::policy::preview_policy(&db, &lw_nomount, &cat_nomount, Source::Draft)?;
+    gitspace_application::policy::confirm_policy(&db, &lw_nomount, prev_nomount)?;
+    let managed_pol_replies = send(
+        &db,
+        &[
+            init.clone(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worktree_create","arguments":{"req_id":"REQ-20261222-303","repo":"api","slug":"blocked_mount"}}}),
+        ],
+    )?;
+    assert_eq!(managed_pol_replies[1]["result"]["isError"], true);
+    assert!(
+        managed_pol_replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mount")
+    );
+    // 恢复默认权限策略以继续后续受管工作树创建断言。
+    let restore_pol = saved_policy.unwrap_or_else(|| LocalRegistry::format_policy(&Policy::default()));
+    fs::write(db.policy_path(ws_key), restore_pol)?;
+    let cat_restore = db.load()?;
+    let lw_restore = LocalWorkspace::new(db.clone(), cat_restore.clone());
+    let prev_restore =
+        gitspace_application::policy::preview_policy(&db, &lw_restore, &cat_restore, Source::Draft)?;
+    gitspace_application::policy::confirm_policy(&db, &lw_restore, prev_restore)?;
 
     let claim_plan = gitspace_application::trees::preview_claim_worktree(
         &port,

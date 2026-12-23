@@ -48,12 +48,15 @@ fn annotated_tags_and_log_targets() -> io::Result<()> {
     let a = "a".repeat(40);
     let b = "b".repeat(40);
     let data = format!(
-        "refs/heads/team/main\0{a}\0commit\0\0\0refs/remotes/team/main\0\nrefs/tags/v1\0{b}\0tag\0{a}\0commit\0\0\n"
+        "refs/heads/team/main\0{a}\0commit\0\0\0refs/remotes/team/main\0\0ahead 2, behind 1\nrefs/tags/v1\0{b}\0tag\0{a}\0commit\0\0\0\n"
     );
     let refs = references(data.as_bytes())?;
     assert_eq!(refs[0].short(), "team/main");
+    assert_eq!(refs[0].ahead_behind, Some((2, 1)));
+    assert!(!refs[0].upstream_gone);
     assert_eq!(refs[1].commit, Oid::parse(&a));
     assert_eq!(refs[1].oid.as_str(), b);
+    assert_eq!(refs[1].ahead_behind, None);
     let log = log_entries(format!("{b}\0stash@{{0}}\0time\0工作说明\0").as_bytes())?;
     assert_eq!(log[0].selector, "stash@{0}");
     assert_eq!(log[0].oid.as_str(), b);
@@ -212,4 +215,247 @@ fn split_commit_message_preserves_multiline_body() {
     let (subj3, body3) = split_commit_message("chore: 单行提交\n");
     assert_eq!(subj3, "chore: 单行提交");
     assert!(body3.is_empty());
+}
+
+#[test]
+fn parse_upstream_track_covers_all_states() {
+    assert_eq!(parse_upstream_track(false, "ahead 1"), (None, false));
+    assert_eq!(parse_upstream_track(true, ""), (Some((0, 0)), false));
+    assert_eq!(parse_upstream_track(true, "ahead 3"), (Some((3, 0)), false));
+    assert_eq!(
+        parse_upstream_track(true, "behind 2"),
+        (Some((0, 2)), false)
+    );
+    assert_eq!(
+        parse_upstream_track(true, "ahead 3, behind 2"),
+        (Some((3, 2)), false)
+    );
+    assert_eq!(parse_upstream_track(true, "gone"), (None, true));
+}
+
+#[test]
+fn diff_numstat_and_commit_context_on_temp_repo() -> io::Result<()> {
+    use std::process::Command;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "gitspace-numstat-ctx-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root)?;
+    let res = (|| -> io::Result<()> {
+        let run_git = |args: &[&str]| -> io::Result<()> {
+            let ok = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                .status()?
+                .success();
+            if !ok {
+                return Err(io::Error::other(format!("git {args:?} failed")));
+            }
+            Ok(())
+        };
+        run_git(&["init", "-b", "main"])?;
+        std::fs::write(root.join("old name.txt"), "line1\nline2\n")?;
+        std::fs::write(root.join("bin.dat"), [0u8, 1, 2, 3])?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-m", "feat: initial"])?;
+
+        // 暂存重命名 + 新增文本 + 二进制修改
+        run_git(&["mv", "old name.txt", "new name.txt"])?;
+        std::fs::write(root.join("added.txt"), "hello\nworld\n")?;
+        std::fs::write(root.join("bin.dat"), [0u8, 9, 8, 7, 6])?;
+        run_git(&["add", "added.txt", "bin.dat"])?;
+
+        let stats = diff_numstat(&root, true, None)?;
+        assert!(stats.iter().any(|e| e.path == Path::new("new name.txt")));
+        assert!(
+            stats
+                .iter()
+                .any(|e| e.path == Path::new("added.txt") && e.added == Some(2) && !e.binary)
+        );
+        assert!(
+            stats
+                .iter()
+                .any(|e| e.path == Path::new("bin.dat") && e.binary && e.added.is_none())
+        );
+
+        let ctx = read_commit_context(&root, 8, None)?;
+        assert!(!ctx.staged_diff.is_empty());
+        assert!(ctx.recent_subjects.iter().any(|s| s == "feat: initial"));
+        assert_eq!(ctx.head_message, "feat: initial");
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    res
+}
+
+/// 在临时仓库验证全仓历史检索（说明、作者、路径、增删内容、前导短横线与条数截断）。
+#[test]
+fn search_full_cancellable_supports_all_modes_and_limit() -> io::Result<()> {
+    use std::process::Command;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "gitspace-search-full-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root)?;
+    let res = (|| -> io::Result<()> {
+        let run_git = |args: &[&str], author: &str| -> io::Result<()> {
+            let ok = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", author)
+                .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                .env("GIT_COMMITTER_NAME", author)
+                .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                .status()?
+                .success();
+            if !ok {
+                return Err(io::Error::other(format!("git {args:?} failed")));
+            }
+            Ok(())
+        };
+        run_git(&["init", "-b", "main"], "Alice")?;
+        std::fs::write(root.join("alpha.rs"), "fn start() {}\n")?;
+        run_git(&["add", "."], "Alice")?;
+        run_git(&["commit", "-m", "feat: add alpha"], "Alice")?;
+
+        std::fs::write(root.join("beta.txt"), "flag --special-token\n")?;
+        run_git(&["add", "."], "Bob")?;
+        run_git(&["commit", "-m", "fix: -dash-subject note"], "Bob")?;
+
+        std::fs::write(root.join("gamma.md"), "docs\n")?;
+        run_git(&["add", "."], "Alice")?;
+        run_git(&["commit", "-m", "docs: gamma guide"], "Alice")?;
+
+        // Message (with leading dash)
+        let (msg_hits, trunc) = search_full_cancellable(
+            &root,
+            &[],
+            FullHistorySearch::Message,
+            "-dash-subject",
+            50,
+            None,
+        )?;
+        assert!(!trunc);
+        assert_eq!(msg_hits.len(), 1);
+        assert_eq!(msg_hits[0].subject, "fix: -dash-subject note");
+
+        // Author + limit truncation
+        let (alice_hits, trunc) =
+            search_full_cancellable(&root, &[], FullHistorySearch::Author, "alice", 1, None)?;
+        assert!(trunc);
+        assert_eq!(alice_hits.len(), 1);
+        assert_eq!(alice_hits[0].author, "Alice");
+
+        // Path (case-insensitive substring)
+        let (path_hits, trunc) =
+            search_full_cancellable(&root, &[], FullHistorySearch::Path, "BETA", 50, None)?;
+        assert!(!trunc);
+        assert_eq!(path_hits.len(), 1);
+        assert_eq!(path_hits[0].subject, "fix: -dash-subject note");
+
+        // Delta (leading dash literal string)
+        let (delta_hits, trunc) = search_full_cancellable(
+            &root,
+            &[],
+            FullHistorySearch::Delta,
+            "--special-token",
+            50,
+            None,
+        )?;
+        assert!(!trunc);
+        assert_eq!(delta_hits.len(), 1);
+        assert_eq!(delta_hits[0].subject, "fix: -dash-subject note");
+
+        // Empty query returns immediately
+        let (empty, trunc) =
+            search_full_cancellable(&root, &[], FullHistorySearch::Message, "   ", 50, None)?;
+        assert!(empty.is_empty());
+        assert!(!trunc);
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    res
+}
+
+/// 验证第一父链提交枚举排除已合并的侧枝提交，且 `stash_show_stat` 正确解析含未跟踪文件的储藏列表。
+#[test]
+fn first_parent_commits_excludes_merged_side_branch_and_stash_show_works() -> io::Result<()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "gitspace-fp-stash-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root)?;
+    let res = (|| -> io::Result<()> {
+        let git = |args: &[&str]| -> io::Result<String> {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::other(format!("git {args:?} failed")));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let _ = git(&["init", "-b", "main"])?;
+        std::fs::write(root.join("a.txt"), "base\n")?;
+        let _ = git(&["add", "."])?;
+        let _ = git(&["commit", "-m", "base"])?;
+        let base_oid = Oid::parse(&git(&["rev-parse", "HEAD"])?)
+            .ok_or_else(|| io::Error::other("bad base oid"))?;
+
+        let _ = git(&["checkout", "-b", "side"])?;
+        std::fs::write(root.join("side.txt"), "side\n")?;
+        let _ = git(&["add", "."])?;
+        let _ = git(&["commit", "-m", "side-only"])?;
+
+        let _ = git(&["checkout", "main"])?;
+        std::fs::write(root.join("main1.txt"), "m1\n")?;
+        let _ = git(&["add", "."])?;
+        let _ = git(&["commit", "-m", "main-1"])?;
+        let _ = git(&["merge", "--no-ff", "-m", "merge-side", "side"])?;
+        std::fs::write(root.join("main2.txt"), "m2\n")?;
+        let _ = git(&["add", "."])?;
+        let _ = git(&["commit", "-m", "main-2"])?;
+        let head_oid = Oid::parse(&git(&["rev-parse", "HEAD"])?)
+            .ok_or_else(|| io::Error::other("bad head oid"))?;
+
+        let fp = first_parent_commits(&root, &base_oid, &head_oid, 32)?;
+        let subjects: Vec<&str> = fp.iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(subjects, vec!["main-1", "merge-side", "main-2"]);
+
+        std::fs::write(root.join("a.txt"), "edited\n")?;
+        std::fs::write(root.join("untracked.txt"), "new\n")?;
+        let _ = git(&["stash", "push", "-u", "-m", "preview-test"])?;
+        let preview = stash_show_stat(&root, "stash@{0}")?;
+        let paths: Vec<String> = preview
+            .iter()
+            .map(|c| c.path.display().to_string())
+            .collect();
+        assert!(paths.iter().any(|p| p == "a.txt"));
+        assert!(paths.iter().any(|p| p == "untracked.txt"));
+        assert!(stash_show_stat(&root, "HEAD").is_err());
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    res
 }

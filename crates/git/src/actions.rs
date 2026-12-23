@@ -2,10 +2,14 @@
 use super::{delivery::checked_command_with_path, query};
 use gitspace_domain::{
     Head,
-    history::{FetchScope, GitAction, History, Intent, Oid, PullStrategy, blockers},
+    history::{
+        FetchScope, GitAction, History, Intent, Oid, PullStrategy, PushOptions, StashOptions,
+        blockers,
+    },
     policy::branch_name,
 };
 use std::{
+    collections::BTreeMap,
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -151,7 +155,8 @@ fn pull_local_state_unchanged(
         && now_status.upstream == before.status.upstream
 }
 
-/// 远端传输（支持 HTTPS/HTTP/SSH 与用户全局凭据助手，禁止强推与子模块递归）。
+/// 远端传输（支持 HTTPS/HTTP/SSH 与用户全局凭据助手，按显式选项支持 `-u` 与 `--force-with-lease`，严禁无保护 `--force`）。
+#[allow(clippy::too_many_arguments)]
 fn transmit(
     root: &Path,
     h: &History,
@@ -160,6 +165,7 @@ fn transmit(
     extra_path: Option<&str>,
     fetch_scope: FetchScope,
     pull_strategy: PullStrategy,
+    push_options: PushOptions,
 ) -> io::Result<()> {
     let remote = i.parameter.as_str();
     let push = i.action == GitAction::Push;
@@ -193,7 +199,7 @@ fn transmit(
                 remote,
                 &refspec,
             ]);
-        perform(&mut fetch_cmd)?;
+        perform_with_timeout(&mut fetch_cmd, super::NETWORK_TIMEOUT)?;
         if i.action == GitAction::Fetch {
             return Ok(());
         }
@@ -229,25 +235,63 @@ fn transmit(
         .ok_or_else(|| io::Error::other("当前分支尚无提交记录，无法推送"))?
         .as_str();
     let target = format!("refs/heads/{branch}");
+    let force_flag = if push_options.force_with_lease {
+        "--force-with-lease"
+    } else {
+        "--no-force"
+    };
     let mut cmd = checked_command_with_path(root, true, true, extra_path)?;
     cmd.env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
         .args(net_args)
-        .args([
-            "push",
-            "--no-force",
+        .arg("push");
+    if push_options.set_upstream {
+        let local_check = query(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{target}^{{commit}}"),
+            ],
+        )?;
+        if !local_check.status.success() || super::output_line(&local_check.stdout)? != oid {
+            return Err(io::Error::other(
+                "本地分支在推送前发生变化，请刷新后重试",
+            ));
+        }
+        cmd.args([
+            "-u",
+            force_flag,
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "--",
+            remote,
+            &format!("{target}:{target}"),
+        ]);
+    } else {
+        cmd.args([
+            force_flag,
             "--no-follow-tags",
             "--recurse-submodules=no",
             "--",
             remote,
             &format!("{oid}:{target}"),
         ]);
-    perform(&mut cmd)?;
+    }
+    perform_with_timeout(&mut cmd, super::NETWORK_TIMEOUT)?;
     let mut check_cmd = checked_command_with_path(root, false, true, extra_path)?;
-    let check = check_cmd
+    check_cmd
         .env("GIT_ALLOW_PROTOCOL", "https:http:ssh")
         .args(net_args)
-        .args(["ls-remote", "--exit-code", "--heads", "--", remote, &target])
-        .output()?;
+        .args(["ls-remote", "--exit-code", "--heads", "--", remote, &target]);
+    let check = super::run_child_captured(
+        check_cmd,
+        "ls-remote",
+        16 * 1024 * 1024,
+        super::NETWORK_TIMEOUT,
+        None,
+        None,
+    )?;
     if !check.status.success() || super::output_line(&check.stdout)? != format!("{oid}\t{target}") {
         return Err(io::Error::other("远端结果待核，请勿直接重推"));
     }
@@ -325,9 +369,9 @@ pub fn parse_rebase_plan(input: &str, ids: &[Oid]) -> io::Result<Vec<(String, Oi
             let (op, raw_id) = token
                 .split_once(':')
                 .ok_or_else(|| action_err(format!("变基计划项格式无效（应为 op:oid）：{token}")))?;
-            if !matches!(op, "pick" | "squash" | "fixup" | "drop") {
+            if !matches!(op, "pick" | "reword" | "squash" | "fixup" | "drop") {
                 return Err(action_err(format!(
-                    "不支持的变基动作「{op}」（仅允许 pick/squash/fixup/drop）"
+                    "不支持的变基动作「{op}」（仅允许 pick/reword/squash/fixup/drop）"
                 )));
             }
             let oid = Oid::parse(raw_id)
@@ -378,7 +422,7 @@ pub fn parse_rebase_plan(input: &str, ids: &[Oid]) -> io::Result<Vec<(String, Oi
         .collect())
 }
 
-/// 仅对 Git 生成的原 pick 行按批准计划改写（仅允许 pick/squash/fixup/drop）。
+/// 仅对 Git 生成的原 pick 行按批准计划改写（仅允许 pick/reword/squash/fixup/drop）。
 fn todo_plan(raw: &str, plan: &[(String, Oid)]) -> io::Result<String> {
     let mut seen = std::collections::BTreeSet::new();
     let expected: Vec<&Oid> = plan.iter().map(|(_, id)| id).collect();
@@ -477,7 +521,7 @@ pub fn sequence_editor(path: &Path) -> io::Result<()> {
         .split(',')
         .map(|s| {
             let (op, raw) = s.split_once(':').unwrap_or(("pick", s));
-            if !matches!(op, "pick" | "squash" | "fixup" | "drop") {
+            if !matches!(op, "pick" | "reword" | "squash" | "fixup" | "drop") {
                 return Err(action_err(format!("不支持的变基动作：{op}")));
             }
             Ok((
@@ -509,9 +553,191 @@ pub fn sequence_editor(path: &Path) -> io::Result<()> {
     f.set_len(checked.len() as u64)?;
     f.sync_all()
 }
+
+/// 将提交说明映射编码为无外部依赖的 `oid:hex_utf8` 行格式（零注入与转义歧义）。
+fn encode_commit_msgs(map: &BTreeMap<Oid, String>) -> String {
+    let mut out = String::new();
+    for (oid, msg) in map {
+        out.push_str(oid.as_str());
+        out.push(':');
+        for b in msg.as_bytes() {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// 解码 `GITSPACE_COMMIT_MSGS` 环境变量中的 `oid:hex_utf8` 映射。
+fn decode_commit_msgs(raw: &str) -> io::Result<Vec<(Oid, String)>> {
+    let mut out = Vec::new();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let (k, hex) = line
+            .split_once(':')
+            .ok_or_else(|| action_err("变基提交说明映射格式无效"))?;
+        let oid = Oid::parse(k).ok_or_else(|| action_err("提交说明映射含无效 OID"))?;
+        if hex.len() % 2 != 0 {
+            return Err(action_err("变基提交说明编码长度异常"));
+        }
+        let mut bytes = Vec::with_capacity(hex.len() / 2);
+        let raw_hex = hex.as_bytes();
+        let hex_val = |b: u8| -> io::Result<u8> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(action_err("变基提交说明编码含非法字符")),
+            }
+        };
+        let mut idx = 0;
+        while idx < raw_hex.len() {
+            let hi = hex_val(raw_hex[idx])?;
+            let lo = hex_val(raw_hex[idx + 1])?;
+            bytes.push((hi << 4) | lo);
+            idx += 2;
+        }
+        let msg = String::from_utf8(bytes)
+            .map_err(|_| action_err("变基提交说明不是有效 UTF-8"))?;
+        if msg.len() > 4096 || msg.chars().any(|c| c.is_control() && c != '\n') {
+            return Err(action_err("变基提交说明含非法控制字符或超过 4096 字节"));
+        }
+        out.push((oid, msg));
+    }
+    Ok(out)
+}
+
+/// 仅 Git 交互式变基调起。校验 `COMMIT_EDITMSG` 路径与硬链接，按 `rebase-merge/done` 末条提交写入已批准说明。
+pub fn commit_msg_editor(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::env::current_dir()?;
+    let git_dir = resolve_git_dir(&root)?;
+    let allowed = git_dir.join("COMMIT_EDITMSG");
+    let done_path = git_dir.join("rebase-merge/done");
+    if path.canonicalize()? != allowed
+        || !allowed.symlink_metadata()?.is_file()
+        || !git_dir.join("rebase-merge/orig-head").is_file()
+    {
+        return Err(action_err("提交说明编辑目标或变基现场校验未通过，已拒绝改写"));
+    }
+    let meta = std::fs::symlink_metadata(&allowed)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.len() > 1024 * 1024
+        || allowed.canonicalize()? != allowed
+    {
+        return Err(action_err("COMMIT_EDITMSG 存在硬链接、重定向或超过 1 MiB"));
+    }
+    let raw_map = match std::env::var("GITSPACE_COMMIT_MSGS") {
+        Ok(s) if !s.trim().is_empty() => s,
+        _ => return Ok(()),
+    };
+    if raw_map.len() > 128 * 1024 {
+        return Err(action_err("变基提交说明映射超出 128 KiB 上限"));
+    }
+    let parsed_map = decode_commit_msgs(&raw_map)?;
+    if parsed_map.is_empty() {
+        return Ok(());
+    }
+    let Ok(done_text) = std::fs::read_to_string(&done_path) else {
+        return Ok(());
+    };
+    let Some(msg) = select_rebase_commit_msg(&done_text, &parsed_map)? else {
+        return Ok(());
+    };
+    let trimmed = msg.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&allowed)?;
+    if f.metadata()?.ino() != meta.ino() {
+        return Err(action_err("COMMIT_EDITMSG 在写入前发生变化"));
+    }
+    let final_msg = format!("{trimmed}\n");
+    f.rewind()?;
+    f.write_all(final_msg.as_bytes())?;
+    f.set_len(final_msg.len() as u64)?;
+    f.sync_all()
+}
+/// 按 `rebase-merge/done` 尾部连续 `squash`/`fixup` 组（或当前非组命令）选择待写入 `COMMIT_EDITMSG` 的自定义说明。
+fn select_rebase_commit_msg(
+    done_text: &str,
+    parsed_map: &[(Oid, String)],
+) -> io::Result<Option<String>> {
+    let done_cmds: Vec<&str> = done_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let Some(last_cmd) = done_cmds.last().copied() else {
+        return Ok(None);
+    };
+    let lookup_msg = |cmd_line: &str| -> io::Result<Option<String>> {
+        let mut parts = cmd_line.split_whitespace();
+        let _op = parts.next();
+        let Some(prefix) = parts
+            .next()
+            .filter(|s| s.len() >= 7 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            return Ok(None);
+        };
+        let lower = prefix.to_ascii_lowercase();
+        let mut matches = parsed_map
+            .iter()
+            .filter(|(oid, _)| oid.as_str().starts_with(&lower));
+        let Some((_, msg)) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            return Err(action_err("变基提交说明 OID 前缀存在歧义"));
+        }
+        Ok(Some(msg.clone()))
+    };
+    let is_squash_or_fixup = |cmd_line: &str| {
+        matches!(
+            cmd_line.split_whitespace().next(),
+            Some("squash" | "s" | "fixup" | "f")
+        )
+    };
+    if is_squash_or_fixup(last_cmd) {
+        for cmd_line in done_cmds.iter().rev() {
+            if !is_squash_or_fixup(cmd_line) {
+                break;
+            }
+            if let Some(msg) = lookup_msg(cmd_line)? {
+                return Ok(Some(msg));
+            }
+        }
+        Ok(None)
+    } else {
+        lookup_msg(last_cmd)
+    }
+}
+
 /// 仅根据成功退出与后续实况判定结果。失败时附带脱敏后的真实原因，不重置、不自动重放。
 fn perform(cmd: &mut Command) -> io::Result<()> {
-    let out = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output()?;
+    perform_with_timeout(cmd, super::LOCAL_WRITE_TIMEOUT)
+}
+
+/// 带硬超时与僵尸进程回收的 Git 执行入口（复用 `run_child_captured`）。
+fn perform_with_timeout(cmd: &mut Command, timeout: std::time::Duration) -> io::Result<()> {
+    let mut owned = Command::new(cmd.get_program());
+    owned.args(cmd.get_args());
+    if let Some(dir) = cmd.get_current_dir() {
+        owned.current_dir(dir);
+    }
+    owned.env_clear();
+    for (k, v) in cmd.get_envs() {
+        if let Some(val) = v {
+            owned.env(k, val);
+        }
+    }
+    owned.stdin(Stdio::null());
+    let out = super::run_child_captured(owned, "执行", 16 * 1024 * 1024, timeout, None, None)?;
     if !out.status.success() {
         return Err(io::Error::other(super::format_git_failure(
             "Git 执行",
@@ -606,11 +832,54 @@ pub fn execute_with_pull_options(
     fetch_scope: FetchScope,
     pull_strategy: PullStrategy,
 ) -> io::Result<()> {
+    let empty_msgs = BTreeMap::new();
+    execute_with_all_options(
+        root,
+        h,
+        i,
+        address,
+        order,
+        extra_path,
+        force_worktree,
+        fetch_scope,
+        pull_strategy,
+        PushOptions::default(),
+        &StashOptions::default(),
+        &empty_msgs,
+    )
+}
+
+/// 分派从预览得到的单一意图，支持完整的同步、推送、储藏及变基说明覆盖选项。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_with_all_options(
+    root: &Path,
+    h: &History,
+    i: &Intent,
+    address: Option<&str>,
+    order: &[Oid],
+    extra_path: Option<&str>,
+    force_worktree: bool,
+    fetch_scope: FetchScope,
+    pull_strategy: PullStrategy,
+    push_options: PushOptions,
+    stash_options: &StashOptions,
+    rebase_messages: &BTreeMap<Oid, String>,
+) -> io::Result<()> {
     use GitAction::*;
     let dot_git = root.join(".git");
     let valid_checkout =
         dot_git == h.checkout.git_dir || (dot_git.is_file() && h.checkout.git_dir.is_dir());
-    let reasons = blockers(h, i);
+    let mut reasons = blockers(h, i);
+    if i.action == SaveStash && stash_options.include_untracked {
+        let has_untracked = h
+            .status
+            .changes
+            .iter()
+            .any(|c| c.side == gitspace_domain::history::Side::New);
+        if has_untracked {
+            reasons.retain(|r| r != gitspace_domain::history::NO_TRACKED_STASH_REASON);
+        }
+    }
     if !reasons.is_empty() {
         return Err(io::Error::other(format!(
             "操作前校验未通过：{}",
@@ -639,6 +908,7 @@ pub fn execute_with_pull_options(
             | DropCommit
             | CommitIndex
             | AmendCommit
+            | SaveStash
             | Fetch
             | Pull
             | Push
@@ -710,6 +980,7 @@ pub fn execute_with_pull_options(
                 extra_path,
                 fetch_scope,
                 pull_strategy,
+                push_options,
             );
         }
         NewBranch => vec!["branch", "--no-track", "--", name, selected()?],
@@ -745,7 +1016,31 @@ pub fn execute_with_pull_options(
             ]
         }
         Revert => vec!["revert", "--no-edit", selected()?],
-        SaveStash => vec!["stash", "push", "--keep-index"],
+        SaveStash => {
+            let mut stash_args = vec!["stash", "push"];
+            if stash_options.include_untracked {
+                stash_args.push("-u");
+            }
+            if stash_options.keep_index {
+                stash_args.push("--keep-index");
+            }
+            let msg = stash_options.message.trim();
+            if !msg.is_empty() {
+                if msg.len() > 200 || msg.chars().any(char::is_control) {
+                    return Err(action_err("储藏说明不能包含控制字符且最多 200 字节"));
+                }
+                stash_args.push("-m");
+                stash_args.push(msg);
+            }
+            if stash_options.include_untracked {
+                // `git stash push -u` 内部调用 clean/reset 时会使用魔法 pathspec `:/`，
+                // 若保留全局 `--literal-pathspecs` 会报退出码 128；此子命令不接受用户 pathspec。
+                cmd.args(stash_args);
+                let mut stash_cmd = strip_literal_pathspecs(&cmd);
+                return perform(&mut stash_cmd);
+            }
+            stash_args
+        }
         ApplyStash => vec!["stash", "apply", name],
         PopStash => vec!["stash", "pop", name],
         DropStash => vec!["stash", "drop", name],
@@ -753,18 +1048,61 @@ pub fn execute_with_pull_options(
             let (rel, branch) = name
                 .split_once('|')
                 .ok_or_else(|| action_err("新建工作树参数格式无效（应为 路径|分支）"))?;
-            let target = root.join(rel.trim());
+            let rel = rel.trim();
+            if rel.ends_with('/')
+                || rel.ends_with("/.")
+                || !gitspace_domain::history::work_path(Path::new(rel))
+            {
+                return Err(action_err("工作树目标路径无效或越界"));
+            }
+            let rel_clean: PathBuf = Path::new(rel).components().collect();
+            if !gitspace_domain::history::work_path(&rel_clean) {
+                return Err(action_err("工作树目标路径无效或越界"));
+            }
+            let root_canon = root.canonicalize()?;
+            let target = root.join(&rel_clean);
+            let mut cur = target.parent();
+            while let Some(dir) = cur {
+                if !dir.starts_with(root) {
+                    return Err(action_err("工作树目标路径超出仓库根目录"));
+                }
+                if dir == root {
+                    break;
+                }
+                match std::fs::symlink_metadata(dir) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(action_err("工作树目标路径父目录包含符号链接，已拒绝创建"));
+                        }
+                        let canon = dir.canonicalize()?;
+                        if !canon.starts_with(&root_canon) {
+                            return Err(action_err("工作树目标路径超出仓库根目录"));
+                        }
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        cur = dir.parent();
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                if meta.file_type().is_symlink() {
+                    return Err(action_err("工作树目标路径已存在符号链接"));
+                }
+                if !target.canonicalize()?.starts_with(&root_canon) {
+                    return Err(action_err("工作树目标路径超出仓库根目录"));
+                }
+            }
             let mut wt_cmd = checked_command_with_path(root, false, false, extra_path)?;
-            return perform(wt_cmd.args([
-                "worktree",
-                "add",
-                "-b",
-                branch.trim(),
-                "--",
-                target
-                    .to_str()
-                    .ok_or_else(|| action_err("工作树目标路径不是有效的 UTF-8"))?,
-            ]));
+            let target_str = target
+                .to_str()
+                .ok_or_else(|| action_err("工作树目标路径不是有效的 UTF-8"))?;
+            wt_cmd.args(["worktree", "add", "-b", branch.trim(), "--", target_str]);
+            if let Some(base) = i.commit.as_ref() {
+                wt_cmd.arg(base.as_str());
+            }
+            return perform(&mut wt_cmd);
         }
         WorktreeRemove => {
             let mut wt_cmd = checked_command_with_path(root, false, false, extra_path)?;
@@ -783,12 +1121,24 @@ pub fn execute_with_pull_options(
                 }
                 order.iter().map(Oid::as_str).collect::<Vec<_>>().join(",")
             };
+            let exe = std::env::current_exe()?;
+            let needs_msg_editor = !rebase_messages.is_empty()
+                || sequence.contains("reword:")
+                || sequence.contains("squash:");
             cmd.env(
                 "GIT_SEQUENCE_EDITOR",
                 r#""$GITSPACE_EXECUTABLE" --gitspace-sequence"#,
             )
-            .env("GITSPACE_EXECUTABLE", std::env::current_exe()?)
-            .env("GITSPACE_SEQUENCE", sequence);
+            .env("GITSPACE_EXECUTABLE", &exe)
+            .env("GITSPACE_SEQUENCE", &sequence);
+            if needs_msg_editor {
+                let encoded = encode_commit_msgs(rebase_messages);
+                cmd.env(
+                    "GIT_EDITOR",
+                    r#""$GITSPACE_EXECUTABLE" --gitspace-commit-msg"#,
+                )
+                .env("GITSPACE_COMMIT_MSGS", encoded);
+            }
             vec![
                 "-c",
                 "rebase.abbreviateCommands=false",
@@ -982,31 +1332,173 @@ pub fn control_operation(
     Ok(msg)
 }
 
-/// 单文件受控冲突处置：`ours` / `theirs` 检出对应侧并暂存，`mark` 仅在无冲突标记后暂存。
+/// 仅用于 `git stash push -u`：移除全局 `--literal-pathspecs` 与对应环境变量，避免内部 `:/` 魔法 pathspec 失败。
+fn strip_literal_pathspecs(cmd: &Command) -> Command {
+    let mut clean = Command::new(cmd.get_program());
+    for arg in cmd.get_args() {
+        if arg != std::ffi::OsStr::new("--literal-pathspecs") {
+            clean.arg(arg);
+        }
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        clean.current_dir(dir);
+    }
+    clean.env_clear();
+    for (k, v) in cmd.get_envs() {
+        if k == std::ffi::OsStr::new("GIT_LITERAL_PATHSPECS") {
+            continue;
+        }
+        if let Some(val) = v {
+            clean.env(k, val);
+        }
+    }
+    clean.stdin(Stdio::null());
+    clean
+}
+
+/// 创建一次储藏（可含未跟踪文件）并返回新建储藏的精确对象名（无改动时返回 `None`）。
+pub fn stash_push_with_oid(
+    root: &Path,
+    message: &str,
+    include_untracked: bool,
+    keep_index: bool,
+) -> io::Result<Option<Oid>> {
+    let msg = message.trim();
+    if msg.len() > 200 || msg.chars().any(char::is_control) {
+        return Err(action_err("储藏说明不能包含控制字符且最多 200 字节"));
+    }
+    let read_top = || -> Option<Oid> {
+        let out = query(root, &["rev-parse", "--verify", "refs/stash"]).ok()?;
+        out.status
+            .success()
+            .then(|| super::output_line(&out.stdout).ok().and_then(Oid::parse))
+            .flatten()
+    };
+    let before = read_top();
+    let mut cmd = checked_command_with_path(root, false, true, None)?;
+    cmd.args(["stash", "push"]);
+    if include_untracked {
+        cmd.arg("-u");
+    }
+    if keep_index {
+        cmd.arg("--keep-index");
+    }
+    if !msg.is_empty() {
+        cmd.args(["-m", msg]);
+    }
+    if include_untracked {
+        let mut stash_cmd = strip_literal_pathspecs(&cmd);
+        perform(&mut stash_cmd)?;
+    } else {
+        perform(&mut cmd)?;
+    }
+    let after = read_top();
+    if after != before { Ok(after) } else { Ok(None) }
+}
+
+/// 在指定工作树按储藏对象名查找对应 `stash@{N}` 选择器并弹出（保留储藏以防冲突时丢失）。
+pub fn stash_pop_by_oid(root: &Path, target: &Oid) -> io::Result<()> {
+    let out = query(root, &["stash", "list", "--format=%gd%x00%H"])?;
+    if !out.status.success() {
+        return Err(action_err("读取储藏列表失败"));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let selector = text
+        .lines()
+        .find_map(|line| {
+            let (sel, oid) = line.split_once('\0')?;
+            (Oid::parse(oid.trim()).as_ref() == Some(target)).then(|| sel.trim().to_owned())
+        })
+        .ok_or_else(|| action_err("未找到本次自动创建的储藏对象"))?;
+    perform(checked_command_with_path(root, false, false, None)?.args([
+        "stash",
+        "pop",
+        &selector,
+    ]))
+}
+
+/// 按绝对目标目录创建新工作树与分支（供主检出未提交变更迁移使用）。
+pub fn worktree_add_abs(
+    primary_root: &Path,
+    branch: &str,
+    target_abs: &Path,
+) -> io::Result<()> {
+    if !branch_name(branch) {
+        return Err(action_err("新分支名称无效"));
+    }
+    let target_str = target_abs
+        .to_str()
+        .ok_or_else(|| action_err("工作树目标路径不是有效的 UTF-8"))?;
+    perform(
+        checked_command_with_path(primary_root, false, false, None)?.args([
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            "--",
+            target_str,
+        ]),
+    )
+}
+
+/// 单文件受控冲突处置：`ours` / `theirs` 自动兼容删除/修改冲突（选已删侧执行 `git rm -f`），`delete` 强制删除并标记解决，`mark` 仅在无冲突标记后暂存。
 pub fn resolve_conflict(root: &Path, path: &Path, mode: &str) -> io::Result<()> {
+    if !gitspace_domain::history::work_path(path) {
+        return Err(action_err("冲突文件路径越界或非法"));
+    }
     let rel = path
         .to_str()
         .ok_or_else(|| action_err("冲突文件路径不是有效的 UTF-8"))?;
+    let stages = super::review::unmerged(root, path)?;
     match mode {
+        "delete" => perform(
+            checked_command_with_path(root, false, false, None)?
+                .args(["rm", "-f", "--"])
+                .arg(path),
+        ),
         "ours" | "theirs" => {
-            let flag = if mode == "ours" { "--ours" } else { "--theirs" };
-            perform(
-                checked_command_with_path(root, false, false, None)?
-                    .args(["checkout", flag, "--", rel]),
-            )?;
-            perform(checked_command_with_path(root, false, false, None)?.args(["add", "--", rel]))
+            let (stage_idx, flag) = if mode == "ours" {
+                (1, "--ours")
+            } else {
+                (2, "--theirs")
+            };
+            if stages[stage_idx].is_none() {
+                perform(
+                    checked_command_with_path(root, false, false, None)?
+                        .args(["rm", "-f", "--"])
+                        .arg(path),
+                )
+            } else {
+                perform(
+                    checked_command_with_path(root, false, false, None)?
+                        .args(["checkout", flag, "--", rel]),
+                )?;
+                perform(
+                    checked_command_with_path(root, false, false, None)?.args(["add", "--", rel]),
+                )
+            }
         }
         "mark" => {
             let full = root.join(path);
-            let bytes = std::fs::read(&full)?;
+            let meta = std::fs::symlink_metadata(&full)?;
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Err(io::Error::other("冲突目标不是普通文件或为符号链接"));
+            }
+            if meta.len() > 2 * 1024 * 1024 {
+                return Err(io::Error::other("文件超过 2 MiB，请人工确认"));
+            }
+            let root_canon = root.canonicalize()?;
+            let full_canon = full.canonicalize()?;
+            if !full_canon.starts_with(&root_canon) {
+                return Err(io::Error::other("冲突文件路径逃逸出仓库边界"));
+            }
+            let bytes = std::fs::read(&full_canon)?;
             if bytes.len() > 2 * 1024 * 1024 {
                 return Err(io::Error::other("文件超过 2 MiB，请人工确认"));
             }
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| io::Error::other("非 UTF-8 文件，无法自动检查冲突标记"))?;
-            if text.lines().any(|l| {
-                l.starts_with("<<<<<<<") || l.starts_with("=======") || l.starts_with(">>>>>>>")
-            }) {
+            if gitspace_domain::review::has_any_conflict_marker(text) {
                 return Err(io::Error::other(
                     "文件仍包含未清理的冲突标记，禁止标记已解决",
                 ));
@@ -1026,31 +1518,42 @@ pub fn quick_index(
     change: Option<&gitspace_domain::history::Change>,
 ) -> io::Result<gitspace_domain::history::Status> {
     use GitAction::*;
-    if let Some(op) = super::history::active_operation(git_dir)? {
-        if matches!(op.as_str(), "索引被锁定" | "二分定位") {
-            return Err(io::Error::other(format!(
-                "仓库正处于 {op} 中，请先处理当前操作"
-            )));
-        }
-        let conflict_err = "存在未解决的代码冲突，请先使用冲突解决工具处理并标记已解决";
-        match action {
-            Stage | Unstage => {
-                if change.is_some_and(|c| c.side == gitspace_domain::history::Side::Conflict) {
+    if let Some(op) = super::history::active_operation(git_dir)?
+        && matches!(op.as_str(), "索引被锁定" | "二分定位")
+    {
+        return Err(io::Error::other(format!(
+            "仓库正处于 {op} 中，请先处理当前操作"
+        )));
+    }
+    let conflict_err = "存在未解决的代码冲突，请先使用冲突解决工具处理并标记已解决";
+    match action {
+        Stage | Unstage => {
+            if let Some(c) = change {
+                if c.side == gitspace_domain::history::Side::Conflict {
                     return Err(action_err(conflict_err));
                 }
-            }
-            StageAll | UnstageAll => {
-                let st = super::history::read_status(root, git_dir)?;
-                if st
-                    .changes
-                    .iter()
-                    .any(|c| c.side == gitspace_domain::history::Side::Conflict)
+                if super::review::is_unmerged_path(root, &c.path)?
+                    || c.previous
+                        .as_deref()
+                        .map(|p| super::review::is_unmerged_path(root, p))
+                        .transpose()?
+                        .unwrap_or(false)
                 {
                     return Err(action_err(conflict_err));
                 }
             }
-            _ => {}
         }
+        StageAll | UnstageAll => {
+            let st = super::history::read_status(root, git_dir)?;
+            if st
+                .changes
+                .iter()
+                .any(|c| c.side == gitspace_domain::history::Side::Conflict)
+            {
+                return Err(action_err(conflict_err));
+            }
+        }
+        _ => {}
     }
     let mut cmd = checked_command_with_path(root, false, false, None)?;
     match action {
@@ -1111,25 +1614,25 @@ pub fn quick_index_paths(
     if paths.is_empty() {
         return super::history::read_status_after_filter_check(root, git_dir, None);
     }
-    if let Some(op) = super::history::active_operation(git_dir)? {
-        if matches!(op.as_str(), "索引被锁定" | "二分定位") {
-            return Err(io::Error::other(format!(
-                "仓库正处于 {op} 中，请先处理当前操作"
-            )));
-        }
-        if matches!(action, Stage | Unstage | DiscardFile) {
-            let st = super::history::read_status(root, git_dir)?;
-            let conflict_paths: std::collections::BTreeSet<&Path> = st
-                .changes
-                .iter()
-                .filter(|c| c.side == gitspace_domain::history::Side::Conflict)
-                .map(|c| c.path.as_path())
-                .collect();
-            if paths.iter().any(|p| conflict_paths.contains(p.as_path())) {
-                return Err(action_err(
-                    "存在未解决的代码冲突，请先使用冲突解决工具处理并标记已解决",
-                ));
-            }
+    if let Some(op) = super::history::active_operation(git_dir)?
+        && matches!(op.as_str(), "索引被锁定" | "二分定位")
+    {
+        return Err(io::Error::other(format!(
+            "仓库正处于 {op} 中，请先处理当前操作"
+        )));
+    }
+    if matches!(action, Stage | Unstage | DiscardFile) {
+        let st = super::history::read_status(root, git_dir)?;
+        let conflict_paths: std::collections::BTreeSet<&Path> = st
+            .changes
+            .iter()
+            .filter(|c| c.side == gitspace_domain::history::Side::Conflict)
+            .map(|c| c.path.as_path())
+            .collect();
+        if paths.iter().any(|p| conflict_paths.contains(p.as_path())) {
+            return Err(action_err(
+                "存在未解决的代码冲突，请先使用冲突解决工具处理并标记已解决",
+            ));
         }
     }
     for p in paths {
@@ -2572,6 +3075,203 @@ mod tests {
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn resolve_conflict_handles_delete_modify_sides() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "gitspace-conflict-dm-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<bool> {
+                let st = std::process::Command::new("git")
+                    .current_dir(&base)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "Tester")
+                    .env("GIT_AUTHOR_EMAIL", "tester@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "Tester")
+                    .env("GIT_COMMITTER_EMAIL", "tester@example.invalid")
+                    .status()?;
+                Ok(st.success())
+            };
+            assert!(run_git(&["init", "-b", "main"])?);
+            std::fs::write(base.join("a.txt"), "base\n")?;
+            std::fs::write(base.join("b.txt"), "base\n")?;
+            assert!(run_git(&["add", "."])?);
+            assert!(run_git(&["commit", "-m", "base"])?);
+
+            assert!(run_git(&["checkout", "-b", "theirs"])?);
+            std::fs::write(base.join("a.txt"), "modified-by-theirs\n")?;
+            assert!(run_git(&["rm", "b.txt"])?);
+            assert!(run_git(&["add", "a.txt"])?);
+            assert!(run_git(&["commit", "-m", "theirs"])?);
+
+            assert!(run_git(&["checkout", "main"])?);
+            assert!(run_git(&["rm", "a.txt"])?);
+            std::fs::write(base.join("b.txt"), "modified-by-ours\n")?;
+            assert!(run_git(&["add", "b.txt"])?);
+            assert!(run_git(&["commit", "-m", "ours"])?);
+
+            // 合并应产生两处删除/修改冲突
+            assert!(!run_git(&["merge", "--no-edit", "theirs"])?);
+            let canon = base.canonicalize()?;
+            // a.txt: ours 已删 → 选 ours 应执行 git rm -f 并移除文件
+            resolve_conflict(&canon, Path::new("a.txt"), "ours")?;
+            assert!(!canon.join("a.txt").exists());
+            // b.txt: theirs 已删 → 选 ours 应保留并暂存
+            resolve_conflict(&canon, Path::new("b.txt"), "ours")?;
+            assert_eq!(
+                std::fs::read_to_string(canon.join("b.txt"))?,
+                "modified-by-ours\n"
+            );
+            let st = super::super::history::read_status(&canon, &canon.join(".git"))?;
+            assert!(
+                !st.changes
+                    .iter()
+                    .any(|c| c.side == gitspace_domain::history::Side::Conflict)
+            );
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&base);
+        res
+    }
+
+    #[test]
+    fn todo_plan_allows_reword_and_commit_msg_editor_guards_path() -> io::Result<()> {
+        let a = Oid::parse(&"1".repeat(40)).ok_or_else(|| action_err("oid a"))?;
+        let b = Oid::parse(&"2".repeat(40)).ok_or_else(|| action_err("oid b"))?;
+        let raw = format!("pick {} first\npick {} second\n", a.short(), b.short());
+        let parsed = parse_rebase_plan(&format!("reword:{},squash:{}", a.as_str(), b.as_str()), &[a.clone(), b.clone()])?;
+        let rewritten = todo_plan(&raw, &parsed)?;
+        assert_eq!(rewritten, format!("reword {}\nsquash {}\n", a.as_str(), b.as_str()));
+
+        // 非合法 COMMIT_EDITMSG 路径必须被拒绝
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("gitspace-msg-guard-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let bogus = dir.join("not-editmsg.txt");
+        std::fs::write(&bogus, "old\n")?;
+        let guard_res = commit_msg_editor(&bogus);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(guard_res.is_err());
+
+        // 验证无依赖消息编解码与中文多行保真
+        let mut msgs = BTreeMap::new();
+        msgs.insert(a.clone(), "feat: 新说明\n正文行".to_owned());
+        let encoded = encode_commit_msgs(&msgs);
+        let decoded = decode_commit_msgs(&encoded)?;
+        assert_eq!(decoded, vec![(a, "feat: 新说明\n正文行".to_owned())]);
+        Ok(())
+    }
+
+    #[test]
+    fn select_rebase_commit_msg_finds_squash_msg_before_trailing_fixup() -> io::Result<()> {
+        let a = Oid::parse(&"1".repeat(40)).ok_or_else(|| action_err("oid a"))?;
+        let b = Oid::parse(&"2".repeat(40)).ok_or_else(|| action_err("oid b"))?;
+        let c = Oid::parse(&"3".repeat(40)).ok_or_else(|| action_err("oid c"))?;
+        let done = format!(
+            "pick {} base\nsquash {} mid\nfixup {} tip\n",
+            a.short(),
+            b.short(),
+            c.short()
+        );
+        let msgs = vec![
+            (a.clone(), "should not override squash group".to_owned()),
+            (b, "feat: combined B message".to_owned()),
+        ];
+        assert_eq!(
+            select_rebase_commit_msg(&done, &msgs)?,
+            Some("feat: combined B message".to_owned())
+        );
+        // 若 squash/fixup 组内均无自定义说明，必须停止在 pick/reword，不覆盖 Git 合并说明。
+        let only_head = vec![(a, "head custom".to_owned())];
+        assert_eq!(select_rebase_commit_msg(&done, &only_head)?, None);
+        // 单独 reword 仍能正常命中。
+        let reword_done = format!("reword {} head\n", "1".repeat(10));
+        assert_eq!(
+            select_rebase_commit_msg(&reword_done, &only_head)?,
+            Some("head custom".to_owned())
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round2_guards_reject_trailing_slash_symlink_and_non_conflict_delete() -> io::Result<()> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("gitspace-r2-git-{}-{nanos}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("gitspace-r2-out-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(&outside)?;
+        let res = (|| -> io::Result<()> {
+            let run_git = |args: &[&str]| -> io::Result<bool> {
+                let st = std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+                    .status()?;
+                Ok(st.success())
+            };
+            assert!(run_git(&["init", "-b", "main"])?);
+            std::fs::write(root.join("tracked.txt"), "hello\n")?;
+            assert!(run_git(&["add", "tracked.txt"])?);
+            assert!(run_git(&["commit", "-m", "init"])?);
+            let canon = root.canonicalize()?;
+            let git_dir = canon.join(".git");
+            let co = gitspace_domain::CheckoutIdentity {
+                repo: gitspace_domain::RepoKey {
+                    workspace: gitspace_domain::WorkspaceKey::fresh(),
+                    common: gitspace_domain::DirectoryIdentity {
+                        path: git_dir,
+                        inode: 0,
+                        created: None,
+                    },
+                },
+                git_dir: canon.join(".git"),
+                relative_path: PathBuf::from("."),
+            };
+            let hist = super::super::history::read(&canon, &co, None, 16)?;
+
+            // 未冲突的普通已跟踪文件不得通过 resolve_conflict("delete") 被强删，is_unmerged_path 须为 false。
+            assert!(!super::super::review::is_unmerged_path(&canon, Path::new("tracked.txt"))?);
+            assert!(resolve_conflict(&canon, Path::new("tracked.txt"), "delete").is_err());
+            assert!(canon.join("tracked.txt").is_file());
+
+            // 带尾部 `/` 的符号链接不得逃逸仓库根目录创建工作树。
+            std::os::unix::fs::symlink(&outside, canon.join("evil_link"))?;
+            let intent = Intent {
+                action: GitAction::WorktreeAdd,
+                parameter: "evil_link/|feat/escape".into(),
+                commit: None,
+            };
+            assert!(execute(&canon, &hist, &intent, None, &[]).is_err());
+            let intent_dot = Intent {
+                action: GitAction::WorktreeAdd,
+                parameter: "evil_link/.|feat/escape2".into(),
+                commit: None,
+            };
+            assert!(execute(&canon, &hist, &intent_dot, None, &[]).is_err());
+            assert!(!outside.join(".git").exists());
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
         res
     }
 }

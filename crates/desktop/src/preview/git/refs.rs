@@ -103,6 +103,10 @@ pub(in crate::preview) struct TreeRow {
     current: bool,
     pub(super) target: Option<Anchor>,
     worktree: Option<WorktreeMeta>,
+    /// 本地分支相对上游跟踪分支的领先/落后提交数。
+    ahead_behind: Option<(u64, u64)>,
+    /// 本地分支上游跟踪引用是否已失效（`gone`）。
+    upstream_gone: bool,
 }
 
 impl TreeRow {
@@ -118,6 +122,8 @@ impl TreeRow {
             hint: label.into(),
             target: None,
             worktree: None,
+            ahead_behind: None,
+            upstream_gone: false,
         }
     }
 
@@ -263,7 +269,15 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
                         .symbolic
                         .as_ref()
                         .or(r.upstream.as_ref())
-                        .map(|s| format!("\n→ {s}"))
+                        .map(|s| {
+                            if r.upstream_gone {
+                                format!("\n→ {s}（上游已删除）")
+                            } else if let Some((a, b)) = r.ahead_behind {
+                                format!("\n→ {s}（↑{a} ↓{b}）")
+                            } else {
+                                format!("\n→ {s}")
+                            }
+                        })
                         .unwrap_or_default();
                     entries.insert(
                         key.clone(),
@@ -280,6 +294,12 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
                                 oid,
                             }),
                             worktree: None,
+                            ahead_behind: if prefix == "refs/heads/" {
+                                r.ahead_behind
+                            } else {
+                                None
+                            },
+                            upstream_gone: prefix == "refs/heads/" && r.upstream_gone,
                         },
                     );
                 }
@@ -357,6 +377,8 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
                 tip_oid,
                 ref_name,
             }),
+            ahead_behind: None,
+            upstream_gone: false,
         });
     }
     for (key, name, icon, logs) in [
@@ -378,6 +400,8 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
                     oid: r.oid.clone(),
                 }),
                 worktree: None,
+                ahead_behind: None,
+                upstream_gone: false,
             });
         }
     }
@@ -404,6 +428,8 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
                 target: None,
                 current: false,
                 worktree: None,
+                ahead_behind: None,
+                upstream_gone: false,
             });
         }
         if pending > 0 {
@@ -415,13 +441,52 @@ pub(super) fn tree(h: &History, records: Vec<ActionRecord>) -> Vec<TreeRow> {
     rows
 }
 
-/// 同一仓库刷新、分页、切换引用时沿用搜索、折叠与滚动位置。
+/// 左侧引用栏缓存后的单行只读快照，避免滚动或悬停时重复扫描树与需求库。
+#[derive(Clone)]
+struct RowSnap {
+    idx: usize,
+    label: String,
+    hint: String,
+    key: String,
+    icon: &'static str,
+    depth: usize,
+    count: Option<usize>,
+    current: bool,
+    folded: bool,
+    shown: bool,
+    selected: bool,
+    focused: bool,
+    has_group_targets: bool,
+    target: Option<Anchor>,
+    worktree: Option<WorktreeMeta>,
+    ahead_behind: Option<(u64, u64)>,
+    upstream_gone: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NavSnapsKey {
+    tree_version: u64,
+    nav_version: u64,
+    query_key: String,
+    focused_ref_key: Option<String>,
+    searching: bool,
+    board_rev: u64,
+}
+
+struct NavSnapsCache {
+    key: NavSnapsKey,
+    snaps: Arc<Vec<RowSnap>>,
+}
+
+/// 导航只持有一份可见索引。折叠与搜索互不破坏对方状态。
 pub(super) struct Navigator {
     search: Entity<InputState>,
     _events: Subscription,
     folded: BTreeSet<String>,
     visible: Vec<usize>,
     scroll: ListState,
+    version: u64,
+    snaps_cache: std::cell::RefCell<Option<NavSnapsCache>>,
 }
 
 impl Navigator {
@@ -457,6 +522,8 @@ impl Navigator {
             folded,
             visible: vec![],
             scroll: ListState::new(0, ListAlignment::Top, px(200.)),
+            version: 0,
+            snaps_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -490,6 +557,7 @@ impl Navigator {
             self.visible.sort_unstable();
             self.visible.dedup();
         }
+        self.version = self.version.wrapping_add(1);
         self.scroll.reset(self.visible.len());
     }
 }
@@ -502,7 +570,7 @@ impl WorkspacePreview {
         query.excluded_ref_names.clear();
         query.pending_anchor_names.clear();
         query.anchors = vec![anchor.clone()];
-        query.limit = 200;
+        query.limit = self.default_page_size();
         self.save_git_ref_filter(&query.checkout, vec![anchor.name], BTreeSet::new(), cx);
         self.open_git(query, w, cx);
     }
@@ -669,7 +737,7 @@ impl WorkspacePreview {
             }
             query.anchors.clear();
             query.pending_anchor_names.clear();
-            query.limit = 200;
+            query.limit = self.default_page_size();
             let excluded = query.excluded_ref_names.clone();
             self.save_git_ref_filter(&query.checkout, Vec::new(), excluded, cx);
             self.open_git(query.for_refresh(), w, cx);
@@ -699,7 +767,7 @@ impl WorkspacePreview {
         }
         query.pending_anchor_names.clear();
         query.excluded_ref_names.clear();
-        query.limit = 200;
+        query.limit = self.default_page_size();
         let names = query.anchors.iter().map(|a| a.name.clone()).collect();
         self.save_git_ref_filter(&query.checkout, names, BTreeSet::new(), cx);
         self.open_git(query, w, cx);
@@ -747,7 +815,7 @@ impl WorkspacePreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let busy = self.busy();
+        let busy = self.git_busy();
         let refs_pane_focused = p.layout.refs_focus.is_focused(window);
         let refs_sel_bg = if refs_pane_focused {
             cx.theme().list_active
@@ -760,7 +828,7 @@ impl WorkspacePreview {
         q.anchors.clear();
         q.pending_anchor_names.clear();
         q.excluded_ref_names.clear();
-        q.limit = 200;
+        q.limit = self.default_page_size();
         let q_reset = q.clone();
         let searching = !p.nav.search.read(cx).value().trim().is_empty();
         let collapse = p
@@ -814,11 +882,11 @@ impl WorkspacePreview {
                             menu = menu.item(
                                 PopupMenuItem::new(label)
                                     .checked(current_sort == mode)
-                                    .on_click(move |_, w, cx| {
+                                    .on_click(move |_, _, cx| {
                                         let _ = o.update(cx, |v, cx| {
                                             v.ui_state.git_ref_sort = m.clone();
                                             v.persist_ui_state(cx);
-                                            v.rebuild_ref_tree(w, cx);
+                                            v.rebuild_ref_tree(cx);
                                         });
                                     }),
                             );
@@ -829,7 +897,7 @@ impl WorkspacePreview {
                             let k = (*key).to_owned();
                             let visible = !hidden_now.contains(&k);
                             menu = menu.item(PopupMenuItem::new(*label).checked(visible).on_click(
-                                move |_, w, cx| {
+                                move |_, _, cx| {
                                     let _ = o.update(cx, |v, cx| {
                                         if let Some(pos) =
                                             v.ui_state.git_ref_hidden.iter().position(|x| x == &k)
@@ -839,7 +907,7 @@ impl WorkspacePreview {
                                             v.ui_state.git_ref_hidden.push(k.clone());
                                         }
                                         v.persist_ui_state(cx);
-                                        v.rebuild_ref_tree(w, cx);
+                                        v.rebuild_ref_tree(cx);
                                     });
                                 },
                             ));
@@ -886,13 +954,13 @@ impl WorkspacePreview {
                         menu.separator().item(
                             PopupMenuItem::new("恢复默认顺序与显示")
                                 .icon(shell::menu_icon("rotate-ccw"))
-                                .on_click(move |_, w, cx| {
+                                .on_click(move |_, _, cx| {
                                     let _ = o_reset.update(cx, |v, cx| {
                                         v.ui_state.git_ref_order.clear();
                                         v.ui_state.git_ref_hidden.clear();
                                         v.ui_state.git_ref_sort.clear();
                                         v.persist_ui_state(cx);
-                                        v.rebuild_ref_tree(w, cx);
+                                        v.rebuild_ref_tree(cx);
                                     });
                                 }),
                         )
@@ -997,109 +1065,137 @@ impl WorkspacePreview {
                 cx,
             ));
         }
-        #[derive(Clone)]
-        struct RowSnap {
-            idx: usize,
-            label: String,
-            hint: String,
-            key: String,
-            icon: &'static str,
-            depth: usize,
-            count: Option<usize>,
-            current: bool,
-            folded: bool,
-            shown: bool,
-            selected: bool,
-            focused: bool,
-            has_group_targets: bool,
-            target: Option<Anchor>,
-            worktree: Option<WorktreeMeta>,
-        }
-        let in_whitelist = !p.query.anchors.is_empty() && p.query.excluded_ref_names.is_empty();
-        let snaps: Arc<Vec<RowSnap>> = Arc::new(
-            p.nav
-                .visible
-                .iter()
-                .filter_map(|&i| {
-                    let r = p.tree.get(i)?;
-                    let shown = r.shown(&p.query);
-                    let in_blacklist = !p.query.excluded_ref_names.is_empty();
-                    let focused = p.focused_ref_key.as_deref() == Some(r.key.as_str());
-                    let selected = focused || (shown && in_whitelist);
-                    let folded = !searching && p.nav.folded.contains(&r.key);
-                    let group_visible = if all {
-                        true
-                    } else if in_blacklist {
-                        p.tree.iter().any(|x| {
-                            x.key.starts_with(&r.key)
-                                && x.count.is_none()
-                                && x.target.as_ref().is_some_and(|a| {
-                                    !gitspace_workspace::ref_matches_exclusion(
-                                        &a.name,
-                                        &p.query.excluded_ref_names,
-                                    )
-                                })
-                        })
-                    } else {
-                        p.query.anchors.iter().any(|a| a.name.starts_with(&r.key))
-                    };
-                    let has_group_targets = r.count.is_some_and(|c| {
-                        c > 0
-                            && r.key.starts_with("refs/")
-                            && !searching
-                            && p.tree
-                                .iter()
-                                .skip(i + 1)
-                                .take_while(|x| x.depth > r.depth)
-                                .any(|x| x.target.is_some())
-                    });
-                    let worktree = r.worktree.clone().map(|mut wt| {
-                        if let Some((ref id, ref mut title)) = wt.req
-                            && let Some(doc_title) = self.board.as_ref().and_then(|b| {
-                                b.pages()
-                                    .find(|pg| &pg.document.key.id == id)
-                                    .map(|pg| pg.document.title.clone())
-                            })
-                        {
-                            let first = doc_title
+        let cache_key = NavSnapsKey {
+            tree_version: p.tree_version,
+            nav_version: p.nav.version,
+            query_key: format!("{}:{}", p.query.dedup_anchor_key(), p.query.anchors.len()),
+            focused_ref_key: p.focused_ref_key.clone(),
+            searching,
+            board_rev: self.board_rev,
+        };
+        let cached_snaps = p
+            .nav
+            .snaps_cache
+            .borrow()
+            .as_ref()
+            .filter(|c| c.key == cache_key)
+            .map(|c| c.snaps.clone());
+        let snaps: Arc<Vec<RowSnap>> = if let Some(hit) = cached_snaps {
+            hit
+        } else {
+            let in_whitelist = !p.query.anchors.is_empty() && p.query.excluded_ref_names.is_empty();
+            let board_titles: std::collections::HashMap<&str, String> = self
+                .board
+                .as_ref()
+                .map(|b| {
+                    b.pages()
+                        .filter_map(|pg| {
+                            let first = pg
+                                .document
+                                .title
                                 .lines()
                                 .next()
-                                .unwrap_or(&doc_title)
+                                .unwrap_or(&pg.document.title)
                                 .trim()
                                 .to_owned();
-                            if !first.is_empty() {
-                                *title = first;
-                            }
-                        }
-                        wt
-                    });
-                    Some(RowSnap {
-                        idx: i,
-                        label: r.label.clone(),
-                        hint: r.hint.clone(),
-                        key: r.key.clone(),
-                        icon: r.icon,
-                        depth: r.depth,
-                        count: r.count,
-                        current: r.current,
-                        folded,
-                        shown: if r.count.is_some() {
-                            group_visible
-                        } else {
-                            shown
-                        },
-                        selected,
-                        focused,
-                        has_group_targets,
-                        target: r.target.clone(),
-                        worktree,
-                    })
+                            (!first.is_empty()).then_some((pg.document.key.id.as_str(), first))
+                        })
+                        .collect()
                 })
-                .collect(),
-        );
+                .unwrap_or_default();
+            // 单次 O(T) 自底向上聚合各分组的可见性与可切换目标标记，替代 O(|V|×|T|) 嵌套扫描。
+            let n = p.tree.len();
+            let mut group_visible = vec![false; n];
+            let mut has_group_targets = vec![false; n];
+            let mut stack: Vec<(usize, bool, bool)> = Vec::new();
+            for i in (0..n).rev() {
+                let r = &p.tree[i];
+                if r.count.is_none() {
+                    let leaf_vis = r.shown(&p.query);
+                    let leaf_has_target = r.target.is_some();
+                    stack.push((r.depth, leaf_vis, leaf_has_target));
+                } else {
+                    let mut any_vis = false;
+                    let mut any_target = false;
+                    while let Some(&(d, v, t)) = stack.last() {
+                        if d <= r.depth {
+                            break;
+                        }
+                        stack.pop();
+                        any_vis |= v;
+                        any_target |= t;
+                    }
+                    group_visible[i] = if all { true } else { any_vis };
+                    has_group_targets[i] = r.count.is_some_and(|c| {
+                        c > 0 && r.key.starts_with("refs/") && !searching && any_target
+                    });
+                    stack.push((r.depth, any_vis, any_target));
+                }
+            }
+            let built: Arc<Vec<RowSnap>> = Arc::new(
+                p.nav
+                    .visible
+                    .iter()
+                    .filter_map(|&i| {
+                        let r = p.tree.get(i)?;
+                        let shown = r.shown(&p.query);
+                        let focused = p.focused_ref_key.as_deref() == Some(r.key.as_str());
+                        let selected = focused || (shown && in_whitelist);
+                        let folded = !searching && p.nav.folded.contains(&r.key);
+                        let worktree = r.worktree.clone().map(|mut wt| {
+                            if let Some((ref id, ref mut title)) = wt.req
+                                && let Some(first) = board_titles.get(id.as_str())
+                            {
+                                *title = first.clone();
+                            }
+                            wt
+                        });
+                        Some(RowSnap {
+                            idx: i,
+                            label: r.label.clone(),
+                            hint: r.hint.clone(),
+                            key: r.key.clone(),
+                            icon: r.icon,
+                            depth: r.depth,
+                            count: r.count,
+                            current: r.current,
+                            folded,
+                            shown: if r.count.is_some() {
+                                group_visible[i]
+                            } else {
+                                shown
+                            },
+                            selected,
+                            focused,
+                            has_group_targets: has_group_targets[i],
+                            target: r.target.clone(),
+                            worktree,
+                            ahead_behind: r.ahead_behind,
+                            upstream_gone: r.upstream_gone,
+                        })
+                    })
+                    .collect(),
+            );
+            *p.nav.snaps_cache.borrow_mut() = Some(NavSnapsCache {
+                key: cache_key,
+                snaps: built.clone(),
+            });
+            built
+        };
         let owner_list = cx.weak_entity();
         let ticket = self.ticket;
         let state = p.nav.scroll.clone();
+        let cur_wt_abs = self
+            .session
+            .profile
+            .as_ref()
+            .map(|prof| prof.workspace.root.path.join(&p.snapshot.checkout.relative_path));
+        let primary_wt_abs = self.session.profile.as_ref().and_then(|prof| {
+            prof.repositories
+                .iter()
+                .find(|co| co.repo == p.snapshot.checkout.repo)
+                .map(|co| prof.workspace.root.path.join(&co.relative_path))
+        });
         let ws_hidden_set: Arc<BTreeSet<String>> = Arc::new(
             self.ui_state
                 .git_workspace_hidden_ref_rules
@@ -1301,12 +1397,12 @@ impl WorkspacePreview {
                                 .item(
                                     PopupMenuItem::new("隐藏此分组")
                                         .icon(shell::menu_icon("eye-off"))
-                                        .on_click(move |_, w, cx| {
+                                        .on_click(move |_, _, cx| {
                                             let _ = o_hide.update(cx, |v, cx| {
                                                 if !v.ui_state.git_ref_hidden.contains(&k_hide) {
                                                     v.ui_state.git_ref_hidden.push(k_hide.clone());
                                                     v.persist_ui_state(cx);
-                                                    v.rebuild_ref_tree(w, cx);
+                                                    v.rebuild_ref_tree(cx);
                                                 }
                                             });
                                         }),
@@ -1378,6 +1474,8 @@ impl WorkspacePreview {
                 }
                 if let Some(wt) = r.worktree.clone() {
                     let wt_path = wt.path.clone();
+                    let is_cur_wt = cur_wt_abs.as_ref().is_some_and(|abs| abs == &wt_path);
+                    let is_primary_wt = primary_wt_abs.as_ref().is_some_and(|abs| abs == &wt_path);
                     let can_open = !wt.prunable;
                     let has_wt_tip = wt.tip_oid.is_some();
                     let wt_focused = r.focused;
@@ -1397,6 +1495,10 @@ impl WorkspacePreview {
                         Some(("待核实", shell::Tone::Danger))
                     } else if wt.locked {
                         Some(("锁定", shell::Tone::Warning))
+                    } else if is_cur_wt {
+                        Some(("当前", shell::Tone::Success))
+                    } else if is_primary_wt {
+                        Some(("主检出", shell::Tone::Warning))
                     } else {
                         None
                     };
@@ -1531,8 +1633,10 @@ impl WorkspacePreview {
                     };
                     let refs_focus_wt = refs_focus_cb.clone();
                     return row
-                        .when(wt_focused, |e| e.bg(refs_sel_bg))
-                        .when(!wt_focused, |e| e.hover(|s| s.bg(cx.theme().list_hover)))
+                        .when(wt_focused || is_cur_wt, |e| e.bg(refs_sel_bg))
+                        .when(!wt_focused && !is_cur_wt, |e| {
+                            e.hover(|s| s.bg(cx.theme().list_hover))
+                        })
                         .when(!busy && (can_open || has_wt_tip), |e| {
                             e.cursor_pointer().on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                 w.focus(&refs_focus_wt, cx);
@@ -1755,7 +1859,29 @@ impl WorkspacePreview {
                     return row.into_any_element();
                 };
                 let o_eye = owner_list.clone();
+                let ab_text = if r.upstream_gone {
+                    None
+                } else {
+                    r.ahead_behind.and_then(|(a, b)| match (a, b) {
+                        (0, 0) => None,
+                        (a, 0) => Some(format!("↑{a}")),
+                        (0, b) => Some(format!("↓{b}")),
+                        (a, b) => Some(format!("↑{a}↓{b}")),
+                    })
+                };
                 let row = row
+                    .when(r.upstream_gone, |e| {
+                        e.child(shell::badge("上游已删", shell::Tone::Warning, cx))
+                    })
+                    .when_some(ab_text, |e, txt| {
+                        e.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(txt),
+                        )
+                    })
                     .when(r.current, |e| {
                         e.child(shell::badge("当前", shell::Tone::Success, cx))
                     })
@@ -1795,6 +1921,20 @@ impl WorkspacePreview {
                     let o_iso = owner_ctx.clone();
                     let iso_anchor = anchor.clone();
                     let m = menu
+                        .when(anchor.name.starts_with("stash@{"), |m| {
+                            let o_st = owner_ctx.clone();
+                            let sel = anchor.name.clone();
+                            m.item(
+                                PopupMenuItem::new("查看储藏文件…")
+                                    .disabled(busy)
+                                    .icon(shell::menu_icon("eye"))
+                                    .on_click(move |_, w, cx| {
+                                        let _ = o_st.update(cx, |v, cx| {
+                                            v.open_stash_preview(sel.clone(), w, cx);
+                                        });
+                                    }),
+                            )
+                        })
                         .item(
                             PopupMenuItem::new("定位最新提交")
                                 .disabled(busy)
