@@ -119,7 +119,7 @@ impl WorkspacePreview {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(10.))
+                                        .text_size(crate::themes::type_scale(cx).micro)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(tag),
                                 )
@@ -134,7 +134,7 @@ impl WorkspacePreview {
                                         .text_center()
                                         .line_height(px(17.))
                                         .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(px(10.))
+                                        .text_size(crate::themes::type_scale(cx).micro)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(file.code.to_string()),
                                 )

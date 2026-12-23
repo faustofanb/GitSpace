@@ -7,7 +7,6 @@ use gpui_kit::{
         ActiveTheme, Disableable, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        clipboard::Clipboard,
         h_flex,
         input::{Input, InputEvent, InputState},
         resizable::{ResizableState, h_resizable, resizable_panel},
@@ -515,7 +514,7 @@ fn kv_row(index: usize, label: &str, value: String, mono: bool, cx: &App) -> Div
                 .when(mono, |el| el.font_family(cx.theme().mono_font_family.clone())),
         )
         .child(
-            Clipboard::new(("ev-copy", index))
+            shell::CopyButton::new(("ev-copy", index))
                 .value(value)
                 .tooltip("复制全文"),
         )
@@ -612,7 +611,7 @@ fn evidence(
                             .child(shell::badge(scope, shell::Tone::Neutral, cx))
                             .child(div().flex_1())
                             .child(
-                                Clipboard::new(("copy-rule", i))
+                                shell::CopyButton::new(("copy-rule", i))
                                     .value(rule_path)
                                     .tooltip("复制规则路径"),
                             ),
@@ -681,7 +680,7 @@ fn evidence(
                             .child(shell::badge(tag.0, tag.1, cx))
                             .child(shell::text(("wt-branch", i), branch).text_xs())
                             .child(
-                                Clipboard::new(("wt-copy", i))
+                                shell::CopyButton::new(("wt-copy", i))
                                     .value(tree.path.display().to_string())
                                     .tooltip("复制路径"),
                             ),

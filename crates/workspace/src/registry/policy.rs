@@ -43,7 +43,7 @@ impl LocalRegistry {
     }
 
     /// 第一次无活动文件即使用通用预设。原有文件损坏时保留现场。
-    fn active_policy(&self, key: WorkspaceKey) -> io::Result<(Option<Audit>, Policy)> {
+    pub(super) fn active_policy(&self, key: WorkspaceKey) -> io::Result<(Option<Audit>, Policy)> {
         require_directory(&self.directory)?;
         require_directory(&self.folder(key))?;
         let head: Head = match read_json(&self.folder(key).join("policy-head.json")) {

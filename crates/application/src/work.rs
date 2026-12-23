@@ -30,6 +30,29 @@ pub enum Action {
     Advance,
 }
 
+/// 草案来源标识，用于显式区分人工创建与外部 MCP/AI 提交的待审计划。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalSource {
+    /// 用户在桌面端直接编写的本地草稿。
+    #[default]
+    Human,
+    /// 外部 AI/客户端通过 `requirement_plan_draft` 提交的待审草案（绝不自批）。
+    ExternalMcp,
+}
+
+impl ProposalSource {
+    /// 面向界面展示的中文来源标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Human => "本地草稿",
+            Self::ExternalMcp => "外部 AI 草案",
+        }
+    }
+}
+
+pub mod overview;
+
 impl Action {
     /// 同一名称用于确认窗口和审计说明。
     pub fn label(self) -> &'static str {
@@ -98,6 +121,15 @@ pub struct Proposal {
     pub evidence: String,
     /// 明确的未核实事项。
     pub remaining: String,
+    /// 草案来源（旧 JSON 缺省为 `human`）。
+    #[serde(default)]
+    pub source: ProposalSource,
+    /// 计划依据说明（可选，供人工核对）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+    /// 明确标注的待核实不确定项（可选）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncertainties: Vec<String>,
 }
 
 impl Proposal {
@@ -118,6 +150,9 @@ impl Proposal {
             conclusion: String::new(),
             evidence: String::new(),
             remaining: String::new(),
+            source: ProposalSource::Human,
+            rationale: String::new(),
+            uncertainties: Vec::new(),
         }
     }
 
@@ -562,4 +597,36 @@ pub fn confirm_work(
         decision: Some(decision),
     })?;
     Ok(current.result)
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+
+    #[test]
+    fn proposal_without_source_fields_deserializes_to_human_default() {
+        let token = Uuid::new_v4();
+        let ws = WorkspaceKey(Uuid::new_v4());
+        let raw = serde_json::json!({
+            "token": token,
+            "workspace": ws,
+            "action": "adopt",
+            "base": null,
+            "id": "REQ-20261222-001",
+            "title": "兼容旧草稿",
+            "body": "正文",
+            "workflow": "development",
+            "tasks": {},
+            "conclusion": "",
+            "evidence": "",
+            "remaining": ""
+        });
+        let parsed: Proposal = match serde_json::from_value(raw) {
+            Ok(p) => p,
+            Err(e) => panic!("旧版 Proposal 反序列化失败: {e}"),
+        };
+        assert_eq!(parsed.source, ProposalSource::Human);
+        assert!(parsed.rationale.is_empty());
+        assert!(parsed.uncertainties.is_empty());
+    }
 }

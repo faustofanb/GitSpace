@@ -4,6 +4,7 @@ mod preview;
 mod repositories;
 mod shell;
 mod themes;
+mod ui;
 
 use gpui_kit::{
     AppContext, Bounds, TaskExt, WindowBackgroundAppearance, WindowBounds, WindowOptions,
@@ -65,6 +66,12 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            ui::prefs::UiPrefs::init(cx);
+            gpui_kit::component::tooltip::TooltipDefaults::new()
+                .with_show_delay(std::time::Duration::from_millis(360))
+                .with_grace_period(std::time::Duration::from_millis(320))
+                .with_move_transition(true)
+                .install(cx);
             preview::register_actions(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

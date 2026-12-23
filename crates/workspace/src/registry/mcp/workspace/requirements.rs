@@ -30,41 +30,213 @@ use super::{
         strip_leading_seq, truncate_utf8,
     },
 };
-use crate::{LocalWorkspace, registry::mcp::audit::record_workspace_event};
+use crate::{LocalRegistry, LocalWorkspace, registry::mcp::audit::record_workspace_event};
 use gitspace_application::{
     Registry, WorkspaceRef,
     documents::{
         Library, create_document, create_file_document, save_raw, set_requirement_state,
         set_requirement_tags,
     },
-    work::{Action as WorkAction, Proposal, TaskInput},
+    work::{
+        Action as WorkAction, Proposal, ProposalSource, TaskInput,
+        overview::{
+            ArtifactsSummary, CicdLinkSummary, PlanDraftSummary, RequirementSummary, SummaryInput,
+            WorktreeLiveStatus, build_requirement_summary, derive_delivery_signals,
+        },
+    },
 };
 use gitspace_domain::{
     documents::{
-        DocKey, Draft, Kind, Workflow, is_sensitive_doc_name, normalize_tags, parse_numeric_prefix,
-        valid_extension,
+        DocKey, Draft, Kind, Workflow, is_sensitive_doc_name, matches_requirement_id,
+        normalize_tags, parse_numeric_prefix, requirement_state_label, valid_extension,
     },
     trees::{SlugStyle, resolve_slug, safe_relative, slug_policy},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 use uuid::Uuid;
+
+/// 构造单个需求的 `RequirementSummary`（供 `requirement_list` 与 `requirement_get` 共用）。
+#[allow(clippy::too_many_arguments)]
+fn summarize_requirement(
+    db: &LocalRegistry,
+    entry: &WorkspaceRef,
+    vault: &crate::registry::documents::LocalVault,
+    page: &gitspace_application::documents::Page,
+    all_wts: &[WorktreeLiveStatus],
+    draft: Option<&Proposal>,
+    include_cicd: bool,
+) -> RequirementSummary {
+    let doc = &page.document;
+    let id = &doc.key.id;
+    let st = doc.state.as_deref().unwrap_or("new");
+    let is_managed = doc.project.is_some();
+    let is_investigation = doc
+        .project
+        .as_ref()
+        .is_some_and(|p| p.workflow == Workflow::Investigation);
+    let has_closure = doc.project.as_ref().is_some_and(|p| p.closure.is_some());
+    let approved = if is_managed {
+        gitspace_application::work::WorkStore::approved(vault, page).unwrap_or(false)
+    } else {
+        false
+    };
+    let assigned_repos: Vec<String> = doc
+        .project
+        .as_ref()
+        .map(|p| p.repositories.iter().map(|r| r.repo.clone()).collect())
+        .unwrap_or_default();
+    let finished_repos: BTreeSet<String> = doc
+        .project
+        .as_ref()
+        .and_then(|p| p.delivery.as_ref())
+        .map(|d| {
+            d.repos
+                .iter()
+                .filter(|(_, l)| l.finish.is_some())
+                .map(|(r, _)| r.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut linked_wts: Vec<WorktreeLiveStatus> = all_wts
+        .iter()
+        .filter(|wt| {
+            wt.owner_req_id.as_deref() == Some(id.as_str())
+                || matches_requirement_id(id, &wt.branch, Path::new(&wt.path))
+        })
+        .cloned()
+        .collect();
+    for wt in &mut linked_wts {
+        if finished_repos.contains(&wt.repo) {
+            wt.has_finish = true;
+        }
+    }
+    let managed_ready_repos = assigned_repos
+        .iter()
+        .filter(|repo| {
+            finished_repos.contains(*repo)
+                || linked_wts.iter().any(|w| &w.repo == *repo && w.is_managed)
+        })
+        .count();
+    let artifacts = vault
+        .inspect_requirement_artifacts(id)
+        .map(|a| ArtifactsSummary {
+            has_original: a.has_original,
+            has_handoff: a.has_handoff,
+            handoff_lines: a.handoff_lines,
+            asset_count: a.assets.len(),
+            extra_doc_count: a.extra_docs.len(),
+        })
+        .unwrap_or_default();
+    let plan_draft = draft.map(|d| PlanDraftSummary {
+        token: d.token,
+        source: d.source,
+        workflow: d.workflow,
+        repo_count: d.tasks.len(),
+        rationale: d.rationale.clone(),
+        uncertainties: d.uncertainties.clone(),
+    });
+    let mut latest_cicd: Vec<CicdLinkSummary> = Vec::new();
+    if include_cicd {
+        let mut seen = BTreeSet::new();
+        for wt in &linked_wts {
+            for link in db.cicd_links_for_repo(entry.key, &wt.repo, &wt.branch, None, 2) {
+                let dedup = (link.run_id.clone(), link.repo_rel.clone());
+                if seen.insert(dedup) {
+                    latest_cicd.push(link);
+                }
+            }
+        }
+    }
+    let delivery_finished = is_managed
+        && !assigned_repos.is_empty()
+        && assigned_repos.iter().all(|r| finished_repos.contains(r));
+
+    let validation_policy = crate::registry::trees::validation_policy_for_workspace(db, entry.key);
+    let (machine, human, evidence_stale) = derive_delivery_signals(
+        doc.project.as_ref().and_then(|p| p.delivery.as_ref()),
+        &assigned_repos,
+        &validation_policy,
+        is_managed,
+    );
+    let open_notes = if is_managed {
+        vault.count_open_notes(page)
+    } else {
+        0
+    };
+
+    build_requirement_summary(&SummaryInput {
+        id,
+        title: &doc.title,
+        has_doc: true,
+        is_managed,
+        is_investigation,
+        approved,
+        has_closure,
+        state: st,
+        round: doc.round.unwrap_or(1),
+        year: crate::LocalVault::extract_req_year(Some(&page.path), id),
+        tags: &doc.tags,
+        assigned_repos: &assigned_repos,
+        managed_ready_repos,
+        worktrees: &linked_wts,
+        latest_cicd: &latest_cicd,
+        artifacts,
+        plan_draft,
+        machine,
+        human,
+        validation_policy: &validation_policy,
+        missing_checks: &[],
+        open_notes,
+        evidence_stale,
+        delivery_finished,
+    })
+}
 
 impl WorkspaceMcpHandler<'_> {
     pub(super) fn tool_requirement_list(&self, args: &Value) -> Result<Value, String> {
         let params: RequirementListArgs = parse_args(args)?;
         let (entry, _) = self.resolve_workspace(params.workspace.as_deref())?;
-        let (_, library) = self.open_vault_and_library(&entry)?;
+        let (vault, library) = self.open_vault_and_library(&entry)?;
         let state_filter = opt_str(args, "state")
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let tag_filter = opt_str(args, "tag")
             .map(|s| s.trim().trim_start_matches('#').to_lowercase())
             .filter(|s| !s.is_empty());
+        let repo_filter = opt_str(args, "repo")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let year_filter = opt_str(args, "year")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_worktree = args.get("has_worktree").and_then(Value::as_bool);
+        let only_triage = args
+            .get("only_triage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let query = opt_str(args, "query")
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
+
+        let all_wts = self.collect_all_worktrees_live(&entry);
+        let drafts_by_id: BTreeMap<String, Proposal> = vault
+            .notebook()
+            .map(|book| {
+                book.drafts
+                    .into_values()
+                    .filter(|d| d.action == WorkAction::Adopt)
+                    .map(|d| (d.id.clone(), d))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut available_tags_map: BTreeMap<String, (String, usize)> = BTreeMap::new();
         let mut items = Vec::new();
         for page in library.pages.values() {
@@ -97,14 +269,55 @@ impl WorkspaceMcpHandler<'_> {
             {
                 continue;
             }
+            let summary = summarize_requirement(
+                self.db,
+                &entry,
+                &vault,
+                page,
+                &all_wts,
+                drafts_by_id.get(&doc.key.id),
+                false,
+            );
+            if let Some(want_year) = year_filter
+                && summary.year.as_deref() != Some(want_year)
+            {
+                continue;
+            }
+            if let Some(want_repo) = repo_filter {
+                let hit_assigned = summary.assigned_repos.iter().any(|r| r == want_repo);
+                let hit_wt = summary.worktrees.iter().any(|w| w.repo == want_repo);
+                if !hit_assigned && !hit_wt {
+                    continue;
+                }
+            }
+            if let Some(want_wt) = has_worktree
+                && (!summary.worktrees.is_empty()) != want_wt
+            {
+                continue;
+            }
+            if only_triage
+                && summary.governance != gitspace_domain::documents::GovernanceMode::Triage
+            {
+                continue;
+            }
             items.push(json!({
                 "id": doc.key.id,
                 "title": doc.title,
                 "slug": doc.slug,
                 "tags": doc.tags,
                 "state": st,
+                "state_label": requirement_state_label(st),
                 "round": doc.round.unwrap_or(1),
+                "year": summary.year,
                 "managed": doc.project.is_some(),
+                "governance_mode": summary.governance.key(),
+                "governance_label": summary.governance.label(),
+                "assigned_repos": summary.assigned_repos,
+                "worktree_count": summary.worktrees.len(),
+                "idle_worktree_count": summary.idle_worktree_count,
+                "has_handoff": summary.artifacts.has_handoff,
+                "has_plan_draft": summary.plan_draft.is_some(),
+                "drift_count": summary.drift_warnings.len(),
                 "path": page.path.display().to_string(),
             }));
         }
@@ -113,8 +326,7 @@ impl WorkspaceMcpHandler<'_> {
             let bi = b["id"].as_str().unwrap_or("");
             bi.cmp(ai)
         });
-        let available_tags: BTreeMap<String, usize> =
-            available_tags_map.into_values().collect();
+        let available_tags: BTreeMap<String, usize> = available_tags_map.into_values().collect();
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "requirements": items,
@@ -136,7 +348,22 @@ impl WorkspaceMcpHandler<'_> {
             })
             .filter(|p| p.document.kind == Kind::Requirement)
             .ok_or_else(|| format!("未找到需求：{id}"))?;
-        let linked_wts = self.find_req_worktrees(&entry, &id);
+        let all_wts = self.collect_all_worktrees_live(&entry);
+        let draft = vault.notebook().ok().and_then(|book| {
+            book.drafts
+                .into_values()
+                .find(|d| d.action == WorkAction::Adopt && d.id == id)
+        });
+        let summary = summarize_requirement(
+            self.db,
+            &entry,
+            &vault,
+            page,
+            &all_wts,
+            draft.as_ref(),
+            true,
+        );
+        let linked_wts = self.worktrees_json_from_live(&summary.worktrees);
         let body = truncate_utf8(page.body(), MAX_DOC_READ_BYTES);
         let req_dir = page.path.parent().map(|p| p.display().to_string());
         let next_seq = library.next_session_seq(&id, &layout);
@@ -186,6 +413,7 @@ impl WorkspaceMcpHandler<'_> {
             related.truncate(5);
         }
         let related_by_tags: Vec<Value> = related.into_iter().map(|(_, v)| v).collect();
+        let st = page.document.state.as_deref().unwrap_or("new");
         Ok(json!({
             "workspace": entry.key.0.to_string(),
             "id": page.document.key.id,
@@ -193,9 +421,18 @@ impl WorkspaceMcpHandler<'_> {
             "slug": page.document.slug,
             "tags": page.document.tags,
             "related_by_tags": related_by_tags,
-            "state": page.document.state.as_deref().unwrap_or("new"),
+            "state": st,
+            "state_label": requirement_state_label(st),
             "round": page.document.round.unwrap_or(1),
             "managed": page.document.project.is_some(),
+            "governance_mode": summary.governance.key(),
+            "governance_label": summary.governance.label(),
+            "stages": summary.ledger.stages,
+            "dod_summary": summary.dod,
+            "drift_warnings": summary.drift_warnings,
+            "plan_draft": summary.plan_draft,
+            "latest_cicd": summary.latest_cicd,
+            "artifacts": summary.artifacts,
             "path": page.path.display().to_string(),
             "disk_path": vault.disk_path(page).display().to_string(),
             "req_dir": req_dir,
@@ -208,7 +445,11 @@ impl WorkspaceMcpHandler<'_> {
         }))
     }
 
-    pub(super) fn tool_requirement_create(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_requirement_create(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let title = req_str(args, "title")?;
         let raw_body = req_str(args, "body")?;
@@ -325,7 +566,11 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
-    pub(super) fn tool_requirement_set_state(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_requirement_set_state(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let id = req_str(args, "id")?;
         let next_state = req_str(args, "state")?;
@@ -343,13 +588,42 @@ impl WorkspaceMcpHandler<'_> {
             let prev = page.document.state.clone().unwrap_or_else(|| "new".into());
             let updated =
                 set_requirement_state(&vault, page, next_state).map_err(format_save_error)?;
-            Ok(json!({
+            let mut payload = json!({
                 "workspace": entry.key.0.to_string(),
                 "id": updated.document.key.id,
                 "previous_state": prev,
                 "state": updated.document.state.as_deref().unwrap_or(next_state),
+                "state_label": requirement_state_label(updated.document.state.as_deref().unwrap_or(next_state)),
                 "path": updated.path.display().to_string(),
-            }))
+            });
+            if next_state == "done" {
+                let remaining = self.find_req_worktrees_live(&entry, id);
+                if !remaining.is_empty() {
+                    let reminders: Vec<Value> = remaining
+                        .into_iter()
+                        .map(|wt| {
+                            let hint = if wt.dirty_count > 0 || wt.untracked_count > 0 {
+                                "存在未提交或未跟踪改动，请核实后再清理"
+                            } else if wt.is_idle_zero_diff {
+                                "零改动闲置工作树，建议预览并安全移除（保留分支）"
+                            } else {
+                                "存在本地提交，确认已合入或保留后再清理"
+                            };
+                            json!({
+                                "repo": wt.repo,
+                                "branch": wt.branch,
+                                "path": wt.path,
+                                "dirty_count": wt.dirty_count,
+                                "untracked_count": wt.untracked_count,
+                                "is_idle_zero_diff": wt.is_idle_zero_diff,
+                                "hint": hint,
+                            })
+                        })
+                        .collect();
+                    payload["cleanup_reminders"] = json!(reminders);
+                }
+            }
+            Ok(payload)
         })();
         let _ = record_workspace_event(
             self.db,
@@ -362,19 +636,18 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
-    pub(super) fn tool_requirement_set_tags(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_requirement_set_tags(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let id = req_str(args, "id")?;
         let raw_tags = args
             .get("tags")
             .and_then(Value::as_array)
             .ok_or_else(|| "参数 tags 必须是字符串数组（传空数组可清空全部标签）".to_owned())?;
-        let tags = normalize_tags(
-            raw_tags
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned),
-        );
+        let tags = normalize_tags(raw_tags.iter().filter_map(Value::as_str).map(str::to_owned));
         let (entry, _) = self.resolve_workspace(opt_str(args, "workspace"))?;
         let res = (|| -> Result<Value, String> {
             let (vault, library) = self.open_vault_and_library(&entry)?;
@@ -407,19 +680,23 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
-
-    pub(super) fn tool_requirement_plan_draft(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_requirement_plan_draft(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let req_id = req_str(args, "req_id")?;
-        let raw_repos: Vec<String> = args
-            .get("repos")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "参数 repos 必须是字符串数组".to_owned())?
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let raw_repos: Vec<String> = match args.get("repos") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Some(_) => return Err("参数 repos 必须是字符串数组".to_owned()),
+        };
         let workflow = match opt_str(args, "workflow")
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -446,6 +723,18 @@ impl WorkspaceMcpHandler<'_> {
                 return Err(format!("需求 {req_id} 已立项或不可提交立项草案"));
             }
             draft.workflow = workflow;
+            draft.source = ProposalSource::ExternalMcp;
+            draft.rationale = opt_str(args, "rationale")
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
+            draft.uncertainties = opt_str_vec(args, "uncertainties")
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let rationale_out = draft.rationale.clone();
+            let uncertainties_out = draft.uncertainties.clone();
             draft.tasks.clear();
             let mut repos_out = Vec::with_capacity(raw_repos.len());
             for raw in &raw_repos {
@@ -509,6 +798,9 @@ impl WorkspaceMcpHandler<'_> {
                     Workflow::Investigation => "investigation",
                 },
                 "repos": repos_out,
+                "source": "external_mcp",
+                "rationale": rationale_out,
+                "uncertainties": uncertainties_out,
                 "status": "draft_pending_human_confirmation",
                 "next_step": "请在 GitSpace 桌面端「需求」页核对「审核立项草案」并点击确认立项，随后即可进入受管任务树流程。",
             }))
@@ -560,7 +852,11 @@ impl WorkspaceMcpHandler<'_> {
         }))
     }
 
-    pub(super) fn tool_requirement_doc_upsert(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_requirement_doc_upsert(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let req_id = req_str(args, "req_id")?;
         let name = req_str(args, "name")?;
@@ -592,6 +888,9 @@ impl WorkspaceMcpHandler<'_> {
             title_arg,
             subdir,
             link_from_primary,
+            None,
+            None,
+            None,
         );
         let _ = record_workspace_event(
             self.db,
@@ -616,6 +915,9 @@ impl WorkspaceMcpHandler<'_> {
         title_arg: Option<&str>,
         subdir: Option<&str>,
         link_from_primary: bool,
+        expected_version: Option<&str>,
+        tags: Option<&[String]>,
+        aliases: Option<&[String]>,
     ) -> Result<Value, String> {
         let (vault, library) = self.open_vault_and_library(entry)?;
         let layout = gitspace_application::documents::DocumentStore::layout(&vault).clone();
@@ -642,6 +944,9 @@ impl WorkspaceMcpHandler<'_> {
             .filter(|p| p.document.kind == Kind::Requirement)
             .cloned()
             .ok_or_else(|| format!("未找到需求：{req_id}"))?;
+        if !req_page.document.write_policy.is_writable() {
+            return Err(req_page.document.write_policy.reason_text().into());
+        }
         let req_dir = req_page
             .path
             .parent()
@@ -687,7 +992,7 @@ impl WorkspaceMcpHandler<'_> {
                     && parse_numeric_prefix(fname).map(|n| n as u16) == explicit_seq
                     && strip_leading_seq(f_stem) == name_no_prefix)
         });
-        let final_body = if is_md {
+        let mut final_body = if is_md {
             if content.trim_start().starts_with("---\n")
                 || content.trim_start().starts_with("---\r\n")
             {
@@ -703,11 +1008,31 @@ impl WorkspaceMcpHandler<'_> {
         } else {
             content.to_owned()
         };
+        if is_md && (tags.is_some() || aliases.is_some()) {
+            let patch = gitspace_domain::documents::FrontmatterPatch {
+                tags: tags.map(|s| s.to_vec()),
+                aliases: aliases.map(|s| s.to_vec()),
+                ..gitspace_domain::documents::FrontmatterPatch::default()
+            };
+            final_body = gitspace_domain::documents::Document::patch_frontmatter(
+                &final_body,
+                &layout,
+                &patch,
+            )?;
+        }
         let (action, saved_page) = if let Some(existing) = matched {
+            if let Some(want_ver) = expected_version
+                && existing.version.0 != want_ver
+            {
+                return Err("expected_version 与当前磁盘版本不一致，已拒绝覆盖".into());
+            }
             let updated =
                 save_raw(&vault, existing.clone(), final_body).map_err(format_save_error)?;
             ("updated", updated)
         } else {
+            if expected_version.is_some() {
+                return Err("目标需求子文档不存在，传入 expected_version 时拒绝静默新建".into());
+            }
             let seq = explicit_seq.unwrap_or_else(|| library.next_session_seq(req_id, &layout));
             let filename = layout.session_docs.format_filename(seq, name, ext)?;
             let rel_path = target_dir.join(&filename);
@@ -755,14 +1080,17 @@ impl WorkspaceMcpHandler<'_> {
             "format": format_name(&saved_page.document.format),
             "path": saved_page.path.display().to_string(),
             "disk_path": vault.disk_path(&saved_page).display().to_string(),
+            "version": saved_page.version.0,
             "wiki_link": saved_page.wiki(),
             "linked_from_primary": linked,
             "next_seq": next_seq,
         }))
     }
 
-
-    pub(super) fn find_req_worktrees(&self, entry: &WorkspaceRef, req_id: &str) -> Vec<Value> {
+    pub(super) fn collect_all_worktrees_live(
+        &self,
+        entry: &WorkspaceRef,
+    ) -> Vec<WorktreeLiveStatus> {
         let scoped = self.db.scoped(entry.clone());
         let (Ok(profile), Ok(catalog)) = (scoped.read(entry), scoped.load()) else {
             return vec![];
@@ -770,25 +1098,55 @@ impl WorkspaceMcpHandler<'_> {
         let port = LocalWorkspace::new(scoped, catalog);
         let mut out = Vec::new();
         for co in &profile.repositories {
-            let rel = co.relative_path.display().to_string();
             let Ok(opts) = port.repo_checkout_options(co) else {
                 continue;
             };
+            let journal =
+                gitspace_application::trees::TreePort::journal(&port, co).unwrap_or_default();
             for opt in opts {
                 if opt.is_primary {
                     continue;
                 }
-                let path_s = opt.path.display().to_string();
-                if opt.branch.contains(req_id) || path_s.contains(req_id) {
-                    out.push(json!({
-                        "repo": rel,
-                        "branch": opt.branch,
-                        "path": path_s,
-                    }));
-                }
+                out.push(port.inspect_worktree_live_status(co, &opt, &journal));
             }
         }
         out
+    }
+
+    pub(super) fn find_req_worktrees_live(
+        &self,
+        entry: &WorkspaceRef,
+        req_id: &str,
+    ) -> Vec<WorktreeLiveStatus> {
+        self.collect_all_worktrees_live(entry)
+            .into_iter()
+            .filter(|wt| {
+                wt.owner_req_id.as_deref() == Some(req_id)
+                    || matches_requirement_id(req_id, &wt.branch, Path::new(&wt.path))
+            })
+            .collect()
+    }
+
+    pub(super) fn worktrees_json_from_live(&self, wts: &[WorktreeLiveStatus]) -> Vec<Value> {
+        wts.iter()
+            .map(|wt| {
+                json!({
+                    "repo": wt.repo,
+                    "branch": wt.branch,
+                    "path": wt.path,
+                    "binding_kind": if wt.is_managed { "managed" } else { "linked_observed" },
+                    "is_claimed": wt.is_claimed,
+                    "ahead": wt.ahead,
+                    "behind": wt.behind,
+                    "dirty_count": wt.dirty_count,
+                    "untracked_count": wt.untracked_count,
+                    "is_idle_zero_diff": wt.is_idle_zero_diff,
+                    "latest_commit_short": wt.latest_commit_short,
+                    "latest_commit_subject": wt.latest_commit_subject,
+                    "error": wt.error,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn tool_requirement_handoff_get(&self, args: &Value) -> Result<Value, String> {
@@ -863,7 +1221,11 @@ impl WorkspaceMcpHandler<'_> {
         res
     }
 
-    pub(super) fn tool_requirement_asset_attach(&self, client: Uuid, args: &Value) -> Result<Value, String> {
+    pub(super) fn tool_requirement_asset_attach(
+        &self,
+        client: Uuid,
+        args: &Value,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         let req_id = req_str(args, "req_id")?;
         let text = opt_str(args, "text");
@@ -894,5 +1256,4 @@ impl WorkspaceMcpHandler<'_> {
         );
         res
     }
-
 }

@@ -279,6 +279,7 @@ mod tests {
             branch: "work".into(),
             base: commit.clone(),
             receipt: Uuid::new_v4(),
+            claimed: false,
         };
         let adapter = Adapter {
             id: "ci".into(),

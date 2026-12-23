@@ -1,5 +1,5 @@
 //! 工作区级常驻 MCP 协议层（纯逻辑、零 I/O）。
-//! 提供工作区发现、需求建档/状态流转/业务标签/立项草案/会话目录子文档与滚动 Handoff/附件管理、文档配置与检索/读写、隔离工作树管理、仓库只读同步/差异/日志查询、运维命令管理/受控执行及 CI/CD 状态/脱敏日志共 29 项工具。
+//! 提供工作区发现、需求建档/状态流转/业务标签/立项草案/会话目录子文档与滚动 Handoff/附件管理、文档配置与检索/读写、隔离工作树管理、仓库只读同步/差异/日志查询、运维命令管理/受控执行及 CI/CD 状态/脱敏日志共 30 项工具。
 
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -138,7 +138,7 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "requirement_list",
-        description: "列出工作区需求，支持按状态、业务标签与关键词筛选，并汇总工作区已有标签词频。",
+        description: "列出工作区需求，支持按状态、业务标签、关联仓库、年份、活跃工作树、待分诊及关键词筛选，并汇总工作区已有标签词频。",
         write: false,
         params: &[
             p_str(
@@ -148,6 +148,16 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
             ),
             p_str("state", "筛选状态：new / active / review / done", false),
             p_str("tag", "按单个业务标签筛选（忽略大小写）", false),
+            p_str("repo", "按分工仓库或活跃工作树所在仓库相对路径筛选", false),
+            p_str("year", "按需求目录年份筛选（如 2026）", false),
+            p_bool(
+                "has_worktree",
+                "仅筛选存在关联工作树的需求（true）或无工作树需求（false）",
+            ),
+            p_bool(
+                "only_triage",
+                "仅筛选已建档需求中处于待分诊态势的需求（含待审草案或未立项文档需求）",
+            ),
             p_str("query", "按编号、标题或业务标签模糊筛选", false),
         ],
     },
@@ -231,16 +241,21 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: true,
         params: &[
             p_str("req_id", "已有未立项需求编号（如 REQ-20261221-003）", true),
-            p_str_array(
+            p_opt_str_array(
                 "repos",
-                "跨仓分工数组，每项为 '仓库相对路径: 分工说明'（或仅仓库相对路径，如 'backend: 新增接口'、'web: 对接页面'）",
-                true,
+                "跨仓分工数组，每项为 '仓库相对路径: 分工说明'（或仅仓库相对路径；只读调查可省略或传空数组）",
             ),
             p_str(
                 "workflow",
                 "工作流：development（默认）或 investigation",
                 false,
             ),
+            p_body(
+                "rationale",
+                "可选计划依据说明（供人工核对草案时展示）",
+                false,
+            ),
+            p_opt_str_array("uncertainties", "可选待人工核实的不确定项列表"),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -322,12 +337,24 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         params: &[
             p_str("query", "检索关键词", true),
             p_str(
+                "origin",
+                "可选来源域过滤：knowledge / requirement / session / extra / project",
+                false,
+            ),
+            p_str(
                 "kind",
                 "可选类型过滤：requirement / knowledge / project",
                 false,
             ),
             p_str("format", "可选格式过滤：markdown / script", false),
+            p_str("tag", "可选业务标签过滤（忽略大小写）", false),
             p_str("req_id", "可选限定某需求（会话）目录内检索", false),
+            p_bool("writable_only", "仅返回可写文档（默认 false）"),
+            p_str(
+                "mode",
+                "检索粒度：doc（默认按文档聚合）或 section（按标题段落切片）",
+                false,
+            ),
             p_limit("limit", "返回条数上限（1..=50，默认 20）"),
             p_str(
                 "workspace",
@@ -342,6 +369,13 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
         write: false,
         params: &[
             p_str("id_or_path", "文档 ID 或相对路径", true),
+            p_str(
+                "section",
+                "可选仅读取指定标题名称或锚点 slug 对应章节",
+                false,
+            ),
+            p_int_range("line_start", "可选起始行号（1-based，包含）", 1, 100000),
+            p_int_range("line_end", "可选结束行号（1-based，包含）", 1, 100000),
             p_str(
                 "workspace",
                 "工作区 UUID、根路径或唯一目录名（可省略）",
@@ -372,6 +406,19 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "req_id",
                 "可选所属需求编号（传入时自动归入该需求目录并按数字前缀递增保存）",
                 false,
+            ),
+            p_str(
+                "expected_version",
+                "可选 CAS 预期版本指纹（不匹配时拒绝覆盖，防止冲突）",
+                false,
+            ),
+            p_opt_str_array(
+                "tags",
+                "可选业务标签列表（写入 Frontmatter tags；传 [] 清空）",
+            ),
+            p_opt_str_array(
+                "aliases",
+                "可选文档别名列表（写入 Frontmatter aliases；传 [] 清空）",
             ),
             p_str(
                 "workspace",
@@ -606,10 +653,19 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
     },
     WsTool {
         name: "git_diff_summary",
-        description: "只读汇总指定仓库工作区或暂存区的文件级增删行统计（numstat）。",
+        description: "只读汇总指定仓库或隔离工作树的工作区/暂存区文件级增删行统计（numstat）。",
         write: false,
         params: &[
-            p_str("repo", "仓库相对路径键", true),
+            p_str(
+                "repo",
+                "仓库相对路径键（已传 worktree_path 时可省略）",
+                false,
+            ),
+            p_str(
+                "worktree_path",
+                "可选已挂载工作树绝对或相对路径（必须属于本区已登记仓库有效检出）",
+                false,
+            ),
             p_bool("staged", "是否查询暂存区差异（默认 false 查询工作区）"),
             p_int_range("limit", "最多返回文件条数（1..=200，默认 100）", 1, 200),
             p_str(
@@ -655,6 +711,12 @@ const WORKSPACE_TOOLS: &[WsTool] = &[
                 "可选目标 ID（读取分目标构建/上传/CD 日志时使用）",
                 false,
             ),
+            p_str(
+                "job_id",
+                "可选 v2 DAG 节点 ID（与 step_id 配合读取节点/步骤日志）",
+                false,
+            ),
+            p_str("step_id", "可选 v2 步骤 ID（读取单步日志）", false),
             p_str(
                 "kind",
                 "日志类型：summary / build / upload / cd（默认 summary）",

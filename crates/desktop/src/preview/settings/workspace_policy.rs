@@ -537,140 +537,139 @@ impl WorkspacePreview {
             ),
             cx,
         )
-            .child(card_row(
-                "基础预设包",
-                "提供开箱即用的分支角色与默认命名规则，可按仓差量覆盖。",
-                {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (pk, id, label) in [
-                        (Pack::General, "pack-gen", "通用"),
-                        (Pack::Fixed, "pack-fix", "固定模板"),
-                        (Pack::GitFlow, "pack-gf", "Git Flow"),
-                        (Pack::TrunkBased, "pack-tb", "主干开发"),
-                    ] {
-                        seg = seg.child(
-                            shell::segmented_item(id, pack == pk, cx)
-                                .child(label)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, _| pol.pack = pk);
-                                })),
-                        );
-                    }
-                    seg
-                },
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "模板放置方式",
-                "选择仅引用、固定模板树、主目录或直取上游。",
-                {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (val, label) in [
-                        ("reference", "仅引用"),
-                        ("fixed", "固定树"),
-                        ("primary", "主目录"),
-                        ("direct", "直取"),
-                    ] {
-                        let active = matches!(cur_place, Some(Override::Use(u)) if u == val);
-                        let u = val.to_owned();
-                        seg = seg.child(
-                            shell::segmented_item(SharedString::from(format!("wt-pl-{val}")), active, cx)
-                                .child(label)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope)
-                                            .insert("template.placement".into(), Override::Use(u.clone()));
-                                    });
-                                })),
-                        );
-                    }
-                    h_flex()
-                        .gap_1()
-                        .child(seg)
-                        .when(cur_place.is_some(), |b| {
-                            b.child(
-                                Button::new("wt-pl-inh")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(shell::icon("rotate-ccw").size(px(12.)))
-                                    .tooltip("恢复继承")
-                                    .on_click(cx.listener(|v, _, w, cx| {
-                                        v.mutate_policy(w, cx, |pol, scope| {
-                                            policy_layer_mut(pol, scope).remove("template.placement");
-                                        });
-                                    })),
-                            )
-                        })
-                },
-                false,
-                cx,
-            ))
-            .child(self.policy_field_row(
-                page,
-                "template.path",
-                "固定模板目录",
-                "支持 {repo} 占位符。",
-                false,
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "上游同步时机",
-                "何时提示预览并同步上游分支。",
-                {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (val, label) in [
-                        ("before_create", "建树前"),
-                        ("notify_only", "仅提醒"),
-                        ("per_plan", "逐仓选"),
-                    ] {
-                        let active = matches!(cur_when, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
-                        let u = val.to_owned();
-                        seg = seg.child(
-                            shell::segmented_item(SharedString::from(format!("wt-when-{val}")), active, cx)
-                                .child(label)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope)
-                                            .insert("sync.when".into(), Override::Set(vec![u.clone()]));
-                                    });
-                                })),
-                        );
-                    }
-                    seg
-                },
-                false,
-                cx,
-            ))
-            .child(card_row(
-                "上游同步方式",
-                "选择合并、仅快进或获准后变基。",
-                {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (val, label) in [
-                        ("merge", "合并"),
-                        ("ff_only", "仅快进"),
-                        ("rebase", "变基"),
-                    ] {
-                        let active = matches!(cur_method, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
-                        let u = val.to_owned();
-                        seg = seg.child(
-                            shell::segmented_item(SharedString::from(format!("wt-mth-{val}")), active, cx)
-                                .child(label)
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    v.mutate_policy(w, cx, |pol, scope| {
-                                        policy_layer_mut(pol, scope)
-                                            .insert("sync.method".into(), Override::Set(vec![u.clone()]));
-                                    });
-                                })),
-                        );
-                    }
-                    seg
-                },
-                true,
-                cx,
-            ));
+        .child(card_row(
+            "基础预设包",
+            "提供开箱即用的分支角色与默认命名规则，可按仓差量覆盖。",
+            {
+                let packs = [Pack::General, Pack::Fixed, Pack::GitFlow, Pack::TrunkBased];
+                let cur_idx = packs.iter().position(|&p| p == pack).unwrap_or(0);
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "wt-pack-seg",
+                    &["通用", "固定模板", "Git Flow", "主干开发"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let pk = packs[ix];
+                        let _ = owner.update(cx, |v, cx| {
+                            v.mutate_policy(w, cx, |pol, _| pol.pack = pk);
+                        });
+                    },
+                )
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "模板放置方式",
+            "选择仅引用、固定模板树、主目录或直取上游。",
+            {
+                let vals = ["reference", "fixed", "primary", "direct"];
+                let cur_idx = match cur_place {
+                    Some(Override::Use(u)) => vals.iter().position(|&v| v == u),
+                    _ => None,
+                };
+                let owner = cx.weak_entity();
+                let seg = shell::segmented_bar_opt(
+                    "wt-pl-seg",
+                    &["仅引用", "固定树", "主目录", "直取"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let u = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            v.mutate_policy(w, cx, |pol, scope| {
+                                policy_layer_mut(pol, scope)
+                                    .insert("template.placement".into(), Override::Use(u.clone()));
+                            });
+                        });
+                    },
+                );
+                h_flex().gap_1().child(seg).when(cur_place.is_some(), |b| {
+                    b.child(
+                        Button::new("wt-pl-inh")
+                            .xsmall()
+                            .ghost()
+                            .icon(shell::icon("rotate-ccw").size(px(12.)))
+                            .tooltip("恢复继承")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.mutate_policy(w, cx, |pol, scope| {
+                                    policy_layer_mut(pol, scope).remove("template.placement");
+                                });
+                            })),
+                    )
+                })
+            },
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "template.path",
+            "固定模板目录",
+            "支持 {repo} 占位符。",
+            false,
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "上游同步时机",
+            "何时提示预览并同步上游分支。",
+            {
+                let vals = ["before_create", "notify_only", "per_plan"];
+                let cur_idx = match cur_when {
+                    Some(Override::Set(l)) => l
+                        .first()
+                        .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
+                    _ => None,
+                };
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "wt-when-seg",
+                    &["建树前", "仅提醒", "逐仓选"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let u = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            v.mutate_policy(w, cx, |pol, scope| {
+                                policy_layer_mut(pol, scope)
+                                    .insert("sync.when".into(), Override::Set(vec![u.clone()]));
+                            });
+                        });
+                    },
+                )
+            },
+            false,
+            cx,
+        ))
+        .child(card_row(
+            "上游同步方式",
+            "选择合并、仅快进或获准后变基。",
+            {
+                let vals = ["merge", "ff_only", "rebase"];
+                let cur_idx = match cur_method {
+                    Some(Override::Set(l)) => l
+                        .first()
+                        .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
+                    _ => None,
+                };
+                let owner = cx.weak_entity();
+                shell::segmented_bar_opt(
+                    "wt-mth-seg",
+                    &["合并", "仅快进", "变基"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let u = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
+                            v.mutate_policy(w, cx, |pol, scope| {
+                                policy_layer_mut(pol, scope)
+                                    .insert("sync.method".into(), Override::Set(vec![u.clone()]));
+                            });
+                        });
+                    },
+                )
+            },
+            true,
+            cx,
+        ));
 
         let naming_card = card(
             "任务分支与工作树命名",
@@ -678,35 +677,52 @@ impl WorkspacePreview {
             None,
             cx,
         )
-        .child(self.policy_field_row(page, "task.path", "任务工作树路径", "相对工作区根的安全路径。", false, false, cx))
-        .child(self.policy_field_row(page, "task.branch", "任务分支名模板", "新建需求分支的命名格式。", false, false, cx))
+        .child(self.policy_field_row(
+            page,
+            "task.path",
+            "任务工作树路径",
+            "相对工作区根的安全路径。",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "task.branch",
+            "任务分支名模板",
+            "新建需求分支的命名格式。",
+            false,
+            false,
+            cx,
+        ))
         .child(card_row(
             "需求简述风格",
             "配置为「简短中文」时，手填英文也会拒绝并要求调用方重新生成简短中文概述。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for (val, label) in [
-                    ("doc_slug", "沿用简称"),
-                    ("zh_short", "简短中文"),
-                    ("ascii", "英文短标"),
-                ] {
-                    let active = matches!(cur_slug_style, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
-                    let u = val.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("wt-slug-style-{val}")),
-                            active,
-                            cx,
-                        )
-                        .child(label)
-                        .on_click(cx.listener(move |v, _, w, cx| {
+                let vals = ["doc_slug", "zh_short", "ascii"];
+                let cur_idx = match cur_slug_style {
+                    Some(Override::Set(l)) => l
+                        .first()
+                        .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
+                    _ => None,
+                };
+                let owner = cx.weak_entity();
+                let seg = shell::segmented_bar_opt(
+                    "wt-slug-style-seg",
+                    &["沿用简称", "简短中文", "英文短标"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let u = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
                             v.mutate_policy(w, cx, |pol, scope| {
-                                policy_layer_mut(pol, scope)
-                                    .insert("task.slug_style".into(), Override::Set(vec![u.clone()]));
+                                policy_layer_mut(pol, scope).insert(
+                                    "task.slug_style".into(),
+                                    Override::Set(vec![u.clone()]),
+                                );
                             });
-                        })),
-                    );
-                }
+                        });
+                    },
+                );
                 h_flex()
                     .gap_1()
                     .child(seg)
@@ -732,27 +748,30 @@ impl WorkspacePreview {
             "简述最大字数",
             "限制工作树与分支名中 {slug} 的字数上限（policy.json 支持 4–32）。",
             {
-                let mut seg = shell::segmented_wrap(cx);
-                for val in ["8", "10", "12", "16", "24"] {
-                    let active = matches!(cur_slug_max, Some(Override::Set(l)) if l.first().map(String::as_str) == Some(val));
-                    let u = val.to_owned();
-                    seg = seg.child(
-                        shell::segmented_item(
-                            SharedString::from(format!("wt-slug-max-{val}")),
-                            active,
-                            cx,
-                        )
-                        .child(format!("{val} 字"))
-                        .on_click(cx.listener(move |v, _, w, cx| {
+                let vals = ["8", "10", "12", "16", "24"];
+                let cur_idx = match cur_slug_max {
+                    Some(Override::Set(l)) => l
+                        .first()
+                        .and_then(|s| vals.iter().position(|&v| v == s.as_str())),
+                    _ => None,
+                };
+                let owner = cx.weak_entity();
+                let seg = shell::segmented_bar_opt(
+                    "wt-slug-max-seg",
+                    &["8 字", "10 字", "12 字", "16 字", "24 字"],
+                    cur_idx,
+                    move |ix, w, cx| {
+                        let u = vals[ix].to_owned();
+                        let _ = owner.update(cx, |v, cx| {
                             v.mutate_policy(w, cx, |pol, scope| {
                                 policy_layer_mut(pol, scope).insert(
                                     "task.slug_max_chars".into(),
                                     Override::Set(vec![u.clone()]),
                                 );
                             });
-                        })),
-                    );
-                }
+                        });
+                    },
+                );
                 h_flex()
                     .gap_1()
                     .child(seg)
@@ -774,12 +793,60 @@ impl WorkspacePreview {
             false,
             cx,
         ))
-        .child(self.policy_field_row(page, "role.upstream", "上游基准分支", "如 develop 或 main。", false, false, cx))
-        .child(self.policy_field_row(page, "role.template", "模板分支角色", "如 local。", false, false, cx))
-        .child(self.policy_field_row(page, "base.template", "模板派生来源", "默认为 upstream。", false, false, cx))
-        .child(self.policy_field_row(page, "init.copy", "建树复制白名单", "逗号分隔的相对路径。", true, false, cx))
-        .child(self.policy_field_row(page, "init.link", "建树软链白名单", "逗号分隔的相对路径。", true, false, cx))
-        .child(self.policy_field_row(page, "installer", "依赖安装命令", "逗号分隔程序与参数，如 pnpm, install。", true, true, cx));
+        .child(self.policy_field_row(
+            page,
+            "role.upstream",
+            "上游基准分支",
+            "如 develop 或 main。",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "role.template",
+            "模板分支角色",
+            "如 local。",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "base.template",
+            "模板派生来源",
+            "默认为 upstream。",
+            false,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "init.copy",
+            "建树复制白名单",
+            "逗号分隔的相对路径。",
+            true,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "init.link",
+            "建树软链白名单",
+            "逗号分隔的相对路径。",
+            true,
+            false,
+            cx,
+        ))
+        .child(self.policy_field_row(
+            page,
+            "installer",
+            "依赖安装命令",
+            "逗号分隔程序与参数，如 pnpm, install。",
+            true,
+            true,
+            cx,
+        ));
 
         let pattern_card = card(
             "分支角色匹配模式",
@@ -831,38 +898,12 @@ impl WorkspacePreview {
             .child(self.policy_footer(cx))
     }
 
-    /// 需求文档位置、命名、编号规则与分轨交付设置。
+    /// 独立「文档与知识库」设置页：管理 `document-settings.json`、目录布局、脚本扩展名与 SQLite FTS5 索引维护。
     pub(super) fn settings_documents(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
-        let ready = self.desk.is_some();
         let doc_card = card(
             "文档库位置与命名",
             Some("自定义目录结构与需求编号前缀；自定义根路径须在首次初始化前设置。"),
-            Some(
-                h_flex()
-                    .gap_1p5()
-                    .when(ready, |h| {
-                        h.child(
-                            Button::new("set-rebuild-docs")
-                                .xsmall()
-                                .outline()
-                                .icon(shell::icon("refresh-cw").size(px(12.)))
-                                .label("重建索引")
-                                .on_click(cx.listener(|v, _, w, cx| {
-                                    v.refresh_documents(true, true, w, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("set-docs-save")
-                            .xsmall()
-                            .primary()
-                            .label("保存文档设置")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.save_config_file("documents", false, w, cx);
-                            })),
-                    )
-                    .into_any_element(),
-            ),
+            None,
             cx,
         )
         .child(card_row(
@@ -1413,6 +1454,87 @@ impl WorkspacePreview {
             cx,
         ));
 
+        let index_card = if let Some(desk_stats) = page.doc_index_stats.as_ref() {
+            let size_label = if desk_stats.bytes > 0 && desk_stats.bytes < 1024 {
+                "<1 KB".to_owned()
+            } else {
+                format!("{} KB", desk_stats.bytes / 1024)
+            };
+            let rebuild_btn = self.desk.is_some().then(|| {
+                Button::new("settings-rebuild-doc-idx")
+                    .xsmall()
+                    .outline()
+                    .icon(shell::icon("refresh-ccw").size(px(12.)))
+                    .label("重建索引")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.refresh_documents(true, true, w, cx);
+                    }))
+                    .into_any_element()
+            });
+            let subtitle = if self.desk.is_some() {
+                "SQLite FTS5 v2 全文与章节切片索引状态，可按需触发强制全量重建。"
+            } else {
+                "SQLite FTS5 v2 索引统计；打开「文档」视图后可触发强制全量重建。"
+            };
+            card("本地索引与健康维护", Some(subtitle), rebuild_btn, cx).child(card_row(
+                "索引版本 / 文档数",
+                format!(
+                    "Schema v{} · {} 篇文档 · {} 个章节切片 · {} 条引用边",
+                    desk_stats.schema_version,
+                    desk_stats.doc_count,
+                    desk_stats.section_count,
+                    desk_stats.edge_count
+                ),
+                shell::badge(size_label, shell::Tone::Neutral, cx),
+                true,
+                cx,
+            ))
+        } else {
+            card(
+                "本地索引与健康维护",
+                Some("打开「文档」视图初始化后可查看 SQLite FTS5 v2 索引统计并一键重建。"),
+                None,
+                cx,
+            )
+        };
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(scroll_column(
+                "settings-doc-scroll",
+                vec![
+                    doc_card.into_any_element(),
+                    session_card.into_any_element(),
+                    dirs_card.into_any_element(),
+                    script_card.into_any_element(),
+                    index_card.into_any_element(),
+                ],
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_5()
+                    .py_2p5()
+                    .justify_end()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(
+                        Button::new("save-doc-settings")
+                            .small()
+                            .primary()
+                            .label("保存文档库设置")
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.save_config_file("documents", false, w, cx);
+                            })),
+                    ),
+            )
+    }
+
+    /// 独立「工作流与交付」设置页：管理 `policy.json` 四级策略中的工作流与分轨交付规则。
+    pub(super) fn settings_delivery(&self, page: &SettingsPage, cx: &Context<Self>) -> Div {
         let delivery_card = card(
             "分轨提交与交付规则",
             Some("隶属策略草稿，保存后核对生效。"),
@@ -1505,12 +1627,8 @@ impl WorkspacePreview {
             .flex_1()
             .min_h_0()
             .child(scroll_column(
-                "settings-doc-scroll",
+                "settings-delivery-scroll",
                 vec![
-                    doc_card.into_any_element(),
-                    session_card.into_any_element(),
-                    dirs_card.into_any_element(),
-                    script_card.into_any_element(),
                     self.scope_bar(page, cx).into_any_element(),
                     delivery_card.into_any_element(),
                 ],

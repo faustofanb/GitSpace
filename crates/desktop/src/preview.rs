@@ -17,7 +17,6 @@ mod terminal;
 mod work;
 
 use cache::GitCache;
-use std::collections::BTreeMap;
 use gitspace_application::policy::{Audit, PolicyPlan, Source};
 use gitspace_application::{
     Catalog, Registration, RegistrationPlan, Session, WorkspaceRef, confirm_registration,
@@ -41,6 +40,7 @@ use gpui_kit::{
     *,
 };
 pub(crate) use host::AppShell;
+use std::collections::BTreeMap;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -103,7 +103,19 @@ gpui_kit::actions!(
         /// 切换至第 9 个工作区标签页。
         SelectTab9,
         /// 打开应用与工作区设置页面。
-        OpenSettings
+        OpenSettings,
+        /// 文档视图：切换阅读/分屏（`⌘E`）。
+        DocToggleSplit,
+        /// 文档视图：循环切换三态（`⌘⇧E`）。
+        DocCycleMode,
+        /// 文档视图：显式保存当前编辑文档（`⌘S`）。
+        DocSave,
+        /// 文档视图：新建知识文档（`⌘N`）。
+        DocNew,
+        /// 文档视图：阅读历史后退（`⌘[`）。
+        DocNavBack,
+        /// 文档视图：阅读历史前进（`⌘]`）。
+        DocNavForward
     ]
 );
 
@@ -136,6 +148,12 @@ pub(super) fn register_actions(cx: &mut App) {
         KeyBinding::new("cmd-8", SelectTab8, Some("GitSpace")),
         KeyBinding::new("cmd-9", SelectTab9, Some("GitSpace")),
         KeyBinding::new("cmd-,", OpenSettings, Some("GitSpace")),
+        KeyBinding::new("cmd-e", DocToggleSplit, Some("GitSpace")),
+        KeyBinding::new("cmd-shift-e", DocCycleMode, Some("GitSpace")),
+        KeyBinding::new("cmd-s", DocSave, Some("GitSpace")),
+        KeyBinding::new("cmd-n", DocNew, Some("GitSpace")),
+        KeyBinding::new("cmd-[", DocNavBack, Some("GitSpace")),
+        KeyBinding::new("cmd-]", DocNavForward, Some("GitSpace")),
     ]);
 }
 
@@ -215,6 +233,8 @@ pub(super) enum WorkspaceEvent {
         /// 为 `true` 时关闭整个原生窗口，否则仅关闭该工作区标签。
         close_window: bool,
     },
+    /// 关窗保存草稿弹窗被用户取消，通知壳层重置关窗状态。
+    DraftCloseCancelled,
     /// 标题栏徽标或状态发生变化，需要刷新窗口顶栏。
     ChromeChanged,
     /// 打开或切换壳层原生右侧抽屉（活动中心、CI/CD 历史、服务器详情、远端运维工作台）。
@@ -417,8 +437,14 @@ pub(super) struct WorkspacePreview {
     board_rev: u64,
     pending_restored_tabs: Vec<gitspace_domain::CheckoutIdentity>,
     pending_work_jump: Option<WorkJump>,
+    pending_work_triage: bool,
     pending_doc_id: Option<String>,
+    pending_doc_anchor: Option<String>,
     pending_new_doc: Option<(documents::EditorMode, String, PathBuf, &'static str)>,
+    pending_cicd_view: Option<(
+        ops::cicd::CicdViewMode,
+        Option<ops::cicd::CicdConfigSection>,
+    )>,
     ops: Option<ops::Ops>,
     ops_panes: Entity<ResizableState>,
     mcp: Option<mcp::Panel>,
@@ -441,7 +467,6 @@ pub(super) struct WorkspacePreview {
     error: Option<String>,
     last_toasted_error: Option<String>,
     last_toasted_receipt: Option<String>,
-    view_slide_dir: i8,
     pub(super) dragging_commit_col: Option<(u8, f32, u16)>,
     pub(super) runtime: runtime::WorkspaceEventBus,
     pub(super) gen_guard: runtime::GenerationGuard,
@@ -589,8 +614,11 @@ impl WorkspacePreview {
             board_rev: 0,
             pending_restored_tabs: vec![],
             pending_work_jump: None,
+            pending_work_triage: false,
             pending_doc_id: None,
+            pending_doc_anchor: None,
             pending_new_doc: None,
+            pending_cicd_view: None,
             ops: None,
             ops_panes,
             mcp: None,
@@ -612,7 +640,6 @@ impl WorkspacePreview {
             error: None,
             last_toasted_error: None,
             last_toasted_receipt: None,
-            view_slide_dir: 0,
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
             gen_guard: runtime::GenerationGuard::default(),
@@ -674,8 +701,11 @@ impl WorkspacePreview {
             board_rev: 0,
             pending_restored_tabs: vec![],
             pending_work_jump: None,
+            pending_work_triage: false,
             pending_doc_id: None,
+            pending_doc_anchor: None,
             pending_new_doc: None,
+            pending_cicd_view: None,
             ops: None,
             ops_panes,
             mcp: None,
@@ -698,7 +728,6 @@ impl WorkspacePreview {
             error: None,
             last_toasted_error: None,
             last_toasted_receipt: None,
-            view_slide_dir: 0,
             dragging_commit_col: None,
             runtime: runtime::WorkspaceEventBus::default(),
             gen_guard: runtime::GenerationGuard::default(),
@@ -813,10 +842,10 @@ impl WorkspacePreview {
             });
         let cfg_dir = ws_root.join(".gitspace");
         let cfg_opt = cfg_dir.is_dir().then_some(cfg_dir.as_path());
-        let signal_dir = self
-            .workspace_db()
-            .ok()
-            .and_then(|db| self.workspace_key().and_then(|k| db.workspace_data_dir(k).ok()));
+        let signal_dir = self.workspace_db().ok().and_then(|db| {
+            self.workspace_key()
+                .and_then(|k| db.workspace_data_dir(k).ok())
+        });
         let Ok(w) = gitspace_workspace::WorkspaceAnchorWatcher::start(
             &repos,
             docs_root.as_deref(),
@@ -860,11 +889,21 @@ impl WorkspacePreview {
                                     );
                                 }
                             }
-                            if !v.editing() && signals.docs_changed && v.desk.is_some() {
+                            if !v.editing()
+                                && signals.docs_changed
+                                && (v.desk.is_some() || v.board.is_some())
+                            {
+                                let mut scopes = Vec::new();
+                                if v.desk.is_some() {
+                                    scopes.push("documents".into());
+                                }
+                                if v.board.is_some() {
+                                    scopes.push("work".into());
+                                }
                                 v.dispatch_domain_event(
                                     runtime::DomainEvent::ExternalRefreshSignaled {
                                         seq: 0,
-                                        scopes: vec!["documents".into()],
+                                        scopes,
                                         repo_hint: None,
                                     },
                                     window,
@@ -907,6 +946,13 @@ impl WorkspacePreview {
             return false;
         }
         self.watch.last_refresh_seq = sig.seq;
+        let touches_docs = sig.scopes.iter().any(|s| s == "all" || s == "documents");
+        if touches_docs
+            && let Some(desk) = &mut self.desk
+            && desk.flag_disk_changed_for_paths(&sig.paths)
+        {
+            cx.notify();
+        }
         self.dispatch_domain_event(
             runtime::DomainEvent::ExternalRefreshSignaled {
                 seq: sig.seq,
@@ -929,21 +975,24 @@ impl WorkspacePreview {
         let is_external = matches!(event, runtime::DomainEvent::ExternalRefreshSignaled { .. });
         let reactions = self.runtime.publish_and_plan(event);
         if let Some(hint_opt) = reactions.refresh_active_git.as_ref() {
-            let active_matches = self.git.as_ref().is_some_and(|page| match hint_opt.as_deref() {
-                None => true,
-                Some(hint) => {
-                    if git::checkout_matches_hint(&page.snapshot.checkout, hint) {
-                        return true;
-                    }
-                    let cur_common = &page.snapshot.checkout.repo.common.path;
-                    self.session.profile.as_ref().is_some_and(|prof| {
-                        prof.repositories.iter().any(|repo| {
-                            &repo.repo.common.path == cur_common
-                                && repo.relative_path.display().to_string() == hint
+            let active_matches = self
+                .git
+                .as_ref()
+                .is_some_and(|page| match hint_opt.as_deref() {
+                    None => true,
+                    Some(hint) => {
+                        if git::checkout_matches_hint(&page.snapshot.checkout, hint) {
+                            return true;
+                        }
+                        let cur_common = &page.snapshot.checkout.repo.common.path;
+                        self.session.profile.as_ref().is_some_and(|prof| {
+                            prof.repositories.iter().any(|repo| {
+                                &repo.repo.common.path == cur_common
+                                    && repo.relative_path.display().to_string() == hint
+                            })
                         })
-                    })
-                }
-            });
+                    }
+                });
             if is_external && let Some(inv_opt) = reactions.invalidate_git_repo.as_ref() {
                 self.invalidate_inactive_git_tabs(inv_opt.as_deref());
             }
@@ -1159,14 +1208,15 @@ impl WorkspacePreview {
         }
     }
 
+    /// 用户取消关窗保存确认窗时清除待关闭标记并通知壳层复位。
+    pub(super) fn notify_window_close_cancelled(&mut self, cx: &mut Context<Self>) {
+        self.pending_close_window = false;
+        cx.emit(WorkspaceEvent::DraftCloseCancelled);
+    }
+
     /// 更新当前一级视图并持久化至本区 `ui-state.json`。
     pub(super) fn set_active_view(&mut self, view: PrimaryView, cx: &mut Context<Self>) {
         if self.active_view != view {
-            self.view_slide_dir = if view.index() > self.active_view.index() {
-                1
-            } else {
-                -1
-            };
             self.active_view = view;
             self.persist_ui_state(cx);
         }
@@ -1814,18 +1864,10 @@ impl WorkspacePreview {
     }
 }
 
-/// 记录当前生效的页面字重增强开关（`true` 时根视图应用 `FontWeight::MEDIUM`）。
-static ACTIVE_UI_FONT_MEDIUM: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 impl WorkspacePreview {
     /// 返回当前生效的页面根字重（供 `AppShell::render` 实时读取）。
-    pub(super) fn current_ui_font_weight() -> FontWeight {
-        if ACTIVE_UI_FONT_MEDIUM.load(std::sync::atomic::Ordering::Relaxed) {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        }
+    pub(super) fn current_ui_font_weight(cx: &App) -> FontWeight {
+        crate::ui::prefs::ui_font_weight(cx)
     }
 
     /// 将内置主题预设、字体/字号、文字清晰度与字重应用至全局主题与当前窗口根 `rem`（统一实色无毛玻璃）。
@@ -1835,17 +1877,15 @@ impl WorkspacePreview {
         cx: &mut App,
     ) {
         let clean = cfg.normalized();
-        ACTIVE_UI_FONT_MEDIUM.store(
-            clean.ui_font_weight == "medium",
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        shell::set_island_width(&clean.island_width);
+        crate::ui::prefs::set_ui_font_medium(clean.ui_font_weight == "medium", cx);
+        shell::set_island_width(&clean.island_width, cx);
         shell::set_capsule_style(
             &clean.capsule_shape,
             &clean.capsule_color,
             &clean.capsule_custom_hex,
             &clean.capsule_surface,
             clean.capsule_duration_secs,
+            cx,
         );
         // `Theme::change` 与 `Theme::update` 会在内部重建 Base 投影并刷新全部窗口。
         crate::themes::apply_theme_preset(
@@ -1896,13 +1936,36 @@ impl WorkspacePreview {
 
     /// 快速切换当前主题配对的浅色 / 深色主题（`⌘⇧L`），不重建工作区。
     pub(super) fn theme(window: &mut Window, cx: &mut App) {
-        let next_id = crate::themes::paired_opposite(crate::themes::active_preset_id());
+        let next_id = crate::themes::paired_opposite(crate::themes::active_preset_id(cx));
         Self::select_theme_preset(next_id, Some(window), cx);
     }
 
     /// 是否正在执行目录扫描。
     pub(super) fn is_scanning(&self) -> bool {
         self.scan_handle.is_some()
+    }
+
+    /// 判断焦点是否位于主视图或非输入型子列表/详情面板，安全分发方向键导航而不劫持 `InputState`。
+    fn pane_navigation_focused(&self, window: &Window) -> bool {
+        if self.focus.is_focused(window) {
+            return true;
+        }
+        match self.active_view {
+            PrimaryView::Git => self.git.as_ref().is_some_and(|p| {
+                p.layout.refs_focus.is_focused(window)
+                    || p.layout.list_focus.is_focused(window)
+                    || p.layout.detail_focus.is_focused(window)
+            }),
+            PrimaryView::Work => self
+                .board
+                .as_ref()
+                .is_some_and(|b| b.list_focus.is_focused(window)),
+            PrimaryView::Documents => self
+                .desk
+                .as_ref()
+                .is_some_and(|d| d.list_focus.is_focused(window)),
+            _ => false,
+        }
     }
 
     /// 指定读取通道是否正在加载。
@@ -1967,6 +2030,8 @@ impl WorkspacePreview {
     ) {
         if self.active_view == PrimaryView::Git {
             self.git_palette(files, window, cx);
+        } else if files && self.active_view == PrimaryView::Documents {
+            self.open_doc_switcher(window, cx);
         }
     }
 
@@ -1993,11 +2058,28 @@ impl WorkspacePreview {
                     cx.notify();
                 }
             }
+            PrimaryView::Documents => {
+                self.toggle_doc_sidebar(cx);
+            }
             PrimaryView::Ops => {
                 if let Some(o) = &mut self.ops
                     && o.mode == ops::Mode::Pipelines
                 {
-                    o.cicd.war_room = !o.cicd.war_room;
+                    match o.cicd.view_mode {
+                        ops::cicd::CicdViewMode::Studio => {
+                            o.cicd.inspector_collapsed = !o.cicd.inspector_collapsed;
+                        }
+                        ops::cicd::CicdViewMode::WarRoom => {
+                            o.cicd.view_mode = ops::cicd::CicdViewMode::Studio;
+                        }
+                        ops::cicd::CicdViewMode::Config => {}
+                    }
+                    cx.notify();
+                }
+            }
+            PrimaryView::Work => {
+                if let Some(b) = &mut self.board {
+                    b.sidebar_collapsed = !b.sidebar_collapsed;
                     cx.notify();
                 }
             }
@@ -2246,11 +2328,7 @@ impl WorkspacePreview {
                         .hover(|s| s.bg(t.list_hover))
                         .tooltip(move |w, cx| Tooltip::new(repo_tip.clone()).build(w, cx))
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.copy_with_receipt(
-                                abs_copy.clone(),
-                                "已复制检出路径".to_owned(),
-                                cx,
-                            );
+                            v.copy_with_receipt(abs_copy.clone(), "已复制检出路径".to_owned(), cx);
                         }))
                         .child(
                             shell::icon(if is_primary {
@@ -2280,13 +2358,7 @@ impl WorkspacePreview {
                             cx,
                         )),
                 )
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(10.))
-                        .flex_shrink_0()
-                        .bg(divider_color),
-                )
+                .child(div().w(px(1.)).h(px(10.)).flex_shrink_0().bg(divider_color))
                 .child(
                     h_flex()
                         .id("status-git-branch")
@@ -2318,20 +2390,14 @@ impl WorkspacePreview {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(t.mono_font_family.clone())
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .text_color(t.link)
                                         .child(format!("↑{a} ↓{b}")),
                                 )
                             }
                         }),
                 )
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(10.))
-                        .flex_shrink_0()
-                        .bg(divider_color),
-                )
+                .child(div().w(px(1.)).h(px(10.)).flex_shrink_0().bg(divider_color))
                 .when(changes_len > 0, |row| {
                     row.child(shell::badge(
                         format!("{changes_len} 变更"),
@@ -2342,14 +2408,13 @@ impl WorkspacePreview {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .text_size(crate::themes::type_scale(cx).caption)
                         .text_color(t.muted_foreground)
                         .child(format!("{commits_len} 提交")),
                 )
                 .when_some(op, |row, op_name| {
-                    let op_tip = format!(
-                        "当前处于「{op_name}」中，点击前往工作区变更继续、跳过或中止"
-                    );
+                    let op_tip =
+                        format!("当前处于「{op_name}」中，点击前往工作区变更继续、跳过或中止");
                     row.child(
                         div()
                             .id("status-git-op")
@@ -2420,12 +2485,13 @@ impl WorkspacePreview {
                                 .child(sid),
                         )
                         .child(shell::badge(
-                            st,
-                            match st {
-                                "完成" => shell::Tone::Success,
+                            st.clone(),
+                            match st.as_str() {
+                                "已完成" | "完成" => shell::Tone::Success,
+                                "进行中" => shell::Tone::Primary,
                                 "草稿" | "验收中" => shell::Tone::Warning,
                                 "待核实" => shell::Tone::Danger,
-                                _ => shell::Tone::Primary,
+                                _ => shell::Tone::Neutral,
                             },
                             cx,
                         ))
@@ -2711,6 +2777,23 @@ impl Render for WorkspacePreview {
             let tab_width = self.ui_state.git_tab_width;
             p.reflow(show_sign, syntax_on, tab_width, window, cx);
         }
+        if self.active_view == PrimaryView::Documents
+            && let Some(desk) = &mut self.desk
+        {
+            let dark = cx.theme().is_dark();
+            if desk.last_dark != Some(dark) {
+                desk.last_dark = Some(dark);
+                desk.warm_selected(dark);
+            }
+        }
+        if self.active_view == PrimaryView::Documents
+            && self
+                .desk
+                .as_ref()
+                .is_some_and(documents::Desk::needs_selected_assets)
+        {
+            self.ensure_selected_assets(window, cx);
+        }
         let body = if self.selection.is_some() {
             self.repositories(window, cx)
         } else if let Some(page) = &self.policy {
@@ -2858,7 +2941,7 @@ impl Render for WorkspacePreview {
                 .items_center()
                 .rounded(px(5.))
                 .cursor_pointer()
-                .text_size(px(11.))
+                .text_size(crate::themes::type_scale(cx).caption)
                 .when(term_open, |el| {
                     el.bg(t.primary.opacity(0.12))
                         .text_color(t.primary)
@@ -2900,6 +2983,110 @@ impl Render for WorkspacePreview {
             .size_full()
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, cx| {
+                // 1. DAG 画布节点拖拽移动
+                if let Some(drag) = view.ops.as_ref().and_then(|o| o.cicd.dragging_node.clone()) {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            let moved = drag.moved;
+                            o.cicd.dragging_node = None;
+                            if moved {
+                                view.persist_cicd_config_v2("已更新节点画布位置", cx);
+                            } else {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let zoom = o.cicd.studio_zoom.clamp(0.65, 1.5);
+                        let dx = (ev.position.x.as_f32() - drag.start_mouse.0) / zoom;
+                        let dy = (ev.position.y.as_f32() - drag.start_mouse.1) / zoom;
+                        let moved = dx.abs() > 2.0 || dy.abs() > 2.0 || drag.moved;
+                        if let Some(d) = &mut o.cicd.dragging_node {
+                            d.moved = moved;
+                        }
+                        if let Some(pipe) = o.cicd.active_pipeline_mut()
+                            && let Some(job) = pipe.jobs.iter_mut().find(|j| j.id == drag.job_id)
+                        {
+                            job.ui_pos = Some(gitspace_domain::cicd::CanvasPos {
+                                x: (drag.start_pos.0 + dx).max(12.0),
+                                y: (drag.start_pos.1 + dy).max(12.0),
+                            });
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+                // 2. DAG 画布空白区平移
+                if let Some((start_mouse, start_pan)) =
+                    view.ops.as_ref().and_then(|o| o.cicd.panning_canvas)
+                {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            o.cicd.panning_canvas = None;
+                            cx.notify();
+                            return;
+                        }
+                        o.cicd.studio_pan = (
+                            start_pan.0 + (ev.position.x.as_f32() - start_mouse.0),
+                            start_pan.1 + (ev.position.y.as_f32() - start_mouse.1),
+                        );
+                        cx.notify();
+                    }
+                    return;
+                }
+                // 3. DAG 输出端口拉线建立依赖（实时命中检测与防环判断）
+                if let Some(wire) = view.ops.as_ref().and_then(|o| o.cicd.wiring_edge.clone()) {
+                    if let Some(o) = &mut view.ops {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            o.cicd.wiring_edge = None;
+                            cx.notify();
+                            return;
+                        }
+                        let origin = o.cicd.canvas_origin.get();
+                        let zoom = o.cicd.studio_zoom.clamp(0.65, 1.5);
+                        let pan = o.cicd.studio_pan;
+                        let cx_pos = (ev.position.x.as_f32() - origin.0 - pan.0) / zoom;
+                        let cy_pos = (ev.position.y.as_f32() - origin.1 - pan.1) / zoom;
+                        let (hit, would_cycle) = o
+                            .cicd
+                            .active_pipeline()
+                            .map(|pipe| {
+                                let mut found: Option<String> = None;
+                                for (jidx, j) in pipe.jobs.iter().enumerate() {
+                                    if j.id == wire.from_job_id {
+                                        continue;
+                                    }
+                                    let p = j.ui_pos.unwrap_or(gitspace_domain::cicd::CanvasPos {
+                                        x: 48.0 + (jidx % 3) as f32 * 290.0,
+                                        y: 44.0 + (jidx / 3) as f32 * 124.0,
+                                    });
+                                    if cx_pos >= p.x - 16.0
+                                        && cx_pos <= p.x + 244.0
+                                        && cy_pos >= p.y - 8.0
+                                        && cy_pos <= p.y + 104.0
+                                    {
+                                        found = Some(j.id.clone());
+                                        break;
+                                    }
+                                }
+                                let cyc = found.as_deref().is_some_and(|tid| {
+                                    gitspace_domain::cicd::would_create_cycle(
+                                        &pipe.jobs,
+                                        &wire.from_job_id,
+                                        tid,
+                                    )
+                                });
+                                (found, cyc)
+                            })
+                            .unwrap_or((None, false));
+                        if let Some(w) = &mut o.cicd.wiring_edge {
+                            w.cursor_canvas = (cx_pos, cy_pos);
+                            w.hover_target_id = hit;
+                            w.would_cycle = would_cycle;
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Some((start_y, start_h)) =
                     view.ops.as_ref().and_then(|o| o.cicd.dragging_log_split)
                 {
@@ -2910,7 +3097,7 @@ impl Render for WorkspacePreview {
                             return;
                         }
                         let next_h =
-                            (start_h + (ev.position.y.as_f32() - start_y)).clamp(64.0, 520.0);
+                            (start_h + (ev.position.y.as_f32() - start_y)).clamp(110.0, 560.0);
                         o.cicd.summary_height = Some(next_h);
                         cx.notify();
                     }
@@ -2938,16 +3125,43 @@ impl Render for WorkspacePreview {
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
                     let mut changed = false;
-                    if let Some(o) = &mut view.ops
-                        && o.cicd.dragging_log_split.take().is_some()
-                    {
-                        changed = true;
+                    let mut persist_msg: Option<&'static str> = None;
+                    if let Some(o) = &mut view.ops {
+                        if let Some(drag) = o.cicd.dragging_node.take() {
+                            changed = true;
+                            if drag.moved {
+                                persist_msg = Some("已保存 DAG 节点位置");
+                            }
+                        }
+                        if o.cicd.panning_canvas.take().is_some() {
+                            changed = true;
+                        }
+                        if let Some(wire) = o.cicd.wiring_edge.take() {
+                            changed = true;
+                            if let Some(tid) = wire.hover_target_id
+                                && !wire.would_cycle
+                                && let Some(pipe) = o.cicd.active_pipeline_mut()
+                                && let Some(tgt) = pipe.jobs.iter_mut().find(|j| j.id == tid)
+                                && !tgt.needs.iter().any(|d| d.job_id == wire.from_job_id)
+                            {
+                                tgt.needs.push(gitspace_domain::cicd::JobDependency {
+                                    job_id: wire.from_job_id,
+                                    trigger: gitspace_domain::cicd::DependencyTrigger::OnSuccess,
+                                });
+                                persist_msg = Some("已建立 DAG 依赖连线");
+                            }
+                        }
+                        if o.cicd.dragging_log_split.take().is_some() {
+                            changed = true;
+                        }
                     }
                     if view.dragging_commit_col.take().is_some() {
                         view.persist_ui_state(cx);
                         changed = true;
                     }
-                    if changed {
+                    if let Some(msg) = persist_msg {
+                        view.persist_cicd_config_v2(msg, cx);
+                    } else if changed {
                         cx.notify();
                     }
                 }),
@@ -2956,21 +3170,62 @@ impl Render for WorkspacePreview {
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
                     let mut changed = false;
-                    if let Some(o) = &mut view.ops
-                        && o.cicd.dragging_log_split.take().is_some()
-                    {
-                        changed = true;
+                    let mut persist_msg: Option<&'static str> = None;
+                    if let Some(o) = &mut view.ops {
+                        if let Some(drag) = o.cicd.dragging_node.take() {
+                            changed = true;
+                            if drag.moved {
+                                persist_msg = Some("已保存 DAG 节点位置");
+                            }
+                        }
+                        if o.cicd.panning_canvas.take().is_some() {
+                            changed = true;
+                        }
+                        if o.cicd.wiring_edge.take().is_some() {
+                            changed = true;
+                        }
+                        if o.cicd.dragging_log_split.take().is_some() {
+                            changed = true;
+                        }
                     }
                     if view.dragging_commit_col.take().is_some() {
                         view.persist_ui_state(cx);
                         changed = true;
                     }
-                    if changed {
+                    if let Some(msg) = persist_msg {
+                        view.persist_cicd_config_v2(msg, cx);
+                    } else if changed {
                         cx.notify();
                     }
                 }),
             )
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if !window.has_active_dialog(cx)
+                    && view.active_view == PrimaryView::Ops
+                    && let Some(o) = &mut view.ops
+                    && o.mode == ops::Mode::Pipelines
+                    && o.cicd.view_mode == ops::cicd::CicdViewMode::Studio
+                {
+                    if event.keystroke.key == "escape"
+                        && (o.cicd.wiring_edge.take().is_some()
+                            || o.cicd.selected_edge.take().is_some())
+                    {
+                        cx.notify();
+                        return;
+                    }
+                    if matches!(event.keystroke.key.as_str(), "backspace" | "delete")
+                        && o.cicd.selected_job_id.is_none()
+                        && let Some((from_id, to_id)) = o.cicd.selected_edge.take()
+                    {
+                        if let Some(pipe) = o.cicd.active_pipeline_mut()
+                            && let Some(tgt) = pipe.jobs.iter_mut().find(|j| j.id == to_id)
+                        {
+                            tgt.needs.retain(|d| d.job_id != from_id);
+                        }
+                        view.persist_cicd_config_v2("已删除 DAG 依赖连线", cx);
+                        return;
+                    }
+                }
                 if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
                     if view.active_view == PrimaryView::Git
                         && (view.close_diff_find(window, cx)
@@ -2981,7 +3236,7 @@ impl Render for WorkspacePreview {
                         return;
                     }
                     view.cancel(window, cx);
-                } else if view.focus.is_focused(window)
+                } else if view.pane_navigation_focused(window)
                     && view.selection.is_none()
                     && view.policy.is_none()
                 {
@@ -2993,7 +3248,7 @@ impl Render for WorkspacePreview {
                             view.navigate_documents(&event.keystroke.key, window, cx);
                         }
                         PrimaryView::Work if view.board.is_some() => {
-                            view.navigate_work(&event.keystroke.key, window, cx);
+                            view.navigate_work(event, window, cx);
                         }
                         _ => {}
                     }
@@ -3022,11 +3277,7 @@ impl Render for WorkspacePreview {
                         window,
                         cx,
                     ))
-                    .child(shell::enter_vertical(
-                        ("view-stage", rail_index),
-                        self.view_slide_dir,
-                        h_flex().flex_1().min_w_0().min_h_0().h_full().child(body),
-                    )),
+                    .child(h_flex().flex_1().min_w_0().min_h_0().h_full().child(body)),
             )
             .child(shell::status_bar(
                 left_context,

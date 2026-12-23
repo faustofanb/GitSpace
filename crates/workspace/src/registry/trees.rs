@@ -3,17 +3,24 @@
 mod files;
 pub(super) mod run;
 use super::{LocalRegistry, read_json, read_regular, write_json};
-use crate::{LocalWorkspace, VaultStatus, identity};
+use crate::{LocalWorkspace, VaultStatus, history::CheckoutOption, identity};
 use gitspace_application::{
     Catalog, Registry,
     documents::{Library, Page},
     policy::Fingerprint,
-    trees::{ApprovedTree, Journal, Receipt, ResultState, Step, TreeData, TreePort},
-    work::WorkStore,
+    trees::{
+        ApprovedClaim, ApprovedObservedCleanup, ApprovedTree, ClaimPort, Journal,
+        ObservedCheckoutState, Receipt, ResultState, Step, TreeData, TreePort,
+    },
+    work::{
+        WorkStore,
+        overview::{CicdLinkSummary, WorktreeLiveStatus},
+    },
 };
 use gitspace_domain::{
-    CheckoutIdentity, Head,
-    history::Oid,
+    CheckoutIdentity, DirectoryIdentity, Head, WorkspaceKey,
+    discovery::Evidence,
+    history::{Oid, Side},
     trees::{Binding, Task, safe_relative},
 };
 use gitspace_git::trees as git;
@@ -21,8 +28,27 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use uuid::Uuid;
+
+/// 读取工作区生效策略中的 `delivery.validation`（缺省或读取失败回退 `"both"`）。
+pub fn validation_policy_for_workspace(db: &LocalRegistry, key: WorkspaceKey) -> String {
+    let Ok((_, policy)) = db.active_policy(key) else {
+        return "both".into();
+    };
+    let Ok(effective) = policy.resolve("", &Evidence::default(), None, &[]) else {
+        return "both".into();
+    };
+    effective
+        .fields
+        .get("delivery.validation")
+        .and_then(|f| f.values.first())
+        .map(String::as_str)
+        .filter(|s| matches!(*s, "both" | "tests" | "human"))
+        .unwrap_or("both")
+        .to_owned()
+}
 
 /// 管理目录须位于原仓的 worktrees 下，双向指针要与 Git 的解析一致。
 fn linked_identity(
@@ -205,6 +231,7 @@ impl LocalWorkspace {
             branch: branch.clone(),
             base: actual,
             receipt: operation,
+            claimed: false,
         })
     }
 
@@ -446,5 +473,426 @@ impl TreePort for LocalWorkspace {
         write_json(&file, &journal, true)
             .map_err(|_| io::Error::other("执行后凭据未落盘，请保留现场并核对，禁止重复执行"))?;
         result.map(|_| receipt)
+    }
+}
+
+impl LocalWorkspace {
+    /// 写前落盘意图：在调用 `git worktree add` 前先写入 `ResultState::Started` 记录。
+    /// 调用方须已持有 `lock_registry()` 与 `repo_lock(primary)`。
+    pub(crate) fn begin_mcp_managed_step(
+        &self,
+        primary: &CheckoutIdentity,
+        task: &Task,
+        operation: Uuid,
+        plan_digest: &Fingerprint,
+    ) -> io::Result<()> {
+        let mut journal = self.journal(primary)?;
+        let scope = Fingerprint::of(task)?;
+        if journal.task(task)?.is_some() {
+            return Err(io::Error::other("当前需求在此仓已有受管绑定"));
+        }
+        if journal
+            .steps
+            .iter()
+            .any(|s| s.task == scope && s.state == ResultState::Started)
+        {
+            return Err(io::Error::other("上次建树步骤中断未核实，请先核对现场"));
+        }
+        journal.steps.push(Receipt {
+            operation,
+            task: scope,
+            plan: plan_digest.clone(),
+            step: "create".into(),
+            signature: Fingerprint::of(&Step::Create)?,
+            state: ResultState::Started,
+            at: SystemTime::now(),
+            after: None,
+        });
+        let file = self.tree_file(primary)?;
+        write_json(&file, &journal, true)
+            .map_err(|_| io::Error::other("写入建树前意图记录失败，已中止操作"))
+    }
+
+    /// 建树尚未产生目录时，回滚刚写入的 `Started` 意图记录。
+    /// 调用方须已持有 `lock_registry()` 与 `repo_lock(primary)`。
+    pub(crate) fn abort_mcp_managed_step(
+        &self,
+        primary: &CheckoutIdentity,
+        operation: Uuid,
+    ) -> io::Result<()> {
+        let mut journal = self.journal(primary)?;
+        let before = journal.steps.len();
+        journal
+            .steps
+            .retain(|s| !(s.operation == operation && s.state == ResultState::Started));
+        if journal.steps.len() != before {
+            let file = self.tree_file(primary)?;
+            write_json(&file, &journal, true)?;
+        }
+        Ok(())
+    }
+
+    /// 供 MCP 在 `mount` 成功后将 `Started` 收据升级为 `Verified` 并登记受管 `Binding`（`claimed = false`）。
+    /// 使用与 `bound_root` 一致的 `entry.root.path` 计算物理身份，避免软链工作区根误报身份变化。
+    /// 调用方须已持有 `lock_registry()` 与 `repo_lock(primary)`。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_mcp_managed_binding(
+        &self,
+        primary: &CheckoutIdentity,
+        task: Task,
+        relative: &Path,
+        branch: &str,
+        expected_base: &Oid,
+        operation: Uuid,
+        plan_digest: Fingerprint,
+    ) -> io::Result<Binding> {
+        let mut journal = self.journal(primary)?;
+        if journal.task(&task)?.is_some() {
+            return Err(io::Error::other("当前需求在此仓已有受管绑定"));
+        }
+        let raw_ws_root = &self.catalog.find(primary.repo.workspace)?.root.path;
+        let ws_canon = raw_ws_root.canonicalize()?;
+        let (checkout, actual) = linked_identity(raw_ws_root, primary, relative, branch)?;
+        if actual != *expected_base {
+            return Err(io::Error::other(
+                "新工作树基线提交与预期不符，未写入受管绑定",
+            ));
+        }
+        let wt_path = raw_ws_root.join(relative);
+        if !wt_path.canonicalize()?.starts_with(&ws_canon) {
+            return Err(io::Error::other("新工作树越出工作区边界"));
+        }
+        let location = identity(&wt_path)?;
+        let control = identity(&checkout.git_dir)?;
+        let binding = Binding {
+            owner: Some(task.clone()),
+            checkout,
+            location,
+            control,
+            branch: branch.to_owned(),
+            base: actual.clone(),
+            receipt: operation,
+            claimed: false,
+        };
+        let verified = Receipt {
+            operation,
+            task: Fingerprint::of(&task)?,
+            plan: plan_digest,
+            step: "create".into(),
+            signature: Fingerprint::of(&Step::Create)?,
+            state: ResultState::Verified,
+            at: SystemTime::now(),
+            after: Some(actual),
+        };
+        if let Some(slot) = journal
+            .steps
+            .iter_mut()
+            .find(|s| s.operation == operation && s.step == "create")
+        {
+            *slot = verified;
+        } else {
+            journal.steps.push(verified);
+        }
+        journal.bindings.push(binding.clone());
+        let file = self.tree_file(primary)?;
+        write_json(&file, &journal, true)
+            .map_err(|_| io::Error::other("写入受管工作树凭据失败，请核对现场"))?;
+        Ok(binding)
+    }
+
+    /// 单树只读实况采集（容错，不因单棵离线或异常工作树拖垮整份列表）。
+    pub fn inspect_worktree_live_status(
+        &self,
+        primary: &CheckoutIdentity,
+        opt: &CheckoutOption,
+        journal: &Journal,
+    ) -> WorktreeLiveStatus {
+        let repo = primary.relative_path.display().to_string();
+        let path_str = opt.path.display().to_string();
+        let ws_root = self
+            .catalog
+            .find(primary.repo.workspace)
+            .ok()
+            .and_then(|e| e.root.path.canonicalize().ok());
+        let opt_canon = opt.path.canonicalize().ok();
+        let matched = journal.bindings.iter().find(|b| {
+            ws_root.as_ref().is_some_and(|wr| {
+                let bp = wr.join(&b.checkout.relative_path);
+                bp == opt.path
+                    || opt_canon
+                        .as_ref()
+                        .is_some_and(|c| bp.canonicalize().ok().as_ref() == Some(c))
+            }) || b.location.path == opt.path
+        });
+        let is_managed = matched.is_some();
+        let owner_req_id = matched.and_then(|b| b.owner.as_ref().map(|t| t.key.id.clone()));
+        let is_claimed = matched.is_some_and(|b| b.claimed);
+        let expected_branch = matched.map(|b| b.branch.clone());
+
+        let mut status = WorktreeLiveStatus {
+            repo,
+            branch: opt.branch.clone(),
+            expected_branch,
+            path: path_str,
+            is_managed,
+            owner_req_id,
+            is_claimed,
+            ..WorktreeLiveStatus::default()
+        };
+
+        let (_, git_dir) = match gitspace_git::inspect_linked(&opt.path) {
+            Ok(pair) => pair,
+            Err(e) => {
+                status.error = Some(format!("定位工作树管理目录失败：{e}"));
+                return status;
+            }
+        };
+        let git_status = match gitspace_git::history::read_status(&opt.path, &git_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                status.error = Some(format!("读取工作树状态失败：{e}"));
+                return status;
+            }
+        };
+        let mut dirty_count = 0usize;
+        let mut untracked_count = 0usize;
+        for c in &git_status.changes {
+            if c.side == Side::New {
+                untracked_count += 1;
+            } else {
+                dirty_count += 1;
+            }
+        }
+        status.dirty_count = dirty_count;
+        status.untracked_count = untracked_count;
+
+        // 始终相对绑定基线或主仓当前引用比较提交差；禁止用上游跟踪差（推送后归零）判定闲置。
+        let counts = if let Some(b) = matched {
+            git::rev_list_counts(&opt.path, b.base.as_str()).ok()
+        } else {
+            let base_ref = self.checkout_root(primary).ok().and_then(|p_root| {
+                gitspace_git::inspect(&p_root)
+                    .ok()
+                    .and_then(|snap| match snap.head {
+                        Head::Branch(name) => Some(name),
+                        Head::Detached(oid) => oid.into(),
+                    })
+            });
+            base_ref
+                .as_deref()
+                .and_then(|r| git::rev_list_counts(&opt.path, r).ok())
+        };
+        let ahead_known = counts.is_some();
+        let (ahead, behind) = counts.unwrap_or((0, 0));
+        status.ahead = ahead;
+        status.behind = behind;
+
+        if let Ok(commits) = gitspace_git::cicd::list_recent_commits(&opt.path, "HEAD", 1)
+            && let Some(latest) = commits.into_iter().next()
+        {
+            let short = if latest.oid.len() >= 8 {
+                latest.oid[..8].to_owned()
+            } else {
+                latest.oid
+            };
+            status.latest_commit_short = Some(short);
+            status.latest_commit_subject = Some(latest.subject);
+        }
+        status.is_idle_zero_diff =
+            ahead_known && ahead == 0 && dirty_count == 0 && untracked_count == 0 && status.error.is_none();
+        status
+    }
+}
+
+impl ClaimPort for LocalWorkspace {
+    fn inspect_observed(
+        &self,
+        primary: &CheckoutIdentity,
+        relative: &Path,
+        branch: &str,
+    ) -> io::Result<(CheckoutIdentity, DirectoryIdentity, DirectoryIdentity, Oid)> {
+        let raw_ws_root = &self.catalog.find(primary.repo.workspace)?.root.path;
+        let ws_canon = raw_ws_root.canonicalize()?;
+        let (checkout, head_oid) = linked_identity(raw_ws_root, primary, relative, branch)?;
+        let abs = raw_ws_root.join(relative);
+        if !abs.canonicalize()?.starts_with(&ws_canon) {
+            return Err(io::Error::other("工作树路径越出工作区边界"));
+        }
+        let base_oid = self
+            .checkout_root(primary)
+            .ok()
+            .and_then(|p_root| {
+                gitspace_git::inspect(&p_root)
+                    .ok()
+                    .and_then(|snap| match snap.head {
+                        Head::Branch(name) => Some(name),
+                        Head::Detached(oid) => oid.into(),
+                    })
+            })
+            .and_then(|base_ref| git::merge_base(&abs, &base_ref, head_oid.as_str()).ok())
+            .unwrap_or(head_oid);
+        Ok((
+            checkout.clone(),
+            identity(&abs)?,
+            identity(&checkout.git_dir)?,
+            base_oid,
+        ))
+    }
+
+    fn apply_claim(&self, command: ApprovedClaim<'_>) -> io::Result<Receipt> {
+        let plan = command.plan();
+        let primary = &plan.task().primary;
+        let _guard = self.registry.lock_registry()?;
+        let _repo = self.repo_lock(primary)?;
+        let mut journal = self.journal(primary)?;
+        if let Some(prior) = journal.replay(plan.operation(), plan.digest())? {
+            return Ok(prior);
+        }
+        let mut receipt = command.recheck(self)?;
+        let file = self.tree_file(primary)?;
+        journal.steps.push(receipt.clone());
+        write_json(&file, &journal, true)?;
+
+        let verify = self
+            .inspect_observed(primary, plan.relative_path(), plan.branch())
+            .and_then(|(checkout, loc, ctrl, oid)| {
+                if oid != *plan.base()
+                    || loc != plan.binding().location
+                    || ctrl != plan.binding().control
+                    || checkout != plan.binding().checkout
+                {
+                    return Err(io::Error::other("认领核验期间工作树身份已变化，已中止认领"));
+                }
+                Ok(oid)
+            });
+        receipt.state = if verify.is_ok() {
+            journal.bindings.push(plan.binding());
+            ResultState::Verified
+        } else {
+            ResultState::Failed
+        };
+        receipt.after = verify.as_ref().ok().cloned();
+        if let Some(last) = journal.steps.last_mut() {
+            *last = receipt.clone();
+        }
+        write_json(&file, &journal, true)
+            .map_err(|_| io::Error::other("认领后凭据未落盘，请保留现场并核对"))?;
+        verify.map(|_| receipt)
+    }
+
+    fn inspect_cleanup(
+        &self,
+        primary: &CheckoutIdentity,
+        relative: &Path,
+        branch: &str,
+    ) -> io::Result<ObservedCheckoutState> {
+        let ws_root = self
+            .catalog
+            .find(primary.repo.workspace)?
+            .root
+            .path
+            .canonicalize()?;
+        let (checkout, head) = linked_identity(&ws_root, primary, relative, branch)?;
+        let abs = ws_root.join(relative);
+        let status = gitspace_git::history::read_status(&abs, &checkout.git_dir)?;
+        let mut dirty_count = 0usize;
+        let mut untracked_count = 0usize;
+        for c in &status.changes {
+            if c.side == Side::New {
+                untracked_count += 1;
+            } else {
+                dirty_count += 1;
+            }
+        }
+        let has_ignored = gitspace_git::delivery::has_ignored(&abs)?;
+        let is_managed = self
+            .journal(primary)?
+            .bindings
+            .iter()
+            .any(|b| b.checkout.relative_path == relative);
+        Ok(ObservedCheckoutState {
+            relative_path: relative.to_path_buf(),
+            branch: branch.to_owned(),
+            head,
+            dirty_count,
+            untracked_count,
+            has_ignored,
+            has_operation: status.operation.is_some(),
+            is_managed,
+        })
+    }
+
+    fn apply_observed_cleanup(&self, command: ApprovedObservedCleanup<'_>) -> io::Result<()> {
+        let plan = command.plan();
+        let primary = plan.primary();
+        let _guard = self.registry.lock_registry()?;
+        let _repo = self.repo_lock(primary)?;
+        if self.registry.manual(primary.repo.workspace)? {
+            return Err(io::Error::other("人工验收保护期，已阻止清理工作树"));
+        }
+        let state = command.recheck(self)?;
+        let primary_root = self.checkout_root(primary)?;
+        let ws_root = self
+            .catalog
+            .find(primary.repo.workspace)?
+            .root
+            .path
+            .canonicalize()?;
+        let wt_abs = ws_root.join(&state.relative_path);
+        gitspace_git::delivery::remove(&primary_root, &wt_abs, &state.branch, &state.head)
+    }
+}
+
+impl LocalRegistry {
+    /// 按仓库相对路径与分支/提交号匹配最近的 CI/CD 目标运行记录（只读、零凭据）。
+    pub fn cicd_links_for_repo(
+        &self,
+        key: WorkspaceKey,
+        repo_rel: &str,
+        branch: &str,
+        commit_oid: Option<&str>,
+        limit: usize,
+    ) -> Vec<CicdLinkSummary> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
+        let Ok(runs) = self.load_cicd_runs(key) else {
+            return out;
+        };
+        for run in runs {
+            for t in &run.targets {
+                if t.repo_rel != repo_rel {
+                    continue;
+                }
+                let branch_hit = !branch.is_empty() && t.branch == branch;
+                let oid_hit = commit_oid.is_some_and(|oid| {
+                    !oid.is_empty() && !t.commit_oid.is_empty() && t.commit_oid == oid
+                });
+                if !branch_hit && !oid_hit {
+                    continue;
+                }
+                let passed = !run.cancelled
+                    && t.error.is_none()
+                    && t.failed_stage.is_none()
+                    && t.stage == crate::cicd::TargetStage::Passed;
+                out.push(CicdLinkSummary {
+                    run_id: run.run_id.clone(),
+                    env_id: run.env_id.clone(),
+                    env_name: run.env_name.clone(),
+                    repo_rel: t.repo_rel.clone(),
+                    branch: t.branch.clone(),
+                    commit_oid: t.commit_oid.clone(),
+                    passed,
+                    cancelled: run.cancelled,
+                    failed_stage: t.failed_stage.map(|s| format!("{s:?}")),
+                    started_at: run.started_at.clone(),
+                });
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        out
     }
 }

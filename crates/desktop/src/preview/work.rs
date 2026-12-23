@@ -1,28 +1,143 @@
-//! 需求首页。编辑、预览、确认和恢复都在当前工作区内完成，切区不携带输入实体。
+//! 需求工作台。采用「规格 → 计划 → 执行 → 自动核验 → 人工验收」五层语义，
+//! 编辑、预览、确认、轻编辑与恢复均限定在当前工作区内完成，切区不携带输入实体。
 
 mod changes;
 mod delivery;
+mod header;
+mod inspector;
+mod kanban;
+mod list;
 mod rounds;
+mod spec;
 mod trees;
 mod view;
+
 use super::*;
 use gitspace_application::{
-    documents::{DocumentStore, Page, SaveError},
+    documents::{DocumentStore, Page, SaveError, save_document},
+    trees::TreePort,
     work::{
-        Action, Focus, Notebook, Proposal, TaskInput, WorkPlan, WorkStore, confirm_work,
+        Action, Focus, Notebook, Proposal, ProposalSource, TaskInput, WorkPlan, WorkStore,
+        confirm_work,
+        overview::{
+            ArtifactsSummary, CicdLinkSummary, PlanDraftSummary, RequirementSummary, SummaryInput,
+            WorktreeLiveStatus, build_requirement_summary, derive_delivery_signals,
+        },
         prepare_work, project_policy,
     },
 };
 use gitspace_domain::{
     CheckoutIdentity,
-    documents::{Kind, Workflow},
+    delivery::SuggestedAction,
+    documents::{
+        Changes as DocChanges, GovernanceMode, Kind, StageKind, WorkGroupBy, WorkItemMeta,
+        WorkQuery, WorkQueueFilter, WorkViewMode, Workflow, WorktreeActivityFilter,
+        extract_requirement_from_worktree, matches_query, matches_requirement_id,
+        requirement_state_label,
+    },
 };
-use gitspace_workspace::{LocalVault, Shelf, VaultPlan, VaultStatus};
+use gitspace_workspace::{
+    HandoffDigest, LocalVault, RequirementArtifacts, Shelf, VaultPlan, VaultStatus,
+};
 use gpui_kit::component::{
     input::{InputEvent, InputState, TextareaState},
     resizable::{ResizableState, h_resizable, resizable_panel},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+/// 中栏五层工作面页签。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WorkTab {
+    /// L1/L2：规格、AI 计划草案与多仓工作树实况矩阵。
+    #[default]
+    Spec,
+    /// L3：受管工作树准备与变更审阅。
+    Execution,
+    /// L4/L5（左/右分栏）：证据中心（自动核验 vs 人工验收）。
+    Evidence,
+    /// L5：双轨提交、多目标矩阵与安全清理。
+    Delivery,
+    /// 轮次时间轴与同区需求关联。
+    Rounds,
+}
+
+impl WorkTab {
+    /// 按界面顺序返回全部页签。
+    pub(super) const ALL: [Self; 5] = [
+        Self::Spec,
+        Self::Execution,
+        Self::Evidence,
+        Self::Delivery,
+        Self::Rounds,
+    ];
+
+    /// 页签中文标签。
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Spec => "规格与工作树",
+            Self::Execution => "变更审阅",
+            Self::Evidence => "证据中心",
+            Self::Delivery => "交付与清理",
+            Self::Rounds => "轮次与关联",
+        }
+    }
+
+    /// 由五层进度条阶段映射目标页签。
+    pub(super) fn from_stage(stage: StageKind) -> Self {
+        match stage {
+            StageKind::Spec | StageKind::Plan => Self::Spec,
+            StageKind::Execution => Self::Execution,
+            StageKind::Verification => Self::Evidence,
+            StageKind::Acceptance => Self::Delivery,
+        }
+    }
+}
+
+/// 规格区域内三层产物阅读与轻编辑子页签。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SpecDocTab {
+    /// 主需求文档（`需求.md`）。
+    #[default]
+    Primary,
+    /// 滚动交接摘要（`handoff.md`，硬上限 120 行）。
+    Handoff,
+    /// 只追加原始需求（`原始需求.md`）与图片附件（`assets/`）。
+    OriginalAndAssets,
+    /// 编号会话子文档与脚本。
+    SessionDocs,
+}
+
+impl SpecDocTab {
+    /// 子页签中文标签。
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Primary => "需求正文",
+            Self::Handoff => "Handoff 摘要",
+            Self::OriginalAndAssets => "原始需求与附件",
+            Self::SessionDocs => "会话子文档",
+        }
+    }
+}
+
+/// 需求页内轻量编辑态（完整 YAML 编辑/图谱/多标签仍保留在「文档」视图）。
+pub(super) enum InlineBodyEditor {
+    /// 编辑 `需求.md` 正文（经 `save_document` 条件保存）。
+    PrimaryBody {
+        page: Arc<Page>,
+        editor: Entity<TextareaState>,
+    },
+    /// 编辑五段紧凑 `handoff.md` 表单（经 `compact_requirement_handoff_checked` 冲突保护写入）。
+    HandoffForm {
+        req_id: String,
+        expected_before: Option<String>,
+        goal: Entity<InputState>,
+        completed: Entity<TextareaState>,
+        decisions: Entity<TextareaState>,
+        blockers: Entity<TextareaState>,
+        next_actions: Entity<TextareaState>,
+        evidence_refs: Entity<TextareaState>,
+    },
+}
 
 /// 活跃工作树与需求关联项（指向真实 Git 检出身份，不依赖先建档）。
 #[derive(Clone, Debug)]
@@ -45,54 +160,49 @@ pub(super) struct DiscoveredReq {
     pub(super) worktrees: Vec<WorktreeLink>,
 }
 
-/// 从工作树分支名或目录路径中提取通用需求编号与可读标题（零客户硬编码）。
+/// 从工作树分支名或目录路径中提取通用需求编号与可读标题（复用领域层统一实现）。
 pub(super) fn extract_req_from_worktree(branch: &str, path: &Path) -> Option<(String, String)> {
-    let is_req_id = |s: &str| {
-        s.len() >= 5
-            && s.len() <= 64
-            && s.is_ascii()
-            && s.bytes().any(|b| b.is_ascii_digit())
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            && s.contains('-')
-    };
-    fn clean_branch(b: &str) -> &str {
-        let mut s = b.trim();
-        for pfx in ["feature/", "feat/", "task/", "fix/", "hotfix/", "praxis/"] {
-            if let Some(rest) = s.strip_prefix(pfx) {
-                s = rest;
+    extract_requirement_from_worktree(branch, path)
+}
+
+/// 提取需求路径或编号中的 4 位年份（复用工作区层统一实现）。
+pub(super) fn extract_req_year(path: Option<&Path>, id: &str) -> Option<String> {
+    LocalVault::extract_req_year(path, id)
+}
+
+/// 解析 `handoff.md` 中指定段落的内容（兼容 `## 1. 目标`～`## 5. 下一步` 与无编号标题）。
+pub(super) fn parse_handoff_section(content: &str, title: &str) -> String {
+    let mut inside = false;
+    let mut lines = Vec::new();
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(raw_heading) = t.strip_prefix("## ") {
+            let trimmed = raw_heading.trim();
+            let after_digits = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+            let normalized = if after_digits.len() < trimmed.len() {
+                after_digits
+                    .strip_prefix('.')
+                    .or_else(|| after_digits.strip_prefix('、'))
+                    .map(str::trim_start)
+                    .unwrap_or(trimmed)
+            } else {
+                trimmed
+            };
+            if normalized.starts_with(title) {
+                inside = true;
+                continue;
+            } else if inside {
                 break;
             }
         }
-        s
-    }
-    let parse_segment = |seg: &str| -> Option<(String, String)> {
-        let mut parts = seg.split("__").filter(|p| !p.is_empty());
-        let first = parts.next()?;
-        let second = parts.next()?;
-        if is_req_id(first) {
-            Some((first.to_owned(), second.to_owned()))
-        } else if is_req_id(second) {
-            Some((second.to_owned(), first.to_owned()))
-        } else {
-            None
-        }
-    };
-
-    let br = clean_branch(branch);
-    if !br.is_empty()
-        && let Some(hit) = parse_segment(br)
-    {
-        return Some(hit);
-    }
-    for comp in path.components().rev().take(2) {
-        if let Some(name) = comp.as_os_str().to_str()
-            && let Some(hit) = parse_segment(name)
-        {
-            return Some(hit);
+        if inside && !t.is_empty() {
+            let clean = t.strip_prefix("- ").unwrap_or(t);
+            if clean != "（暂无）" && clean != "（待补充）" {
+                lines.push(clean.to_owned());
+            }
         }
     }
-    None
+    lines.join("\n")
 }
 
 /// 扫描当前工作区全部已登记仓库的活跃关联工作树，按需求编号聚合（只读、零副作用）。
@@ -104,20 +214,37 @@ pub(super) fn scan_worktree_reqs(
     scan_worktree_reqs_and_templates(db, catalog, profile).0
 }
 
-/// 单次遍历同时聚合需求关联工作树与本地模板开发环境工作树（`.templates`）。
+/// 单次遍历同时聚合需求关联工作树、实况状态与本地模板开发环境工作树（`.templates`）。
 pub(super) fn scan_worktree_reqs_and_templates(
     db: &LocalRegistry,
     catalog: &gitspace_application::Catalog,
     profile: &gitspace_application::Registration,
 ) -> (BTreeMap<String, DiscoveredReq>, Vec<WorktreeLink>) {
+    scan_worktrees_full(db, catalog, profile).0
+}
+
+/// 只读工作树扫描结果：需求聚合映射、模板工作树与全量实况状态。
+type WorktreeScanResult = (
+    (BTreeMap<String, DiscoveredReq>, Vec<WorktreeLink>),
+    Vec<WorktreeLiveStatus>,
+);
+
+/// 完整只读扫描：同时返回聚合需求工作树、模板工作树与全量实况状态列表。
+fn scan_worktrees_full(
+    db: &LocalRegistry,
+    catalog: &gitspace_application::Catalog,
+    profile: &gitspace_application::Registration,
+) -> WorktreeScanResult {
     let port = LocalWorkspace::new(db.clone(), catalog.clone());
     let mut map: BTreeMap<String, DiscoveredReq> = BTreeMap::new();
     let mut templates: Vec<WorktreeLink> = Vec::new();
+    let mut live_all: Vec<WorktreeLiveStatus> = Vec::new();
     for primary in &profile.repositories {
         let repo_rel = primary.relative_path.display().to_string();
         let Ok(options) = port.repo_checkout_options(primary) else {
             continue;
         };
+        let journal = port.journal(primary).unwrap_or_default();
         for opt in options {
             if opt.is_primary {
                 continue;
@@ -135,7 +262,13 @@ pub(super) fn scan_worktree_reqs_and_templates(
                 }
                 continue;
             }
-            let Some((id, title)) = extract_req_from_worktree(&opt.branch, &opt.path) else {
+            let live = port.inspect_worktree_live_status(primary, &opt, &journal);
+            let owner_id = live.owner_req_id.clone();
+            live_all.push(live);
+            let Some((id, title)) = owner_id
+                .map(|oid| (oid.clone(), oid))
+                .or_else(|| extract_req_from_worktree(&opt.branch, &opt.path))
+            else {
                 continue;
             };
             let Ok(checkout) = port.resolve_worktree(primary, &opt.path) else {
@@ -157,10 +290,10 @@ pub(super) fn scan_worktree_reqs_and_templates(
         }
     }
     templates.sort_by(|a, b| a.repo.cmp(&b.repo).then_with(|| a.path.cmp(&b.path)));
-    (map, templates)
+    ((map, templates), live_all)
 }
 
-/// 后台快照，不含其他区的任务、搜索词或凭据。
+/// 后台快照，不含其他区的任务、搜索词或凭据。所有产物与实况均在后台线程预取，渲染层零 I/O。
 pub(super) struct Snapshot {
     vault: LocalVault,
     shelf: Arc<Shelf>,
@@ -169,14 +302,21 @@ pub(super) struct Snapshot {
     worktree_reqs: BTreeMap<String, DiscoveredReq>,
     template_worktrees: Vec<WorktreeLink>,
     worktrees_scanned: bool,
+    live_worktrees: Vec<WorktreeLiveStatus>,
+    summaries: BTreeMap<String, RequirementSummary>,
+    handoff_cache: BTreeMap<String, Option<String>>,
+    original_cache: BTreeMap<String, Option<String>>,
+    artifacts_cache: BTreeMap<String, RequirementArtifacts>,
 }
 
 /// 首页只读取已绑定的主记录。通过独立凭据核实已声明状态，无需访问 Git。
 pub(super) fn load(vault: LocalVault, new: bool) -> io::Result<Outcome> {
-    Ok(Response::Loaded(snapshot(vault)?, new).outcome())
+    let mut data = snapshot(vault)?;
+    populate_summaries_and_caches(&mut data, None);
+    Ok(Response::Loaded(data, new).outcome())
 }
 
-/// 读取需求主记录并同步聚合各仓库活跃关联工作树与本地模板环境。
+/// 读取需求主记录并同步聚合各仓库活跃关联工作树、实况状态、CI/CD 关联与三层产物缓存。
 fn load_with_worktrees(
     vault: LocalVault,
     new: bool,
@@ -185,10 +325,12 @@ fn load_with_worktrees(
     profile: &gitspace_application::Registration,
 ) -> io::Result<Outcome> {
     let mut data = snapshot(vault)?;
-    let (reqs, templates) = scan_worktree_reqs_and_templates(db, catalog, profile);
+    let ((reqs, templates), live_all) = scan_worktrees_full(db, catalog, profile);
     data.worktree_reqs = reqs;
     data.template_worktrees = templates;
+    data.live_worktrees = live_all;
     data.worktrees_scanned = true;
+    populate_summaries_and_caches(&mut data, Some(db));
     Ok(Response::Loaded(data, new).outcome())
 }
 
@@ -210,7 +352,232 @@ fn snapshot(vault: LocalVault) -> io::Result<Snapshot> {
         worktree_reqs: BTreeMap::new(),
         template_worktrees: Vec::new(),
         worktrees_scanned: false,
+        live_worktrees: Vec::new(),
+        summaries: BTreeMap::new(),
+        handoff_cache: BTreeMap::new(),
+        original_cache: BTreeMap::new(),
+        artifacts_cache: BTreeMap::new(),
     })
+}
+
+/// 读取 `原始需求.md` 的有界文本预览（最多 64 KiB，仅在后台线程执行）。
+fn read_original_capped(req_dir: &Path) -> Option<String> {
+    let path = req_dir.join("原始需求.md");
+    let raw = std::fs::read(&path).ok()?;
+    let slice = if raw.len() > 64 * 1024 {
+        &raw[..64 * 1024]
+    } else {
+        &raw
+    };
+    let text = String::from_utf8_lossy(slice).into_owned();
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// 统一在后台线程预取三层产物缓存与 `RequirementSummary`。
+fn populate_summaries_and_caches(data: &mut Snapshot, db: Option<&LocalRegistry>) {
+    let ws_key = data.book.workspace;
+    let drafts_by_id: BTreeMap<String, &Proposal> = data
+        .book
+        .drafts
+        .values()
+        .filter(|d| d.action == Action::Adopt)
+        .map(|d| (d.id.clone(), d))
+        .collect();
+
+    let mut summaries = BTreeMap::new();
+    let mut handoff_cache = BTreeMap::new();
+    let mut original_cache = BTreeMap::new();
+    let mut artifacts_cache = BTreeMap::new();
+    let mut seen_ids = BTreeSet::new();
+
+    let validation_policy = db
+        .map(|reg| gitspace_workspace::validation_policy_for_workspace(reg, ws_key))
+        .unwrap_or_else(|| "both".into());
+    for (id, page) in &data.shelf.library.pages {
+        let doc = &page.document;
+        if doc.kind != Kind::Requirement {
+            continue;
+        }
+        seen_ids.insert(id.clone());
+        let st = doc.state.as_deref().unwrap_or("new");
+        let is_managed = doc.project.is_some();
+        let is_investigation = doc
+            .project
+            .as_ref()
+            .is_some_and(|p| p.workflow == Workflow::Investigation);
+        let has_closure = doc.project.as_ref().is_some_and(|p| p.closure.is_some());
+        let approved = data.approved.contains(id);
+        let assigned_repos: Vec<String> = doc
+            .project
+            .as_ref()
+            .map(|p| p.repositories.iter().map(|r| r.repo.clone()).collect())
+            .unwrap_or_default();
+        let finished_repos: BTreeSet<String> = doc
+            .project
+            .as_ref()
+            .and_then(|p| p.delivery.as_ref())
+            .map(|d| {
+                d.repos
+                    .iter()
+                    .filter(|(_, l)| l.finish.is_some())
+                    .map(|(r, _)| r.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut linked_wts: Vec<WorktreeLiveStatus> = data
+            .live_worktrees
+            .iter()
+            .filter(|wt| {
+                wt.owner_req_id.as_deref() == Some(id.as_str())
+                    || matches_requirement_id(id, &wt.branch, Path::new(&wt.path))
+            })
+            .cloned()
+            .collect();
+        for wt in &mut linked_wts {
+            if finished_repos.contains(&wt.repo) {
+                wt.has_finish = true;
+            }
+        }
+        let managed_ready_repos = assigned_repos
+            .iter()
+            .filter(|repo| {
+                finished_repos.contains(*repo)
+                    || linked_wts.iter().any(|w| &w.repo == *repo && w.is_managed)
+            })
+            .count();
+
+        let artifacts_raw = data.vault.inspect_requirement_artifacts(id).ok();
+        let artifacts_summary = artifacts_raw
+            .as_ref()
+            .map(|a| ArtifactsSummary {
+                has_original: a.has_original,
+                has_handoff: a.has_handoff,
+                handoff_lines: a.handoff_lines,
+                asset_count: a.assets.len(),
+                extra_doc_count: a.extra_docs.len(),
+            })
+            .unwrap_or_default();
+        if let Some(a) = artifacts_raw {
+            if a.has_original {
+                original_cache.insert(id.clone(), read_original_capped(&a.req_dir));
+            }
+            if a.has_handoff {
+                let text = data.vault.read_requirement_handoff(id).ok().flatten();
+                handoff_cache.insert(id.clone(), text);
+            }
+            artifacts_cache.insert(id.clone(), a);
+        }
+
+        let plan_draft = drafts_by_id.get(id).map(|d| PlanDraftSummary {
+            token: d.token,
+            source: d.source,
+            workflow: d.workflow,
+            repo_count: d.tasks.len(),
+            rationale: d.rationale.clone(),
+            uncertainties: d.uncertainties.clone(),
+        });
+
+        let mut latest_cicd: Vec<CicdLinkSummary> = Vec::new();
+        if let Some(reg) = db {
+            let mut seen_cicd = BTreeSet::new();
+            for wt in &linked_wts {
+                for link in reg.cicd_links_for_repo(ws_key, &wt.repo, &wt.branch, None, 2) {
+                    if seen_cicd.insert((link.run_id.clone(), link.repo_rel.clone())) {
+                        latest_cicd.push(link);
+                    }
+                }
+            }
+        }
+        let delivery_finished = is_managed
+            && !assigned_repos.is_empty()
+            && assigned_repos.iter().all(|r| finished_repos.contains(r));
+
+        let (machine, human, evidence_stale) = derive_delivery_signals(
+            doc.project.as_ref().and_then(|p| p.delivery.as_ref()),
+            &assigned_repos,
+            &validation_policy,
+            is_managed,
+        );
+        let open_notes = if is_managed {
+            data.vault.count_open_notes(page)
+        } else {
+            0
+        };
+        let summary = build_requirement_summary(&SummaryInput {
+            id,
+            title: &doc.title,
+            has_doc: true,
+            is_managed,
+            is_investigation,
+            approved,
+            has_closure,
+            state: st,
+            round: doc.round.unwrap_or(1),
+            year: extract_req_year(Some(&page.path), id),
+            tags: &doc.tags,
+            assigned_repos: &assigned_repos,
+            managed_ready_repos,
+            worktrees: &linked_wts,
+            latest_cicd: &latest_cicd,
+            artifacts: artifacts_summary,
+            plan_draft,
+            machine,
+            human,
+            validation_policy: &validation_policy,
+            missing_checks: &[],
+            open_notes,
+            evidence_stale,
+            delivery_finished,
+        });
+        summaries.insert(id.clone(), summary);
+    }
+
+    for (id, req) in &data.worktree_reqs {
+        if seen_ids.contains(id) {
+            continue;
+        }
+        let linked_wts: Vec<WorktreeLiveStatus> = data
+            .live_worktrees
+            .iter()
+            .filter(|wt| {
+                wt.owner_req_id.as_deref() == Some(id.as_str())
+                    || matches_requirement_id(id, &wt.branch, Path::new(&wt.path))
+            })
+            .cloned()
+            .collect();
+        let summary = build_requirement_summary(&SummaryInput {
+            id,
+            title: &req.title,
+            has_doc: false,
+            is_managed: false,
+            is_investigation: false,
+            approved: false,
+            has_closure: false,
+            state: "new",
+            round: 1,
+            year: extract_req_year(None, id),
+            tags: &[],
+            assigned_repos: &[],
+            managed_ready_repos: 0,
+            worktrees: &linked_wts,
+            latest_cicd: &[],
+            artifacts: ArtifactsSummary::default(),
+            plan_draft: None,
+            machine: None,
+            human: None,
+            validation_policy: "both",
+            missing_checks: &[],
+            open_notes: 0,
+            evidence_stale: false,
+            delivery_finished: false,
+        });
+        summaries.insert(id.clone(), summary);
+    }
+
+    data.summaries = summaries;
+    data.handoff_cache = handoff_cache;
+    data.original_cache = original_cache;
+    data.artifacts_cache = artifacts_cache;
 }
 
 /// 应用结果须先通过窗口序号核对。已写入后的刷新失败不能当作可重复提交的失败。
@@ -382,24 +749,33 @@ impl Form {
 
 /// 列表项焦点：既支持已保存的文档/草稿，也支持由活跃工作树自动聚合出的未建档需求。
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ItemFocus {
+pub(super) enum ItemFocus {
     Saved(Focus),
     Worktree(String),
 }
 
-/// 列表展示真实文档、多份未发布的草稿以及仅存在于活跃工作树的需求。
-struct Entry {
-    focus: ItemFocus,
-    title: String,
-    id: String,
-    state: &'static str,
-    rel_path: Option<PathBuf>,
-    tags: Vec<String>,
+/// 左侧列表展示真实文档、未发布草稿以及仅存在于活跃工作树的需求。
+pub(super) struct Entry {
+    pub(super) focus: ItemFocus,
+    pub(super) title: String,
+    pub(super) id: String,
+    pub(super) state_raw: String,
+    pub(super) state_label: String,
+    pub(super) governance: Option<GovernanceMode>,
+    pub(super) rel_path: Option<PathBuf>,
+    pub(super) tags: Vec<String>,
+    pub(super) year: Option<String>,
+    pub(super) repos: Vec<String>,
+    pub(super) has_pending_draft: bool,
+    pub(super) wt_count: usize,
+    pub(super) idle_wt_count: usize,
+    pub(super) drift_count: usize,
+    pub(super) is_blocked: bool,
 }
 
-/// 需求左侧目录树投影行（供 `uniform_list` 虚拟滚动渲染）。
+/// 需求左侧分组树投影行（供 `uniform_list` 虚拟滚动渲染）。
 #[derive(Clone, Debug)]
-enum WorkTreeRow {
+pub(super) enum WorkTreeRow {
     Dir {
         key: String,
         name: String,
@@ -413,7 +789,7 @@ enum WorkTreeRow {
     },
 }
 
-/// 构建需求目录树的临时树节点。
+/// 构建目录树的临时树节点。
 #[derive(Default)]
 struct WorkNode {
     dirs: BTreeMap<String, WorkNode>,
@@ -440,7 +816,6 @@ impl WorkNode {
     ) {
         let mut hoisted: Vec<usize> = Vec::new();
         let mut dir_names: Vec<&String> = self.dirs.keys().collect();
-        // 4 位年份与 2 位月份目录倒序（如 2026 在 2025 前、12 在 11 前），其余目录按字典序升序。
         let is_year = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
         let is_month = |s: &str| {
             s.len() == 2
@@ -466,7 +841,6 @@ impl WorkNode {
                 hoisted.extend(child.items.iter().copied());
                 continue;
             }
-            // 单链空目录紧凑合并（Compact Folders），但不吞并可提升的原生需求目录。
             let mut compact_name = name.clone();
             let mut node = child;
             while node.items.is_empty() && node.dirs.len() == 1 {
@@ -501,132 +875,217 @@ impl WorkNode {
     }
 }
 
-/// 将可见需求项按目录树或平铺模式投影为虚拟列表行。
-fn build_work_tree(
+/// 将可见需求项按目录树、状态、仓库或平铺模式投影为虚拟列表行。
+fn build_work_rows(
     entries: &[Entry],
     req_root_dir: &str,
-    tree_mode: bool,
+    group_by: WorkGroupBy,
     folded: &BTreeSet<String>,
     searching: bool,
 ) -> Vec<WorkTreeRow> {
-    if !tree_mode {
-        return (0..entries.len())
+    match group_by {
+        WorkGroupBy::Flat => (0..entries.len())
             .map(|entry_idx| WorkTreeRow::Item {
                 entry_idx,
                 depth: 0,
             })
-            .collect();
-    }
-    let mut draft_indices = Vec::new();
-    let mut worktree_indices = Vec::new();
-    let mut root_node = WorkNode::default();
-    let req_root_clean = req_root_dir.trim_matches('/');
-    for (idx, entry) in entries.iter().enumerate() {
-        match &entry.focus {
-            ItemFocus::Saved(Focus::Draft(_)) => draft_indices.push(idx),
-            ItemFocus::Worktree(_) => worktree_indices.push(idx),
-            ItemFocus::Saved(Focus::Page(_, _)) => {
-                let mut cursor = &mut root_node;
-                if let Some(rel) = &entry.rel_path
-                    && let Some(parent) = rel.parent()
+            .collect(),
+        WorkGroupBy::Status => {
+            let mut buckets: [(&'static str, &'static str, Vec<usize>); 5] = [
+                ("@st:triage", "待分诊", Vec::new()),
+                ("@st:active", "实施中", Vec::new()),
+                ("@st:review", "验收中", Vec::new()),
+                ("@st:draft", "本地草稿", Vec::new()),
+                ("@st:done", "已完成", Vec::new()),
+            ];
+            for (idx, e) in entries.iter().enumerate() {
+                if e.state_raw == "draft" {
+                    buckets[3].2.push(idx);
+                } else if e.state_raw == "done" {
+                    buckets[4].2.push(idx);
+                } else if e.state_raw == "review" {
+                    buckets[2].2.push(idx);
+                } else if e.governance == Some(GovernanceMode::Triage)
+                    || e.has_pending_draft
+                    || (e.state_raw == "new" && e.wt_count == 0)
                 {
-                    let mut parts = parent
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .filter(|s| !s.is_empty() && s != ".")
-                        .peekable();
-                    if !req_root_clean.is_empty()
-                        && parts.peek().is_some_and(|p| p == req_root_clean)
-                    {
-                        let _ = parts.next();
-                    }
-                    for seg in parts {
-                        cursor = cursor.dirs.entry(seg).or_default();
+                    buckets[0].2.push(idx);
+                } else {
+                    buckets[1].2.push(idx);
+                }
+            }
+            let mut out = Vec::new();
+            for (key, name, idxs) in buckets {
+                if idxs.is_empty() {
+                    continue;
+                }
+                let is_folded = !searching && folded.contains(key);
+                out.push(WorkTreeRow::Dir {
+                    key: key.to_owned(),
+                    name: name.to_owned(),
+                    depth: 0,
+                    count: idxs.len(),
+                    folded: is_folded,
+                });
+                if !is_folded {
+                    for entry_idx in idxs {
+                        out.push(WorkTreeRow::Item {
+                            entry_idx,
+                            depth: 1,
+                        });
                     }
                 }
-                cursor.items.push(idx);
             }
+            out
         }
-    }
-    let mut out = Vec::new();
-    if !draft_indices.is_empty() {
-        let key = "@group:drafts".to_owned();
-        let is_folded = !searching && folded.contains(&key);
-        out.push(WorkTreeRow::Dir {
-            key: key.clone(),
-            name: "草稿".into(),
-            depth: 0,
-            count: draft_indices.len(),
-            folded: is_folded,
-        });
-        if !is_folded {
-            for entry_idx in draft_indices {
-                out.push(WorkTreeRow::Item {
-                    entry_idx,
-                    depth: 1,
+        WorkGroupBy::Repository => {
+            let mut by_repo: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (idx, e) in entries.iter().enumerate() {
+                if e.repos.is_empty() {
+                    by_repo.entry("未绑定仓库".into()).or_default().push(idx);
+                } else {
+                    for r in &e.repos {
+                        by_repo.entry(r.clone()).or_default().push(idx);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            for (repo, idxs) in by_repo {
+                let key = format!("@repo:{repo}");
+                let is_folded = !searching && folded.contains(&key);
+                out.push(WorkTreeRow::Dir {
+                    key: key.clone(),
+                    name: repo,
+                    depth: 0,
+                    count: idxs.len(),
+                    folded: is_folded,
                 });
+                if !is_folded {
+                    for entry_idx in idxs {
+                        out.push(WorkTreeRow::Item {
+                            entry_idx,
+                            depth: 1,
+                        });
+                    }
+                }
             }
+            out
         }
-    }
-    if !worktree_indices.is_empty() {
-        let key = "@group:worktrees".to_owned();
-        let is_folded = !searching && folded.contains(&key);
-        out.push(WorkTreeRow::Dir {
-            key: key.clone(),
-            name: "活跃工作树（待建档）".into(),
-            depth: 0,
-            count: worktree_indices.len(),
-            folded: is_folded,
-        });
-        if !is_folded {
-            worktree_indices.sort_by(|a, b| entries[*b].id.cmp(&entries[*a].id));
-            for entry_idx in worktree_indices {
-                out.push(WorkTreeRow::Item {
-                    entry_idx,
-                    depth: 1,
+        WorkGroupBy::DirectoryTree => {
+            let mut draft_indices = Vec::new();
+            let mut worktree_indices = Vec::new();
+            let mut root_node = WorkNode::default();
+            let req_root_clean = req_root_dir.trim_matches('/');
+            for (idx, entry) in entries.iter().enumerate() {
+                match &entry.focus {
+                    ItemFocus::Saved(Focus::Draft(_)) => draft_indices.push(idx),
+                    ItemFocus::Worktree(_) => worktree_indices.push(idx),
+                    ItemFocus::Saved(Focus::Page(_, _)) => {
+                        let mut cursor = &mut root_node;
+                        if let Some(rel) = &entry.rel_path
+                            && let Some(parent) = rel.parent()
+                        {
+                            let mut parts = parent
+                                .components()
+                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty() && s != ".")
+                                .peekable();
+                            if !req_root_clean.is_empty()
+                                && parts.peek().is_some_and(|p| p == req_root_clean)
+                            {
+                                let _ = parts.next();
+                            }
+                            for seg in parts {
+                                cursor = cursor.dirs.entry(seg).or_default();
+                            }
+                        }
+                        cursor.items.push(idx);
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            if !draft_indices.is_empty() {
+                let key = "@group:drafts".to_owned();
+                let is_folded = !searching && folded.contains(&key);
+                out.push(WorkTreeRow::Dir {
+                    key: key.clone(),
+                    name: "草稿".into(),
+                    depth: 0,
+                    count: draft_indices.len(),
+                    folded: is_folded,
                 });
+                if !is_folded {
+                    for entry_idx in draft_indices {
+                        out.push(WorkTreeRow::Item {
+                            entry_idx,
+                            depth: 1,
+                        });
+                    }
+                }
             }
+            if !worktree_indices.is_empty() {
+                let key = "@group:worktrees".to_owned();
+                let is_folded = !searching && folded.contains(&key);
+                out.push(WorkTreeRow::Dir {
+                    key: key.clone(),
+                    name: "活跃工作树（待建档）".into(),
+                    depth: 0,
+                    count: worktree_indices.len(),
+                    folded: is_folded,
+                });
+                if !is_folded {
+                    worktree_indices.sort_by(|a, b| entries[*b].id.cmp(&entries[*a].id));
+                    for entry_idx in worktree_indices {
+                        out.push(WorkTreeRow::Item {
+                            entry_idx,
+                            depth: 1,
+                        });
+                    }
+                }
+            }
+            root_node.flatten("@req", 0, entries, folded, searching, &mut out);
+            out
         }
     }
-    root_node.flatten("@req", 0, entries, folded, searching, &mut out);
-    out
 }
 
-/// 当前需求列表的过滤方式。
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Filter {
-    All,
-    Pending,
-    Drafts,
-    Closed,
-}
-
-/// 内嵌工作台。状态仅对所属工作区和本次快照有效。
+/// 内嵌需求工作台状态。仅对所属工作区和本次快照有效。
 pub(super) struct Board {
     data: Snapshot,
     search: Entity<InputState>,
     _changes: Subscription,
     scroll: UniformListScrollHandle,
     panes: Entity<ResizableState>,
+    pub(super) list_focus: FocusHandle,
     _sizing: Subscription,
-    filter: Filter,
-    tag_filters: BTreeSet<String>,
-    tag_match_all: bool,
-    available_tags: Vec<(String, usize)>,
-    entries: Vec<Entry>,
-    tree_mode: bool,
-    folded_dirs: BTreeSet<String>,
-    tree_rows: Vec<WorkTreeRow>,
+    pub(super) query: WorkQuery,
+    pub(super) view_mode: WorkViewMode,
+    pub(super) active_tab: WorkTab,
+    pub(super) spec_doc_tab: SpecDocTab,
+    pub(in crate::preview) sidebar_collapsed: bool,
+    pub(super) available_tags: Vec<(String, usize)>,
+    pub(super) available_repos: Vec<String>,
+    pub(super) available_years: Vec<String>,
+    pub(super) entries: Vec<Entry>,
+    pub(super) folded_dirs: BTreeSet<String>,
+    pub(super) tree_rows: Vec<WorkTreeRow>,
     current: Option<Focus>,
     selected_worktree: Option<String>,
     form: Option<Form>,
+    pub(super) inline_editor: Option<InlineBodyEditor>,
+    pub(super) inline_saving: bool,
+    pub(super) show_workspace_meta: bool,
+    pub(super) show_dod_details: bool,
+    pub(super) expanded_rounds: BTreeSet<u64>,
     pub(super) review: Option<Review>,
     pub(super) changes: Option<changes::Panel>,
     repo: usize,
+    pick_seq: u64,
+    _pick_save: Option<Task<()>>,
 }
 
 impl Board {
-    /// 只读访问当前需求库中已加载的文档页，供 Git 视图关联受管工作树。
+    /// 只读访问当前需求库中已加载的文档页，供 Git 视图与命令中心关联。
     pub(super) fn pages(&self) -> impl Iterator<Item = &Arc<Page>> {
         self.data.shelf.library.pages.values()
     }
@@ -651,6 +1110,52 @@ impl Board {
         &self.available_tags
     }
 
+    /// 按需求 ID 读取预聚合的 `RequirementSummary`。
+    pub(super) fn summary(&self, id: &str) -> Option<&RequirementSummary> {
+        self.data.summaries.get(id)
+    }
+
+    /// 读取当前预取的 `handoff.md` 内容。
+    pub(super) fn cached_handoff(&self, id: &str) -> Option<&str> {
+        self.data.handoff_cache.get(id)?.as_deref()
+    }
+
+    /// 读取当前预取的 `原始需求.md` 内容。
+    pub(super) fn cached_original(&self, id: &str) -> Option<&str> {
+        self.data.original_cache.get(id)?.as_deref()
+    }
+
+    /// 读取当前预取的三层产物信息。
+    pub(super) fn cached_artifacts(&self, id: &str) -> Option<&RequirementArtifacts> {
+        self.data.artifacts_cache.get(id)
+    }
+
+    /// 读取需求对应的待审立项草案（`Action::Adopt`）。
+    pub(super) fn adopt_draft(&self, id: &str) -> Option<&Proposal> {
+        self.data
+            .book
+            .drafts
+            .values()
+            .find(|d| d.action == Action::Adopt && d.id == id)
+    }
+
+    /// 计算供空间事件总线投影使用的轻量计数 `(triage, drafts, idle_wts, active)`。
+    pub(super) fn projection_counts(&self) -> (usize, usize, usize, usize) {
+        let mut triage = 0usize;
+        let mut active = 0usize;
+        let mut idle_wts = 0usize;
+        for s in self.data.summaries.values() {
+            if s.governance == GovernanceMode::Triage {
+                triage += 1;
+            }
+            if matches!(s.state.as_str(), "active" | "review") {
+                active += 1;
+            }
+            idle_wts += s.idle_worktree_count;
+        }
+        (triage, self.data.book.drafts.len(), idle_wts, active)
+    }
+
     /// 返回 `(需求总数, 进行中/验收中数, 草稿数)` 供顶栏/底栏摘要使用。
     pub(super) fn summary_counts(&self) -> (usize, usize, usize) {
         let mut active = 0usize;
@@ -670,20 +1175,20 @@ impl Board {
 
     /// 返回当前生效的多选标签筛选个数。
     pub(super) fn tag_filter_count(&self) -> usize {
-        self.tag_filters.len()
+        self.query.tags.len()
     }
 
     /// 清空全部标签筛选条件并刷新列表。
     pub(super) fn clear_tag_filters(&mut self, cx: &App) {
-        self.tag_filters.clear();
+        self.query.tags.clear();
         self.update(cx);
     }
 
     /// 返回当前选中需求项的 `(编号, 状态标签)` 轻量摘要。
-    pub(super) fn selected_summary(&self) -> Option<(String, &'static str)> {
+    pub(super) fn selected_summary(&self) -> Option<(String, String)> {
         let cur = self.active_focus()?;
         let entry = self.entries.iter().find(|e| e.focus == cur)?;
-        Some((entry.id.clone(), entry.state))
+        Some((entry.id.clone(), entry.state_label.clone()))
     }
 
     /// 返回当前文档库根路径。
@@ -692,7 +1197,7 @@ impl Board {
     }
 
     /// 当前列表高亮焦点（统一映射文档/草稿与工作树聚合需求）。
-    fn active_focus(&self) -> Option<ItemFocus> {
+    pub(super) fn active_focus(&self) -> Option<ItemFocus> {
         if let Some(id) = &self.selected_worktree {
             Some(ItemFocus::Worktree(id.clone()))
         } else {
@@ -700,33 +1205,56 @@ impl Board {
         }
     }
 
+    /// 当前选中的需求 ID（文档、草稿或未建档工作树）。
+    pub(super) fn active_req_id(&self) -> Option<String> {
+        if let Some(id) = &self.selected_worktree {
+            return Some(id.clone());
+        }
+        match &self.current {
+            Some(Focus::Page(id, _)) => Some(id.clone()),
+            Some(Focus::Draft(tok)) => self.data.book.drafts.get(tok).map(|d| d.id.clone()),
+            None => None,
+        }
+    }
+
     /// 当前选中的仅工作树需求（未建档）。
-    fn worktree_req(&self) -> Option<&DiscoveredReq> {
+    pub(super) fn worktree_req(&self) -> Option<&DiscoveredReq> {
         let id = self.selected_worktree.as_deref()?;
         self.data.worktree_reqs.get(id)
     }
 
     /// 定位并选中指定需求 ID（优先已建档文档，其次活跃工作树聚合需求）。
     pub(super) fn select_id(&mut self, id: &str, cx: &App) -> bool {
+        if self.inline_editor.is_some() {
+            return false;
+        }
         if let Some(page) = self.data.shelf.library.pages.get(id) {
-            let round = page.document.round.unwrap_or(1);
-            self.filter = Filter::All;
+            let round = page.document.round.unwrap_or_default();
+            self.query.queue = WorkQueueFilter::All;
+            self.query.clear_extra_filters();
+            self.query.search.clear();
+            self.view_mode = WorkViewMode::Workbench;
             self.selected_worktree = None;
             self.current = Some(Focus::Page(id.to_owned(), round));
             self.form = None;
             self.review = None;
             self.changes = None;
+            self.active_tab = WorkTab::Spec;
             self.update(cx);
             self.unfold_selected();
             self.rebuild_tree(cx);
             true
         } else if self.data.worktree_reqs.contains_key(id) {
-            self.filter = Filter::All;
+            self.query.queue = WorkQueueFilter::All;
+            self.query.clear_extra_filters();
+            self.query.search.clear();
+            self.view_mode = WorkViewMode::Workbench;
             self.current = None;
             self.selected_worktree = Some(id.to_owned());
             self.form = None;
             self.review = None;
             self.changes = None;
+            self.active_tab = WorkTab::Spec;
             self.update(cx);
             self.unfold_selected();
             self.rebuild_tree(cx);
@@ -738,14 +1266,35 @@ impl Board {
 
     /// 只读策略核对不持有未保存的表单。
     pub(super) fn has_form(&self) -> bool {
-        self.form.is_some()
+        self.form.is_some() || self.inline_editor.is_some()
     }
 
-    /// 搜索与状态过滤共用同一可见集合，自动合并仅存于活跃工作树的需求。
-    fn update(&mut self, cx: &App) {
-        let key = self.search.read(cx).value().to_lowercase();
+    /// 同步搜索框文本与领域层 `WorkQuery`，并重算列表/分组行与筛选选项集合。
+    pub(super) fn update(&mut self, cx: &App) {
+        self.query.search = self.search.read(cx).value().to_string();
         let mut rows = vec![];
+        let mut tag_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        let mut repos_set: BTreeSet<String> = BTreeSet::new();
+        let mut years_set: BTreeSet<String> = BTreeSet::new();
+
         for draft in self.data.book.drafts.values() {
+            if draft.action == Action::Adopt
+                && self.data.shelf.library.pages.contains_key(&draft.id)
+            {
+                // 已存在原文档的 `Adopt` 草案以待审卡片呈现在原需求内，孤立草案仍显示以便人工清理。
+                continue;
+            }
+            for tag in &draft.tags {
+                let norm = tag.to_lowercase();
+                tag_counts
+                    .entry(norm)
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert_with(|| (tag.clone(), 1));
+            }
+            let repos: Vec<String> = draft.tasks.keys().cloned().collect();
+            for r in &repos {
+                repos_set.insert(r.clone());
+            }
             rows.push(Entry {
                 focus: ItemFocus::Saved(Focus::Draft(draft.token)),
                 title: if draft.title.trim().is_empty() {
@@ -754,11 +1303,21 @@ impl Board {
                     draft.title.clone()
                 },
                 id: draft.id.clone(),
-                state: "草稿",
+                state_raw: "draft".into(),
+                state_label: "草稿".into(),
+                governance: Some(GovernanceMode::Triage),
                 rel_path: None,
                 tags: draft.tags.clone(),
+                year: extract_req_year(None, &draft.id),
+                repos,
+                has_pending_draft: false,
+                wt_count: 0,
+                idle_wt_count: 0,
+                drift_count: 0,
+                is_blocked: false,
             });
         }
+
         let mut seen_ids = BTreeSet::new();
         let mut req_rows = vec![];
         for (id, p) in &self.data.shelf.library.pages {
@@ -767,96 +1326,173 @@ impl Board {
                 continue;
             }
             seen_ids.insert(id.clone());
-            let has_wt = self.data.worktree_reqs.contains_key(id);
-            let state = if d.project.is_none() {
-                match d.state.as_deref() {
-                    Some("done") => "完成",
-                    Some("review") => "验收中",
-                    Some("active") => "进行中",
-                    Some("new") => "新建",
-                    _ if has_wt => "进行中",
-                    _ => "待立项",
+            let summary = self.data.summaries.get(id);
+            let raw_state = d.state.as_deref().unwrap_or("new");
+            let state_label = requirement_state_label(raw_state).to_owned();
+            let mut item_repos: BTreeSet<String> = BTreeSet::new();
+            if let Some(s) = summary {
+                for r in &s.assigned_repos {
+                    item_repos.insert(r.clone());
                 }
-            } else if !self.data.approved.contains(id) {
-                "待核实"
-            } else {
-                match d.state.as_deref() {
-                    Some("new") if has_wt => "进行中",
-                    Some("new") => "新建",
-                    Some("active") => "进行中",
-                    Some("done") => "完成",
-                    Some("review") => "验收中",
-                    _ => "待核实",
+                for w in &s.worktrees {
+                    item_repos.insert(w.repo.clone());
                 }
-            };
-            req_rows.push(Entry {
-                focus: ItemFocus::Saved(Focus::Page(id.clone(), d.round.unwrap_or_default())),
-                title: d.title.clone(),
-                id: id.clone(),
-                state,
-                rel_path: Some(p.path.clone()),
-                tags: d.tags.clone(),
-            });
-        }
-        // 将尚无文档的活跃工作树需求直接并入需求列表，避免 Git 跳需求报「未登记」。
-        for (id, req) in &self.data.worktree_reqs {
-            if seen_ids.contains(id) {
-                continue;
+            } else if let Some(req) = self.data.worktree_reqs.get(id) {
+                for w in &req.worktrees {
+                    item_repos.insert(w.repo.clone());
+                }
             }
-            req_rows.push(Entry {
-                focus: ItemFocus::Worktree(id.clone()),
-                title: req.title.clone(),
-                id: id.clone(),
-                state: "进行中",
-                rel_path: None,
-                tags: Vec::new(),
-            });
-        }
-        // 最新编号排在最前，方便直接继续当前需求。
-        req_rows.sort_by(|a, b| b.id.cmp(&a.id));
-        rows.extend(req_rows);
-        // 统计全部需求与草稿的业务标签频次（大小写不敏感合并，保留首次展示写法）。
-        let mut tag_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
-        for e in &rows {
-            for tag in &e.tags {
+            let repos_vec: Vec<String> = item_repos.into_iter().collect();
+            for r in &repos_vec {
+                repos_set.insert(r.clone());
+            }
+            let year = summary
+                .and_then(|s| s.year.clone())
+                .or_else(|| extract_req_year(Some(&p.path), id));
+            if let Some(ref y) = year {
+                years_set.insert(y.clone());
+            }
+            for tag in &d.tags {
                 let norm = tag.to_lowercase();
                 tag_counts
                     .entry(norm)
                     .and_modify(|(_, c)| *c += 1)
                     .or_insert_with(|| (tag.clone(), 1));
             }
+            let wt_count = summary.map(|s| s.worktrees.len()).unwrap_or_else(|| {
+                self.data
+                    .worktree_reqs
+                    .get(id)
+                    .map_or(0, |r| r.worktrees.len())
+            });
+            let idle_wt_count = summary.map_or(0, |s| s.idle_worktree_count);
+            let drift_count = summary.map_or(0, |s| s.drift_warnings.len());
+            let is_blocked = summary.is_some_and(|s| s.block_drift_count > 0)
+                || (d.project.is_some() && !self.data.approved.contains(id));
+            let has_pending_draft = summary.is_some_and(|s| s.plan_draft.is_some());
+            req_rows.push(Entry {
+                focus: ItemFocus::Saved(Focus::Page(id.clone(), d.round.unwrap_or_default())),
+                title: d.title.clone(),
+                id: id.clone(),
+                state_raw: raw_state.to_owned(),
+                state_label,
+                governance: summary.map(|s| s.governance),
+                rel_path: Some(p.path.clone()),
+                tags: d.tags.clone(),
+                year,
+                repos: repos_vec,
+                has_pending_draft,
+                wt_count,
+                idle_wt_count,
+                drift_count,
+                is_blocked,
+            });
         }
+
+        for (id, req) in &self.data.worktree_reqs {
+            if seen_ids.contains(id) {
+                continue;
+            }
+            let summary = self.data.summaries.get(id);
+            let repos_vec: Vec<String> = req
+                .worktrees
+                .iter()
+                .map(|w| w.repo.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for r in &repos_vec {
+                repos_set.insert(r.clone());
+            }
+            let year = extract_req_year(None, id);
+            if let Some(ref y) = year {
+                years_set.insert(y.clone());
+            }
+            req_rows.push(Entry {
+                focus: ItemFocus::Worktree(id.clone()),
+                title: req.title.clone(),
+                id: id.clone(),
+                state_raw: "new".into(),
+                state_label: "未建档".into(),
+                governance: Some(GovernanceMode::Triage),
+                rel_path: None,
+                tags: Vec::new(),
+                year,
+                repos: repos_vec,
+                has_pending_draft: false,
+                wt_count: req.worktrees.len(),
+                idle_wt_count: summary.map_or(0, |s| s.idle_worktree_count),
+                drift_count: summary.map_or(0, |s| s.drift_warnings.len()),
+                is_blocked: false,
+            });
+        }
+
+        req_rows.sort_by(|a, b| b.id.cmp(&a.id));
+        rows.extend(req_rows);
+
         let mut available: Vec<(String, usize)> = tag_counts.into_values().collect();
         available.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         self.available_tags = available;
-        let valid_keys: BTreeSet<String> = self
+        self.available_repos = repos_set.into_iter().collect();
+        let mut years: Vec<String> = years_set.into_iter().collect();
+        years.sort_by(|a, b| b.cmp(a));
+        self.available_years = years;
+
+        let valid_tags: BTreeSet<String> = self
             .available_tags
             .iter()
             .map(|(t, _)| t.to_lowercase())
             .collect();
-        self.tag_filters.retain(|k| valid_keys.contains(k));
+        self.query.tags.retain(|k| valid_tags.contains(k));
+        if self
+            .query
+            .repo
+            .as_ref()
+            .is_some_and(|r| !self.available_repos.contains(r))
+        {
+            self.query.repo = None;
+        }
+        if self
+            .query
+            .year
+            .as_ref()
+            .is_some_and(|y| !self.available_years.contains(y))
+        {
+            self.query.year = None;
+        }
+
         rows.retain(|e| {
-            (key.is_empty()
-                || e.title.to_lowercase().contains(&key)
-                || e.id.to_lowercase().contains(&key)
-                || e.tags.iter().any(|t| t.to_lowercase().contains(&key)))
-                && (self.tag_filters.is_empty()
-                    || if self.tag_match_all {
-                        self.tag_filters
-                            .iter()
-                            .all(|want| e.tags.iter().any(|t| t.to_lowercase() == *want))
-                    } else {
-                        e.tags
-                            .iter()
-                            .any(|t| self.tag_filters.contains(&t.to_lowercase()))
-                    })
-                && match self.filter {
-                    Filter::All => true,
-                    Filter::Pending => !matches!(e.state, "完成" | "草稿"),
-                    Filter::Drafts => e.state == "草稿",
-                    Filter::Closed => e.state == "完成",
-                }
+            let dirty_wts = self.data.summaries.get(&e.id).map_or(0, |s| {
+                s.worktrees
+                    .iter()
+                    .filter(|w| w.dirty_count > 0 || w.untracked_count > 0)
+                    .count()
+            });
+            let meta = WorkItemMeta {
+                id: e.id.clone(),
+                title: e.title.clone(),
+                slug: self
+                    .data
+                    .shelf
+                    .library
+                    .pages
+                    .get(&e.id)
+                    .and_then(|p| p.document.slug.clone()),
+                state: e.state_raw.clone(),
+                governance: e.governance,
+                is_draft: e.state_raw == "draft",
+                has_pending_draft: e.has_pending_draft,
+                is_blocked: e.is_blocked,
+                year: e.year.clone(),
+                tags: e.tags.clone(),
+                repos: e.repos.clone(),
+                worktree_count: e.wt_count,
+                dirty_worktrees: dirty_wts,
+                idle_worktrees: e.idle_wt_count,
+            };
+            matches_query(&meta, &self.query)
         });
+
         let cur = self.active_focus();
         if !rows.iter().any(|r| Some(&r.focus) == cur.as_ref()) {
             match rows.first().map(|r| &r.focus) {
@@ -878,31 +1514,34 @@ impl Board {
         self.rebuild_tree(cx);
     }
 
-    /// 依据当前过滤结果、目录树开关与折叠状态重建可视行。
-    fn rebuild_tree(&mut self, cx: &App) {
+    /// 依据当前过滤结果、分组方式与折叠状态重建可视行。
+    pub(super) fn rebuild_tree(&mut self, cx: &App) {
         let searching = !self.search.read(cx).value().trim().is_empty();
-        self.tree_rows = build_work_tree(
+        self.tree_rows = build_work_rows(
             &self.entries,
             self.data.vault.layout().requirements.as_str(),
-            self.tree_mode,
+            self.query.group_by,
             &self.folded_dirs,
             searching,
         );
         self.locate();
     }
 
-    /// 展开当前选中项所属的所有祖先目录，确保跳转定位后条目立即可见。
+    /// 展开当前选中项所属的所有祖先目录。
     fn unfold_selected(&mut self) {
+        if self.query.group_by != WorkGroupBy::DirectoryTree {
+            return;
+        }
         let Some(cur) = self.active_focus() else {
             return;
         };
         let Some(entry_idx) = self.entries.iter().position(|e| e.focus == cur) else {
             return;
         };
-        let full = build_work_tree(
+        let full = build_work_rows(
             &self.entries,
             self.data.vault.layout().requirements.as_str(),
-            true,
+            WorkGroupBy::DirectoryTree,
             &BTreeSet::new(),
             false,
         );
@@ -932,12 +1571,12 @@ impl Board {
         }
     }
 
-    /// 收集当前可见需求集合下的全部目录键（供一键折叠全部）。
-    fn all_dir_keys(&self) -> BTreeSet<String> {
-        build_work_tree(
+    /// 收集当前可见需求集合下的全部目录/分组键（供一键折叠全部）。
+    pub(super) fn all_dir_keys(&self) -> BTreeSet<String> {
+        build_work_rows(
             &self.entries,
             self.data.vault.layout().requirements.as_str(),
-            true,
+            self.query.group_by,
             &BTreeSet::new(),
             false,
         )
@@ -949,7 +1588,7 @@ impl Board {
         .collect()
     }
 
-    /// 保留同一对象在目录树或平铺列表中的滚动位置。
+    /// 保留同一对象在列表中的滚动位置。
     fn locate(&self) {
         let cur = self.active_focus();
         if let Some(pos) = self.tree_rows.iter().position(|row| match row {
@@ -973,11 +1612,11 @@ impl Board {
             .library
             .pages
             .get(id)
-            .filter(|p| p.document.round == Some(*round))
+            .filter(|p| p.document.round.unwrap_or_default() == *round)
     }
 
     /// 当前选择的草稿。
-    fn draft(&self) -> Option<&Proposal> {
+    pub(super) fn draft(&self) -> Option<&Proposal> {
         let Focus::Draft(token) = self.current.as_ref()? else {
             return None;
         };
@@ -986,7 +1625,7 @@ impl Board {
 
     /// 首页搜索不抢占正在输入的正文。
     pub(super) fn focus_search(&self, window: &mut Window, cx: &mut App) {
-        if self.form.is_none() && self.review.is_none() && self.changes.is_none() {
+        if self.form.is_none() && self.inline_editor.is_none() && self.changes.is_none() {
             self.search.read(cx).focus_handle(cx).focus(window, cx)
         }
     }
@@ -1009,17 +1648,16 @@ impl Board {
                 "配置冲突 · 请核对选中仓的差量和来源".into()
             };
         }
-        if self.form.is_some() {
-            return "正在编辑 · 暂存后可切换需求，正常关窗时保存草稿".into();
+        if self.form.is_some() || self.inline_editor.is_some() {
+            return "正在编辑 · 暂存或保存后生效".into();
         }
         if let Some(message) = &self.data.shelf.warning {
             return format!("{message} · 请在文档页核对");
         }
+        let (triage, drafts, idle, _) = self.projection_counts();
         format!(
-            "{} 条可见  ·  {} 份草稿  ·  {}",
+            "{} 条可见  ·  待分诊 {triage}  ·  草稿 {drafts}  ·  闲置树 {idle}",
             self.entries.len(),
-            self.data.book.drafts.len(),
-            self.data.vault.root().display()
         )
     }
 }
@@ -1027,12 +1665,49 @@ impl Board {
 impl WorkspacePreview {
     /// 草稿保护覆盖系统关窗、选择目录和切换客户。
     pub(super) fn editing_work(&self) -> bool {
-        self.board
-            .as_ref()
-            .is_some_and(|b| b.form.is_some() || b.review.is_some() || b.changes.is_some())
+        self.board.as_ref().is_some_and(|b| {
+            b.form.is_some()
+                || b.inline_editor.is_some()
+                || matches!(b.review, Some(Review::Decide(_) | Review::Inspect(_)))
+        })
     }
 
-    /// 从其他视图（如 Git 受管工作树）直达需求详情、审阅或分轨交付。
+    /// 供全局命令中心一键新建需求。
+    pub(in crate::preview) fn trigger_new_requirement(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_active_view(PrimaryView::Work, cx);
+        if self.board.is_some() {
+            if let Some(profile) = &self.session.profile {
+                let ws_key = profile.workspace.key;
+                self.edit_proposal(Proposal::new(ws_key), window, cx);
+            }
+        } else {
+            self.read_work(true, window, cx);
+        }
+    }
+
+    /// 供全局命令中心直达「待分诊」队列。
+    pub(in crate::preview) fn open_work_triage(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_active_view(PrimaryView::Work, cx);
+        if let Some(b) = &mut self.board {
+            b.view_mode = WorkViewMode::Workbench;
+            b.query.queue = WorkQueueFilter::Triage;
+            b.update(cx);
+            cx.notify();
+        } else {
+            self.pending_work_triage = true;
+            self.read_work(false, window, cx);
+        }
+    }
+
+    /// 从其他视图（如 Git 受管工作树、总览卡片）直达需求详情、审阅或分轨交付。
     pub(super) fn jump_to_work(
         &mut self,
         jump: WorkJump,
@@ -1077,13 +1752,231 @@ impl WorkspacePreview {
         };
         match (jump.kind, repo_opt) {
             (WorkJumpKind::Changes, Some(repo)) => {
-                self.open_changes(repo, None, None, window, cx);
+                if self.switch_work_tab_only(WorkTab::Execution, cx) {
+                    self.open_changes(repo, None, None, window, cx);
+                }
             }
             (WorkJumpKind::Delivery, Some(repo)) => {
-                self.open_delivery(repo, window, cx);
+                if self.switch_work_tab_only(WorkTab::Delivery, cx) {
+                    self.open_delivery_tab(repo, delivery::DeliveryViewTab::Targets, window, cx);
+                }
             }
             _ => {
                 self.focus_if_active(window, cx);
+            }
+        }
+    }
+
+    /// 仅切换中栏五层页签（不触发懒加载写任务），供需要指定目标仓的跳转路径避免抢锁。
+    pub(super) fn switch_work_tab_only(&mut self, tab: WorkTab, cx: &mut Context<Self>) -> bool {
+        if self
+            .board
+            .as_ref()
+            .is_some_and(|b| b.inline_editor.is_some())
+            && tab != WorkTab::Spec
+        {
+            self.receipt = Some("请先保存或取消当前内联编辑".into());
+            cx.notify();
+            return false;
+        }
+        let Some(b) = &mut self.board else {
+            return false;
+        };
+        b.active_tab = tab;
+        b.view_mode = WorkViewMode::Workbench;
+        cx.notify();
+        true
+    }
+
+    /// 切换中栏五层工作面页签，按需懒加载对应面板数据。
+    pub(super) fn switch_work_tab(
+        &mut self,
+        tab: WorkTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.switch_work_tab_only(tab, cx) {
+            return;
+        }
+        let repo_opt = {
+            let Some(b) = &mut self.board else { return };
+            let first_repo = b
+                .page()
+                .and_then(|p| p.document.project.as_ref())
+                .filter(|proj| proj.workflow == Workflow::Development && proj.closure.is_none())
+                .and_then(|proj| proj.repositories.first())
+                .map(|r| r.repo.clone());
+            let need_trees = tab == WorkTab::Execution
+                && b.changes.is_none()
+                && !matches!(b.review, Some(Review::Trees(_)));
+            let need_delivery = matches!(tab, WorkTab::Evidence | WorkTab::Delivery)
+                && !matches!(b.review, Some(Review::Delivery(_)));
+            let already_delivery = matches!(b.review, Some(Review::Delivery(_)));
+            if need_trees {
+                first_repo.map(|r| (0u8, r))
+            } else if need_delivery || already_delivery {
+                first_repo.map(|r| (if need_delivery { 1u8 } else { 2u8 }, r))
+            } else {
+                None
+            }
+        };
+        match repo_opt {
+            Some((0, repo)) => {
+                if !self.busy() {
+                    self.plan_tree(repo, false, None, window, cx);
+                }
+            }
+            Some((1, repo)) => {
+                if !self.busy() {
+                    self.open_delivery_tab(
+                        repo,
+                        if tab == WorkTab::Evidence {
+                            delivery::DeliveryViewTab::Validation
+                        } else {
+                            delivery::DeliveryViewTab::Targets
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Some((2, _)) => {
+                if let Some(Review::Delivery(p)) =
+                    self.board.as_mut().and_then(|b| b.review.as_mut())
+                {
+                    p.set_view_tab(if tab == WorkTab::Evidence {
+                        delivery::DeliveryViewTab::Validation
+                    } else {
+                        delivery::DeliveryViewTab::Targets
+                    });
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 统一执行由 `DoDChecklist::primary_action` 推导的顶部唯一主动作 CTA。
+    pub(super) fn run_suggested_action(
+        &mut self,
+        action: SuggestedAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let first_repo = self
+            .board
+            .as_ref()
+            .and_then(Board::page)
+            .and_then(|p| p.document.project.as_ref())
+            .and_then(|proj| proj.repositories.first())
+            .map(|r| r.repo.clone());
+        match action {
+            SuggestedAction::ReviewPlanDraft | SuggestedAction::ConcludeInvestigation => {
+                self.edit_current(w, cx);
+            }
+            SuggestedAction::InitiateProject => {
+                if let (Some(b), Some(profile)) = (&self.board, &self.session.profile)
+                    && let Some(wt_req) = b.worktree_req().cloned()
+                {
+                    let mut draft = Proposal::new(profile.workspace.key);
+                    draft.id = wt_req.id;
+                    draft.title = wt_req.title;
+                    self.edit_proposal(draft, w, cx);
+                } else {
+                    self.edit_current(w, cx);
+                }
+            }
+            SuggestedAction::CreateWorktree(repo) => {
+                if let Some(r) = repo.or(first_repo)
+                    && self.switch_work_tab_only(WorkTab::Execution, cx)
+                {
+                    self.plan_tree(r, false, None, w, cx);
+                }
+            }
+            SuggestedAction::ClaimWorktree(repo) => {
+                let wt = self.board.as_ref().and_then(|b| {
+                    let id = b.active_req_id()?;
+                    let s = b.summary(&id)?;
+                    s.worktrees
+                        .iter()
+                        .find(|wt| wt.repo == repo && !wt.is_managed)
+                        .cloned()
+                });
+                if let Some(w_live) = wt {
+                    self.preview_claim_observed_tree(
+                        w_live.repo,
+                        PathBuf::from(w_live.path),
+                        w_live.branch,
+                        w,
+                        cx,
+                    );
+                }
+            }
+            SuggestedAction::ReviewChanges(repo) => {
+                if self.switch_work_tab_only(WorkTab::Execution, cx) {
+                    self.open_changes(repo, None, None, w, cx);
+                }
+            }
+            SuggestedAction::SubmitForReview => {
+                if self.switch_work_tab_only(WorkTab::Evidence, cx)
+                    && let Some(r) = first_repo
+                {
+                    self.open_delivery_tab(r, delivery::DeliveryViewTab::Validation, w, cx);
+                }
+            }
+            SuggestedAction::RunVerification(repo)
+            | SuggestedAction::RecordHumanAcceptance(repo) => {
+                let target = (!repo.is_empty()).then_some(repo).or(first_repo);
+                if self.switch_work_tab_only(WorkTab::Evidence, cx)
+                    && let Some(r) = target
+                {
+                    self.open_delivery_tab(r, delivery::DeliveryViewTab::Validation, w, cx);
+                }
+            }
+            SuggestedAction::CommitAndDeliver(repo) => {
+                if self.switch_work_tab_only(WorkTab::Delivery, cx) {
+                    self.open_delivery_tab(repo, delivery::DeliveryViewTab::Targets, w, cx);
+                }
+            }
+            SuggestedAction::CleanupWorktree(repo) => {
+                let wt = self.board.as_ref().and_then(|b| {
+                    let id = b.active_req_id()?;
+                    let s = b.summary(&id)?;
+                    s.worktrees
+                        .iter()
+                        .find(|wt| wt.repo == repo && wt.is_idle_zero_diff)
+                        .cloned()
+                });
+                if let Some(w_live) = wt {
+                    if w_live.is_managed {
+                        if self.switch_work_tab_only(WorkTab::Delivery, cx) {
+                            self.open_delivery_tab(
+                                w_live.repo,
+                                delivery::DeliveryViewTab::Targets,
+                                w,
+                                cx,
+                            );
+                        }
+                    } else {
+                        self.preview_cleanup_observed_tree(
+                            w_live.repo,
+                            PathBuf::from(w_live.path),
+                            w_live.branch,
+                            w,
+                            cx,
+                        );
+                    }
+                }
+            }
+            SuggestedAction::ReopenRound => {
+                if let Some(r) = first_repo
+                    && self.switch_work_tab_only(WorkTab::Execution, cx)
+                {
+                    self.plan_tree(r, false, None, w, cx);
+                }
+            }
+            SuggestedAction::InspectBlocker => {
+                self.switch_work_tab(WorkTab::Evidence, w, cx);
             }
         }
     }
@@ -1146,16 +2039,23 @@ impl WorkspacePreview {
                 {
                     let prev_wt = std::mem::take(&mut b.data.worktree_reqs);
                     let prev_tpl = std::mem::take(&mut b.data.template_worktrees);
+                    let prev_live = std::mem::take(&mut b.data.live_worktrees);
+                    let prev_sum = std::mem::take(&mut b.data.summaries);
                     b.current = b.current.or_else(|| data.book.selected.clone());
                     b.data = data;
                     if !b.data.worktrees_scanned {
                         b.data.worktree_reqs = prev_wt;
                         b.data.template_worktrees = prev_tpl;
+                        b.data.live_worktrees = prev_live;
+                        if b.data.summaries.is_empty() {
+                            b.data.summaries = prev_sum;
+                        }
                     }
                     b
                 } else {
-                    let search =
-                        cx.new(|cx| InputState::new(window, cx).placeholder("标题、编号或标签"));
+                    let search = cx.new(|cx| {
+                        InputState::new(window, cx).placeholder("搜索编号、标题、标签或仓库…")
+                    });
                     let events = cx.subscribe(&search, |view, source, event: &InputEvent, cx| {
                         if let Some(board) = &mut view.board
                             && board.search == source
@@ -1175,28 +2075,51 @@ impl WorkspacePreview {
                         _changes: events,
                         scroll: UniformListScrollHandle::new(),
                         panes,
+                        list_focus: cx.focus_handle(),
                         _sizing: sizing,
-                        filter: Filter::All,
-                        tag_filters: BTreeSet::new(),
-                        tag_match_all: false,
+                        query: WorkQuery::default(),
+                        view_mode: WorkViewMode::Workbench,
+                        active_tab: WorkTab::Spec,
+                        spec_doc_tab: SpecDocTab::Primary,
+                        sidebar_collapsed: false,
                         available_tags: vec![],
+                        available_repos: vec![],
+                        available_years: vec![],
                         entries: vec![],
-                        tree_mode: true,
                         folded_dirs: BTreeSet::new(),
                         tree_rows: vec![],
                         form: None,
+                        inline_editor: None,
+                        inline_saving: false,
+                        show_workspace_meta: false,
+                        show_dod_details: false,
+                        expanded_rounds: BTreeSet::new(),
                         review: None,
                         changes: None,
                         repo: 0,
+                        pick_seq: 0,
+                        _pick_save: None,
                     }
                 };
                 b.update(cx);
+                let (triage, drafts, idle, active) = b.projection_counts();
+                self.runtime
+                    .sync_work_projection(triage, drafts, idle, active);
                 self.board = Some(b);
                 self.board_rev = self.board_rev.wrapping_add(1);
                 if new {
+                    self.pending_work_triage = false;
                     self.edit_proposal(Proposal::new(workspace), window, cx)
                 } else if let Some(jump) = self.pending_work_jump.take() {
+                    self.pending_work_triage = false;
                     self.apply_work_jump(jump, window, cx);
+                } else if std::mem::take(&mut self.pending_work_triage) {
+                    if let Some(b) = &mut self.board {
+                        b.view_mode = WorkViewMode::Workbench;
+                        b.query.queue = WorkQueueFilter::Triage;
+                        b.update(cx);
+                    }
+                    cx.notify();
                 }
             }
             Response::Changed(book, close) => {
@@ -1207,12 +2130,16 @@ impl WorkspacePreview {
                     b.current = book.selected.clone();
                     b.data.book = book;
                     if changed {
-                        b.filter = Filter::All;
-                        b.tag_filters.clear();
+                        b.query.queue = WorkQueueFilter::All;
+                        b.query.clear_extra_filters();
                         b.search
                             .update(cx, |input, cx| input.set_value("", window, cx));
                     }
+                    populate_summaries_and_caches(&mut b.data, self.registry.as_ref().ok());
                     b.update(cx);
+                    let (triage, drafts, idle, active) = b.projection_counts();
+                    self.runtime
+                        .sync_work_projection(triage, drafts, idle, active);
                 }
                 if close {
                     self.finish_saved_close(true, window, cx)
@@ -1229,13 +2156,19 @@ impl WorkspacePreview {
                     }
                     let prev_wt = std::mem::take(&mut b.data.worktree_reqs);
                     let prev_tpl = std::mem::take(&mut b.data.template_worktrees);
+                    let prev_live = std::mem::take(&mut b.data.live_worktrees);
                     b.data = snapshot;
                     if !b.data.worktrees_scanned {
                         b.data.worktree_reqs = prev_wt;
                         b.data.template_worktrees = prev_tpl;
+                        b.data.live_worktrees = prev_live;
                     }
+                    populate_summaries_and_caches(&mut b.data, self.registry.as_ref().ok());
                     b.review = panel.map(Review::Delivery);
                     b.update(cx);
+                    let (triage, drafts, idle, active) = b.projection_counts();
+                    self.runtime
+                        .sync_work_projection(triage, drafts, idle, active);
                 }
                 self.receipt = Some(message);
                 self.focus_if_active(window, cx)
@@ -1243,11 +2176,16 @@ impl WorkspacePreview {
             Response::Changes(result) => {
                 if let Some(b) = &mut self.board {
                     b.changes = Some(changes::Panel::new(*result, window, cx));
+                    b.active_tab = WorkTab::Execution;
                 }
                 self.focus_if_active(window, cx);
             }
             Response::Review(plan) => {
                 if let Some(b) = &mut self.board {
+                    if matches!(plan, Review::Trees(_)) {
+                        b.active_tab = WorkTab::Execution;
+                        b.changes = None;
+                    }
                     b.review = Some(plan);
                     b.repo = 0;
                 }
@@ -1288,6 +2226,8 @@ impl WorkspacePreview {
                     window.focus(&self.focus, cx)
                 }
                 b.form = Some(form);
+                b.inline_editor = None;
+                b.view_mode = WorkViewMode::Workbench;
                 self.error = None;
                 self.receipt = None;
             }
@@ -1328,6 +2268,241 @@ impl WorkspacePreview {
         }
     }
 
+    /// 驳回（删除）指定需求的待审 AI/立项草案（保留需求文档本身不变）。
+    pub(super) fn reject_adopt_draft(
+        &mut self,
+        token: gitspace_application::review::Uuid,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(b) = &self.board else { return };
+        let mut book = b.data.book.clone();
+        book.drafts.remove(&token);
+        if book.selected == Some(Focus::Draft(token)) {
+            book.selected = None;
+        }
+        self.change_book(book, false, w, cx);
+    }
+
+    /// 开启 `需求.md` 正文内联轻编辑。
+    pub(super) fn start_edit_primary_body(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.board.as_ref().and_then(Board::page).cloned() else {
+            return;
+        };
+        if page.document.project.is_some() && page.document.state.as_deref() == Some("done") {
+            self.receipt = Some("已完成受管轮次已冻结，不可直接编辑正文".into());
+            cx.notify();
+            return;
+        }
+        let body_text = page.body().to_owned();
+        let editor = cx.new(|cx| TextareaState::new(w, cx).rows(14).default_value(body_text));
+        editor.read(cx).focus_handle(cx).focus(w, cx);
+        if let Some(b) = &mut self.board {
+            b.inline_editor = Some(InlineBodyEditor::PrimaryBody { page, editor });
+            b.spec_doc_tab = SpecDocTab::Primary;
+        }
+        cx.notify();
+    }
+
+    /// 条件保存内联编辑的 `需求.md` 正文（复用 `save_document` 端口）。
+    pub(super) fn save_inline_primary_body(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some((page, body)) = self.board.as_ref().and_then(|b| {
+            if b.inline_saving {
+                return None;
+            }
+            match &b.inline_editor {
+                Some(InlineBodyEditor::PrimaryBody { page, editor }) => {
+                    Some((page.clone(), editor.read(cx).value().to_string()))
+                }
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        let Some(b) = &mut self.board else { return };
+        b.inline_saving = true;
+        let vault = b.data.vault.clone();
+        let ticket = self.ticket;
+        let changes = DocChanges {
+            title: None,
+            body: Some(body),
+        };
+        cx.notify();
+        let task = cx.background_spawn(async move { save_document(&vault, page, &changes) });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    if let Some(b) = &mut v.board {
+                        b.inline_saving = false;
+                    }
+                    match res {
+                        Ok(_) => {
+                            if let Some(b) = &mut v.board {
+                                b.inline_editor = None;
+                            }
+                            v.error = None;
+                            v.receipt = Some("已保存需求正文".into());
+                            v.desk = None;
+                            v.read_work(false, w, cx);
+                        }
+                        Err(SaveError::Conflict(_)) => {
+                            v.error = Some("需求文档在外部已变更，请刷新后再保存".into());
+                        }
+                        Err(SaveError::Refused(e)) => {
+                            v.error = Some(format!("保存需求正文失败 · {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 开启 `handoff.md` 五段紧凑表单内联编辑。
+    pub(super) fn start_edit_handoff(
+        &mut self,
+        req_id: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing_opt = self
+            .board
+            .as_ref()
+            .and_then(|b| b.cached_handoff(&req_id).map(str::to_owned));
+        let existing = existing_opt.as_deref().unwrap_or("");
+        let goal_val = parse_handoff_section(existing, "目标");
+        let goal = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("当前目标与范围（必填）")
+                .default_value(goal_val)
+        });
+        let mk_area = |section: &str,
+                       hint: &'static str,
+                       rows: usize,
+                       w: &mut Window,
+                       cx: &mut Context<Self>| {
+            let val = parse_handoff_section(existing, section);
+            cx.new(|cx| {
+                TextareaState::new(w, cx)
+                    .rows(rows)
+                    .placeholder(hint)
+                    .default_value(val)
+            })
+        };
+        let completed = mk_area("已完成", "每行一条已完成要点", 3, w, cx);
+        let decisions = mk_area("关键决策", "每行一条已敲定决策", 2, w, cx);
+        let blockers = mk_area("阻塞与风险", "每行一条阻塞或未决风险", 2, w, cx);
+        let next_actions = mk_area("下一步", "每行一条可执行动作", 2, w, cx);
+        let evidence_refs = mk_area("证据引用", "每行一条文件/提交/测试引用", 2, w, cx);
+        goal.read(cx).focus_handle(cx).focus(w, cx);
+        if let Some(b) = &mut self.board {
+            b.inline_editor = Some(InlineBodyEditor::HandoffForm {
+                req_id,
+                expected_before: existing_opt,
+                goal,
+                completed,
+                decisions,
+                blockers,
+                next_actions,
+                evidence_refs,
+            });
+            b.spec_doc_tab = SpecDocTab::Handoff;
+        }
+        cx.notify();
+    }
+
+    /// 覆盖压缩写入五段 `handoff.md`（带乐观冲突保护，硬上限 120 行）。
+    pub(super) fn save_inline_handoff(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let split_lines = |raw: String| -> Vec<String> {
+            raw.lines()
+                .map(|l| l.trim().trim_start_matches("- ").trim().to_owned())
+                .filter(|l| !l.is_empty())
+                .collect()
+        };
+        let Some((req_id, expected_before, digest)) =
+            self.board.as_ref().and_then(|b| {
+                if b.inline_saving {
+                    return None;
+                }
+                match &b.inline_editor {
+                    Some(InlineBodyEditor::HandoffForm {
+                        req_id,
+                        expected_before,
+                        goal,
+                        completed,
+                        decisions,
+                        blockers,
+                        next_actions,
+                        evidence_refs,
+                    }) => Some((
+                        req_id.clone(),
+                        expected_before.clone(),
+                        HandoffDigest {
+                            req_id: req_id.clone(),
+                            updated_at: String::new(),
+                            goal: goal.read(cx).value().trim().to_owned(),
+                            completed: split_lines(completed.read(cx).value().to_string()),
+                            decisions: split_lines(decisions.read(cx).value().to_string()),
+                            blockers_or_risks: split_lines(blockers.read(cx).value().to_string()),
+                            next_actions: split_lines(next_actions.read(cx).value().to_string()),
+                            evidence_refs: split_lines(evidence_refs.read(cx).value().to_string()),
+                        },
+                    )),
+                    _ => None,
+                }
+            })
+        else {
+            return;
+        };
+        if digest.goal.is_empty() {
+            self.error = Some("请填写 Handoff 当前目标与范围".into());
+            cx.notify();
+            return;
+        }
+        let Some(b) = &mut self.board else { return };
+        b.inline_saving = true;
+        let vault = b.data.vault.clone();
+        let ticket = self.ticket;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            vault.compact_requirement_handoff_checked(&req_id, &digest, expected_before.as_deref())
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    if let Some(b) = &mut v.board {
+                        b.inline_saving = false;
+                    }
+                    match res {
+                        Ok(_) => {
+                            if let Some(b) = &mut v.board {
+                                b.inline_editor = None;
+                            }
+                            v.error = None;
+                            v.receipt = Some("已更新滚动 Handoff 摘要".into());
+                            v.desk = None;
+                            v.read_work(false, w, cx);
+                        }
+                        Err(e) => {
+                            v.error = Some(format!("写入 handoff.md 失败 · {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     /// 保存选择和草稿均采用相同用户数据版本。关窗请求等待回读成功才真正关闭。
     fn change_book(
         &mut self,
@@ -1336,7 +2511,9 @@ impl WorkspacePreview {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(b) = &self.board else { return };
+        let Some(b) = &mut self.board else { return };
+        b.pick_seq = b.pick_seq.saturating_add(1);
+        b._pick_save = None;
         let vault = b.data.vault.clone();
         self.run("保存草稿与位置", None, window, cx, move |_| {
             Ok(Response::Changed(vault.save_notebook(book)?, close).outcome())
@@ -1374,57 +2551,155 @@ impl WorkspacePreview {
         self.change_book(book, false, window, cx);
     }
 
-    /// 切换需求写入 ID 和轮次，或直接切换至仅存于活跃工作树的需求。
-    fn pick_work(&mut self, entry: ItemFocus, window: &mut Window, cx: &mut Context<Self>) {
+    /// 非阻塞切换需求：内存立即响应与重绘，500ms 代际防抖后台静默持久化 `book.selected`。
+    pub(super) fn pick_work(
+        &mut self,
+        entry: ItemFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy() || self.editing_work() {
             return;
         }
+        let Some(b) = &mut self.board else { return };
+        let switching = b.active_focus().as_ref() != Some(&entry);
         match entry {
             ItemFocus::Worktree(id) => {
-                if let Some(b) = &mut self.board {
-                    b.current = None;
-                    b.selected_worktree = Some(id);
-                    b.form = None;
-                    b.review = None;
-                    b.changes = None;
-                    b.locate();
-                    cx.notify();
-                }
+                b.pick_seq = b.pick_seq.saturating_add(1);
+                b._pick_save = None;
+                b.current = None;
+                b.selected_worktree = Some(id);
+                b.form = None;
+                b.inline_editor = None;
+                b.review = None;
+                b.changes = None;
+                b.active_tab = WorkTab::Spec;
+                b.locate();
+                cx.notify();
             }
             ItemFocus::Saved(focus) => {
-                let Some(b) = &mut self.board else { return };
                 b.selected_worktree = None;
-                let mut book = b.data.book.clone();
-                book.selected = Some(focus);
-                self.change_book(book, false, window, cx);
+                b.current = Some(focus.clone());
+                if switching {
+                    b.form = None;
+                    b.inline_editor = None;
+                    b.review = None;
+                    b.changes = None;
+                    b.active_tab = WorkTab::Spec;
+                }
+                b.pick_seq = b.pick_seq.saturating_add(1);
+                let my_seq = b.pick_seq;
+                let vault = b.data.vault.clone();
+                let focus_save = focus.clone();
+                let ticket = self.ticket;
+                let task = cx.spawn_in(window, async move |owner, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let book_opt = cx
+                        .update(|_, cx| {
+                            owner
+                                .update(cx, |v, _| {
+                                    if v.ticket != ticket || v.busy() {
+                                        return None;
+                                    }
+                                    let b = v.board.as_ref()?;
+                                    if b.pick_seq != my_seq {
+                                        return None;
+                                    }
+                                    let mut latest = b.data.book.clone();
+                                    latest.selected = Some(focus_save.clone());
+                                    Some(latest)
+                                })
+                                .ok()
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten();
+                    let Some(book) = book_opt else {
+                        return;
+                    };
+                    let bg = cx.background_spawn(async move { vault.save_notebook(book) });
+                    let saved = bg.await;
+                    let _ = cx.update(|_, cx| {
+                        let _ = owner.update(cx, |v, _| {
+                            if v.ticket == ticket
+                                && let Ok(next_book) = saved
+                                && let Some(b) = &mut v.board
+                                && b.data.book.workspace == next_book.workspace
+                            {
+                                b.data.book.revision = next_book.revision;
+                                b.data.book.selected = next_book.selected;
+                            }
+                        });
+                    });
+                });
+                b._pick_save = Some(task);
+                b.locate();
+                cx.notify();
             }
         }
     }
 
-    /// 方向键同鼠标选行，回车仅进入编辑，不能发布。
-    pub(super) fn navigate_work(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.change_panel().is_some() && !self.busy() && !window.has_active_dialog(cx) {
-            return self.navigate_changes(key, window, cx);
-        }
-        if self.busy() || self.editing_work() {
+    /// 键盘优先导航：忽略带修饰键的组合键；按可见 `tree_rows` 顺序上下移动。
+    pub(super) fn navigate_work(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = event.keystroke.modifiers;
+        if mods.platform || mods.control || mods.alt {
             return;
         }
+        let key = event.keystroke.key.as_str();
+        if self
+            .board
+            .as_ref()
+            .is_some_and(|b| b.active_tab == WorkTab::Execution)
+            && self.change_panel().is_some()
+            && !self.busy()
+            && !window.has_active_dialog(cx)
+        {
+            return self.navigate_changes(key, window, cx);
+        }
+        if self.busy() || self.editing_work() || window.has_active_dialog(cx) {
+            return;
+        }
+        match key {
+            "1" => return self.switch_work_tab(WorkTab::Spec, window, cx),
+            "2" => return self.switch_work_tab(WorkTab::Execution, window, cx),
+            "3" => return self.switch_work_tab(WorkTab::Evidence, window, cx),
+            "4" => return self.switch_work_tab(WorkTab::Delivery, window, cx),
+            "5" => return self.switch_work_tab(WorkTab::Rounds, window, cx),
+            "n" => return self.trigger_new_requirement(window, cx),
+            _ => {}
+        }
         let Some(b) = &self.board else { return };
-        let cur = b.active_focus();
-        let Some(pos) = b
-            .entries
+        let visible_indices: Vec<usize> = b
+            .tree_rows
             .iter()
-            .position(|r| Some(&r.focus) == cur.as_ref())
+            .filter_map(|r| match r {
+                WorkTreeRow::Item { entry_idx, .. } => Some(*entry_idx),
+                WorkTreeRow::Dir { .. } => None,
+            })
+            .collect();
+        let cur = b.active_focus();
+        let Some(pos) = visible_indices
+            .iter()
+            .position(|idx| b.entries.get(*idx).is_some_and(|r| Some(&r.focus) == cur.as_ref()))
         else {
             return;
         };
         let next = match key {
-            "up" => pos.saturating_sub(1),
-            "down" => pos + 1,
+            "up" | "k" => pos.saturating_sub(1),
+            "down" | "j" => pos + 1,
             "enter" => return self.edit_current(window, cx),
             _ => return,
         };
-        if let Some(entry) = b.entries.get(next) {
+        if let Some(&entry_idx) = visible_indices.get(next)
+            && let Some(entry) = b.entries.get(entry_idx)
+        {
             self.pick_work(entry.focus.clone(), window, cx)
         }
     }
@@ -1505,5 +2780,331 @@ impl WorkspacePreview {
             let warning = vault.save_notebook(book).err().map(|e| e.to_string());
             Ok(Response::Published(id, warning).outcome())
         });
+    }
+
+    /// 确认更新轻量需求状态（受管项目需求直接跳往「交付与清理」流程；标为 `done` 时带工作树安全软护栏）。
+    pub(super) fn confirm_change_req_state(
+        &mut self,
+        req_id: String,
+        next_state: &'static str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(b) = &self.board else {
+            self.receipt = Some("本区尚未加载需求文档库，请先刷新需求".into());
+            cx.notify();
+            return;
+        };
+        let Some(page) = b.pages().find(|p| p.document.key.id == req_id).cloned() else {
+            self.receipt = Some(format!("未在文档库中找到需求 {req_id}"));
+            cx.notify();
+            return;
+        };
+        if page.document.project.is_some() {
+            self.jump_to_work(
+                WorkJump {
+                    req_id: Some(req_id),
+                    repo: None,
+                    kind: WorkJumpKind::Delivery,
+                },
+                w,
+                cx,
+            );
+            return;
+        }
+        let vault = b.vault().clone();
+        let title = page.document.title.clone();
+        let prev_state = page.document.state.clone().unwrap_or_else(|| "new".into());
+        let prev_label = requirement_state_label(&prev_state).to_owned();
+        let state_label = requirement_state_label(next_state).to_owned();
+        let live_wts: Vec<(String, String, Option<String>)> = b
+            .summary(&req_id)
+            .map(|s| {
+                s.worktrees
+                    .iter()
+                    .map(|wt| {
+                        let flag = if wt.is_idle_zero_diff {
+                            Some("零改动闲置".to_owned())
+                        } else if wt.dirty_count > 0 || wt.untracked_count > 0 {
+                            Some(format!("脏 {} · 未跟踪 {}", wt.dirty_count, wt.untracked_count))
+                        } else if wt.ahead > 0 {
+                            Some(format!("领先 {} 提交", wt.ahead))
+                        } else {
+                            None
+                        };
+                        (wt.repo.clone(), wt.branch.clone(), flag)
+                    })
+                    .collect()
+            })
+            .filter(|v: &Vec<_>| !v.is_empty())
+            .unwrap_or_else(|| {
+                b.data
+                    .worktree_reqs
+                    .get(&req_id)
+                    .map(|r| {
+                        r.worktrees
+                            .iter()
+                            .map(|wt| (wt.repo.clone(), wt.branch.clone(), None))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
+        let warn_done = next_state == "done" && !live_wts.is_empty();
+        let ticket = self.ticket;
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o_go = owner.clone();
+            let o_clean = owner.clone();
+            let o_adopt = owner.clone();
+            let v_copy = vault.clone();
+            let p_copy = page.clone();
+            let id_copy = req_id.clone();
+            let id_clean = req_id.clone();
+            let id_adopt = req_id.clone();
+            let mut body = v_flex().w_full().gap_2p5().child(shell::dialog_kv_card(
+                &[
+                    ("需求编号", req_id.clone()),
+                    ("需求标题", title.clone()),
+                    ("状态变更", format!("{prev_label}  →  {state_label}")),
+                ],
+                false,
+                cx,
+            ));
+            if warn_done {
+                let mut wt_list = v_flex().w_full().gap_1();
+                for (wi, (repo, branch, flag)) in live_wts.iter().enumerate() {
+                    wt_list = wt_list.child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .when(wi > 0, |r| {
+                                r.pt_1()
+                                    .border_t_1()
+                                    .border_color(cx.theme().border.opacity(0.4))
+                            })
+                            .child(shell::badge(repo.clone(), shell::Tone::Warning, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(branch.clone()),
+                            )
+                            .when_some(flag.as_ref(), |r, lbl| {
+                                r.child(shell::badge(
+                                    lbl.clone(),
+                                    if lbl.starts_with("脏") {
+                                        shell::Tone::Danger
+                                    } else {
+                                        shell::Tone::Neutral
+                                    },
+                                    cx,
+                                ))
+                            }),
+                    );
+                }
+                body = body
+                    .child(shell::dialog_notice(
+                        "triangle-alert",
+                        format!(
+                            "检测到该需求仍挂载 {} 棵活跃工作树。轻量标记已完成不会自动删除工作树或检查未提交改动/未合入提交，请先核实清理或升级为受管交付。",
+                            live_wts.len()
+                        ),
+                        shell::Tone::Warning,
+                        cx,
+                    ))
+                    .child(shell::dialog_scroll_card(
+                        "chg-req-wts",
+                        px(140.),
+                        wt_list,
+                        cx,
+                    ));
+            }
+            let mut footer = DialogFooter::new().child(
+                Button::new("chg-req-cancel")
+                    .small()
+                    .label("取消")
+                    .on_click(|_, w, cx| w.close_dialog(cx)),
+            );
+            if warn_done {
+                footer = footer
+                    .child(
+                        Button::new("chg-req-clean")
+                            .small()
+                            .outline()
+                            .label("先去查看工作树")
+                            .on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                let _ = o_clean.update(cx, |v, cx| {
+                                    if v.ticket != ticket {
+                                        return;
+                                    }
+                                    v.jump_to_work(
+                                        WorkJump {
+                                            req_id: Some(id_clean.clone()),
+                                            repo: None,
+                                            kind: WorkJumpKind::View,
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("chg-req-adopt")
+                            .small()
+                            .outline()
+                            .label("升级受管交付")
+                            .on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                let _ = o_adopt.update(cx, |v, cx| {
+                                    if v.ticket != ticket {
+                                        return;
+                                    }
+                                    v.jump_to_work(
+                                        WorkJump {
+                                            req_id: Some(id_adopt.clone()),
+                                            repo: None,
+                                            kind: WorkJumpKind::View,
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                    v.edit_current(w, cx);
+                                });
+                            }),
+                    );
+            }
+            footer = footer.child(
+                Button::new("chg-req-confirm")
+                    .small()
+                    .primary()
+                    .label(if warn_done {
+                        "已知晓，仅更新轻量状态"
+                    } else {
+                        "确认标记"
+                    })
+                    .on_click(move |_, w, cx| {
+                        w.close_dialog(cx);
+                        let vault = v_copy.clone();
+                        let page = p_copy.clone();
+                        let id_done = id_copy.clone();
+                        let _ = o_go.update(cx, |v, cx| {
+                            if v.ticket == ticket {
+                                v.apply_req_state_update(
+                                    vault, page, id_done, next_state, ticket, w, cx,
+                                );
+                            }
+                        });
+                    }),
+            );
+            dialog
+                .width(px(if warn_done { 620. } else { 520. }))
+                .title(if warn_done {
+                    "风险确认：仍有关联活跃工作树"
+                } else {
+                    "确认更新需求状态"
+                })
+                .description("将通过受控文档写入协议仅更新 frontmatter 中的 state 字段。")
+                .child(body)
+                .footer(footer)
+        });
+    }
+
+    /// 在后台线程执行轻量需求状态更新并在原会话上下文内回写提示。
+    #[allow(clippy::too_many_arguments)]
+    fn apply_req_state_update(
+        &mut self,
+        vault: LocalVault,
+        page: Arc<Page>,
+        id_done: String,
+        next_state: &'static str,
+        ticket: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_spawn(async move {
+            gitspace_application::documents::set_requirement_state(&vault, page, next_state)
+        });
+        cx.spawn_in(w, async move |owner, cx| {
+            let res = task.await;
+            let _ = cx.update(|w, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    if v.ticket != ticket {
+                        return;
+                    }
+                    match res {
+                        Ok(_) => {
+                            let label = requirement_state_label(next_state);
+                            v.error = None;
+                            v.receipt = Some(format!("已将需求 {id_done} 状态更新为 {label}"));
+                            v.desk = None;
+                            v.read_work(false, w, cx);
+                        }
+                        Err(SaveError::Conflict(_)) => {
+                            v.error = Some(format!("需求 {id_done} 在外部已变更，请刷新后重试"));
+                        }
+                        Err(SaveError::Refused(e)) => {
+                            v.error = Some(format!("更新需求状态失败 · {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_handoff_section;
+
+    #[test]
+    fn parse_handoff_section_supports_numbered_and_unnumbered_headings() {
+        let doc = "\
+# Handoff — REQ-20261222-011
+
+> 更新时间：2026-12-22
+
+## 1. 目标
+修复需求工作台全部复核问题
+
+## 2. 已完成
+- 完成 P0 止血
+- 完成 P1 门禁
+
+## 3. 关键决策
+- （暂无）
+
+## 4. 阻塞与风险
+- （待补充）
+
+## 5. 下一步
+- 执行全仓验证
+
+## 证据引用
+- cargo test-core
+";
+        assert_eq!(
+            parse_handoff_section(doc, "目标"),
+            "修复需求工作台全部复核问题"
+        );
+        assert_eq!(
+            parse_handoff_section(doc, "已完成"),
+            "完成 P0 止血\n完成 P1 门禁"
+        );
+        assert_eq!(parse_handoff_section(doc, "关键决策"), "");
+        assert_eq!(parse_handoff_section(doc, "阻塞与风险"), "");
+        assert_eq!(parse_handoff_section(doc, "下一步"), "执行全仓验证");
+        assert_eq!(parse_handoff_section(doc, "证据引用"), "cargo test-core");
+        assert_eq!(
+            parse_handoff_section("## 目标\n旧格式内容\n## 下一步\n- 继续", "目标"),
+            "旧格式内容"
+        );
     }
 }

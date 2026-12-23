@@ -808,3 +808,213 @@ fn promote_requirement_knowledge_creates_linked_doc() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// SQLite v2 索引：BM25 多字段权重排序、标题段落级切片检索、1–2 字短词元数据优先及 `IndexStats`。
+#[test]
+fn sqlite_v2_bm25_section_search_and_index_stats() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let mut d_title = draft(
+        "K-TITLE",
+        Kind::Knowledge,
+        "普通说明文字。\n\n## 背景\n\n日常记录。\n",
+    );
+    d_title.title = "索引优化方案".into();
+    d_title.body = "# 索引优化方案\n\n普通说明文字。\n\n## 背景\n\n日常记录。\n".into();
+    create_document(&vault, &d_title).map_err(failed)?;
+
+    let mut d_body = draft(
+        "K-BODY",
+        Kind::Knowledge,
+        "这里只提一次。\n\n## 深度章节\n\n包含索引优化详细基准数据与查询延迟。\n",
+    );
+    d_body.title = "综合笔记".into();
+    d_body.body =
+        "# 综合笔记\n\n这里只提一次。\n\n## 深度章节\n\n包含索引优化详细基准数据与查询延迟。\n"
+            .into();
+    create_document(&vault, &d_body).map_err(failed)?;
+
+    let shelf = vault.refresh(None, false)?;
+    assert!(shelf.warning.is_none(), "{:?}", shelf.warning);
+    let stats = vault.index_stats();
+    assert!(stats.exists);
+    assert_eq!(stats.schema_version, 2);
+    assert_eq!(stats.doc_count, 2);
+
+    // 标题命中必须排在仅正文命中之前（BM25 权重 10.0 > 1.0）。
+    let (hits, fallback) = vault.search_ranked(
+        &shelf,
+        &gitspace_application::documents::SearchQuery {
+            text: "索引优化".into(),
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert!(!fallback);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].doc_id, "K-TITLE");
+
+    // section_mode 精准命中二级章节与行号。
+    let (sec_hits, fallback) = vault.search_ranked(
+        &shelf,
+        &gitspace_application::documents::SearchQuery {
+            text: "基准数据".into(),
+            section_mode: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert!(!fallback);
+    assert_eq!(sec_hits.len(), 1);
+    assert_eq!(sec_hits[0].doc_id, "K-BODY");
+    assert!(sec_hits[0].heading_path.contains("深度章节"));
+    assert!(sec_hits[0].line >= 5);
+
+    // 1–2 字短词：标题命中排在前面。
+    let (short_hits, fallback) = vault.search_ranked(
+        &shelf,
+        &gitspace_application::documents::SearchQuery {
+            text: "综合".into(),
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert!(!fallback);
+    assert_eq!(short_hits[0].doc_id, "K-BODY");
+    Ok(())
+}
+
+/// 孤立软链安全跳过并记入 `skipped_symlinks`，不阻断其余健康文档加载与索引。
+#[cfg(unix)]
+#[test]
+fn stray_symlink_is_skipped_without_freezing_vault() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let good =
+        create_document(&vault, &draft("GOOD", Kind::Knowledge, "健康内容")).map_err(failed)?;
+    let external = temp.path().join("outside.md");
+    fs::write(&external, "# 外部文件\n")?;
+    std::os::unix::fs::symlink(&external, vault.root().join("知识/stray_link.md"))?;
+    let shelf = vault.refresh(None, false)?;
+    assert!(shelf.library.pages.contains_key(&good.document.key.id));
+    assert!(
+        shelf
+            .skipped_symlinks
+            .iter()
+            .any(|p| p == Path::new("知识/stray_link.md"))
+    );
+    assert!(shelf.warning.is_none(), "{:?}", shelf.warning);
+    Ok(())
+}
+
+/// 决策 3A：粘贴图片按归属落盘至 `assets/` 并拦截伪造魔数与 `..` 越界路径解析。
+#[test]
+fn pasted_image_saves_into_assets_and_blocks_traversal() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vault = setup(temp.path())?;
+    let know =
+        create_document(&vault, &draft("IMGK", Kind::Knowledge, "图片测试")).map_err(failed)?;
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let (abs, rel) = vault.save_pasted_image(&know.path, "demo.png", png)?;
+    assert!(abs.is_file());
+    assert!(rel.starts_with("assets/"));
+    assert_eq!(vault.resolve_local_image(&know.path, &rel), Some(abs));
+    assert!(
+        vault
+            .resolve_local_image(&know.path, "../secret.png")
+            .is_none()
+    );
+    assert!(
+        vault
+            .resolve_local_image(&know.path, "assets/no.exe")
+            .is_none()
+    );
+    // 伪造 PNG 扩展名的非图片字节必须拒绝。
+    assert!(
+        vault
+            .save_pasted_image(&know.path, "fake.png", b"not-an-image")
+            .is_err()
+    );
+    // 纯中文图片名必须保留 `.png` 扩展名并可解析回显。
+    let (zh_abs, zh_rel) = vault.save_pasted_image(&know.path, "截图.png", png)?;
+    assert!(zh_abs.extension().is_some_and(|e| e == "png"), "{zh_abs:?}");
+    assert!(zh_rel.ends_with(".png"), "{zh_rel}");
+    assert_eq!(vault.resolve_local_image(&know.path, &zh_rel), Some(zh_abs));
+
+    // 需求子目录文档贴图落盘需求根 `assets/` 并返回 `../assets/...`，且 `resolve_local_image` 正常解析。
+    let req = create_document(
+        &vault,
+        &draft("REQ-20261222-901", Kind::Requirement, "需求"),
+    )
+    .map_err(failed)?;
+    let req_dir = req
+        .path
+        .parent()
+        .ok_or_else(|| io::Error::other("no dir"))?;
+    let sub = gitspace_application::documents::create_file_document(
+        &vault,
+        req_dir.join("notes/01-调研.md"),
+        "# 调研\n".into(),
+    )
+    .map_err(failed)?;
+    let (sub_abs, sub_rel) = vault.save_pasted_image(&sub.path, "架构图.png", png)?;
+    assert!(
+        sub_rel.starts_with("../assets/") && sub_rel.ends_with(".png"),
+        "{sub_rel}"
+    );
+    assert_eq!(
+        vault.resolve_local_image(&sub.path, &sub_rel),
+        Some(sub_abs)
+    );
+
+    // 损坏 SQLite 派生缓存后，普通 `refresh(None, false)` 必须自动重建自愈。
+    let _ = vault.refresh(None, false)?;
+    fs::write(vault.cache_path(), b"not-a-valid-sqlite-database")?;
+    let healed = vault.refresh(None, false)?;
+    assert!(healed.warning.is_none(), "{:?}", healed.warning);
+    assert_eq!(vault.index_stats().schema_version, 2);
+
+    // 1–2 字中文 `section_mode` 正常返回匹配章节与行号。
+    let (short_hits, fb) = vault.search_ranked(
+        &healed,
+        &gitspace_application::documents::SearchQuery {
+            text: "调研".into(),
+            section_mode: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )?;
+    assert!(!fb);
+    assert!(short_hits.iter().any(|h| h.doc_id == sub.document.key.id));
+    Ok(())
+}
+
+/// 回归测试：兼容主文档（`00-需求总览.md`）标记 `state: done` 且含受管 `project` 字段时，
+/// `save_pasted_image` 必须拒写子文档附件。
+#[test]
+fn save_pasted_image_blocks_frozen_compat_primary_requirement() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let vault = setup(&root)?;
+    let req_dir = PathBuf::from("需求/2026/REQ-20261222-902__兼容冻结测试");
+    let op_id = uuid::Uuid::new_v4();
+    let primary_raw = format!(
+        "---\nschema_version: 1\nid: REQ-20261222-902\nworkspace: \"{}\"\ntitle: 兼容冻结测试\nslug: 兼容冻结测试\nstate: done\nround: 1\nacceptance: approved\nopened_by: \"{op_id}\"\nworkflow: investigation\nrepositories: []\nclosure:\n  operation: \"{op_id}\"\n  conclusion: 完成\n  evidence: 单测\n  remaining: 无\n---\n# 兼容冻结测试\n",
+        vault.workspace().0
+    );
+    let req_dir_abs = vault.root().join(&req_dir);
+    fs::create_dir_all(&req_dir_abs)?;
+    fs::write(req_dir_abs.join("00-需求总览.md"), primary_raw)?;
+    let sub = gitspace_application::documents::create_file_document(
+        &vault,
+        req_dir.join("notes/01-子文档.md"),
+        "# 子文档\n".into(),
+    )
+    .map_err(failed)?;
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+    let Err(err) = vault.save_pasted_image(&sub.path, "截图.png", png) else {
+        return Err(io::Error::other("冻结兼容主文档需求目录必须拒绝写入图片"));
+    };
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    Ok(())
+}

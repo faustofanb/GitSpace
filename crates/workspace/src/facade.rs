@@ -8,7 +8,7 @@ use crate::{
     ParsedBashScript, RepoCommand, apply_command_origins, apply_repo_command_order,
     assemble_repo_commands, build_commit_prompt_with_options, build_risk_check_prompt,
     discover_bash_deploy_scripts, invoke_ai_agent_streaming, merge_available_agents,
-    parse_risk_report, reconcile_cicd_targets, resolve_default_agent, seed_cicd_targets,
+    parse_risk_report, resolve_default_agent,
 };
 use gitspace_application::{Catalog, Registry};
 use gitspace_domain::{CheckoutIdentity, WorkspaceKey};
@@ -187,12 +187,16 @@ pub struct CicdRepoChoices {
 /// 工作区 CI/CD 初始化与刷新所需的复合只读快照。
 #[derive(Clone, Debug)]
 pub struct CicdWorkspaceSnapshot {
-    /// 已与仓库清单对齐的 CI/CD 工作区配置。
+    /// 已与仓库清单对齐的 CI/CD 工作区配置（兼容 v1 投影）。
     pub config: CicdWorkspaceConfig,
+    /// 已与仓库清单对齐的 CI/CD v2 声明式 DAG 配置。
+    pub config_v2: gitspace_domain::cicd::CicdWorkspaceConfigV2,
     /// 各仓库对应的检出与分支选择集合（键：`repo_rel`）。
     pub choices: BTreeMap<String, CicdRepoChoices>,
-    /// 已持久化的最近运行历史记录。
+    /// 已持久化的最近运行历史记录（兼容 v1）。
     pub runs: Vec<CicdRunRecord>,
+    /// 已持久化的最近 v2 DAG 运行记录（含历史 v1 自动投影）。
+    pub runs_v2: Vec<gitspace_domain::cicd::RunRecordV2>,
     /// 静态发现的外部独立 Bash 部署脚本。
     pub bash_scripts: Vec<ParsedBashScript>,
 }
@@ -245,18 +249,24 @@ pub fn scan_cicd_workspace(
             },
         );
     }
-    let raw_cfg = db.load_cicd_config(key).unwrap_or_default();
-    let config = if raw_cfg.targets.is_empty() {
-        seed_cicd_targets(&entry.root.path, &repo_pairs, policy.as_ref())
+    let raw_v2 = db.load_cicd_config_v2(key).unwrap_or_default();
+    let has_jobs = raw_v2.pipelines.iter().any(|p| !p.jobs.is_empty());
+    let config_v2 = if !has_jobs {
+        crate::cicd::v2::seed_v2_config(&entry.root.path, &repo_pairs, policy.as_ref())
     } else {
-        reconcile_cicd_targets(raw_cfg, &entry.root.path, &repo_pairs, policy.as_ref())
+        crate::cicd::v2::reconcile_v2_config(raw_v2, &entry.root.path, &repo_pairs, policy.as_ref())
     };
+    let config = crate::cicd::v2::project_v2_to_v1(&config_v2);
     let runs = db.load_cicd_runs(key).unwrap_or_default();
-    let bash_scripts = discover_bash_deploy_scripts(&entry.root.path, &config.external_bash_scripts);
+    let runs_v2 = db.load_cicd_runs_v2(key).unwrap_or_default();
+    let bash_scripts =
+        discover_bash_deploy_scripts(&entry.root.path, &config_v2.external_bash_scripts);
     Ok(CicdWorkspaceSnapshot {
         config,
+        config_v2,
         choices,
         runs,
+        runs_v2,
         bash_scripts,
     })
 }

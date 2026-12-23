@@ -12,12 +12,16 @@ use super::{
         preflight_remote_server, wait_for_http_health,
     },
     check_config_0600, cleanup_prepared,
-    conf::{load_env_from_conf, normalize_conf_prefix, read_conf_tool_bins, validate_server_ssh_config},
+    conf::{
+        load_env_from_conf, normalize_conf_prefix, read_conf_tool_bins, validate_server_ssh_config,
+    },
     config::{default_five, default_thirty},
     ensure_safe_reusable_dir, expand_deploy_args, format_bytes, is_aborted,
     logs::{DeployMetaLine, RunLogWriter, prune_old_entries},
     now_stamp, pipeline,
-    process::{SourcePrepOutput, resolve_js_preflight_commands, run_streaming_cmd, to_git_checkout_mode},
+    process::{
+        SourcePrepOutput, resolve_js_preflight_commands, run_streaming_cmd, to_git_checkout_mode,
+    },
 };
 use gitspace_git::cicd::{
     ReleaseBranchOutcome, add_detached_worktree_at_oid, assemble_selective_release_branch,
@@ -25,8 +29,7 @@ use gitspace_git::cicd::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -380,6 +383,35 @@ pub fn execute_cicd_run_with_context(
                 for (ridx, req) in requests.iter().enumerate() {
                     if !req.config.deploy_cmd_override.is_empty() {
                         continue;
+                    }
+                    // Fail-Closed：旧版原生 SSH/SCP 路径无法发布附属产物（如 WGT 更新包），预检阶段直接拦截。
+                    if req.include_extra {
+                        let msg = format!(
+                            "目标「{}」勾选了附属产物（{}），但旧版原生 SSH/SCP 路径不包含该产物的清洗打包与 HTTP 更新通知发布；请改用 DAG 编排中的独立 9 步 WGT 节点执行",
+                            req.config.label,
+                            req.config.extra_label.as_deref().unwrap_or("附属产物")
+                        );
+                        emit_log(format!("[预检失败][{}] {msg}", req.config.repo_rel));
+                        for idx in 0..requests.len() {
+                            let mut rec = records
+                                .lock()
+                                .ok()
+                                .and_then(|l| l.get(idx).cloned())
+                                .unwrap_or_default();
+                            if idx == ridx {
+                                rec.stage = TargetStage::Failed;
+                                rec.failed_stage = Some(TargetStage::Preflight);
+                                rec.error = Some(msg.clone());
+                            } else {
+                                rec.stage = TargetStage::Skipped;
+                                rec.error = Some(format!(
+                                    "因目标「{}」附属产物预检未通过已跳过",
+                                    req.config.label
+                                ));
+                            }
+                            emit_target(idx, &rec);
+                        }
+                        return finish(false, false);
                     }
                     if let Err(e) = cd::validate_cd_target_plan(server, &env.id, &req.config) {
                         let msg = format!("CD 合约预检失败 · {e}");
@@ -1743,6 +1775,28 @@ pub fn execute_cicd_run_with_context(
             let req = &requests[p.idx];
             if !req.config.deploy_cmd_override.is_empty() {
                 continue;
+            }
+            // Fail-Closed：旧版原生 SSH/SCP CD 无法发布附属产物（如 WGT 更新包），严禁静默跳过误报成功。
+            if req.include_extra {
+                let msg = format!(
+                    "目标「{}」勾选了附属产物（{}），但旧版原生 SSH/SCP 路径不包含该产物的清洗打包与 HTTP 更新通知发布；请改用 DAG 编排中的独立 9 步 WGT 节点执行",
+                    req.config.label,
+                    req.config.extra_label.as_deref().unwrap_or("附属产物")
+                );
+                emit_log(format!("[{}] {msg}", req.config.repo_rel));
+                let mut rec = records
+                    .lock()
+                    .ok()
+                    .and_then(|l| l.get(p.idx).cloned())
+                    .unwrap_or_default();
+                rec.stage = TargetStage::Failed;
+                rec.failed_stage = Some(TargetStage::Deploying);
+                rec.error = Some(msg);
+                emit_target(p.idx, &rec);
+                staging_guard.cleanup_now();
+                cleanup_prepared(prepared);
+                let _ = fs::remove_dir_all(ctx.tmp_root.join(&run_id));
+                return finish(false, cancelled);
             }
             let Some(ref local_art) = p.artifact else {
                 continue;

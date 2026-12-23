@@ -28,62 +28,50 @@ impl WorkspacePreview {
             .child(card_row(
                 "历史详情停靠位置",
                 "仅作用于提交历史视图；「工作区变更」始终保持全高双栏。",
-                shell::segmented_wrap(cx)
-                    .child(
-                        shell::segmented_item("set-dock-right", !bottom, cx)
-                            .child("右侧")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_detail_bottom = false;
+                {
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar(
+                        "set-dock-seg",
+                        &["右侧", "下方"],
+                        usize::from(bottom),
+                        move |ix, _, cx| {
+                            let is_bottom = ix == 1;
+                            let _ = owner.update(cx, |v, cx| {
+                                v.ui_state.git_detail_bottom = is_bottom;
                                 if let Some(p) = &mut v.git {
-                                    p.layout.bottom = false;
+                                    p.layout.bottom = is_bottom;
                                 }
                                 v.persist_ui_state(cx);
                                 cx.notify();
-                            })),
+                            });
+                        },
                     )
-                    .child(
-                        shell::segmented_item("set-dock-bottom", bottom, cx)
-                            .child("下方")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_detail_bottom = true;
-                                if let Some(p) = &mut v.git {
-                                    p.layout.bottom = true;
-                                }
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
-                    ),
+                },
                 false,
                 cx,
             ))
             .child(card_row(
                 "差异比较方式",
                 "左右并排对比或单列统一视图。",
-                shell::segmented_wrap(cx)
-                    .child(
-                        shell::segmented_item("set-diff-split", split, cx)
-                            .child("左右对比")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_split = Some(true);
+                {
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar(
+                        "set-diff-mode-seg",
+                        &["左右对比", "统一视图"],
+                        usize::from(!split),
+                        move |ix, _, cx| {
+                            let is_split = ix == 0;
+                            let _ = owner.update(cx, |v, cx| {
+                                v.ui_state.git_split = Some(is_split);
                                 if let Some(p) = &mut v.git {
-                                    p.layout.split = Some(true);
+                                    p.layout.split = Some(is_split);
                                 }
                                 v.persist_ui_state(cx);
                                 cx.notify();
-                            })),
+                            });
+                        },
                     )
-                    .child(
-                        shell::segmented_item("set-diff-unified", !split, cx)
-                            .child("统一视图")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_split = Some(false);
-                                if let Some(p) = &mut v.git {
-                                    p.layout.split = Some(false);
-                                }
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
-                    ),
+                },
                 false,
                 cx,
             ))
@@ -92,23 +80,22 @@ impl WorkspacePreview {
                 "选择使用行背景色、+- 符号或两者同时标示增删行。",
                 {
                     use super::git::diff::DiffMarkerStyle;
-                    let mut seg = shell::segmented_wrap(cx);
-                    for (id, opt) in [
-                        ("set-diff-marker-both", DiffMarkerStyle::Both),
-                        ("set-diff-marker-color", DiffMarkerStyle::ColorOnly),
-                        ("set-diff-marker-sign", DiffMarkerStyle::SignOnly),
-                    ] {
-                        seg = seg.child(
-                            shell::segmented_item(id, marker == opt, cx)
-                                .child(opt.label())
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.ui_state.git_diff_marker_style = opt.as_key().into();
-                                    v.persist_ui_state(cx);
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    seg
+                    let opts = [
+                        DiffMarkerStyle::Both,
+                        DiffMarkerStyle::ColorOnly,
+                        DiffMarkerStyle::SignOnly,
+                    ];
+                    let labels = [opts[0].label(), opts[1].label(), opts[2].label()];
+                    let cur_idx = opts.iter().position(|&o| o == marker).unwrap_or(0);
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar("set-diff-marker-seg", &labels, cur_idx, move |ix, _, cx| {
+                        let opt = opts[ix];
+                        let _ = owner.update(cx, |v, cx| {
+                            v.ui_state.git_diff_marker_style = opt.as_key().into();
+                            v.persist_ui_state(cx);
+                            cx.notify();
+                        });
+                    })
                 },
                 false,
                 cx,
@@ -116,31 +103,25 @@ impl WorkspacePreview {
             .child(card_row(
                 "文件清单形式",
                 "应用于变更文件、提交文件与仓库全部文件。",
-                shell::segmented_wrap(cx)
-                    .child(
-                        shell::segmented_item("set-file-tree", tree_mode, cx)
-                            .child("目录树")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_file_tree = true;
+                {
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar(
+                        "set-file-mode-seg",
+                        &["目录树", "平铺列表"],
+                        usize::from(!tree_mode),
+                        move |ix, _, cx| {
+                            let is_tree = ix == 0;
+                            let _ = owner.update(cx, |v, cx| {
+                                v.ui_state.git_file_tree = is_tree;
                                 if let Some(p) = &mut v.git {
-                                    p.file_tree_mode = true;
+                                    p.file_tree_mode = is_tree;
                                 }
                                 v.persist_ui_state(cx);
                                 cx.notify();
-                            })),
+                            });
+                        },
                     )
-                    .child(
-                        shell::segmented_item("set-file-flat", !tree_mode, cx)
-                            .child("平铺列表")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_file_tree = false;
-                                if let Some(p) = &mut v.git {
-                                    p.file_tree_mode = false;
-                                }
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
-                    ),
+                },
                 false,
                 cx,
             ))
@@ -148,28 +129,25 @@ impl WorkspacePreview {
                 "Tab 展开宽度",
                 "差异与代码预览中制表符占用的空格数。",
                 {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for n in [2u8, 4, 8] {
-                        seg = seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("tabw-{n}")),
-                                tab_w == n,
-                                cx,
-                            )
-                            .child(format!("{n} 空格"))
-                            .on_click(cx.listener(
-                                move |v, _, _, cx| {
-                                    v.ui_state.git_tab_width = n;
-                                    if let Some(p) = &mut v.git {
-                                        p.apply_tab_width(n);
-                                    }
-                                    v.persist_ui_state(cx);
-                                    cx.notify();
-                                },
-                            )),
-                        );
-                    }
-                    seg
+                    let vals = [2u8, 4, 8];
+                    let cur_idx = vals.iter().position(|&n| n == tab_w);
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar_opt(
+                        "tabw-seg",
+                        &["2 空格", "4 空格", "8 空格"],
+                        cur_idx,
+                        move |ix, _, cx| {
+                            let n = vals[ix];
+                            let _ = owner.update(cx, |v, cx| {
+                                v.ui_state.git_tab_width = n;
+                                if let Some(p) = &mut v.git {
+                                    p.apply_tab_width(n);
+                                }
+                                v.persist_ui_state(cx);
+                                cx.notify();
+                            });
+                        },
+                    )
                 },
                 false,
                 cx,
@@ -225,25 +203,22 @@ impl WorkspacePreview {
                 "单页增量加载条数",
                 "接近列表底部时按此步长自动预取下一页提交。",
                 {
-                    let mut seg = shell::segmented_wrap(cx);
-                    for n in [100usize, 200, 500] {
-                        seg = seg.child(
-                            shell::segmented_item(
-                                SharedString::from(format!("pgsz-{n}")),
-                                page_size == n,
-                                cx,
-                            )
-                            .child(format!("{n} 条"))
-                            .on_click(cx.listener(
-                                move |v, _, _, cx| {
-                                    v.ui_state.git_page_size = n;
-                                    v.persist_ui_state(cx);
-                                    cx.notify();
-                                },
-                            )),
-                        );
-                    }
-                    seg
+                    let vals = [100usize, 200, 500];
+                    let cur_idx = vals.iter().position(|&n| n == page_size);
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar_opt(
+                        "pgsz-seg",
+                        &["100 条", "200 条", "500 条"],
+                        cur_idx,
+                        move |ix, _, cx| {
+                            let n = vals[ix];
+                            let _ = owner.update(cx, |v, cx| {
+                                v.ui_state.git_page_size = n;
+                                v.persist_ui_state(cx);
+                                cx.notify();
+                            });
+                        },
+                    )
                 },
                 false,
                 cx,
@@ -386,37 +361,32 @@ impl WorkspacePreview {
         .child(card_row(
             "分支排序方式",
             "控制本地/远端/标签分支同级顺序。",
-            shell::segmented_wrap(cx)
-                .child(
-                    shell::segmented_item("set-sort-asc", sort.is_empty(), cx)
-                        .child("名称升序")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.ui_state.git_ref_sort.clear();
+            {
+                let cur_idx = match sort.as_str() {
+                    "current_first" => 1,
+                    "name_desc" => 2,
+                    _ => 0,
+                };
+                let owner = cx.weak_entity();
+                shell::segmented_bar(
+                    "set-ref-sort-seg",
+                    &["名称升序", "当前置顶", "名称降序"],
+                    cur_idx,
+                    move |ix, _w, cx| {
+                        let next = match ix {
+                            1 => "current_first",
+                            2 => "name_desc",
+                            _ => "",
+                        };
+                        let _ = owner.update(cx, |v, cx| {
+                            v.ui_state.git_ref_sort = next.into();
                             v.persist_ui_state(cx);
                             v.rebuild_ref_tree(cx);
                             cx.notify();
-                        })),
+                        });
+                    },
                 )
-                .child(
-                    shell::segmented_item("set-sort-head", sort == "current_first", cx)
-                        .child("当前置顶")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.ui_state.git_ref_sort = "current_first".into();
-                            v.persist_ui_state(cx);
-                            v.rebuild_ref_tree(cx);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    shell::segmented_item("set-sort-desc", sort == "name_desc", cx)
-                        .child("名称降序")
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.ui_state.git_ref_sort = "name_desc".into();
-                            v.persist_ui_state(cx);
-                            v.rebuild_ref_tree(cx);
-                            cx.notify();
-                        })),
-                ),
+            },
             false,
             cx,
         ))
@@ -503,52 +473,48 @@ impl WorkspacePreview {
             .child(card_row(
                 "同步分支范围",
                 "控制拉取或获取时仅同步当前分支对应的远端分支，还是同步全部远端分支；整合仅作用于当前分支。",
-                shell::segmented_wrap(cx)
-                    .child(
-                        shell::segmented_item("set-pull-current", !pull_all_branches, cx)
-                            .child("仅当前分支")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_pull_all_branches = false;
+                {
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar(
+                        "set-pull-scope-seg",
+                        &["仅当前分支", "全部远端分支"],
+                        usize::from(pull_all_branches),
+                        move |ix, _, cx| {
+                            let all = ix == 1;
+                            let _ = owner.update(cx, |v, cx| {
+                                v.ui_state.git_pull_all_branches = all;
                                 v.persist_ui_state(cx);
                                 cx.notify();
-                            })),
+                            });
+                        },
                     )
-                    .child(
-                        shell::segmented_item("set-pull-all", pull_all_branches, cx)
-                            .child("全部远端分支")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_pull_all_branches = true;
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
-                    ),
+                },
                 false,
                 cx,
             ))
             .child(card_row(
                 "拉取整合方式",
                 "控制本地与远端分叉时采用变基拉取还是合并拉取，默认变基以保持线性历史；可快进时均直接快进。",
-                shell::segmented_wrap(cx)
-                    .child(
-                        shell::segmented_item("set-pull-rebase", is_rebase, cx)
-                            .child("变基拉取")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_pull_strategy =
-                                    gitspace_domain::history::PullStrategy::Rebase;
+                {
+                    let owner = cx.weak_entity();
+                    shell::segmented_bar(
+                        "set-pull-strategy-seg",
+                        &["变基拉取", "合并拉取"],
+                        usize::from(!is_rebase),
+                        move |ix, _, cx| {
+                            let strategy = if ix == 0 {
+                                gitspace_domain::history::PullStrategy::Rebase
+                            } else {
+                                gitspace_domain::history::PullStrategy::Merge
+                            };
+                            let _ = owner.update(cx, |v, cx| {
+                                v.ui_state.git_pull_strategy = strategy;
                                 v.persist_ui_state(cx);
                                 cx.notify();
-                            })),
+                            });
+                        },
                     )
-                    .child(
-                        shell::segmented_item("set-pull-merge", !is_rebase, cx)
-                            .child("合并拉取")
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.ui_state.git_pull_strategy =
-                                    gitspace_domain::history::PullStrategy::Merge;
-                                v.persist_ui_state(cx);
-                                cx.notify();
-                            })),
-                    ),
+                },
                 true,
                 cx,
             ));

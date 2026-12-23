@@ -5222,6 +5222,20 @@ impl WorkspacePreview {
             self.jump_change(key == "]", cx);
             return;
         }
+        if p.mode == GitMode::History && p.layout.detail_focus.is_focused(w) {
+            let len = p.detail.files.len();
+            if len == 0 {
+                return;
+            }
+            let next = match key {
+                "up" => p.detail.row.unwrap_or(0).saturating_sub(1),
+                "down" => p.detail.row.map_or(0, |i| (i + 1).min(len - 1)),
+                _ => return,
+            };
+            self.git_patch(next, w, cx);
+            return;
+        }
+        let list_focus = p.layout.list_focus.clone();
         let (current, len) = match p.mode {
             GitMode::History => (
                 p.visible.iter().position(|i| Some(*i) == p.detail.commit),
@@ -5244,6 +5258,9 @@ impl WorkspacePreview {
             "down" => current.map_or(0, |i| (i + 1).min(len - 1)),
             _ => return,
         };
+        if !list_focus.is_focused(w) {
+            w.focus(&list_focus, cx);
+        }
         match p.mode {
             GitMode::History => self.git_detail(Some(p.visible[next]), 0, w, cx),
             GitMode::Changes => self.git_patch(next, w, cx),
@@ -7457,175 +7474,6 @@ impl WorkspacePreview {
                         ),
                 )
         });
-    }
-
-    /// 确认更新轻量需求状态（受管项目需求直接跳往「交付与结案」流程）。
-    pub(super) fn confirm_change_req_state(
-        &mut self,
-        req_id: String,
-        next_state: &'static str,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(b) = &self.board else {
-            self.receipt = Some("本区尚未加载需求文档库，请先刷新需求".into());
-            cx.notify();
-            return;
-        };
-        let Some(page) = b.pages().find(|p| p.document.key.id == req_id).cloned() else {
-            self.receipt = Some(format!("未在文档库中找到需求 {req_id}"));
-            cx.notify();
-            return;
-        };
-        if page.document.project.is_some() {
-            self.jump_to_work(
-                WorkJump {
-                    req_id: Some(req_id),
-                    repo: None,
-                    kind: WorkJumpKind::Delivery,
-                },
-                w,
-                cx,
-            );
-            return;
-        }
-        let vault = b.vault().clone();
-        let title = page.document.title.clone();
-        let prev_state = page
-            .document
-            .state
-            .clone()
-            .unwrap_or_else(|| "未设定".into());
-        let state_label = match next_state {
-            "done" => "已完成 (done)",
-            "review" => "待验收 (review)",
-            "active" => "进行中 (active)",
-            "new" => "新建 (new)",
-            _ => next_state,
-        };
-        let ticket = self.ticket;
-        let owner = cx.weak_entity();
-        w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let o_go = owner.clone();
-            let v_copy = vault.clone();
-            let p_copy = page.clone();
-            let id_copy = req_id.clone();
-            let fields = [
-                ("需求编号", req_id.clone()),
-                ("需求标题", title.clone()),
-                ("状态变更", format!("{prev_state}  →  {state_label}")),
-            ];
-            let mut card = v_flex()
-                .w_full()
-                .rounded(px(7.))
-                .border_1()
-                .border_color(cx.theme().border)
-                .overflow_hidden();
-            for (i, (k, val)) in fields.iter().enumerate() {
-                card = card.child(
-                    h_flex()
-                        .px_3()
-                        .py_1p5()
-                        .gap_3()
-                        .items_start()
-                        .when(i > 0, |r| {
-                            r.border_t_1().border_color(cx.theme().border.opacity(0.6))
-                        })
-                        .child(
-                            div()
-                                .w(px(76.))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(*k),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .whitespace_normal()
-                                .child(val.clone()),
-                        ),
-                );
-            }
-            dialog
-                .width(px(520.))
-                .title("确认更新需求状态")
-                .description("将通过受控文档写入协议仅更新 frontmatter 中的 state 字段。")
-                .child(card)
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            Button::new("chg-req-cancel")
-                                .small()
-                                .label("取消")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("chg-req-confirm")
-                                .small()
-                                .primary()
-                                .label("确认标记")
-                                .on_click(move |_, w, cx| {
-                                    w.close_dialog(cx);
-                                    let vault = v_copy.clone();
-                                    let page = p_copy.clone();
-                                    let id_done = id_copy.clone();
-                                    let _ = o_go.update(cx, |v, cx| {
-                                        if v.ticket == ticket {
-                                            v.apply_req_state_update(
-                                                vault, page, id_done, next_state, ticket, w, cx,
-                                            );
-                                        }
-                                    });
-                                }),
-                        ),
-                )
-        });
-    }
-
-    /// 在后台线程执行轻量需求状态更新并在原会话上下文内回写提示。
-    #[allow(clippy::too_many_arguments)]
-    fn apply_req_state_update(
-        &mut self,
-        vault: gitspace_workspace::LocalVault,
-        page: Arc<gitspace_application::documents::Page>,
-        id_done: String,
-        next_state: &'static str,
-        ticket: u64,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let task = cx.background_spawn(async move {
-            gitspace_application::documents::set_requirement_state(&vault, page, next_state)
-        });
-        cx.spawn_in(w, async move |owner, cx| {
-            let res = task.await;
-            let _ = cx.update(|w, cx| {
-                let _ = owner.update(cx, |v, cx| {
-                    if v.ticket != ticket {
-                        return;
-                    }
-                    match res {
-                        Ok(_) => {
-                            v.error = None;
-                            v.receipt = Some(format!("已将需求 {id_done} 状态更新为 {next_state}"));
-                            v.desk = None;
-                            v.read_work(false, w, cx);
-                        }
-                        Err(gitspace_application::documents::SaveError::Conflict(_)) => {
-                            v.error = Some(format!("需求 {id_done} 在外部已变更，请刷新后重试"));
-                        }
-                        Err(gitspace_application::documents::SaveError::Refused(e)) => {
-                            v.error = Some(format!("更新需求状态失败 · {e}"));
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
     }
 
     /// 在当前仓库生效的自定义默认终端打开当前检出目录。

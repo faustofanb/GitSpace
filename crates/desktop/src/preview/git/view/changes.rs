@@ -20,6 +20,7 @@ fn render_changes_file_row(
     depth: usize,
     tree_no_filter: bool,
     busy: bool,
+    list_focused: bool,
     multi_sel: &Arc<BTreeSet<usize>>,
     sel_batch: &Arc<SelectedBatchPaths>,
     visible_order: &Arc<Vec<usize>>,
@@ -58,14 +59,14 @@ fn render_changes_file_row(
     let batch_row = sel_batch.clone();
     let (badge_color, name_color, strike) = git_change_style(f.code, cx);
     let owner = cx.weak_entity();
-    shell::selectable_row(("chg-file", i), selected, cx)
+    shell::selectable_row_focused(("chg-file", i), selected, list_focused, cx)
         .flex_shrink_0()
         .min_w_0()
         .h(px(28.))
         .pl(px(indent))
         .pr_1p5()
         .gap_1p5()
-        .text_size(px(12.))
+        .text_size(crate::themes::type_scale(cx).compact)
         .child(shell::file_type_icon(&f.path, is_deleted, cx))
         .child(
             div()
@@ -394,7 +395,12 @@ fn render_changes_file_row(
 
 impl WorkspacePreview {
     /// 成熟双栏式「工作区变更」左栏：树/平铺切换、路径过滤、已暂存与未暂存分组、批量暂存/取消暂存、丢弃修改，底部停靠提交栏或需求工作流联动卡。
-    pub(super) fn changes_panel(&self, p: &GitPage, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn changes_panel(
+        &self,
+        p: &GitPage,
+        list_focused: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let busy = self.git_busy();
         let tree_mode = p.file_tree_mode;
         let query = p.changes.filter.read(cx).value().trim().to_lowercase();
@@ -636,7 +642,7 @@ impl WorkspacePreview {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(crate::themes::type_scale(cx).caption)
                                         .line_height(px(15.))
                                         .whitespace_normal()
                                         .text_color(cx.theme().foreground.opacity(0.85))
@@ -1276,6 +1282,7 @@ impl WorkspacePreview {
                                             *depth,
                                             tree_mode && query_empty,
                                             busy,
+                                            list_focused,
                                             &multi_sel_list,
                                             &sel_batch_list,
                                             &visible_order_list,
@@ -1824,7 +1831,7 @@ impl WorkspacePreview {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(11.))
+                    .text_size(crate::themes::type_scale(cx).caption)
                     .text_color(cx.theme().muted_foreground)
                     .child("快捷命令"),
             );

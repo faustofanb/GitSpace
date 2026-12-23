@@ -1,17 +1,43 @@
-//! CI/CD 流水线运行控制、配置持久化与 120ms 流式日志隔离轮询。
+//! CI/CD v2 流水线运行控制、配置持久化、YAML 便携导入导出与 120ms 流式日志隔离轮询。
 
 use super::*;
+use gitspace_workspace::project_run_v2_to_v1;
 
 impl WorkspacePreview {
-    /// 从设置页或其他入口直达「运维 → CI/CD」。
+    /// 从设置页或其他入口直达「运维 → CI/CD 编排画布」。
     pub(in crate::preview) fn open_ops_cicd(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(ops) = &mut self.ops {
+            self.pending_cicd_view = None;
             ops.mode = Mode::Pipelines;
             ops.cicd.tab = CicdTab::Local;
+            ops.cicd.view_mode = CicdViewMode::Studio;
             self.set_active_view(PrimaryView::Ops, cx);
             cx.notify();
             return;
         }
+        self.pending_cicd_view = Some((CicdViewMode::Studio, None));
+        self.open_ops_with_mode(Mode::Pipelines, w, cx);
+    }
+
+    /// 从设置页或其他入口直达「运维 → CI/CD → 统一配置中心」指定分类。
+    pub(in crate::preview) fn open_ops_cicd_config(
+        &mut self,
+        section: CicdConfigSection,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ops) = &mut self.ops {
+            self.pending_cicd_view = None;
+            ops.mode = Mode::Pipelines;
+            ops.cicd.tab = CicdTab::Local;
+            ops.cicd.view_mode = CicdViewMode::Config;
+            ops.cicd.config_section = section;
+            ops.cicd.config_env_idx = ops.cicd.active_env;
+            self.set_active_view(PrimaryView::Ops, cx);
+            cx.notify();
+            return;
+        }
+        self.pending_cicd_view = Some((CicdViewMode::Config, Some(section)));
         self.open_ops_with_mode(Mode::Pipelines, w, cx);
     }
 
@@ -55,27 +81,191 @@ impl WorkspacePreview {
         .detach();
     }
 
-    /// 打开保存当前工作区 CI/CD 配置。
-    pub(in crate::preview) fn persist_cicd_config(&mut self, msg: &str, cx: &mut Context<Self>) {
+    /// 持久化保存当前工作区 CI/CD v2 配置并同步 v1 兼容投影。
+    pub(in crate::preview) fn persist_cicd_config_v2(&mut self, msg: &str, cx: &mut Context<Self>) {
         let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
             return;
         };
-        ops.cicd.refresh_env_previews();
+        ops.cicd.sync_v1_projection();
         let key = ops.key;
-        let cfg = ops.cicd.config.clone();
-        match db.save_cicd_config(key, &cfg) {
+        let cfg = ops.cicd.config_v2.clone();
+        match db.save_cicd_config_v2(key, &cfg) {
             Ok(()) => {
                 self.error = None;
                 self.receipt = Some(msg.to_owned());
             }
             Err(e) => {
-                self.error = Some(format!("保存 CI/CD 配置失败 · {e}"));
+                self.error = Some(format!("保存 CI/CD v2 配置失败 · {e}"));
             }
         }
         cx.notify();
     }
 
-    /// 一键重探所有已登记仓库清单（保留已配好的环境与未清空的自定义命令）。
+    /// 从通用节点模板向当前流水线添加一个新 DAG 节点。
+    pub(super) fn add_dag_job_from_template(
+        &mut self,
+        tpl: JobTemplateKind,
+        cx: &mut Context<Self>,
+    ) {
+        let new_id = {
+            let Some(ops) = &mut self.ops else { return };
+            let ssh_conn_id = ops
+                .cicd
+                .current_env_v2()
+                .and_then(|e| e.first_ssh())
+                .map(|(c, _)| c.id.clone())
+                .unwrap_or_else(|| "ssh-default".into());
+            let http_conn_id = ops
+                .cicd
+                .current_env_v2()
+                .and_then(|e| e.first_http_api())
+                .map(|(c, _)| c.id.clone())
+                .unwrap_or_else(|| "api-default".into());
+            let needs_repo = !matches!(
+                tpl,
+                JobTemplateKind::HttpWebhookTask | JobTemplateKind::ApprovalGate
+            );
+            let default_repo = needs_repo
+                .then(|| ops.cicd.choices.keys().next().cloned())
+                .flatten();
+            let base_id = match tpl {
+                JobTemplateKind::JavaMavenService => "service",
+                JobTemplateKind::WebFrontendStatic => "web",
+                JobTemplateKind::UniAppH5 => "h5",
+                JobTemplateKind::UniAppWgtOta => "wgt",
+                JobTemplateKind::NativeBinary => "bin",
+                JobTemplateKind::HttpWebhookTask => "notify",
+                JobTemplateKind::CustomCommand => "cmd",
+                JobTemplateKind::ApprovalGate => "approval",
+            };
+            let Some(pipe) = ops.cicd.active_pipeline_mut() else {
+                return;
+            };
+            let job_id = studio::next_unique_job_id(pipe, base_id);
+            let mut job = build_job_from_template(
+                tpl,
+                &job_id,
+                tpl.label(),
+                default_repo.as_deref(),
+                &ssh_conn_id,
+                &http_conn_id,
+            );
+            let count = pipe.jobs.len();
+            if count == 0 {
+                job.ui_pos = Some(cicd_v2::CanvasPos { x: 48.0, y: 48.0 });
+            } else {
+                let max_y = pipe
+                    .jobs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, j)| studio::effective_node_pos(j, i).1)
+                    .fold(48.0f32, f32::max);
+                job.ui_pos = Some(cicd_v2::CanvasPos {
+                    x: 48.0,
+                    y: max_y + 124.0,
+                });
+            }
+            pipe.jobs.push(job);
+            ops.cicd.selected_edge = None;
+            ops.cicd.selected_job_id = Some(job_id.clone());
+            ops.cicd.inspector_collapsed = false;
+            ops.cicd.inspector_tab = 1;
+            job_id
+        };
+        self.persist_cicd_config_v2(&format!("已添加节点 {new_id}（来自模板）"), cx);
+    }
+
+    /// 导出当前活动流水线为不含明文凭据的 `.gitspace/pipelines/<id>.yaml`。
+    pub(super) fn export_active_pipeline_yaml(&mut self, cx: &mut Context<Self>) {
+        let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(pipe) = self.ops.as_ref().and_then(|o| o.cicd.active_pipeline()) else {
+            return;
+        };
+        let dir = ws_root.join(".gitspace").join("pipelines");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.error = Some(format!("创建导出目录失败 · {e}"));
+            cx.notify();
+            return;
+        }
+        let path = dir.join(format!("{}.yaml", pipe.id));
+        let yaml = cicd_v2::export_pipeline_yaml(pipe);
+        match std::fs::write(&path, yaml) {
+            Ok(()) => {
+                self.error = None;
+                self.receipt = Some(format!("已导出无凭据流水线 YAML · {}", path.display()));
+            }
+            Err(e) => {
+                self.error = Some(format!("写入 YAML 失败 · {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// 选择并导入 `.yaml` / `.yml` 流水线定义（自动拦截明文凭据与成环 DAG）。
+    pub(super) fn import_pipeline_yaml_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择流水线 YAML 文件".into()),
+        });
+        let owner = cx.weak_entity();
+        cx.spawn_in(w, async move |_, cx| {
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = cx.update(|_, cx| {
+                let _ = owner.update(cx, |v, cx| {
+                    let raw = match std::fs::read_to_string(&path) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            v.error = Some(format!("读取 YAML 失败 · {e}"));
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    let mut imported = match cicd_v2::import_pipeline_yaml(&raw) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            v.error = Some(format!("导入流水线 YAML 失败 · {e}"));
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    if imported.jobs.iter().any(|j| j.ui_pos.is_none()) {
+                        cicd_v2::auto_layout_pipeline(&mut imported.jobs);
+                    }
+                    let msg = format!("已导入流水线「{}」({})", imported.name, imported.id);
+                    if let Some(ops) = &mut v.ops {
+                        if let Some(pos) = ops
+                            .cicd
+                            .config_v2
+                            .pipelines
+                            .iter()
+                            .position(|p| p.id == imported.id)
+                        {
+                            ops.cicd.config_v2.pipelines[pos] = imported.clone();
+                        } else {
+                            ops.cicd.config_v2.pipelines.push(imported.clone());
+                        }
+                        ops.cicd.config_v2.active_pipeline_id = Some(imported.id);
+                        ops.cicd.selected_job_id = None;
+                        ops.cicd.selected_edge = None;
+                        ops.cicd.studio_pan = (0.0, 0.0);
+                    }
+                    v.persist_cicd_config_v2(&msg, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 增量重探当前工作区已登记仓库并补充新节点（完整保留既有流水线布局、连线与步骤）。
     pub(super) fn rescan_cicd_targets(&mut self, cx: &mut Context<Self>) {
         let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
             return;
@@ -94,37 +284,126 @@ impl WorkspacePreview {
             .iter()
             .map(|(rel, ch)| (rel.clone(), ch.repo_root.clone()))
             .collect();
-        let fresh = seed_cicd_targets(&entry.root.path, &repo_pairs, policy.as_ref());
-        let old_cfg = ops.cicd.config.clone();
-        ops.cicd.config = CicdWorkspaceConfig {
-            schema_version: 1,
-            environments: if old_cfg.environments.is_empty() {
-                fresh.environments
-            } else {
-                old_cfg.environments
-            },
-            targets: fresh.targets,
-            resources: old_cfg.resources,
-            log_dir: old_cfg.log_dir,
-            artifact_dir: old_cfg.artifact_dir,
-            deploy_repos_root: old_cfg.deploy_repos_root,
-            keep_runs: old_cfg.keep_runs,
-            keep_logs: old_cfg.keep_logs,
-            cache_enabled: old_cfg.cache_enabled,
-            pull_before_primary_build: old_cfg.pull_before_primary_build,
-            fail_fast: old_cfg.fail_fast,
-            dirty_branch_policy: old_cfg.dirty_branch_policy,
-            external_bash_scripts: old_cfg.external_bash_scripts,
-            toolchain: old_cfg.toolchain,
-            enforce_backend_before_frontend: old_cfg.enforce_backend_before_frontend,
-        };
-        ops.cicd.bash_scripts =
-            discover_bash_deploy_scripts(&entry.root.path, &ops.cicd.config.external_bash_scripts);
+        let old = ops.cicd.config_v2.clone();
+        let old_job_count: usize = old.pipelines.iter().map(|p| p.jobs.len()).sum();
+        let reconciled = reconcile_v2_config(old, &entry.root.path, &repo_pairs, policy.as_ref());
+        let new_job_count: usize = reconciled.pipelines.iter().map(|p| p.jobs.len()).sum();
+        let added = new_job_count.saturating_sub(old_job_count);
+        ops.cicd.config_v2 = reconciled;
+        if ops.cicd.selected_job_id.as_deref().is_none_or(|id| {
+            !ops.cicd
+                .active_pipeline()
+                .is_some_and(|p| p.jobs.iter().any(|j| j.id == id))
+        }) {
+            ops.cicd.selected_job_id = ops
+                .cicd
+                .active_pipeline()
+                .and_then(|p| p.jobs.first())
+                .map(|j| j.id.clone());
+        }
+        ops.cicd.sync_v1_projection();
+        ops.cicd.bash_scripts = discover_bash_deploy_scripts(
+            &entry.root.path,
+            &ops.cicd.config_v2.external_bash_scripts,
+        );
         ops.cicd.mise_tasks = discover_mise_tasks(&entry.root.path, &ops.cicd.config.toolchain);
-        self.persist_cicd_config("已按当前仓库清单重新探测构建目标与外部脚本", cx);
+        let msg = if added > 0 {
+            format!("已增量探测仓库：新增 {added} 个节点（既有编排已保留）")
+        } else {
+            "仓库清单无新增节点，既有 DAG 编排未改动".to_owned()
+        };
+        self.persist_cicd_config_v2(&msg, cx);
     }
 
-    /// 从当前工作区 `deploy/` 中的 `.conf`、脚本与锁定清单自动提取非密 CI/CD 配置。
+    /// 弹出危险确认对话框，用户明确同意后才用默认探测结果重置全部 DAG 流水线。
+    pub(super) fn confirm_reset_cicd_pipelines(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.ops.as_ref().is_none_or(|o| o.cicd.running) {
+            return;
+        }
+        let owner = cx.weak_entity();
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let o = owner.clone();
+            dialog
+                .title("重置全部 DAG 流水线？")
+                .description("此操作将按当前仓库清单重新生成默认流水线，覆盖自定义节点布局、依赖连线与步骤修改；部署环境与执行器设置保持不变。")
+                .width(px(500.))
+                .child(shell::dialog_notice(
+                    "triangle-alert",
+                    "如需保留现有编排，请先取消并使用「增量探测新增仓库」或导出 YAML 备份。",
+                    shell::Tone::Danger,
+                    cx,
+                ))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("reset-pipe-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("reset-pipe-confirm")
+                                .small()
+                                .danger()
+                                .label("确认重置为默认 DAG")
+                                .on_click(move |_, w, cx| {
+                                    w.close_dialog(cx);
+                                    let _ = o.update(cx, |v, cx| v.reset_cicd_pipelines_now(cx));
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// 执行经用户二次确认的默认 DAG 流水线重置（保留环境、执行器与外置脚本配置）。
+    fn reset_cicd_pipelines_now(&mut self, cx: &mut Context<Self>) {
+        let (Ok(db), Some(ops)) = (self.workspace_db(), &mut self.ops) else {
+            return;
+        };
+        let key = ops.key;
+        let Ok(entry) = self.session.catalog.find(key) else {
+            return;
+        };
+        let policy: Option<gitspace_domain::policy::Policy> = db
+            .read_policy_draft_text(key)
+            .ok()
+            .and_then(|s| LocalRegistry::parse_policy(&s).ok());
+        let repo_pairs: Vec<(String, PathBuf)> = ops
+            .cicd
+            .choices
+            .iter()
+            .map(|(rel, ch)| (rel.clone(), ch.repo_root.clone()))
+            .collect();
+        let fresh = seed_v2_config(&entry.root.path, &repo_pairs, policy.as_ref());
+        let old = ops.cicd.config_v2.clone();
+        ops.cicd.config_v2 = CicdWorkspaceConfigV2 {
+            schema_version: 2,
+            runner: old.runner,
+            environments: if old.environments.is_empty() {
+                fresh.environments
+            } else {
+                old.environments
+            },
+            pipelines: fresh.pipelines,
+            active_pipeline_id: fresh.active_pipeline_id,
+            external_bash_scripts: old.external_bash_scripts,
+        };
+        ops.cicd.selected_job_id = ops
+            .cicd
+            .active_pipeline()
+            .and_then(|p| p.jobs.first())
+            .map(|j| j.id.clone());
+        ops.cicd.selected_edge = None;
+        ops.cicd.sync_v1_projection();
+        ops.cicd.bash_scripts = discover_bash_deploy_scripts(
+            &entry.root.path,
+            &ops.cicd.config_v2.external_bash_scripts,
+        );
+        ops.cicd.mise_tasks = discover_mise_tasks(&entry.root.path, &ops.cicd.config.toolchain);
+        self.persist_cicd_config_v2("已按当前仓库清单重置默认 DAG 流水线", cx);
+    }
+
+    /// 从当前工作区 `deploy/` 中的 `.conf`、脚本与锁定清单自动提取非密连接与规则至 v2 配置。
     pub(super) fn extract_deploy_config(&mut self, cx: &mut Context<Self>) {
         let Some(ws_root) = self.workspace_root_path().map(Path::to_path_buf) else {
             return;
@@ -142,25 +421,25 @@ impl WorkspacePreview {
                 cur_branches.insert(rel.clone(), br);
             }
         }
-        let summary =
-            extract_cicd_config_from_deploy_dir(&ws_root, &mut ops.cicd.config, &cur_branches);
+        let summary = extract_v2_from_deploy_dir(&ws_root, &mut ops.cicd.config_v2, &cur_branches);
         ops.cicd.bash_scripts =
-            discover_bash_deploy_scripts(&ws_root, &ops.cicd.config.external_bash_scripts);
+            discover_bash_deploy_scripts(&ws_root, &ops.cicd.config_v2.external_bash_scripts);
         let msg = format!(
-            "已提取部署配置：更新环境 {} 个、目标 {} 个（CD 规则 {} 个）、锁定清单 {} 条（未写入任何密码）",
+            "已提取部署配置：更新环境 {} 个、节点 {} 个（CD 规则 {} 个）、锁定清单 {} 条（未写入任何密码）",
             summary.environments_updated,
             summary.targets_updated,
             summary.cd_targets_updated,
             summary.lock_entries_found
         );
-        self.persist_cicd_config(&msg, cx);
+        self.persist_cicd_config_v2(&msg, cx);
     }
 
-    /// 弹出确认对话框，明确列出目标环境、每个仓库的实际源码来源、脏状态与风险。
-    pub(super) fn confirm_cicd_run(
+    /// 弹出 v2 DAG 流水线运行确认对话框（展示拓扑波次、连接档案、推送与脏分支风险）。
+    pub(super) fn confirm_cicd_run_v2(
         &mut self,
         mode: CicdRunMode,
-        only_ids: Option<BTreeSet<String>>,
+        only_job_ids: Option<BTreeSet<String>>,
+        prior_run: Option<RunRecordV2>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -168,310 +447,306 @@ impl WorkspacePreview {
         if ops.cicd.running {
             return;
         }
-        let Some(env) = ops.cicd.current_env().cloned() else {
-            self.error = Some("请先配置至少一个部署环境".into());
+        let Some(env) = ops.cicd.current_env_v2().cloned() else {
+            self.error = Some("请先在「配置 → 环境与连接」创建至少一个部署环境".into());
             cx.notify();
             return;
         };
-        let mut requests = ops.cicd.build_requests(only_ids.as_ref());
-        if requests.is_empty() {
-            self.error = Some("请至少勾选一个仓库目标".into());
+        let Some(pipe) = ops.cicd.active_pipeline().cloned() else {
+            self.error = Some("请先创建至少一条 DAG 流水线".into());
+            cx.notify();
+            return;
+        };
+        let selected_ids: BTreeSet<String> = match &only_job_ids {
+            Some(only) => pipe
+                .jobs
+                .iter()
+                .filter(|j| only.contains(&j.id))
+                .map(|j| j.id.clone())
+                .collect(),
+            None => pipe
+                .jobs
+                .iter()
+                .filter(|j| j.enabled)
+                .map(|j| j.id.clone())
+                .collect(),
+        };
+        if selected_ids.is_empty() {
+            self.error = Some("请至少启用一个 DAG 节点".into());
             cx.notify();
             return;
         }
-        let target_refs: Vec<_> = requests.iter().map(|r| &r.config).collect();
-        if let Err(msg) = resolve_build_plan(
-            &target_refs,
-            ops.cicd.config.enforce_backend_before_frontend,
-        ) {
-            self.error = Some(msg);
-            cx.notify();
-            return;
-        }
-        let deploy_plan = match resolve_deploy_plan(
-            &target_refs,
-            ops.cicd.config.enforce_backend_before_frontend,
-        ) {
-            Ok(p) => p,
-            Err(msg) => {
-                self.error = Some(msg);
+        let (pruned, _) = cicd_v2::prune_subgraph(&pipe.jobs, &selected_ids);
+        let analysis = match cicd_v2::validate_dag(&pruned) {
+            Ok(a) => a,
+            Err(e) => {
+                self.error = Some(format!("DAG 校验未通过 · {}", e.message));
                 cx.notify();
                 return;
             }
         };
-        let ordered_requests: Vec<_> = deploy_plan
-            .ordered_indices
-            .iter()
-            .map(|&idx| requests[idx].clone())
-            .collect();
-        let wave_count = deploy_plan.waves.len();
-        let enforce_be_first = ops.cicd.config.enforce_backend_before_frontend;
-        requests = ordered_requests;
         let is_real_deploy = matches!(mode, CicdRunMode::BuildAndDeploy | CicdRunMode::DeployOnly);
+        let approval_gates: Vec<(String, String)> = if mode == CicdRunMode::DryRun {
+            Vec::new()
+        } else {
+            let step_runs = |step: &StepSpec| -> bool {
+                let phase = step.kind.effective_phase(step.phase);
+                match mode {
+                    CicdRunMode::DryRun | CicdRunMode::BuildAndDeploy => true,
+                    CicdRunMode::BuildOnly => matches!(
+                        phase,
+                        StepPhase::Preflight | StepPhase::Build | StepPhase::Verify
+                    ),
+                    CicdRunMode::DeployOnly => matches!(
+                        phase,
+                        StepPhase::Preflight | StepPhase::Verify | StepPhase::Deploy
+                    ),
+                }
+            };
+            let mut gates = Vec::new();
+            for j in &pruned {
+                for s in &j.steps {
+                    if s.enabled
+                        && step_runs(s)
+                        && let StepKind::ApprovalGate(g) = &s.kind
+                        && (!g.require_in_production_only || env.production)
+                    {
+                        let trimmed = g.message.trim();
+                        let msg = if trimmed.is_empty() {
+                            "执行前需人工确认".to_owned()
+                        } else {
+                            trimmed.to_owned()
+                        };
+                        gates.push((j.name.clone(), msg));
+                    }
+                }
+            }
+            gates
+        };
         if is_real_deploy && ops.manual {
             self.error =
                 Some("当前处于人工验收保护期，已拦截真实发布（可使用预演或仅构建）".into());
             cx.notify();
             return;
         }
-        let owner = cx.weak_entity();
-        let title = if env.production && is_real_deploy {
-            format!("确认正式环境{} · {}", mode.label(), env.name)
-        } else {
-            format!("确认{} · {}", mode.label(), env.name)
-        };
-        let any_pull_primary = mode != CicdRunMode::DeployOnly
-            && requests.iter().any(|r| {
-                matches!(r.source, CicdSource::CurrentCheckout { .. })
-                    && r.config
-                        .should_pull_primary(ops.cicd.config.pull_before_primary_build)
-                    && ops
-                        .cicd
-                        .choices
-                        .get(&r.config.repo_rel)
-                        .and_then(|c| c.checkouts.iter().find(|co| co.is_primary))
-                        .is_some_and(|co| match &r.source {
-                            CicdSource::CurrentCheckout { path, .. } => path == &co.path,
-                            _ => false,
-                        })
-            });
-        let desc = if env.production && is_real_deploy {
-            if any_pull_primary {
-                "即将向正式环境执行发布，标记「构建前拉取远程」的主检出将先执行 ff-only 拉取，任一目标失败将阻断全部发布。"
-            } else {
-                "即将向正式环境执行发布，任一目标构建或上传失败将阻断全部发布。请逐仓核对源码来源（工作树或本地分支）。"
-            }
-        } else if mode == CicdRunMode::DryRun {
-            if any_pull_primary {
-                "仅执行配置、0600 权限、分支/工作树与已有制品校验（主检出仅做远程拉取预检，不改写代码），不执行耗时构建或真实上传。"
-            } else {
-                "仅执行配置、0600 权限、分支/工作树与已有制品校验，并透传预演参数，不执行耗时构建或真实上传。"
-            }
-        } else if mode == CicdRunMode::BuildOnly {
-            if any_pull_primary {
-                "标记「构建前拉取远程」的主检出将先执行 ff-only 拉取（脏工作区或分叉将安全拦截），再按资源预算构建并校验制品。"
-            } else {
-                "按本机并发与堆内存预算在选定工作树或临时隔离分支目录内构建并校验制品，不触发发布。"
-            }
-        } else if mode == CicdRunMode::DeployOnly {
-            "跳过编译构建，直接校验既有制品后按编排顺序执行并发上传与串行远端部署。"
-        } else if any_pull_primary {
-            "按五段式流水线顺序执行：预检（含主检出 ff-only 拉取） → 依赖构建 → 制品校验 → 并发上传 → 拓扑串行发布。"
-        } else {
-            "按五段式流水线顺序执行：预检 → 依赖构建 → 制品校验 → 并发上传 → 拓扑串行发布。"
-        };
-        let summary: Vec<(String, String, bool, bool)> = requests
+        if ops.manual && !approval_gates.is_empty() {
+            self.error = Some("当前处于人工验收保护期，包含人工审批闸门的步骤已被拦截".into());
+            cx.notify();
+            return;
+        }
+
+        let is_prod_deploy = env.production && is_real_deploy;
+        let require_approval = (is_real_deploy && (env.production || env.require_approval))
+            || !approval_gates.is_empty();
+        let allow_push = ops.cicd.config_v2.runner.allow_ci_git_push;
+        let any_bump_push = pruned.iter().any(|j| {
+            j.steps.iter().any(|s| {
+                s.enabled && matches!(&s.kind, StepKind::VersionBump(v) if v.auto_commit_push)
+            })
+        });
+        let any_discard_dirty = pruned.iter().any(|j| {
+            j.repo_binding
+                .as_ref()
+                .and_then(|r| r.dirty_policy)
+                .unwrap_or(ops.cicd.config_v2.runner.dirty_branch_policy)
+                == DirtyPolicyV2::DiscardAndContinue
+        });
+        let wave_count = analysis.waves.len();
+        let summary_rows: Vec<(String, String)> = pruned
             .iter()
-            .enumerate()
-            .map(|(order_idx, r)| {
-                let extra = if r.include_extra {
-                    format!(
-                        " + {}",
-                        r.config.extra_label.as_deref().unwrap_or("附属产物")
-                    )
-                } else {
-                    String::new()
-                };
-                let will_pull_primary = mode != CicdRunMode::DeployOnly
-                    && r.config
-                        .should_pull_primary(ops.cicd.config.pull_before_primary_build)
-                    && ops
-                        .cicd
-                        .choices
-                        .get(&r.config.repo_rel)
-                        .and_then(|c| c.checkouts.iter().find(|co| co.is_primary))
-                        .is_some_and(|co| match &r.source {
-                            CicdSource::CurrentCheckout { path, .. } => path == &co.path,
-                            _ => false,
-                        });
-                let stage_tag = effective_deploy_stage(&r.config).short_label();
-                (
-                    format!(
-                        "#{} · {} · {}{extra}",
-                        order_idx + 1,
-                        stage_tag,
-                        r.config.label
-                    ),
-                    r.source.label(),
-                    matches!(
-                        r.source,
-                        CicdSource::LocalBranch { .. }
-                            | CicdSource::DevBranchLatest { .. }
-                            | CicdSource::SelectiveReleaseBranch { .. }
-                    ),
-                    will_pull_primary,
-                )
+            .map(|j| {
+                let src = j
+                    .repo_binding
+                    .as_ref()
+                    .and_then(|rb| ops.cicd.sources.get(&rb.repo_rel).map(CicdSource::label))
+                    .unwrap_or_else(|| {
+                        if j.repo_binding.is_some() {
+                            "默认主检出".into()
+                        } else {
+                            "无仓独立节点".into()
+                        }
+                    });
+                (format!("{} ({})", j.name, j.id), src)
             })
             .collect();
-        let env_preview = ops.cicd.current_env_preview().cloned();
-        let is_prod_deploy = env.production && is_real_deploy;
-        let fail_fast = ops.cicd.config.fail_fast;
-        let any_discard_dirty = requests.iter().any(|r| {
-            r.config
-                .effective_dirty_policy(ops.cicd.config.dirty_branch_policy)
-                == DirtyBranchPolicy::DiscardAndContinue
-        });
-        w.open_alert_dialog(cx, move |dialog, _, cx| {
-            let owner = owner.clone();
-            let reqs = requests.clone();
-            let env = env.clone();
-            let target_card = if mode != CicdRunMode::BuildOnly {
-                let mut rows: Vec<(&'static str, String)> = Vec::new();
-                if let Some(ref pv) = env_preview {
-                    let s = &pv.server;
-                    rows.push((
-                        "目标服务器",
-                        format!(
-                            "{}@{}:{}（{}{}）",
-                            s.user.trim(),
-                            s.host.trim(),
-                            s.port,
-                            s.auth_mode.label(),
-                            if s.use_sudo { " + sudo" } else { "" }
-                        ),
-                    ));
-                    rows.push(("上传目录", s.remote_upload_dir.clone()));
-                    if !s.remote_app_dir.trim().is_empty() {
-                        rows.push(("应用目录", s.remote_app_dir.clone()));
-                    }
-                    let use_local = pv.from_conf_fallback
-                        && env
-                            .deploy_script
-                            .as_deref()
-                            .is_some_and(|x| !x.trim().is_empty());
-                    if use_local {
-                        rows.push((
-                            "执行脚本",
-                            format!("本地脚本 · {}", env.deploy_script.as_deref().unwrap_or("-")),
-                        ));
-                    } else if !s.remote_script.trim().is_empty() {
-                        rows.push((
-                            "执行脚本",
-                            format!(
-                                "{} {}",
-                                s.remote_script.trim(),
-                                s.remote_script_args.join(" ")
-                            )
-                            .trim()
-                            .to_owned(),
-                        ));
-                    }
-                    if let Some(ref cp) = pv.conf_path {
-                        rows.push(("凭据文件", cp.clone()));
-                    }
-                } else if let Some(ref ls) = env.deploy_script
-                    && !ls.trim().is_empty()
-                {
-                    rows.push(("本地脚本", ls.clone()));
+        let conn_rows: Vec<(String, String)> = env
+            .connections
+            .iter()
+            .map(|c| (format!("{} · {}", c.kind.label(), c.name), c.kind.summary()))
+            .collect();
+        let title = if prior_run.is_some() {
+            format!("确认从失败点续跑 · {} · {}", env.name, mode.label())
+        } else if is_prod_deploy {
+            format!("确认正式环境{} · {}", mode.label(), env.name)
+        } else {
+            format!("确认{} · {} · {}", mode.label(), pipe.name, env.name)
+        };
+        let desc = format!(
+            "将按 DAG 拓扑分 {wave_count} 波调度执行 {} 个节点；启动后自动切换至「战情」视图。",
+            pruned.len()
+        );
+        let input_states: Vec<(cicd_v2::PipelineInputSpec, Entity<InputState>)> = pipe
+            .inputs
+            .iter()
+            .map(|spec| {
+                let def = spec.default_value.clone().unwrap_or_default();
+                let ph = if spec.required {
+                    format!("必填 · {}", spec.key)
                 } else {
-                    rows.push(("部署目标", "尚未配置服务器或发布脚本".into()));
-                }
-                let mut card = v_flex()
+                    format!("可选 · {}", spec.key)
+                };
+                let ent = cx.new(|cx| InputState::new(w, cx).default_value(def).placeholder(ph));
+                (spec.clone(), ent)
+            })
+            .collect();
+        let input_err: std::rc::Rc<std::cell::RefCell<Option<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let owner = cx.weak_entity();
+
+        w.open_alert_dialog(cx, move |dialog, _, cx| {
+            let mut body = v_flex()
+                .id("cicd-v2-confirm-scroll")
+                .w_full()
+                .max_h(px(520.))
+                .overflow_y_scroll()
+                .pr_1()
+                .gap_2p5();
+            if !approval_gates.is_empty() {
+                let detail = approval_gates
+                    .iter()
+                    .map(|(jn, msg)| format!("• {jn}：{msg}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                body = body.child(shell::dialog_notice(
+                    "shield-alert",
+                    format!("检测到人工审批闸门，需确认后方可放行：\n{detail}"),
+                    if is_prod_deploy {
+                        shell::Tone::Danger
+                    } else {
+                        shell::Tone::Warning
+                    },
+                    cx,
+                ));
+            }
+            if mode != CicdRunMode::BuildOnly && !conn_rows.is_empty() {
+                let mut conn_card = v_flex()
                     .w_full()
                     .rounded(px(7.))
                     .border_1()
                     .border_color(cx.theme().border)
-                    .bg(cx.theme().muted.opacity(0.3))
+                    .bg(cx.theme().muted.opacity(0.25))
                     .overflow_hidden();
-                for (ridx, (k, val)) in rows.into_iter().enumerate() {
-                    card = card.child(
+                for (i, (k, val)) in conn_rows.iter().enumerate() {
+                    conn_card = conn_card.child(
                         h_flex()
                             .w_full()
                             .px_3()
                             .py_1p5()
                             .gap_2()
-                            .items_center()
-                            .when(ridx > 0, |r| {
+                            .when(i > 0, |r| {
                                 r.border_t_1().border_color(cx.theme().border.opacity(0.5))
                             })
                             .child(
                                 div()
-                                    .w(px(72.))
-                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(k),
+                                    .child(k.clone()),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .font_family(cx.theme().mono_font_family.clone())
-                                    .truncate()
-                                    .child(val),
+                                    .child(val.clone()),
                             ),
                     );
                 }
-                Some(card)
-            } else {
-                None
-            };
-            let mut body = v_flex()
+                body = body.child(conn_card);
+            }
+            if !input_states.is_empty() {
+                let mut inputs_card = v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.18))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("流水线输入参数"),
+                    );
+                for (spec, ent) in &input_states {
+                    let lbl = if spec.required {
+                        format!("{} * ({})", spec.label, spec.key)
+                    } else {
+                        format!("{} ({})", spec.label, spec.key)
+                    };
+                    inputs_card = inputs_card.child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(crate::themes::type_scale(cx).caption)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(lbl),
+                            )
+                            .child(Input::new(ent).small()),
+                    );
+                }
+                body = body.child(inputs_card);
+            }
+            if let Some(err_text) = input_err.borrow().as_ref() {
+                body = body.child(shell::dialog_notice(
+                    "circle-alert",
+                    err_text.clone(),
+                    shell::Tone::Danger,
+                    cx,
+                ));
+            }
+            if any_discard_dirty {
+                body = body.child(shell::dialog_notice(
+                    "triangle-alert",
+                    "部分节点使用「丢弃未提交变更并继续」，执行前将运行 git reset --hard 与 git clean -fd。",
+                    shell::Tone::Warning,
+                    cx,
+                ));
+            }
+            if any_bump_push {
+                let msg = if allow_push {
+                    "已授权 CI 自动推送：含 VersionBump 的节点将在升位后执行 git commit && git push。"
+                } else {
+                    "检测到节点勾选了 VersionBump 自动推送，但全局推送保护未开启，运行时将安全拦截推送。"
+                };
+                body = body.child(shell::dialog_notice(
+                    "shield",
+                    msg,
+                    shell::Tone::Warning,
+                    cx,
+                ));
+            }
+            let mut job_list = v_flex()
+                .id("cicd-v2-confirm-jobs")
                 .w_full()
+                .max_h(px(240.))
+                .overflow_y_scroll()
                 .rounded(px(7.))
                 .border_1()
-                .border_color(cx.theme().border)
-                .overflow_hidden();
-            let policy_badges = v_flex()
-                .w_full()
-                .gap_1p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .items_center()
-                        .child(shell::badge(
-                            if fail_fast {
-                                "原子整体构建 · 失败全停"
-                            } else {
-                                "独立并行构建"
-                            },
-                            if fail_fast {
-                                shell::Tone::Primary
-                            } else {
-                                shell::Tone::Neutral
-                            },
-                            cx,
-                        ))
-                        .when(wave_count > 0, |row| {
-                            row.child(shell::badge(
-                                if enforce_be_first {
-                                    format!("后端优先 · 共 {wave_count} 波")
-                                } else {
-                                    format!("按依赖 · 共 {wave_count} 波")
-                                },
-                                shell::Tone::Success,
-                                cx,
-                            ))
-                        })
-                        .when(any_discard_dirty, |row| {
-                            row.child(shell::badge(
-                                "脏工作区将自动丢弃",
-                                shell::Tone::Warning,
-                                cx,
-                            ))
-                        }),
-                )
-                .when(any_discard_dirty, |col| {
-                    col.child(shell::dialog_notice(
-                        "triangle-alert",
-                        "部分目标已设置为「丢弃未提交变更并继续」，执行前将运行 git reset --hard 与 git clean -fd（保留 .gitignore 依赖与 .env）。",
-                        shell::Tone::Warning,
-                        cx,
-                    ))
-                });
-            for (idx, (label, src, isolated, will_pull)) in summary.iter().enumerate() {
-                body = body.child(
+                .border_color(cx.theme().border);
+            for (i, (lbl, src)) in summary_rows.iter().enumerate() {
+                job_list = job_list.child(
                     h_flex()
                         .w_full()
                         .px_3()
-                        .py_2()
+                        .py_1p5()
                         .gap_2()
-                        .items_center()
-                        .when(idx > 0, |r| {
-                            r.border_t_1().border_color(cx.theme().border.opacity(0.6))
+                        .when(i > 0, |r| {
+                            r.border_t_1().border_color(cx.theme().border.opacity(0.5))
                         })
                         .child(
                             div()
@@ -480,66 +755,94 @@ impl WorkspacePreview {
                                 .truncate()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(label.clone()),
+                                .child(lbl.clone()),
                         )
-                        .when(*will_pull, |r| {
-                            r.child(shell::badge("构建前拉取远程", shell::Tone::Warning, cx))
-                        })
-                        .child(shell::badge(
-                            src.clone(),
-                            if *isolated {
-                                shell::Tone::Primary
-                            } else {
-                                shell::Tone::Neutral
-                            },
-                            cx,
-                        )),
+                        .child(shell::badge(src.clone(), shell::Tone::Neutral, cx)),
                 );
             }
-            let confirm_btn = Button::new("cicd-confirm-go")
-                .small()
-                .when(is_prod_deploy, |b| b.danger())
-                .when(!is_prod_deploy, |b| b.primary())
-                .label(format!("开始{}", mode.label()))
-                .on_click(move |_, w, cx| {
-                    let reqs = reqs.clone();
-                    let env = env.clone();
-                    w.close_dialog(cx);
-                    let _ = owner.update(cx, |v, cx| {
-                        v.start_cicd_run(env, mode, reqs, w, cx);
-                    });
-                });
+            body = body.child(job_list);
+
+            let o = owner.clone();
+            let e_c = env.clone();
+            let p_c = pipe.clone();
+            let only_c = only_job_ids.clone();
+            let prior_c = prior_run.clone();
+            let inputs_c = input_states.clone();
+            let err_c = input_err.clone();
             dialog
                 .title(title.clone())
-                .description(desc)
-                .width(px(660.))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2p5()
-                        .when_some(target_card, |v, c| v.child(c))
-                        .child(policy_badges)
-                        .child(body),
-                )
+                .description(desc.clone())
+                .width(px(640.))
+                .child(body)
                 .footer(
                     DialogFooter::new()
                         .child(
-                            Button::new("cicd-confirm-cancel")
+                            Button::new("cicd-v2-cancel")
                                 .small()
                                 .label("取消")
                                 .on_click(|_, w, cx| w.close_dialog(cx)),
                         )
-                        .child(confirm_btn),
+                        .child(
+                            Button::new("cicd-v2-confirm")
+                                .small()
+                                .when(is_prod_deploy, |b| b.danger())
+                                .when(!is_prod_deploy, |b| b.primary())
+                                .label(if require_approval {
+                                    format!("审批并开始{}", mode.label())
+                                } else {
+                                    format!("开始{}", mode.label())
+                                })
+                                .on_click(move |_, w, cx| {
+                                    let mut user_inputs = BTreeMap::new();
+                                    let mut missing = Vec::new();
+                                    for (spec, ent) in &inputs_c {
+                                        let val = ent.read(cx).value().to_string();
+                                        if spec.required && val.trim().is_empty() {
+                                            missing.push(spec.label.clone());
+                                        }
+                                        user_inputs.insert(spec.key.clone(), val);
+                                    }
+                                    if !missing.is_empty() {
+                                        *err_c.borrow_mut() = Some(format!(
+                                            "请填写必填参数：{}",
+                                            missing.join("、")
+                                        ));
+                                        let _ = o.update(cx, |_, cx| cx.notify());
+                                        w.refresh();
+                                        return;
+                                    }
+                                    *err_c.borrow_mut() = None;
+                                    w.close_dialog(cx);
+                                    let _ = o.update(cx, |v, cx| {
+                                        v.start_cicd_run_v2(
+                                            e_c.clone(),
+                                            p_c.clone(),
+                                            mode,
+                                            only_c.clone(),
+                                            prior_c.clone(),
+                                            require_approval,
+                                            user_inputs,
+                                            w,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        ),
                 )
         });
     }
 
-    /// 在后台线程启动五段式本地 CI/CD 执行并通过 channel 流式刷新界面日志与阶段状态。
-    fn start_cicd_run(
+    /// 在后台线程启动 v2 DAG 调度器，并通过 120ms 异步轮询增量刷新战情面板与日志实体。
+    #[allow(clippy::too_many_arguments)]
+    fn start_cicd_run_v2(
         &mut self,
-        env: DeployEnv,
+        env: EnvironmentProfile,
+        pipeline: PipelineSpec,
         mode: CicdRunMode,
-        requests: Vec<CicdTargetRequest>,
+        only_job_ids: Option<BTreeSet<String>>,
+        prior_run: Option<RunRecordV2>,
+        approval_granted: bool,
+        user_inputs: BTreeMap<String, String>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -554,87 +857,142 @@ impl WorkspacePreview {
             return;
         };
         let key = ops.key;
-        let (log_root, artifact_root, cache_root) = db.resolve_cicd_dirs(key, &ops.cicd.config);
-        let ctx = CicdRunContext {
+        let runner = ops.cicd.config_v2.runner.clone();
+        let (log_root, artifact_root, cache_root) = db.resolve_cicd_dirs_v2(key, &runner);
+        let job_sources = ops.cicd.build_job_sources();
+        let mut inputs: BTreeMap<String, String> = pipeline
+            .inputs
+            .iter()
+            .filter_map(|i| i.default_value.clone().map(|v| (i.key.clone(), v)))
+            .collect();
+        for (k, v) in user_inputs {
+            inputs.insert(k, v);
+        }
+        let ctx = CicdRunContextV2 {
             lock_path: db.cicd_lock_dir(key),
             tmp_root: db.cicd_tmp_root(key),
             log_root,
             artifact_root,
             cache_root,
-            keep_logs: ops.cicd.config.keep_logs,
-            keep_runs: ops.cicd.config.keep_runs,
+            keep_logs: runner.keep_logs,
+            keep_runs: runner.keep_runs,
             manual_protected: ops.manual,
+            approval_granted,
+            allow_ci_git_push: runner.allow_ci_git_push,
             cd_tools: CdToolOverrides::default(),
-            toolchain: ops.cicd.config.toolchain.clone(),
-            pull_before_primary_build: ops.cicd.config.pull_before_primary_build,
-            fail_fast: ops.cicd.config.fail_fast,
-            dirty_branch_policy: ops.cicd.config.dirty_branch_policy,
-            enforce_backend_before_frontend: ops.cicd.config.enforce_backend_before_frontend,
+            inputs,
+            only_job_ids: only_job_ids.clone(),
+            prior_run,
+            runner,
         };
-        let resources = ops.cicd.config.resources.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::channel::<CicdEvent>();
-        ops.cicd.running = true;
-        ops.cicd.cancelling = false;
-        let run_env_name = env.name.clone();
-        self.runtime
-            .publish(crate::preview::runtime::DomainEvent::CicdStageUpdated {
-                env_name: run_env_name,
-                running: true,
-                passed: None,
-            });
-        ops.cicd.war_room = true;
-        ops.cicd.cancel = Some(Arc::clone(&cancel));
-        let initial_targets: Vec<TargetRunRecord> = requests
+
+        let selected_ids: BTreeSet<String> = match &only_job_ids {
+            Some(only) => pipeline
+                .jobs
+                .iter()
+                .filter(|j| only.contains(&j.id))
+                .map(|j| j.id.clone())
+                .collect(),
+            None => pipeline
+                .jobs
+                .iter()
+                .filter(|j| j.enabled)
+                .map(|j| j.id.clone())
+                .collect(),
+        };
+        let init_jobs: Vec<JobRunRecord> = pipeline
+            .jobs
             .iter()
-            .map(|r| TargetRunRecord {
-                id: r.config.id.clone(),
-                repo_rel: r.config.repo_rel.clone(),
-                label: r.config.label.clone(),
-                source_label: r.source.label(),
-                stage: TargetStage::Pending,
+            .filter(|j| selected_ids.contains(&j.id))
+            .map(|j| JobRunRecord {
+                id: j.id.clone(),
+                name: j.name.clone(),
+                repo_rel: j
+                    .repo_binding
+                    .as_ref()
+                    .map(|r| r.repo_rel.clone())
+                    .unwrap_or_default(),
+                status: JobStatus::Pending,
+                steps: j
+                    .steps
+                    .iter()
+                    .map(|s| StepRunRecord {
+                        id: s.id.clone(),
+                        name: s.name.clone(),
+                        kind_label: s.kind.label().into(),
+                        status: if s.enabled {
+                            StepStatus::Pending
+                        } else {
+                            StepStatus::Skipped
+                        },
+                        ..Default::default()
+                    })
+                    .collect(),
                 ..Default::default()
             })
             .collect();
-        ops.cicd.live_targets = initial_targets.clone();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<CicdRunEventV2>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<RunRecordV2>();
+
+        ops.cicd.running = true;
+        ops.cicd.cancelling = false;
+        ops.cicd.cancel = Some(Arc::clone(&cancel));
+        ops.cicd.view_mode = CicdViewMode::WarRoom;
+        ops.cicd.live_jobs = init_jobs;
+        ops.cicd.war_selected_job_id = None;
+        ops.cicd.war_selected_step_id = None;
         let log_view = ops.cicd.log_view.clone();
         log_view.update(cx, |lv, cx| {
-            lv.reset_for_new_run(initial_targets, None, true, cx);
+            lv.reset_for_new_run(
+                Vec::new(),
+                Some(format!(
+                    "=== 启动流水线 · {} / {} / {} ===",
+                    pipeline.name,
+                    env.name,
+                    mode.label()
+                )),
+                true,
+                cx,
+            );
         });
+        self.runtime
+            .publish(crate::preview::runtime::DomainEvent::CicdStageUpdated {
+                env_name: env.name.clone(),
+                running: true,
+                passed: None,
+            });
         cx.notify();
 
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<CicdRunRecord>();
         std::thread::spawn(move || {
-            let record = execute_cicd_run_with_context(
-                ctx,
-                env,
-                mode,
-                resources,
-                requests,
-                cancel,
-                &move |ev| {
+            let record =
+                execute_pipeline_run(ctx, env, pipeline, mode, job_sources, cancel, &move |ev| {
                     let _ = tx.send(ev);
-                },
-            );
+                });
             let _ = done_tx.send(record);
         });
 
         let owner = cx.weak_entity();
         cx.spawn_in(w, async move |_, cx| {
-            let mut finished: Option<CicdRunRecord> = None;
+            let mut finished: Option<RunRecordV2> = None;
             let mut poll_tick = 0u32;
-            let mut last_tab_meta: Option<(String, RepoLogStage, String, u64)> = None;
+            let mut last_override_meta: Option<(String, u64)> = None;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(120))
                     .await;
                 poll_tick = poll_tick.wrapping_add(1);
                 let mut logs_batch = Vec::new();
-                let mut targets_batch = Vec::new();
+                let mut job_events = Vec::new();
+                let mut step_events = Vec::new();
                 while let Ok(ev) = rx.try_recv() {
                     match ev {
-                        CicdEvent::Log(l) => logs_batch.push(l),
-                        CicdEvent::Target(t) => targets_batch.push(*t),
+                        CicdRunEventV2::Log(l) => logs_batch.push(l),
+                        CicdRunEventV2::Job(j) => job_events.push(*j),
+                        CicdRunEventV2::Step { job_id, step } => {
+                            step_events.push((job_id, *step));
+                        }
                     }
                 }
                 if finished.is_none()
@@ -642,150 +1000,164 @@ impl WorkspacePreview {
                 {
                     finished = Some(rec);
                 }
-                let check_tab_log = poll_tick.is_multiple_of(3) || finished.is_some();
-                // 高频纯日志增量仅更新并重绘独立日志实体，不触发 WorkspacePreview 全树重绘。
-                if targets_batch.is_empty() && finished.is_none() {
-                    if !logs_batch.is_empty() || check_tab_log {
-                        let _ = cx.update(|_window, cx| {
+                let check_override = poll_tick.is_multiple_of(3) || finished.is_some();
+                if job_events.is_empty() && step_events.is_empty() && finished.is_none() {
+                    if !logs_batch.is_empty() || check_override {
+                        let _ = cx.update(|_, cx| {
                             log_view.update(cx, |lv, cx| {
                                 if !logs_batch.is_empty() {
                                     lv.append_summary_logs(logs_batch, cx);
                                 }
-                                if check_tab_log {
-                                    lv.refresh_active_tab_log(&mut last_tab_meta, cx);
+                                if check_override {
+                                    lv.refresh_override_file_log(&mut last_override_meta, cx);
                                 }
                             });
                         });
                     }
                     continue;
                 }
+
                 let fin = finished.clone();
-                let alive = cx
-                    .update(|_window, cx| {
+                let save_pair = cx
+                    .update(|_, cx| {
                         owner.update(cx, |v, cx| {
-                            if let Some(ops) = &mut v.ops {
-                                let had_new_logs = !logs_batch.is_empty();
-                                for t in targets_batch {
-                                    if let Some(slot) =
-                                        ops.cicd.live_targets.iter_mut().find(|x| x.id == t.id)
+                            let Some(ops) = &mut v.ops else { return None };
+                            for j in job_events {
+                                if let Some(slot) =
+                                    ops.cicd.live_jobs.iter_mut().find(|x| x.id == j.id)
+                                {
+                                    *slot = j;
+                                } else {
+                                    ops.cicd.live_jobs.push(j);
+                                }
+                            }
+                            for (jid, st) in step_events {
+                                if let Some(job_slot) =
+                                    ops.cicd.live_jobs.iter_mut().find(|x| x.id == jid)
+                                {
+                                    if let Some(ss) =
+                                        job_slot.steps.iter_mut().find(|s| s.id == st.id)
                                     {
-                                        *slot = t;
+                                        *ss = st;
                                     } else {
-                                        ops.cicd.live_targets.push(t);
+                                        job_slot.steps.push(st);
                                     }
                                 }
-                                let save_pair = if let Some(rec) = fin {
-                                    ops.cicd.running = false;
-                                    ops.cicd.cancelling = false;
-                                    ops.cicd.cancel = None;
-                                    ops.cicd.live_targets = rec.targets.clone();
-                                    ops.cicd.active_run = Some(rec.clone());
-                                    ops.cicd.runs.insert(0, rec.clone());
-                                    ops.cicd.runs.truncate(30);
-                                    v.runtime.publish(
-                                        crate::preview::runtime::DomainEvent::CicdStageUpdated {
-                                            env_name: rec.env_name.clone(),
-                                            running: false,
-                                            passed: Some(rec.passed),
-                                        },
+                            }
+                            if let Some(rec) = fin {
+                                let v1_rec = project_run_v2_to_v1(&rec);
+                                ops.cicd.running = false;
+                                ops.cicd.cancelling = false;
+                                ops.cicd.cancel = None;
+                                ops.cicd.live_jobs = rec.jobs.clone();
+                                ops.cicd.active_run_v2 = Some(rec.clone());
+                                ops.cicd.runs_v2.insert(0, rec.clone());
+                                ops.cicd.runs_v2.truncate(30);
+                                ops.cicd.live_targets = v1_rec.targets.clone();
+                                ops.cicd.active_run = Some(v1_rec.clone());
+                                ops.cicd.runs.insert(0, v1_rec);
+                                ops.cicd.runs.truncate(30);
+
+                                let mut focus_pair: Option<(String, String)> = None;
+                                if rec.passed {
+                                    let msg = format!(
+                                        "CI/CD {}通过（{} · {} · {} 节点）",
+                                        rec.mode_label,
+                                        rec.pipeline_name,
+                                        rec.env_name,
+                                        rec.jobs.len()
                                     );
-                                    let mut auto_open_failed = None;
-                                    if rec.passed {
-                                        let msg = format!(
-                                            "CI/CD {}通过（{} · {} 仓）",
-                                            rec.mode.label(),
-                                            rec.env_name,
-                                            rec.targets.len()
-                                        );
-                                        v.error = None;
-                                        v.receipt = Some(msg.clone());
-                                        v.last_toasted_error = None;
-                                        v.last_toasted_receipt = v.receipt.clone();
-                                        cx.emit(WorkspaceEvent::Notify {
-                                            level: spatial::NotifyLevel::Success,
-                                            title: "CI/CD 执行通过".into(),
-                                            message: msg,
-                                            action: spatial::NotifyAction::OpenCicd,
-                                        });
-                                    } else if rec.cancelled {
-                                        let msg = "CI/CD 执行已中止".to_owned();
-                                        v.error = None;
-                                        v.receipt = Some(msg.clone());
-                                        v.last_toasted_error = None;
-                                        v.last_toasted_receipt = v.receipt.clone();
-                                        cx.emit(WorkspaceEvent::Notify {
-                                            level: spatial::NotifyLevel::Warning,
-                                            title: "CI/CD 已中止".into(),
-                                            message: msg,
-                                            action: spatial::NotifyAction::OpenCicd,
-                                        });
-                                    } else if let Some(failed) = rec
-                                        .targets
-                                        .iter()
-                                        .find(|t| t.stage == TargetStage::Failed)
-                                    {
-                                        if let Some((stage, _)) = failed_log_stage_for(failed) {
-                                            auto_open_failed = Some((failed.id.clone(), stage));
-                                        }
-                                        let reason = failed
-                                            .error
-                                            .as_deref()
-                                            .unwrap_or("请查看右侧目标日志");
-                                        let err_msg =
-                                            format!("CI/CD 失败 · {}：{reason}", failed.label);
-                                        v.receipt = None;
-                                        v.error = Some(err_msg.clone());
-                                        v.last_toasted_receipt = None;
-                                        v.last_toasted_error = v.error.clone();
-                                        cx.emit(WorkspaceEvent::Notify {
-                                            level: spatial::NotifyLevel::Error,
-                                            title: format!("CI/CD 失败 · {}", failed.label),
-                                            message: err_msg,
-                                            action: spatial::NotifyAction::OpenCicd,
-                                        });
-                                    } else {
-                                        let err_msg = "CI/CD 执行失败，请查看右侧总日志诊断汇总"
-                                            .to_owned();
-                                        v.receipt = None;
-                                        v.error = Some(err_msg.clone());
-                                        v.last_toasted_receipt = None;
-                                        v.last_toasted_error = v.error.clone();
-                                        cx.emit(WorkspaceEvent::Notify {
-                                            level: spatial::NotifyLevel::Error,
-                                            title: "CI/CD 执行失败".into(),
-                                            message: err_msg,
-                                            action: spatial::NotifyAction::OpenCicd,
-                                        });
-                                    }
-                                    let header = Some(CicdLogView::format_run_header(&rec));
-                                    let targets_snap = rec.targets.clone();
-                                    let log_tail = rec.log_tail.clone();
-                                    log_view.update(cx, |lv, cx| {
-                                        lv.finish_run(
-                                            targets_snap,
-                                            log_tail,
-                                            header,
-                                            auto_open_failed,
-                                            cx,
-                                        );
+                                    v.error = None;
+                                    v.receipt = Some(msg.clone());
+                                    v.last_toasted_error = None;
+                                    v.last_toasted_receipt = v.receipt.clone();
+                                    cx.emit(WorkspaceEvent::Notify {
+                                        level: spatial::NotifyLevel::Success,
+                                        title: "CI/CD 执行通过".into(),
+                                        message: msg,
+                                        action: spatial::NotifyAction::OpenCicd,
                                     });
-                                    Some((ops.key, rec))
-                                } else {
-                                    let targets_snap = ops.cicd.live_targets.clone();
+                                } else if rec.cancelled {
+                                    let msg = "CI/CD 执行已中止".to_owned();
+                                    v.error = None;
+                                    v.receipt = Some(msg.clone());
+                                    v.last_toasted_error = None;
+                                    v.last_toasted_receipt = v.receipt.clone();
+                                    cx.emit(WorkspaceEvent::Notify {
+                                        level: spatial::NotifyLevel::Warning,
+                                        title: "CI/CD 已中止".into(),
+                                        message: msg,
+                                        action: spatial::NotifyAction::OpenCicd,
+                                    });
+                                } else if let Some(failed) =
+                                    rec.jobs.iter().find(|j| j.status == JobStatus::Failed)
+                                {
+                                    ops.cicd.war_selected_job_id = Some(failed.id.clone());
+                                    if let Some(fsid) = &failed.failed_step_id
+                                        && let Some(st) =
+                                            failed.steps.iter().find(|s| &s.id == fsid)
+                                    {
+                                        ops.cicd.war_selected_step_id = Some(st.id.clone());
+                                        if let Some(ref lp) = st.log_path {
+                                            focus_pair = Some((
+                                                format!("{} · {}", failed.name, st.name),
+                                                lp.clone(),
+                                            ));
+                                        }
+                                    } else if let Some(ref lp) = failed.log_path {
+                                        focus_pair = Some((failed.name.clone(), lp.clone()));
+                                    }
+                                    let reason =
+                                        failed.error.as_deref().unwrap_or("请查看战情步骤日志");
+                                    let err_msg = format!("CI/CD 失败 · {}：{reason}", failed.name);
+                                    v.receipt = None;
+                                    v.error = Some(err_msg.clone());
+                                    v.last_toasted_receipt = None;
+                                    v.last_toasted_error = v.error.clone();
+                                    cx.emit(WorkspaceEvent::Notify {
+                                        level: spatial::NotifyLevel::Error,
+                                        title: format!("CI/CD 失败 · {}", failed.name),
+                                        message: err_msg,
+                                        action: spatial::NotifyAction::OpenCicd,
+                                    });
+                                }
+                                let header = Some(format!(
+                                    "{} · {} · {} · {}",
+                                    rec.started_at,
+                                    rec.pipeline_name,
+                                    rec.env_name,
+                                    if rec.passed {
+                                        "通过"
+                                    } else if rec.cancelled {
+                                        "已中止"
+                                    } else {
+                                        "存在失败"
+                                    }
+                                ));
+                                let tail = rec.log_tail.clone();
+                                log_view.update(cx, |lv, cx| {
+                                    lv.finish_run(Vec::new(), tail, header, None, cx);
+                                    if let Some((lbl, path)) = focus_pair {
+                                        lv.focus_file_log(lbl, path, cx);
+                                    }
+                                });
+                                cx.notify();
+                                Some((ops.key, rec))
+                            } else {
+                                if !logs_batch.is_empty() || check_override {
                                     log_view.update(cx, |lv, cx| {
-                                        if had_new_logs {
+                                        if !logs_batch.is_empty() {
                                             lv.append_summary_logs(logs_batch, cx);
                                         }
-                                        lv.sync_targets(targets_snap, true, None, cx);
-                                        if check_tab_log {
-                                            lv.refresh_active_tab_log(&mut last_tab_meta, cx);
+                                        if check_override {
+                                            lv.refresh_override_file_log(
+                                                &mut last_override_meta,
+                                                cx,
+                                            );
                                         }
                                     });
-                                    None
-                                };
+                                }
                                 cx.notify();
-                                save_pair
-                            } else {
                                 None
                             }
                         })
@@ -793,12 +1165,23 @@ impl WorkspacePreview {
                     .ok()
                     .and_then(Result::ok)
                     .flatten();
-                if let Some((key, rec)) = alive {
-                    let _ = cx.update(|_, cx| {
-                        let _ = owner.update(cx, |v, _| {
+                if let Some((key, rec)) = save_pair {
+                    let env_name = rec.env_name.clone();
+                    let passed = rec.passed;
+                    let _ = cx.update(|w, cx| {
+                        let _ = owner.update(cx, |v, cx| {
                             if let Ok(db) = v.workspace_db() {
-                                let _ = db.append_cicd_run(key, rec);
+                                let _ = db.append_cicd_run_v2(key, rec);
                             }
+                            v.dispatch_domain_event(
+                                crate::preview::runtime::DomainEvent::CicdStageUpdated {
+                                    env_name,
+                                    running: false,
+                                    passed: Some(passed),
+                                },
+                                w,
+                                cx,
+                            );
                         });
                     });
                 }
@@ -810,7 +1193,7 @@ impl WorkspacePreview {
         .detach();
     }
 
-    /// 立即向所有在途 CI/CD 构建与传输进程组发送中止信号并给予即时界面反馈。
+    /// 立即向所有在途 CI/CD 构建与传输进程组发送中止信号。
     pub(in crate::preview) fn abort_cicd_run(&mut self, cx: &mut Context<Self>) {
         let Some(ops) = &mut self.ops else { return };
         if !ops.cicd.running || ops.cicd.cancelling {
@@ -823,20 +1206,20 @@ impl WorkspacePreview {
         let log_view = ops.cicd.log_view.clone();
         log_view.update(cx, |lv, cx| {
             lv.append_summary_logs(
-                vec!["[GitSpace] 已发送中止指令，正在强制终止所有在途构建进程组…".to_owned()],
+                vec!["[GitSpace] 已发送中止指令，正在强制终止所有在途节点进程组…".to_owned()],
                 cx,
             );
         });
         cx.emit(WorkspaceEvent::Notify {
             level: spatial::NotifyLevel::Warning,
             title: "正在中止 CI/CD".into(),
-            message: "已发送中止指令，正在强制终止所有在途构建进程组…".into(),
+            message: "已发送中止指令，正在强制终止所有在途节点进程组…".into(),
             action: spatial::NotifyAction::OpenCicd,
         });
         cx.notify();
     }
 
-    /// 清除面板上保留的上一次 CI/CD 执行结果态（持久化忽略当前记录 ID，历史记录完整保留）。
+    /// 清除面板上保留的上一次 CI/CD 执行结果态（历史记录完整保留）。
     pub(in crate::preview) fn clear_cicd_status(&mut self, cx: &mut Context<Self>) {
         let latest_id = {
             let Some(ops) = &mut self.ops else { return };
@@ -845,17 +1228,22 @@ impl WorkspacePreview {
             }
             let id = ops
                 .cicd
-                .runs
+                .runs_v2
                 .first()
-                .or(ops.cicd.active_run.as_ref())
-                .map(|r| r.run_id.clone());
+                .map(|r| r.run_id.clone())
+                .or_else(|| ops.cicd.active_run_v2.as_ref().map(|r| r.run_id.clone()))
+                .or_else(|| ops.cicd.runs.first().map(|r| r.run_id.clone()));
+            ops.cicd.live_jobs.clear();
+            ops.cicd.active_run_v2 = None;
+            ops.cicd.war_selected_job_id = None;
+            ops.cicd.war_selected_step_id = None;
             ops.cicd.live_targets.clear();
             ops.cicd.active_run = None;
             let log_view = ops.cicd.log_view.clone();
             log_view.update(cx, |lv, cx| {
                 lv.clear_state(cx);
             });
-            ops.cicd.war_room = false;
+            ops.cicd.view_mode = CicdViewMode::Studio;
             ops.cicd.summary_height = None;
             ops.cicd.cancelling = false;
             id

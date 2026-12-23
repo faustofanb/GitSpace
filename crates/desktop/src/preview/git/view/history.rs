@@ -48,7 +48,7 @@ fn render_ref_badge_chip(badge: &RefBadge, max_w: Pixels, cx: &App) -> AnyElemen
         .child(shell::icon(icon).size(px(11.)))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(crate::themes::type_scale(cx).caption)
                 .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .truncate()
                 .child(badge.label.clone()),
@@ -92,7 +92,7 @@ fn append_commit_meta_cols(
                             .flex_shrink_0()
                             .rounded_full()
                             .text_center()
-                            .text_size(px(10.))
+                            .text_size(crate::themes::type_scale(cx).micro)
                             .line_height(px(17.))
                             .bg(avatar_color.opacity(0.14))
                             .text_color(avatar_color)
@@ -447,6 +447,9 @@ impl WorkspacePreview {
                         );
                         let is_dark = cx.theme().is_dark();
                         let sel_accent = shell::selection_accent(cx);
+                        let list_focused =
+                            p.layout.list_focus.is_focused(w) || v.focus.is_focused(w);
+                        let list_focus_cb = p.layout.list_focus.clone();
                         let mut line = h_flex()
                             .id(("commit", i))
                             .relative()
@@ -457,9 +460,9 @@ impl WorkspacePreview {
                             .gap(px(4.))
                             .rounded(px(5.))
                             .border_1()
-                            .text_size(px(12.))
+                            .text_size(crate::themes::type_scale(cx).compact)
                             .cursor_pointer()
-                            .when(selected, |e| {
+                            .when(selected && list_focused, |e| {
                                 e.bg(cx.theme().list_active)
                                     .border_color(sel_accent.opacity(if is_dark {
                                         0.40
@@ -475,6 +478,20 @@ impl WorkspacePreview {
                                             .w(px(3.))
                                             .rounded_r(px(2.))
                                             .bg(sel_accent),
+                                    )
+                            })
+                            .when(selected && !list_focused, |e| {
+                                e.bg(crate::themes::list_active_unfocused(cx))
+                                    .border_color(cx.theme().border.opacity(0.85))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top(px(6.))
+                                            .bottom(px(6.))
+                                            .w(px(2.))
+                                            .rounded_r(px(2.))
+                                            .bg(cx.theme().muted_foreground.opacity(0.55)),
                                     )
                             })
                             .when(!selected, |e| {
@@ -519,7 +536,7 @@ impl WorkspacePreview {
                                     .bg(color.opacity(0.13))
                                     .text_color(color)
                                     .child(shell::icon("circle-dot").size(px(11.)))
-                                    .child(div().text_size(px(11.)).child("当前")),
+                                    .child(div().text_size(crate::themes::type_scale(cx).caption).child("当前")),
                             );
                         }
                         if let Some(ref_list) = names {
@@ -538,7 +555,7 @@ impl WorkspacePreview {
                                         .h(px(18.))
                                         .line_height(px(18.))
                                         .bg(cx.theme().muted)
-                                        .text_size(px(10.))
+                                        .text_size(crate::themes::type_scale(cx).micro)
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!("+{extra}")),
                                 );
@@ -558,9 +575,10 @@ impl WorkspacePreview {
                         Some(
                             append_commit_meta_cols(line, c, cols, rel_time, is_dark, cx)
                                 .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
-                                .on_click(
-                                    cx.listener(move |v, _, w, cx| v.git_detail(Some(i), 0, w, cx)),
-                                )
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    w.focus(&list_focus_cb, cx);
+                                    v.git_detail(Some(i), 0, w, cx);
+                                }))
                                 .context_menu(move |menu, _, cx| {
                                     super::commands::object_menu(
                                         menu,
@@ -605,9 +623,10 @@ impl WorkspacePreview {
         uniform_list(
             "git-files",
             row_count,
-            cx.processor(move |v, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |v, range: std::ops::Range<usize>, w, cx| {
                 let Some(p) = &v.git else { return vec![] };
                 let primary_working = p.mode == GitMode::Changes;
+                let detail_focused = p.layout.detail_focus.is_focused(w);
                 range
                     .filter_map(|pos| match entries.get(pos)? {
                         FileEntry::Dir {
@@ -624,7 +643,7 @@ impl WorkspacePreview {
                                     .h(px(26.))
                                     .pl(px(indent))
                                     .gap_1()
-                                    .text_size(px(12.))
+                                    .text_size(crate::themes::type_scale(cx).compact)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(
                                         shell::icon(if *folded {
@@ -682,11 +701,11 @@ impl WorkspacePreview {
                             let is_untracked = f.side == Side::New;
                             let owner = cx.weak_entity();
                             Some(
-                                shell::selectable_row(("file", i), selected, cx)
+                                shell::selectable_row_focused(("file", i), selected, detail_focused, cx)
                                     .h(px(28.))
                                     .pl(px(indent))
                                     .gap_1p5()
-                                    .text_size(px(12.))
+                                    .text_size(crate::themes::type_scale(cx).compact)
                                     .child(shell::file_type_icon(&f.path, is_deleted, cx))
                                     .when(p.mode == GitMode::Changes, |e| {
                                         e.child(
@@ -732,7 +751,7 @@ impl WorkspacePreview {
                                             .text_center()
                                             .line_height(px(16.))
                                             .font_family(cx.theme().mono_font_family.clone())
-                                            .text_size(px(10.))
+                                            .text_size(crate::themes::type_scale(cx).micro)
                                             .font_weight(FontWeight::BOLD)
                                             .child(f.code.to_string()),
                                     )
@@ -1194,7 +1213,11 @@ impl WorkspacePreview {
         panel.child(div().flex_1().min_h_0().w_full().child(split))
     }
     /// 作者筛选值取自后台预计算的统计表，清除后仍保留搜索串和分支范围。
-    pub(super) fn author_filter(&self, p: &GitPage, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn author_filter(
+        &self,
+        p: &GitPage,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let owner = cx.weak_entity();
         let author = p.author.clone();
         let authors = p.authors.clone();
@@ -1239,7 +1262,13 @@ impl WorkspacePreview {
     }
 
     /// 选中的页面仍然可读。禁用状态只表示暂时不可操作。
-    pub(super) fn middle(&self, p: &GitPage, room: Pixels, cx: &Context<Self>) -> Div {
+    pub(super) fn middle(
+        &self,
+        p: &GitPage,
+        room: Pixels,
+        list_focused: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let busy = self.git_busy();
         let mut bar = shell::toolbar(cx).px_2().gap_1().flex_shrink_0();
         bar = bar.child(shell::title(if p.mode == GitMode::Files {
@@ -1290,7 +1319,7 @@ impl WorkspacePreview {
         }
         let mut center = pane(cx).child(bar);
         if p.mode == GitMode::Files {
-            return center.child(self.repo_files_list(p, cx));
+            return center.child(self.repo_files_list(p, list_focused, cx));
         }
         let input = p.search.clone();
         let prefix = Button::new("search-in")
@@ -1373,6 +1402,7 @@ impl WorkspacePreview {
                                 }
                             })),
                     ),
+                cx,
             ));
         }
         if let Some(fh) = &p.file_history {
@@ -1632,7 +1662,7 @@ impl WorkspacePreview {
                 .border_b_1()
                 .border_color(cx.theme().border.opacity(0.7))
                 .bg(cx.theme().muted.opacity(0.24))
-                .text_size(px(11.))
+                .text_size(crate::themes::type_scale(cx).caption)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().muted_foreground)
                 .child(div().flex_1().min_w_0().child("提交"))

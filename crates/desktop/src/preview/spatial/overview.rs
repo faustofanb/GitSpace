@@ -20,15 +20,14 @@ pub(super) fn bento_row_counts(count: usize, max_cols: usize) -> Vec<usize> {
 
 /// 将文档/需求原始状态映射为清晰的中文标签与语义色调，未知值保留原文。
 pub(super) fn doc_state_meta(raw: &str) -> (&str, shell::Tone) {
-    match raw {
-        "done" => ("已完成", shell::Tone::Success),
-        "review" => ("验收中", shell::Tone::Warning),
-        "active" | "in_progress" => ("进行中", shell::Tone::Primary),
-        "new" => ("新建", shell::Tone::Neutral),
-        "知识" => ("知识", shell::Tone::Primary),
-        "项目" => ("项目", shell::Tone::Neutral),
-        other => (other, shell::Tone::Neutral),
-    }
+    let label = gitspace_domain::documents::requirement_state_label(raw);
+    let tone = match raw {
+        "done" => shell::Tone::Success,
+        "review" => shell::Tone::Warning,
+        "active" | "in_progress" | "知识" => shell::Tone::Primary,
+        _ => shell::Tone::Neutral,
+    };
+    (label, tone)
 }
 
 /// 解析概览页仓库卡片的分支标签，跳过空串与纯空白后再回退。
@@ -46,21 +45,16 @@ pub(super) fn resolve_overview_branch_label(
         .unwrap_or_else(|| "点击进入 Git".into())
 }
 
-/// 概览页统一高质感 Bento 卡片容器（主题自适应抬升实底、柔和描边与多层物理阴影）。
+/// 概览页统一高质感 Bento 卡片容器（主题自适应抬升实底、克制描边与多层物理阴影）。
 fn overview_card(cx: &App) -> Div {
     let t = cx.theme();
-    let dark = t.is_dark();
     v_flex()
         .overflow_hidden()
-        .rounded(px(14.))
+        .rounded(t.radius_lg)
         .border_1()
-        .border_color(if dark {
-            rgba(0xffffff16).into()
-        } else {
-            t.border.opacity(0.68)
-        })
+        .border_color(crate::themes::elevated_border(cx))
         .bg(shell::card_bg(cx))
-        .shadow(shell::card_shadow(dark))
+        .shadow(shell::card_shadow(cx))
 }
 
 /// 柔和渐变微底与细描边的图标徽章，用于卡片头部、工作区主标与仓库标识。
@@ -228,6 +222,56 @@ impl WorkspacePreview {
                 });
             }
         }
+        out.push(CommandEntry {
+            group: "需求工作台",
+            label: "新建需求".into(),
+            subtitle: "创建隔离需求文档或发起立项".into(),
+            icon: "plus",
+            shortcut: "n",
+            keywords: "new requirement create 新建需求".into(),
+            action: CommandAction::NewRequirement,
+        });
+        out.push(CommandEntry {
+            group: "需求工作台",
+            label: "打开待分诊队列".into(),
+            subtitle: "查看待审 AI 草案、未立项需求与未建档活跃工作树".into(),
+            icon: "inbox",
+            shortcut: "",
+            keywords: "triage requirements queue 待分诊 需求".into(),
+            action: CommandAction::OpenWorkTriage,
+        });
+        if let Some(board) = &self.board {
+            for page in board
+                .pages()
+                .filter(|p| p.document.kind == gitspace_domain::documents::Kind::Requirement)
+                .take(40)
+            {
+                let id = page.document.key.id.clone();
+                let st_label = gitspace_domain::documents::requirement_state_label(
+                    page.document.state.as_deref().unwrap_or("new"),
+                );
+                out.push(CommandEntry {
+                    group: "需求工作台",
+                    label: format!("{id} · {}", page.document.title),
+                    subtitle: format!(
+                        "{st_label}  ·  {}",
+                        if page.document.tags.is_empty() {
+                            "无标签".into()
+                        } else {
+                            page.document.tags.join("、")
+                        }
+                    ),
+                    icon: "list-todo",
+                    shortcut: "",
+                    keywords: format!(
+                        "req requirement 需求 {id} {} {}",
+                        page.document.title,
+                        page.document.tags.join(" ")
+                    ),
+                    action: CommandAction::OpenRequirement(id),
+                });
+            }
+        }
     }
 
     /// 切换全局命令中心直达 CI/CD 指定环境。
@@ -247,7 +291,11 @@ impl WorkspacePreview {
     }
 
     /// 弹出右侧「空间活动中心」原生抽屉（通过壳层事件避免 `Sheet` 裁切）。
-    pub(in crate::preview) fn open_activity_sheet(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::preview) fn open_activity_sheet(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.emit(WorkspaceEvent::OpenRightDrawer(DrawerKind::Activity));
     }
 
@@ -910,7 +958,7 @@ impl WorkspacePreview {
                         div()
                             .w_full()
                             .truncate()
-                            .text_size(px(16.5))
+                            .text_size(crate::themes::type_scale(cx).heading)
                             .font_weight(FontWeight::BOLD)
                             .text_color(t.foreground)
                             .child(ws_name),
@@ -919,7 +967,7 @@ impl WorkspacePreview {
                         div()
                             .w_full()
                             .truncate()
-                            .text_size(px(12.))
+                            .text_size(crate::themes::type_scale(cx).compact)
                             .text_color(t.muted_foreground)
                             .child(format!(
                                 "空间总览 · {repo_count} 仓 · {total_wts} 工作树 · {total_cmds} 命令"
@@ -992,7 +1040,7 @@ impl WorkspacePreview {
                 })
             })
             .unwrap_or_else(|| self.runtime.projection().docs.req_count);
-        let recent_docs: Vec<(String, String, String, Vec<String>)> = self
+        let recent_docs: Vec<(String, String, String, Vec<String>, bool)> = self
             .desk
             .as_ref()
             .map(super::documents::Desk::recent_pages)
@@ -1005,12 +1053,13 @@ impl WorkspacePreview {
                             pg.document.kind == gitspace_domain::documents::Kind::Requirement
                         })
                         .map(|pg| {
-                            let st = pg.document.state.clone().unwrap_or_else(|| "doc".into());
+                            let st = pg.document.state.clone().unwrap_or_else(|| "new".into());
                             (
                                 pg.document.key.id.clone(),
                                 pg.document.title.clone(),
                                 st,
                                 pg.document.tags.clone(),
+                                true,
                             )
                         })
                         .collect();
@@ -1049,7 +1098,7 @@ impl WorkspacePreview {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(13.))
+                            .text_size(crate::themes::type_scale(cx).body)
                             .text_color(t.muted_foreground)
                             .child("尚未加载本区文档与需求动态。"),
                     )
@@ -1065,8 +1114,10 @@ impl WorkspacePreview {
                     ),
             );
         } else {
-            for (didx, (did, title, state, tags)) in recent_docs.iter().enumerate() {
+            for (didx, (did, title, state, tags, is_requirement)) in recent_docs.iter().enumerate()
+            {
                 let doc_id = did.clone();
+                let is_req = *is_requirement;
                 let tip_text = format!("{did} · {title}");
                 let (state_label, state_tone) = doc_state_meta(state.as_str());
                 let state_color = match state_tone {
@@ -1093,8 +1144,20 @@ impl WorkspacePreview {
                         .hover(|s| s.bg(t.list_hover))
                         .tooltip(move |w, cx| Tooltip::new(tip_text.clone()).build(w, cx))
                         .on_click(cx.listener(move |v, _, w, cx| {
-                            v.pending_doc_id = Some(doc_id.clone());
-                            v.navigate_view(PrimaryView::Documents.index(), w, cx);
+                            if is_req {
+                                v.jump_to_work(
+                                    WorkJump {
+                                        req_id: Some(doc_id.clone()),
+                                        repo: None,
+                                        kind: WorkJumpKind::View,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            } else {
+                                v.pending_doc_id = Some(doc_id.clone());
+                                v.navigate_view(PrimaryView::Documents.index(), w, cx);
+                            }
                         }))
                         .child(
                             h_flex()
@@ -1112,7 +1175,7 @@ impl WorkspacePreview {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(12.))
+                                        .text_size(crate::themes::type_scale(cx).compact)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(state_color)
                                         .child(state_label.to_owned()),
@@ -1123,7 +1186,7 @@ impl WorkspacePreview {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(14.))
+                                .text_size(crate::themes::type_scale(cx).title)
                                 .line_height(px(21.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.foreground)
@@ -1140,7 +1203,7 @@ impl WorkspacePreview {
                                 .truncate()
                                 .rounded(px(6.))
                                 .bg(link_color.opacity(if dark { 0.16 } else { 0.085 }))
-                                .text_size(px(11.5))
+                                .text_size(crate::themes::type_scale(cx).compact)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(link_color)
                                 .child(tag.clone())
@@ -1176,7 +1239,7 @@ impl WorkspacePreview {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(14.5))
+                            .text_size(crate::themes::type_scale(cx).title)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.foreground)
                             .child("文档与需求动态"),
@@ -1185,6 +1248,22 @@ impl WorkspacePreview {
                         r.child(shell::status_pill(
                             format!("进行中 {active_req_count}"),
                             shell::Tone::Primary,
+                            true,
+                            cx,
+                        ))
+                    })
+                    .when(self.runtime.projection().work.triage_count > 0, |r| {
+                        r.child(shell::status_pill(
+                            format!("待分诊 {}", self.runtime.projection().work.triage_count),
+                            shell::Tone::Warning,
+                            true,
+                            cx,
+                        ))
+                    })
+                    .when(self.runtime.projection().work.idle_worktrees > 0, |r| {
+                        r.child(shell::status_pill(
+                            format!("闲置树 {}", self.runtime.projection().work.idle_worktrees),
+                            shell::Tone::Neutral,
                             true,
                             cx,
                         ))
@@ -1220,7 +1299,7 @@ impl WorkspacePreview {
                 div()
                     .px_3()
                     .py_5()
-                    .text_size(px(13.))
+                    .text_size(crate::themes::type_scale(cx).body)
                     .text_color(t.muted_foreground)
                     .child("尚未运行过本地 CI/CD 流水线，点击右上角即可打开。"),
             );
@@ -1281,7 +1360,7 @@ impl WorkspacePreview {
                                     div()
                                         .w_full()
                                         .truncate()
-                                        .text_size(px(14.))
+                                        .text_size(crate::themes::type_scale(cx).title)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(t.foreground)
                                         .child(format!("{} · {}", rec.env_name, rec.mode.label())),
@@ -1290,7 +1369,7 @@ impl WorkspacePreview {
                                     h_flex()
                                         .gap_1p5()
                                         .items_center()
-                                        .text_size(px(12.))
+                                        .text_size(crate::themes::type_scale(cx).compact)
                                         .child(
                                             div()
                                                 .flex_shrink_0()
@@ -1329,7 +1408,7 @@ impl WorkspacePreview {
                                         .gap_2()
                                         .items_center()
                                         .font_family(t.mono_font_family.clone())
-                                        .text_size(px(12.))
+                                        .text_size(crate::themes::type_scale(cx).compact)
                                         .font_weight(FontWeight::MEDIUM)
                                         .when(!has_counts, |r| {
                                             r.child(
@@ -1415,7 +1494,7 @@ impl WorkspacePreview {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(14.5))
+                            .text_size(crate::themes::type_scale(cx).title)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.foreground)
                             .child("近期 CI/CD 流水线"),
@@ -1458,7 +1537,7 @@ impl WorkspacePreview {
                         .when(pulse, |r| r.child(shell::pulse_dot((id, 1usize), accent)))
                         .child(
                             div()
-                                .text_size(px(22.))
+                                .text_size(crate::themes::type_scale(cx).display)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if highlight { accent } else { t.foreground })
                                 .child(value.to_string()),
@@ -1467,7 +1546,7 @@ impl WorkspacePreview {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(12.))
+                        .text_size(crate::themes::type_scale(cx).compact)
                         .text_color(t.muted_foreground)
                         .child(label),
                 )
@@ -1482,7 +1561,7 @@ impl WorkspacePreview {
                     .items_center()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(crate::themes::type_scale(cx).compact)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.muted_foreground)
                             .child("本地模板开发环境"),
@@ -1517,7 +1596,7 @@ impl WorkspacePreview {
                                 .min_w_0()
                                 .flex_1()
                                 .truncate()
-                                .text_size(px(13.5))
+                                .text_size(crate::themes::type_scale(cx).body)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.foreground)
                                 .child(rname),
@@ -1528,7 +1607,7 @@ impl WorkspacePreview {
                                 .max_w(px(72.))
                                 .truncate()
                                 .font_family(t.mono_font_family.clone())
-                                .text_size(px(11.5))
+                                .text_size(crate::themes::type_scale(cx).compact)
                                 .text_color(t.muted_foreground)
                                 .child(br),
                         )
@@ -1593,7 +1672,7 @@ impl WorkspacePreview {
                 .border_color(t.border.opacity(0.45))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(crate::themes::type_scale(cx).compact)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.muted_foreground)
                         .child("运行中的后台会话"),
@@ -1617,7 +1696,7 @@ impl WorkspacePreview {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(13.))
+                                .text_size(crate::themes::type_scale(cx).body)
                                 .text_color(t.foreground)
                                 .child(format!("{label} · {title}")),
                         ),
@@ -1659,7 +1738,7 @@ impl WorkspacePreview {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(14.5))
+                            .text_size(crate::themes::type_scale(cx).title)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.foreground)
                             .child("工作区实时动态"),
@@ -1763,13 +1842,13 @@ impl WorkspacePreview {
                             .min_w_0()
                             .truncate()
                             .font_family(t.mono_font_family.clone())
-                            .text_size(px(11.5))
+                            .text_size(crate::themes::type_scale(cx).compact)
                             .text_color(t.muted_foreground)
                             .tooltip(move |w, cx| Tooltip::new(ws_path_tip.clone()).build(w, cx))
                             .child(ws_path.clone()),
                     )
                     .child(
-                        Clipboard::new("bento-copy-ws-path")
+                        shell::CopyButton::new("bento-copy-ws-path")
                             .value(ws_path)
                             .tooltip("复制工作区根目录路径"),
                     ),
@@ -1811,7 +1890,8 @@ impl WorkspacePreview {
                 } else {
                     link_color
                 };
-                let hover_shadow = shell::card_hover_shadow(dark, state_accent);
+                let hover_shadow = shell::card_hover_shadow(state_accent, cx);
+                let repo_key = shell::stable_key(&rel);
                 let max_wt_chips = if row_cols <= 2 { 3 } else { 2 };
                 let chip_max_w = if row_cols <= 2 { px(210.) } else { px(156.) };
                 let telemetry_text = match (item.wt_count > 1, item.cmd_count > 0) {
@@ -1850,7 +1930,7 @@ impl WorkspacePreview {
                 };
 
                 let card_inner = overview_card(cx)
-                    .id(("bento-card", idx))
+                    .id(("bento-card", repo_key))
                     .w_full()
                     .h_full()
                     .cursor_pointer()
@@ -1890,11 +1970,11 @@ impl WorkspacePreview {
                                     .child(repo_icon_el)
                                     .child(
                                         div()
-                                            .id(("bento-name", idx))
+                                            .id(("bento-name", repo_key))
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(14.5))
+                                            .text_size(crate::themes::type_scale(cx).title)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.foreground)
                                             .tooltip(move |w, cx| {
@@ -1906,13 +1986,18 @@ impl WorkspacePreview {
                                         row.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(px(12.))
+                                                .font_family(t.mono_font_family.clone())
+                                                .font_features(shell::tabular_figures())
+                                                .text_size(crate::themes::type_scale(cx).compact)
                                                 .text_color(t.muted_foreground)
                                                 .child(txt),
                                         )
                                     })
                                     .when(item.bg_live, |row| {
-                                        row.child(shell::pulse_dot(("bento-bg-dot", idx), t.success))
+                                        row.child(shell::pulse_dot(
+                                            ("bento-bg-dot", repo_key),
+                                            t.success,
+                                        ))
                                     })
                                     .when(item.dirty_count > 0, |row| {
                                         row.child(shell::status_pill(
@@ -1946,7 +2031,7 @@ impl WorkspacePreview {
                                             .items_center()
                                             .rounded(px(6.))
                                             .bg(shell::mix_hsla(card_bg, t.muted, 0.72))
-                                            .text_size(px(12.))
+                                            .text_size(crate::themes::type_scale(cx).compact)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.foreground)
                                             .child(
@@ -1974,7 +2059,7 @@ impl WorkspacePreview {
                                                 div()
                                                     .flex_shrink_0()
                                                     .font_family(t.mono_font_family.clone())
-                                                    .text_size(px(11.5))
+                                                    .text_size(crate::themes::type_scale(cx).compact)
                                                     .text_color(t.muted_foreground)
                                                     .child(format_bytes(sz)),
                                             )
@@ -2002,7 +2087,7 @@ impl WorkspacePreview {
                                                         .py(px(2.))
                                                         .rounded(px(5.))
                                                         .bg(t.muted.opacity(0.48))
-                                                        .text_size(px(11.))
+                                                        .text_size(crate::themes::type_scale(cx).caption)
                                                         .font_family(t.mono_font_family.clone())
                                                         .text_color(t.muted_foreground)
                                                         .child(br)
@@ -2015,7 +2100,7 @@ impl WorkspacePreview {
                                                     .py(px(2.))
                                                     .rounded(px(5.))
                                                     .bg(t.muted.opacity(0.45))
-                                                    .text_size(px(11.))
+                                                    .text_size(crate::themes::type_scale(cx).caption)
                                                     .text_color(t.muted_foreground)
                                                     .child(format!("+{overflow}")),
                                             )
@@ -2040,7 +2125,7 @@ impl WorkspacePreview {
                                                     0.10
                                                 }))
                                                 .font_family(t.mono_font_family.clone())
-                                                .text_size(px(11.))
+                                                .text_size(crate::themes::type_scale(cx).caption)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(link_color)
                                                 .child(sha),
@@ -2050,7 +2135,7 @@ impl WorkspacePreview {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(px(12.))
+                                                .text_size(crate::themes::type_scale(cx).compact)
                                                 .text_color(t.muted_foreground)
                                                 .child(subj),
                                         ),
@@ -2067,7 +2152,7 @@ impl WorkspacePreview {
                                         .border_1()
                                         .border_color(t.danger.opacity(0.28))
                                         .bg(t.danger.opacity(0.08))
-                                        .text_size(px(11.5))
+                                        .text_size(crate::themes::type_scale(cx).compact)
                                         .text_color(t.danger)
                                         .child(err),
                                 )
@@ -2355,7 +2440,7 @@ impl WorkspacePreview {
                                     .when_some(item.repo_tpl_path, |bar, tpl_path| {
                                         let rel_tpl = rel.clone();
                                         bar.child(
-                                            Button::new(("bento-tpl", idx))
+                                            Button::new(("bento-tpl", repo_key))
                                                 .xsmall()
                                                 .ghost()
                                                 .icon(shell::icon("cpu").size(px(11.)))
@@ -2375,12 +2460,7 @@ impl WorkspacePreview {
                                         )
                                     }),
                     );
-                row_el = row_el.child(shell::stagger_enter(
-                    ("bento-repo-stagger", idx),
-                    idx,
-                    repo_count,
-                    v_flex().flex_1().min_w_0().child(card_inner),
-                ));
+                row_el = row_el.child(v_flex().flex_1().min_w_0().child(card_inner));
             }
             repo_rows_el = repo_rows_el.child(row_el);
         }
@@ -2400,7 +2480,7 @@ impl WorkspacePreview {
                     )
                     .child(
                         div()
-                            .text_size(px(14.5))
+                            .text_size(crate::themes::type_scale(cx).title)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.foreground)
                             .child("已登记仓库"),
@@ -2408,7 +2488,7 @@ impl WorkspacePreview {
                     .child(div().flex_1())
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(crate::themes::type_scale(cx).compact)
                             .text_color(t.muted_foreground)
                             .child("点击卡片直达 Git"),
                     ),
@@ -2458,4 +2538,3 @@ impl WorkspacePreview {
             .into_any_element()
     }
 }
-

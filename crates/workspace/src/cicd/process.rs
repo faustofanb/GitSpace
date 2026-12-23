@@ -496,6 +496,40 @@ pub(crate) fn run_streaming_cmd(
     fail_abort: Option<&Arc<AtomicBool>>,
     log: &dyn Fn(String),
 ) -> io::Result<()> {
+    run_streaming_cmd_with_env(
+        argv,
+        cwd,
+        resources,
+        target_cfg,
+        toolchain,
+        extra_tool_bins,
+        None,
+        target_log,
+        is_build,
+        scrubber,
+        cancel,
+        fail_abort,
+        log,
+    )
+}
+
+/// 受控执行外部命令并注入额外环境变量（如 `GITSPACE_OUTPUT` 与自定义 `step.env`）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_streaming_cmd_with_env(
+    argv: &[String],
+    cwd: &Path,
+    resources: &CicdResources,
+    target_cfg: Option<&CicdTargetConfig>,
+    toolchain: &CicdToolchainConfig,
+    extra_tool_bins: &[PathBuf],
+    extra_env: Option<&std::collections::BTreeMap<String, String>>,
+    target_log: Option<&Path>,
+    is_build: bool,
+    scrubber: &SecretScrubber,
+    cancel: &Arc<AtomicBool>,
+    fail_abort: Option<&Arc<AtomicBool>>,
+    log: &dyn Fn(String),
+) -> io::Result<()> {
     if is_aborted(cancel, fail_abort.map(Arc::as_ref)) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "已中止"));
     }
@@ -651,6 +685,11 @@ pub(crate) fn run_streaming_cmd(
     }
 
     tool_env.insert("PATH".into(), effective_path);
+    if let Some(extras) = extra_env {
+        for (k, v) in extras {
+            tool_env.insert(k.clone(), v.clone());
+        }
+    }
     for (k, v) in tool_env {
         cmd.env(k, v);
     }
@@ -843,4 +882,3 @@ pub(crate) fn cleanup_prepared(items: Vec<PreparedTarget>) {
         }
     }
 }
-
