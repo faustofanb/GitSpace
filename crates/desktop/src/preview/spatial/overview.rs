@@ -62,7 +62,14 @@ fn overview_card(cx: &App) -> Div {
         .bg(shell::card_surface_bg(cx))
         .shadow(shell::card_shadow(cx))
         .when(show_lacquer_bar, |c| {
-            c.child(div().w_full().h(px(2.)).flex_shrink_0().bg(t.primary))
+            c.child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .pt(px(1.))
+                    .flex_shrink_0()
+                    .child(div().w_full().h(px(2.)).rounded_full().bg(t.primary.opacity(0.85))),
+            )
         })
         .when(show_corners, |c| c.child(shell::corner_ornaments(t.primary)))
 }
